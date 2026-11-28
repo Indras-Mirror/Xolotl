@@ -1319,11 +1319,10 @@ int main(int argc, char** argv) {
     // chunk's columns), which is what the chunk-vs-single-pass gate compares against the matching columns of a
     // one-pass dump.
     const int chunk = a.prefill_chunk > 0 ? a.prefill_chunk : (int) ids.size();
-    if (!a.dump_logits_rows.empty() && chunk < (int) ids.size()) {
-        std::fprintf(stderr, "--dump-logits-rows needs the whole prompt in one prefill pass (--prefill-chunk %d, %zu ids)\n",
-                     a.prefill_chunk, ids.size());
-        return 1;
-    }
+    // --dump-logits-rows: each pass's rows are copied out right after it runs (ErnieGraph::logits reads the CURRENT
+    // pass's columns), so the dump works with any --prefill-chunk (29 Nov: one 512-id pass ran the 4090 out of VRAM)
+    std::vector<float> dump_rows;
+    if (!a.dump_logits_rows.empty()) dump_rows.assign(ids.size() * (size_t) eg.geom().vocab, 0.0f);
     std::vector<float> logits;
     std::vector<ErnieGraphTap> all_taps;
     int64_t pos = 0;
@@ -1337,6 +1336,10 @@ int main(int argc, char** argv) {
         g_mh = nullptr;
         if (!pok) {
             std::fprintf(stderr, "prefill: %s\n", err.c_str());
+            return 1;
+        }
+        if (!dump_rows.empty() && !eg.logits(0, n, dump_rows.data() + (size_t) pos * (size_t) eg.geom().vocab, nullptr)) {
+            std::fprintf(stderr, "dump-logits-rows: %s\n", eg.last_error().c_str());
             return 1;
         }
         if (drafter) {   // the pass's last min(n, 128) positions into the drafter's window
@@ -1373,11 +1376,7 @@ int main(int argc, char** argv) {
     // -mean(log_softmax(row_i)[ids[i+1]]) over i = 0..n_rows-2 (llama-perplexity's ln(PPL) over one chunk)
     if (!a.dump_logits_rows.empty()) {
         const size_t nrows = ids.size(), nvocab = (size_t) eg.geom().vocab;
-        std::vector<float> rows(nrows * nvocab, 0.0f);
-        if (!eg.logits(0, (int) nrows, rows.data(), nullptr)) {
-            std::fprintf(stderr, "dump-logits-rows: %s\n", eg.last_error().c_str());
-            return 1;
-        }
+        const std::vector<float>& rows = dump_rows;
         std::FILE* f = std::fopen(a.dump_logits_rows.c_str(), "wb");
         if (!f) { std::fprintf(stderr, "cannot write %s\n", a.dump_logits_rows.c_str()); return 1; }
         std::fwrite(rows.data(), sizeof(float), rows.size(), f);
