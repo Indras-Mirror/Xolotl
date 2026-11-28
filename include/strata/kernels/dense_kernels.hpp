@@ -43,6 +43,11 @@ void dense_swiglu(const float* gate, const float* up, float* out, int64_t n, voi
 // block, D the +/-1 `signs` (null = identity), P the GDN value-head regroup (perm_rep > 1: tiled [hd, nk, rep] ->
 // grouped [hd, rep, nk], llama.cpp build_hadamard_input).  A weight folded as W*D*H then gives W*x = W_f*y.
 // x and y must not overlap.
+// xolotl: low-rank adapter on a projection's output, for `cols` columns: y[c] += scale * B * (A * x[c]).
+// A is [rank][n_in], B is [n_out][rank] (row-major F32), x columns are n_in apart, y columns n_out apart.  rank <= 16.
+void dense_lora_apply(const float* x, const float* A, const float* B, float* y, int n_in, int n_out, int rank, int cols,
+                      float scale, void* stream);
+
 void dense_hadamard_rows(const float* x, float* y, const float* signs, int width, int rows, int block,
                          int perm_hd, int perm_nk, int perm_rep, void* stream);
 

@@ -111,6 +111,11 @@ namespace strata::core
         /// own loop.  Repeated layers share weights (no extra VRAM for them) and get their own KV / GDN state.  Lets
         /// any dense file run a repeated-layer schedule without a merged copy.  Empty = the file's schedule.
         std::string layer_schedule;
+        /// xolotl: a llama.cpp LoRA adapter GGUF (F32/F16 lora_a/lora_b, rank <= 16) applied at run time:
+        /// y += scale * alpha / rank * B (A x), x = the projection's primal input (before any prism.hadamard transform).
+        /// Empty = env STRATA_DENSE_LORA (and STRATA_DENSE_LORA_SCALE), else none.
+        std::string lora;
+        float lora_scale = 1.0f;
     };
 
     class DenseModel

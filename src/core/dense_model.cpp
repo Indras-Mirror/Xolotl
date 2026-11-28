@@ -208,6 +208,15 @@ struct QMat {
     int type = -1;
     int n_in = 0, n_out = 0;
     const HRot* hr = nullptr;       // non-null: the input must be Hadamard-transformed first
+    const struct Lora* lora = nullptr;   // non-null: + scale * B (A x) on the output (x primal)
+};
+
+// xolotl: one projection's low-rank adapter, on the device
+struct Lora {
+    float* a = nullptr;             // [rank][n_in]
+    float* b = nullptr;             // [n_out][rank]
+    int rank = 0;
+    float scale = 1.0f;             // adapter scale * alpha / rank
 };
 
 struct Layer {
@@ -488,6 +497,8 @@ struct DenseModel::Impl {
         float *attn = nullptr, *attn32 = nullptr;
         float *ffn_g = nullptr, *ffn_u = nullptr, *ffn_h = nullptr;
         float* hbuf = nullptr;                  // prism.hadamard files only: the transformed activations, T * max_in
+        const float* primal = nullptr;          // the rows the last pf_quantize() was given (LoRA reads them)
+        int primal_in = 0;
         float *mhc_R = nullptr, *mhc_br = nullptr, *mhc_cf = nullptr;   // mHC files only: [T][S][E], [T][E], [T][2S+S*S]
         float* stage = nullptr;                 // pinned embedding stage, T rows
         int32_t* pos_dev = nullptr;             // the position of every row, for RoPE
@@ -674,6 +685,7 @@ struct DenseModel::Impl {
         }
         out = QMat{dev, (int) t.type, n_in, n_out};
         out.hr = hrot_for(name, n_in);
+        out.lora = lora_for(name, n_in, n_out);
         total += bytes;
         return true;
     }
@@ -689,6 +701,49 @@ struct DenseModel::Impl {
     bool hd_v_grouped = false;
     float* hbuf = nullptr;                          // decode scratch for the transformed activations, NC * max_in
     bool hadamard() const { return !hd_weights.empty(); }
+
+    // ---- LoRA adapter (DenseOptions::lora): weight name -> its A/B on the device
+    std::unique_ptr<strata::GgufFile> lora_file;
+    float lora_scale = 1.0f, lora_alpha = 0.0f;
+    std::deque<Lora> loras;
+    std::set<std::string> lora_used;
+    const Lora* lora_for(const std::string& name, int n_in, int n_out) {
+        if (!lora_file) return nullptr;
+        const strata::TensorInfo* ta = nullptr;
+        const strata::TensorInfo* tb = nullptr;
+        for (const auto& t : lora_file->tensors()) {
+            if (t.name == name + ".lora_a") ta = &t;
+            else if (t.name == name + ".lora_b") tb = &t;
+        }
+        if (!ta && !tb) return nullptr;
+        if (!ta || !tb) throw std::runtime_error("LoRA: " + name + " has only one of lora_a / lora_b");
+        // ggml order: lora_a ne = {n_in, rank}, lora_b ne = {rank, n_out}
+        if (ta->shape.size() != 2 || tb->shape.size() != 2) throw std::runtime_error("LoRA: " + name + " is not 2-D");
+        const int64_t r = (int64_t) ta->shape[1];
+        if ((int64_t) ta->shape[0] != n_in || (int64_t) tb->shape[0] != r || (int64_t) tb->shape[1] != n_out || r < 1 || r > 16)
+            throw std::runtime_error("LoRA: " + name + " has the wrong shape (or rank > 16)");
+        std::vector<float> ha((size_t) (r * n_in)), hb((size_t) (r * n_out));
+        if (!dequant_row(ta->type, lora_file->tensor_data(*ta), (int) ha.size(), ha.data()) ||
+            !dequant_row(tb->type, lora_file->tensor_data(*tb), (int) hb.size(), hb.data()))
+            throw std::runtime_error("LoRA: " + name + " is not F32 / F16 / BF16");
+        Lora L;
+        L.rank = (int) r;
+        L.scale = lora_scale * (lora_alpha > 0.0f ? lora_alpha / (float) r : 1.0f);
+        if (cudaMalloc(&L.a, ha.size() * 4) != cudaSuccess || cudaMalloc(&L.b, hb.size() * 4) != cudaSuccess)
+            throw std::runtime_error("LoRA: no VRAM for " + name);
+        allocations.push_back(L.a);
+        allocations.push_back(L.b);
+        cudaMemcpy(L.a, ha.data(), ha.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(L.b, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice);
+        lora_used.insert(name);
+        loras.push_back(L);
+        return &loras.back();
+    }
+    void lora_add(const QMat& w, const float* x, float* y, int cols, void* s) {
+        if (w.lora) dense_lora_apply(x, w.lora->a, w.lora->b, y, w.n_in, w.n_out, w.lora->rank, cols, w.lora->scale, s);
+    }
+    const float* act_primal = nullptr;              // the rows the last quantize() was given, before any transform
+    int act_cols = 0;
 
     const HRot* hrot_for(const std::string& name, int n_in) {
         const auto it = hd_weights.find(name);
@@ -795,6 +850,10 @@ struct DenseModel::Impl {
     const float* act_src = nullptr;   ///< the FP32 rows the last quantize() read (valid until they are overwritten)
     int act_n_in = 0;
     void gemv(const QMat& w, float* y, int n, void* s) {
+        gemv_base(w, y, n, s);
+        if (w.lora && w.n_in == act_n_in) lora_add(w, act_primal, y, n, s);
+    }
+    void gemv_base(const QMat& w, float* y, int n, void* s) {
         PScope ps(&prof, w.type == 12 ? Prof::GEMV_Q4K : w.type == 14 ? Prof::GEMV_Q6K : w.type == 8 ? Prof::GEMV_Q80 : Prof::GEMV_OTHER, s);
         if (w.type == 8 && act_src != nullptr && w.n_in == act_n_in && act_f32_on()) {
             dense_gemv_q80_f32(w.dev, act_src, y, w.n_in, w.n_out, n, s);
@@ -812,6 +871,8 @@ struct DenseModel::Impl {
     }
     void quantize(const float* x, int n_in, int n, void* s, const HRot* hr = nullptr) {
         PScope ps(&prof, Prof::QUANT, s);
+        act_primal = x;
+        act_cols = n;
         if (hr) {
             dense_hadamard_rows(x, hbuf, hr->signs, n_in, n, hr->block, hr->hd, hr->nk, hr->rep, s);
             x = hbuf;
@@ -962,6 +1023,8 @@ void DenseModel::Impl::hc_read(const Layer& L, bool attn_mixer, float eps, int n
 /// needs its own pass over the activations.
 void DenseModel::Impl::pf_quantize(const float* src, int wtype, int n_in, int64_t T, void* s, const HRot* hr) {
     PScope ps(&prof, Prof::QUANT, s);
+    pf->primal = src;
+    pf->primal_in = n_in;
     if (hr) {
         dense_hadamard_rows(src, pf->hbuf, hr->signs, n_in, (int) T, hr->block, hr->hd, hr->nk, hr->rep, s);
         src = pf->hbuf;
@@ -988,6 +1051,7 @@ void DenseModel::Impl::pf_gemv(const QMat& w, float* y, int64_t T, void* s) {
     p.dst = y;
     p.ld_dst = w.n_out;
     pf->ctx.run(p, s);
+    if (w.lora && w.n_in == pf->primal_in) lora_add(w, pf->primal, y, (int) T, s);
 }
 
 void DenseModel::Impl::pf_gdn_block(const DenseConfig& c, Layer& L, int64_t T, void* s) {
@@ -1410,6 +1474,28 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                          I.hd_v_grouped ? ", GDN v-grouped" : "");
         }
 
+        // ---- 2c. a LoRA adapter (llama.cpp adapter GGUF), applied on the projections' outputs at run time
+        {
+            std::string lp = opt.lora;
+            float ls = opt.lora_scale;
+            if (lp.empty()) {
+                if (const char* e = std::getenv("STRATA_DENSE_LORA")) lp = e;
+                if (const char* e = std::getenv("STRATA_DENSE_LORA_SCALE")) ls = (float) std::atof(e);
+            }
+            if (!lp.empty()) {
+                I.lora_file.reset(new strata::GgufFile(lp));
+                const strata::MetaValue* ty = I.lora_file->get("adapter.type");
+                const strata::MetaValue* la = I.lora_file->get("general.architecture");
+                if (!ty || ty->s != "lora") { err = "dense model: " + lp + " is not a LoRA adapter GGUF"; return false; }
+                if (!la || la->s != cfg_.arch) { err = "dense model: the LoRA is for " + (la ? la->s : std::string("?")) + ", the model is " + cfg_.arch; return false; }
+                const strata::MetaValue* al = I.lora_file->get("adapter.lora_alpha");
+                I.lora_alpha = al ? (float) al->num() : 0.0f;
+                I.lora_scale = ls;
+                std::fprintf(stderr, "xolotl-dense: LoRA %s, scale %.3f, alpha %.3f, %zu tensors\n", lp.c_str(), ls, I.lora_alpha,
+                             I.lora_file->tensors().size());
+            }
+        }
+
         // ---- 3. the embedding tables stay in the (mapped) file; a row is dequantized per token
         if (!I.setup_embd(I.embd, tok, E, err)) return false;
         I.embd_mtp = I.embd;
@@ -1790,6 +1876,20 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                 err = "dense model: prism.hadamard folds only part of the MTP block's projection group";
                 return false;
             }
+        }
+
+        if (I.lora_file) {
+            size_t sites = 0;
+            for (const auto& t : I.lora_file->tensors()) {
+                if (!t.name.ends_with(".lora_a")) continue;
+                const std::string w = t.name.substr(0, t.name.size() - 7);
+                if (!I.lora_used.count(w) && !(w.rfind(mp, 0) == 0 && !with_mtp)) {
+                    err = "dense model: the LoRA adapts " + w + ", which this engine does not load as a projection";
+                    return false;
+                }
+                ++sites;
+            }
+            std::fprintf(stderr, "xolotl-dense: LoRA on %zu projections (%zu in the adapter)\n", I.lora_used.size(), sites);
         }
 
         // ---- 8. activations and scratch (NC columns each)

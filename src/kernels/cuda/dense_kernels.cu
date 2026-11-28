@@ -1682,4 +1682,44 @@ void dense_hadamard_rows(const float* x, float* y, const float* signs, int width
     check("dense_hadamard_rows");
 }
 
+// ---- xolotl: low-rank adapters (LoRA) on a projection's output
+namespace {
+__global__ void lora_apply_kernel(const float* __restrict__ x, const float* __restrict__ A, const float* __restrict__ B,
+                                  float* __restrict__ y, int n_in, int n_out, int rank, float scale) {
+    __shared__ float part[16][8];
+    __shared__ float dots[16];
+    const int col = blockIdx.x;
+    const float* xc = x + (size_t) col * n_in;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int k = 0; k < rank; ++k) {
+        const float* a = A + (size_t) k * n_in;
+        float acc = 0.f;
+        for (int i = threadIdx.x; i < n_in; i += blockDim.x) acc += a[i] * xc[i];
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (lane == 0) part[k][warp] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x < rank) {
+        float d = 0.f;
+        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) d += part[threadIdx.x][w];
+        dots[threadIdx.x] = d * scale;
+    }
+    __syncthreads();
+    float* yc = y + (size_t) col * n_out;
+    for (int o = threadIdx.x; o < n_out; o += blockDim.x) {
+        float acc = 0.f;
+        for (int k = 0; k < rank; ++k) acc += B[(size_t) o * rank + k] * dots[k];
+        yc[o] += acc;
+    }
+}
+}  // namespace
+
+void dense_lora_apply(const float* x, const float* A, const float* B, float* y, int n_in, int n_out, int rank, int cols,
+                      float scale, void* stream) {
+    if (cols <= 0) return;
+    if (rank < 1 || rank > 16) throw std::runtime_error("dense_lora_apply: rank " + std::to_string(rank) + " (1..16)");
+    lora_apply_kernel<<<(unsigned) cols, 256, 0, (cudaStream_t) stream>>>(x, A, B, y, n_in, n_out, rank, scale);
+    check("dense_lora_apply");
+}
+
 }  // namespace strata::kernels

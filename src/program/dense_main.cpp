@@ -125,6 +125,7 @@ void usage() {
                  "                  host RAM (one address range, read over PCIe only once the context passes N); auto = every\n"
                  "                  cell that fits beside the weights.  Full attention reads every cell, so past N each token\n"
                  "                  costs the spilled bytes over PCIe (about 1 ms per 24 MB).  0 = all in VRAM (the default).\n"
+                 "  --lora F [--lora-scale S]: a llama.cpp LoRA adapter GGUF (rank <= 16) applied at run time.\n"
                  "  --vram-reserve-mib N: leave N MiB of VRAM free for another program (the vision encoder) when budgeting.\n"
                  "  --prompt-chunk N feeds the prompt N tokens at a time through MMQ instead of 8 at a time through\n"
                  "  the GEMVs (0 is the default; --no-prefill forces the old path).  The chunked path reads the KV\n"
@@ -737,7 +738,7 @@ int logits_model(const std::string& gguf, const std::string& ids_path, const std
     // (chunks of prefill_chunk() tokens, as served).  Compare against the reference by position (hf_ref_logits compare).
     if (const char* ps = std::getenv("XOLOTL_LOGITS_PREFILL"); ps && std::atoi(ps) > 0) {
         const size_t stride = (size_t) std::atoi(ps);
-        if (!m.prefill_setup(0, err)) { std::fprintf(stderr, "prefill_setup: %s\n", err.c_str()); return 1; }
+        if (!m.prefill_setup(std::getenv("XOLOTL_LOGITS_CHUNK") ? std::atoll(std::getenv("XOLOTL_LOGITS_CHUNK")) : 0, err)) { std::fprintf(stderr, "prefill_setup: %s\n", err.c_str()); return 1; }
         size_t rows = 0;
         for (size_t p = stride - 1; p < ids.size(); p += stride) {
             m.reset();
@@ -985,6 +986,8 @@ int main(int argc, char** argv) {
     std::string draft_vocab;                           // xolotl: --draft-vocab <file of int32 token ids>, MTP shortlist head
     bool draft_max_set = false;
     bool vision = false;                               // --vision: GENI requests (image embeddings + M-RoPE table)
+    std::string lora_path;                             // xolotl: --lora <adapter.gguf> [--lora-scale S] (llama.cpp LoRA GGUF)
+    float lora_scale = 1.0f;
     long long kv_resident = 0;                         // --kv-resident N|auto: KV cells per head in VRAM (0 = all, -1 = auto)
     std::string layer_schedule;                        // xolotl --layer-schedule "0-3,4-27,4-27,28-31" (empty = the file's)
     int vram_reserve_mib = 0;                          // --vram-reserve-mib N: VRAM left for another program (the encoder)
@@ -1010,6 +1013,8 @@ int main(int argc, char** argv) {
         else if (a == "--layer-schedule") layer_schedule = next("--layer-schedule");
         else if (a == "--vram-reserve-mib") vram_reserve_mib = std::max(0, std::atoi(next("--vram-reserve-mib")));
         else if (a == "--draft-vocab") draft_vocab = next("--draft-vocab");
+        else if (a == "--lora") lora_path = next("--lora");
+        else if (a == "--lora-scale") lora_scale = (float) std::atof(next("--lora-scale"));
         else if (a == "--ngram-n") ngram_n = std::atoi(next("--ngram-n"));
         else if (a == "--ngram-max") ngram_max = std::atoi(next("--ngram-max"));
         else if (a == "--ngram-min") ngram_min = std::atoi(next("--ngram-min"));
@@ -1066,6 +1071,8 @@ int main(int argc, char** argv) {
     opt.kv_resident = kv_resident;
     opt.vram_reserve_mib = vram_reserve_mib;
     opt.layer_schedule = layer_schedule;
+    opt.lora = lora_path;
+    opt.lora_scale = lora_scale;
     if (use_df2) { opt.spec_snapshots = true; opt.taps = df2.tap_layers(); }
     // XOLOTL_TAP_DUMP=<file> (research only, off by default): every request appends its prompt's tap rows (the residual
     // after each XOLOTL_TAP_LAYERS layer, e.g. 1,16,31,46,61) to the file, for offline drafter acceptance runs
