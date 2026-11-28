@@ -85,7 +85,8 @@ agentic coding tasks graded by hidden tests, 10 turns ([tools/gauntlet](../../to
 | --- | ---: | ---: | --- | ---: |
 | Bonsai 2.5 27B, LoRA 1.25 | 4/6 | 4.50 | 01 1.00@8, 03 0.50, 04 0.00, 06 1.00@4, 09 1.00@9, 10 1.00@4 | 107.3 tok/s |
 
-For scale, on the same tasks: DeepSeek-V4.1 V4 scores 4.99 (normal and fast mode); Inkling-2-Mini XQT 0.72. One run
+For scale, on the same tasks: DeepSeek-V4.1 V4 scores 4.99 (normal and fast mode); Inkling-2-Mini XQT solved 2 of 6
+(mean progress 0.72 per task). One run
 per configuration.
 
 ## Credits
