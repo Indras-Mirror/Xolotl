@@ -6,6 +6,9 @@ Types (ggml ids):
   Q2_0   42   64 weights:  fp16 d, qs[16] 2-bit (00=-1 01=0 10=+1 11=+2)       18 B   (the default expert tier)
   Q3_K   11  256 weights:  hmask[32] qs[64] scales[12] (6-bit, sc+32) fp16 d  110 B   (sensitive experts)
   PTQ1_0 143 128 weights:  qs[24] base-3 (5 trits/byte), qh[2] (4), fp16 d    28 B   (weakest experts; llama-tq's type)
+  TQP5/6/7 147-149  128 weights: Gyro-L pair trellis, 42 / 50 / 58 B (XQT editions).  Encoded by libtqp
+          (tools/trellis/tqp_ctypes.py: Viterbi search, GPU when present), so they have no encode_tier (Q, S) form:
+          encode_rtn encodes them straight from the weights; decode() reads them back through libtqp.
 
 Every expert encoder takes what v41_gptq produces: the quantized VALUES Q [R, C] (codes x scale, exactly
 representable) and the per-group scales S [R, C/G] in their stored format (v41_gptq.search_scales).  The codes are
@@ -18,14 +21,27 @@ tools/v41/tests/test_v41_formats.py.
 import numpy as np
 
 Q8_0, Q3_K, Q2_0, PTQ1_0 = 8, 11, 42, 143
+TQP5, TQP6, TQP7 = 147, 148, 149
 F32, F16, I8, I32 = 0, 1, 24, 26
-TIER_TYPE = {"ptq1": PTQ1_0, "q2_0": Q2_0, "q3_k": Q3_K}
+TIER_TYPE = {"ptq1": PTQ1_0, "q2_0": Q2_0, "q3_k": Q3_K, "tqp5": TQP5, "tqp6": TQP6, "tqp7": TQP7}
 TYPE_TIER = {v: k for k, v in TIER_TYPE.items()}
 # (weights per block, bytes per block)
 BLOCK = {F32: (1, 4), F16: (1, 2), I8: (1, 1), I32: (1, 4), Q8_0: (32, 34), Q2_0: (64, 18), Q3_K: (256, 110),
-         PTQ1_0: (128, 28)}
+         PTQ1_0: (128, 28), TQP5: (128, 42), TQP6: (128, 50), TQP7: (128, 58)}
 TYPE_NAME = {F32: "F32", F16: "F16", I8: "I8", I32: "I32", Q8_0: "Q8_0", Q2_0: "Q2_0", Q3_K: "Q3_K",
-             PTQ1_0: "PTQ1_0"}
+             PTQ1_0: "PTQ1_0", TQP5: "TQP5", TQP6: "TQP6", TQP7: "TQP7"}
+TQP_KB = {TQP5: 5, TQP6: 6, TQP7: 7}
+
+
+def _tqp():
+    """libtqp's ctypes wrapper (TQP_PY = its directory, default the xqt-x2 worktree; TQP_LIB = the .so)."""
+    import os
+    import sys
+    d = os.environ.get("TQP_PY", os.path.expanduser("~/AI/Xolotl/worktrees/xqt-x2/tools/trellis"))
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import tqp_ctypes
+    return tqp_ctypes
 
 
 def row_bytes(t, n):
@@ -208,6 +224,10 @@ def encode_rtn(W, tier, importance=None):
     uniform-importance control. The same routine is used by screening and the
     final writer, so a measured tier is the tier actually emitted.
     """
+    if tier in ("tqp5", "tqp6", "tqp7"):   # the trellis search IS the quantizer (importance = its per-column weight)
+        W = np.ascontiguousarray(W, np.float32)
+        h = None if importance is None else np.asarray(importance, np.float32).ravel()
+        return _tqp().encode(W, int(tier[3]), h).reshape(W.shape[0], -1)
     import torch
     import v41_gptq as G
     Wt = torch.from_numpy(np.ascontiguousarray(W, np.float32))
@@ -228,6 +248,8 @@ def encode_rtn(W, tier, importance=None):
 def decode(t, raw, n):
     """bytes of one row of n weights -> float32 [n] (the reference form of each layout)."""
     raw = np.frombuffer(bytes(raw), np.uint8)
+    if t in TQP_KB:
+        return _tqp().decode(raw, TQP_KB[t], 1, n).reshape(-1)
     if t == Q2_0:
         b = raw.reshape(-1, 18)
         d = b[:, :2].copy().view(np.float16).astype(np.float32)
