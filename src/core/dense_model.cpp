@@ -194,7 +194,7 @@ constexpr uint32_t kF32 = 0, kF16 = 1, kBF16 = 30;
 constexpr int NC = DenseModel::kMaxCols;
 
 // The GGUF types a quantized weight may have: exactly what native_mmvq takes.
-const char* kSupported = "Q4_0, Q5_0, Q8_0, Q2_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS";
+const char* kSupported = "Q4_0, Q5_0, Q8_0, Q2_0, PTQ1_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS";
 
 // xolotl (Bonsai): a prism.hadamard-folded weight W_f = W*D*H reads y = H*(D*P(x)) instead of x (dense_hadamard_rows).
 struct HRot {
@@ -287,6 +287,7 @@ bool dequant_row(uint32_t type, const uint8_t* src, int n, float* out) {
         case 20: strata::dequantize_iq4_nl(blk, o); break;
         case 23: strata::dequantize_iq4_xs(blk, o); break;
         case 42: strata::dequantize_q2_0(blk, o); break;
+        case 143: strata::dequantize_ptq1_0(blk, o); break;
         default: return false;
         }
     }
@@ -485,6 +486,7 @@ struct DenseModel::Impl {
     int il_n_in = 0;
     int64_t max_context = 0;
 
+    uint64_t ptq1_q2_bytes = 0;                    // PTQ1_0 files: the largest matrix as Q2_0 (the prompt path's copy)
     // ---- the batched prompt path (prefill_setup() / prefill()); see the block definitions below.
 #ifdef STRATA_DENSE_MMQ
     struct Pf {
@@ -497,6 +499,7 @@ struct DenseModel::Impl {
         float *attn = nullptr, *attn32 = nullptr;
         float *ffn_g = nullptr, *ffn_u = nullptr, *ffn_h = nullptr;
         float* hbuf = nullptr;                  // prism.hadamard files only: the transformed activations, T * max_in
+        void* q2 = nullptr;                     // PTQ1_0 files only: one matrix expanded to Q2_0 for the MMQ (lossless)
         const float* primal = nullptr;          // the rows the last pf_quantize() was given (LoRA reads them)
         int primal_in = 0;
         float *mhc_R = nullptr, *mhc_br = nullptr, *mhc_cf = nullptr;   // mHC files only: [T][S][E], [T][E], [T][2S+S*S]
@@ -1023,6 +1026,7 @@ void DenseModel::Impl::hc_read(const Layer& L, bool attn_mixer, float eps, int n
 /// needs its own pass over the activations.
 void DenseModel::Impl::pf_quantize(const float* src, int wtype, int n_in, int64_t T, void* s, const HRot* hr) {
     PScope ps(&prof, Prof::QUANT, s);
+    if (wtype == 143) wtype = 42;            // PTQ1_0 goes through the Q2_0 MMQ (pf_gemv expands it): Q2_0's layout
     pf->primal = src;
     pf->primal_in = n_in;
     if (hr) {
@@ -1039,9 +1043,14 @@ void DenseModel::Impl::pf_gemv(const QMat& w, float* y, int64_t T, void* s) {
     strata::prefill::mmq::Product p;
     p.w = w.dev;
     p.type = w.type;
+    if (w.type == 143) {                      // PTQ1_0: no MMQ of its own yet; the same trits as Q2_0, expanded per call
+        native_ptq1_0_to_q2_0(w.dev, pf->q2, (size_t) w.n_in * (size_t) w.n_out, s);
+        p.w = pf->q2;
+        p.type = 42;
+    }
     p.w_rows = w.n_out;
     p.w_cols = w.n_in;
-    p.expert_bytes = strata::prefill::mmq::matrix_bytes(w.type, w.n_out, w.n_in);   // one group: never stepped over
+    p.expert_bytes = strata::prefill::mmq::matrix_bytes(p.type, w.n_out, w.n_in);   // one group: never stepped over
     p.n = 1;
     p.xq = pf->xq;
     p.bounds = pf->bounds;                    // {0, T}
@@ -1542,13 +1551,18 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
             const uint64_t scratch_extra = (uint64_t) (NC - 1) * dense_attn_scratch_bytes(cfg_.n_head, cfg_.head_dim, (int) max_context);
             // the prompt prefill's scratch for a 512-token chunk (allocated lazily at the first prompt, so it has to be
             // kept out of the weights' budget or a full card fails on its first request; see size_scratch below)
+            for (const auto& kv : I.index) {   // PTQ1_0: the prompt path expands one matrix at a time to Q2_0
+                const strata::TensorInfo& t = *kv.second.tensor;
+                if (t.type == 143 && t.shape.size() == 2 && kv.first.compare(0, 4, "blk.") == 0)   // layers only: the head never goes through pf_gemv
+                    I.ptq1_q2_bytes = std::max<uint64_t>(I.ptq1_q2_bytes, (uint64_t) t.shape[0] * t.shape[1] / 64 * 18);
+            }
             const uint64_t pf_reserve = [&]() -> uint64_t {
                 const uint64_t per_tok = 4ull * (3ull * E + 2ull * C + 3ull * cfg_.ssm_v_heads + 2ull * V + 2ull * H * 2 * D +
                                                  3ull * H * D + 2ull * HK * D + 3ull * cfg_.n_ff + std::max(H, HK)) + 4 +
                                          2ull * std::max({E, V, cfg_.n_ff, H * D});   // + the q8_1 copy of the widest input
                 const uint64_t MSu = (uint64_t) std::max(0, cfg_.mhc_streams);
                 const uint64_t mhc_tok = cfg_.has_mhc() ? 4ull * (MSu * E + E + 2 * MSu + MSu * MSu) : 0;   // P.mhc_*
-                return 512ull * (per_tok + mhc_tok) + (16ull << 20);
+                return 512ull * (per_tok + mhc_tok) + (16ull << 20) + I.ptq1_q2_bytes;
             }();
             auto reserved_for = [&](bool mtp) {
                 return pf_reserve + (uint64_t) n_attn * kv_per_layer + (mtp ? kv_full_layer : 0) +
@@ -2217,7 +2231,7 @@ bool DenseModel::prefill_setup(int64_t chunk, std::string& err) {
     // Every projection the prompt path runs has to be a type MMQ covers; if one is not, the caller feeds the prompt
     // through run() and loses nothing.
     auto mat_ok = [&](const QMat& w, const char* what) {
-        if (w.dev && !strata::prefill::mmq::supported(w.type)) {
+        if (w.dev && !strata::prefill::mmq::supported(w.type == 143 ? 42 : w.type)) {   // PTQ1_0: via Q2_0
             err = std::string("dense model: prefill cannot multiply ") + what + " of GGUF type " +
                   std::to_string(w.type) + "; feed the prompt with run() instead";
             return false;
@@ -2276,6 +2290,7 @@ bool DenseModel::prefill_setup(int64_t chunk, std::string& err) {
               pf_alloc((void**) &P.ffn_u, T * cfg_.n_ff * f, "ffn_u") &&
               pf_alloc((void**) &P.ffn_h, T * cfg_.n_ff * f, "ffn_h") &&
               (!I.hadamard() || pf_alloc((void**) &P.hbuf, T * max_in * f, "hadamard scratch")) &&
+              (I.ptq1_q2_bytes == 0 || pf_alloc(&P.q2, I.ptq1_q2_bytes, "PTQ1_0 -> Q2_0 matrix")) &&
               pf_alloc((void**) &P.xq, strata::prefill::mmq::q8_bytes(t, max_in), "q8_1") &&
               pf_alloc((void**) &P.ids, T * 4, "row ids") && pf_alloc((void**) &P.bounds, 2 * 4, "group bounds") &&
               pf_alloc((void**) &P.pos_dev, T * (uint64_t) std::max(H, HK) * 4, "positions");

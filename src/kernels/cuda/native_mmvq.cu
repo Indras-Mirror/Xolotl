@@ -3243,6 +3243,163 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     launch_check();
 }
 
+// ---- PTQ1_0 (143): PrismML's / llama-tq's group-128 ternary, 1.75 bpw (Ternary Bonsai's NVIDIA packing).  Layout
+// (include/strata/kernels/cpu/ptq1_0.hpp, fork/fork_vecdot.cuh): qs[m] (m < 16) trit t = element 16t + m; qs[16+m]
+// (m < 8) trit t = 80 + 8t + m; qh[h] trit t = 120 + 2t + h; trit t of byte b = ((uint8)(b * 3^t) * 3) >> 8 in {0,1,2},
+// weight (digit - 1) * d.  Digits come out four (or two) at a time: packed bytes sit in the low byte of 16-bit lanes,
+// one 32-bit multiply by 3 steps every lane (3 * 255 < 2^16), the next digit is the lane's high byte (llama-tq's /
+// PrismML's trick).  The -1 folds into the activation sums: sum (t-1) a = sum t a - sum a, exact in int32 per q8_1
+// sub-block.  Work split: lane i of a warp takes QUARTER i of a 128-block (4 quarters a block), so a 5120-wide row is
+// 160 quarters = exactly 5 per lane (the whole-block split left 24 of 32 lanes idle on the second round).
+// Quarter q (0..3): qs[4q..4q+3] trits t -> elements 16t + 4q .. +3 (sub-block t / 2); qs[16+2q], qs[17+2q] trits t
+// -> 80 + 8t + 2q, +1 (sub-block 2 for t < 2, else 3); qh[0], qh[1] trit q -> 120 + 2q, +1 (sub-block 3).
+struct Ptq1Block {
+    uint8_t qs[24];
+    uint8_t qh[2];
+    half d;
+};
+static_assert(sizeof(Ptq1Block) == 28, "PTQ1_0 block is 28 bytes");
+
+template <int NCOLS>
+__global__ void __launch_bounds__(WARPS * WARP) ptq1_0_mmvq_kernel(const uint8_t* __restrict__ w,
+                                                                   const Q81Block* __restrict__ x,
+                                                                   float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const int row = int(blockIdx.x) * WARPS + int(threadIdx.x) / WARP;
+    if (row >= n_out) return;
+    const int nb = n_in / 128, nq = nb * 4, x_stride = n_in / Q8K;
+    const Ptq1Block* wr = reinterpret_cast<const Ptq1Block*>(w) + std::size_t(row) * nb;
+    float acc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) acc[j] = 0.0f;
+    for (int i = lane; i < nq; i += WARP) {
+        const int b = i >> 2, q = i & 3;
+        const Ptq1Block* bq = wr + b;
+        const uint32_t main = reinterpret_cast<const uint32_t*>(bq->qs)[q];             // qs[4q .. 4q+3]
+        const uint32_t pair = reinterpret_cast<const uint16_t*>(bq->qs)[8 + q];         // qs[16+2q], qs[17+2q]
+        const uint32_t hpair = *reinterpret_cast<const uint16_t*>(bq->qh);              // qh[0], qh[1]
+        const float d = __half2float(bq->d);
+        // the digits, as int8 lanes ready for dp4a: m[t] = elements 16t+4q..+3; p[t] = 80+8t+2q, +1 in the bytes
+        // (2q & 2) and (2q & 2) + 1 of an int; h = 120+2q, +1 in bytes (2q & 2), +1
+        int m[5], p[5], h;
+        {
+            uint32_t lo = __byte_perm(main, 0, 0x4140), hi = __byte_perm(main, 0, 0x4342);
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {
+                const uint32_t a = lo * 3u, c = hi * 3u;
+                lo = a & 0x00FF00FFu; hi = c & 0x00FF00FFu;
+                m[t] = int(__byte_perm(a, c, 0x7531));
+            }
+        }
+        const uint32_t sel = (q & 1) ? 0x3144u : 0x4431u;   // the pair's two digits into bytes 0,1 or 2,3 (rest 0)
+        {
+            uint32_t v = __byte_perm(pair, 0, 0x4140);   // [b0, 0, b1, 0]
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {
+                const uint32_t a = v * 3u;
+                v = a & 0x00FF00FFu;
+                p[t] = int(__byte_perm(a, 0, sel));
+            }
+        }
+        {
+            const uint32_t pw[4] = {1u, 3u, 9u, 27u};
+            const uint32_t a = ((__byte_perm(hpair, 0, 0x4140) * pw[q]) & 0x00FF00FFu) * 3u;
+            h = int(__byte_perm(a, 0, sel));
+        }
+        const int msk = (q & 1) ? 0x01010000 : 0x00000101;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const Q81Block* xb = x + std::size_t(j) * x_stride + b * 4;
+            int si[4] = {0, 0, 0, 0}, su[4] = {0, 0, 0, 0};
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {   // element 16t + 4q: sub-block t >> 1, int ((16t + 4q) & 31) / 4
+                const int u = reinterpret_cast<const int*>(xb[t >> 1].qs)[((16 * t) & 31) / 4 + q];
+                si[t >> 1] = STRATA_DP4A(m[t], u, si[t >> 1]);
+                su[t >> 1] = STRATA_DP4A(0x01010101, u, su[t >> 1]);
+            }
+#pragma unroll
+            for (int t = 0; t < 5; ++t) {   // element 80 + 8t + 2q: sub-block 2 + (t >= 2), int ((80 + 8t) & 31) / 4 + q / 2
+                const int k = t < 2 ? 2 : 3;
+                const int u = reinterpret_cast<const int*>(xb[k].qs)[((80 + 8 * t) & 31) / 4 + (q >> 1)];
+                si[k] = STRATA_DP4A(p[t], u, si[k]);
+                su[k] = STRATA_DP4A(msk, u, su[k]);
+            }
+            {   // element 120 + 2q: sub-block 3, int 6 + q / 2
+                const int u = reinterpret_cast<const int*>(xb[3].qs)[6 + (q >> 1)];
+                si[3] = STRATA_DP4A(h, u, si[3]);
+                su[3] = STRATA_DP4A(msk, u, su[3]);
+            }
+            float s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) s += __low2float(xb[k].ds) * float(si[k] - su[k]);
+            acc[j] += d * s;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float sum = warp_sum(acc[j]);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = sum;
+    }
+}
+
+void native_ptq1_0_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, 128);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const unsigned blocks = unsigned((n_out + WARPS - 1) / WARPS);
+    switch (ncols) {
+        case 1: ptq1_0_mmvq_kernel<1><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 2: ptq1_0_mmvq_kernel<2><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 3: ptq1_0_mmvq_kernel<3><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 4: ptq1_0_mmvq_kernel<4><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 5: ptq1_0_mmvq_kernel<5><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 6: ptq1_0_mmvq_kernel<6><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 7: ptq1_0_mmvq_kernel<7><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        case 8: ptq1_0_mmvq_kernel<8><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out); break;
+        default: throw std::invalid_argument("PTQ1_0 MMVQ takes 1..8 columns");
+    }
+    launch_check();
+}
+
+// PTQ1_0 -> Q2_0, lossless (the dense prompt path's MMQ reads Q2_0): a 128-block becomes two 64-blocks with the same
+// fp16 d; trit digit {0,1,2} = Q2_0 code (value code - 1); element j of a Q2_0 block is byte j / 4, bits 2 (j % 4).
+// One thread per output byte (4 elements).
+__global__ void ptq1_0_to_q2_0_kernel(const Ptq1Block* __restrict__ src, Q20Block* __restrict__ dst, std::size_t n_blk) {
+    const std::size_t g = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;   // output byte: block g / 32, byte g % 32
+    if (g >= n_blk * 32) return;
+    const Ptq1Block* b = src + g / 32;
+    const int e0 = int(g % 32) * 4;
+    uint8_t out = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = e0 + i;
+        uint8_t v; int t;
+        if (e < 80) { v = b->qs[e & 15]; t = e >> 4; }
+        else if (e < 120) { v = b->qs[16 + ((e - 80) & 7)]; t = (e - 80) >> 3; }
+        else { v = b->qh[(e - 120) & 1]; t = (e - 120) >> 1; }
+        const int p3 = t == 0 ? 1 : t == 1 ? 3 : t == 2 ? 9 : t == 3 ? 27 : 81;
+        const int digit = (int(uint8_t(v * p3)) * 3) >> 8;
+        out |= uint8_t(digit << (2 * i));
+    }
+    Q20Block* o = dst + (g / 32) * 2 + (e0 >= 64);
+    o->qs[(e0 & 63) / 4] = out;
+    if ((e0 & 63) == 0) o->d = b->d;
+}
+
+void native_ptq1_0_to_q2_0(const void* src, void* dst, std::size_t n_values, void* stream) {
+    if (n_values % 128) throw std::invalid_argument("PTQ1_0 -> Q2_0: n a multiple of 128");
+    const std::size_t nb = n_values / 128, threads = nb * 32;
+    ptq1_0_to_q2_0_kernel<<<unsigned((threads + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Ptq1Block*>(src), static_cast<Q20Block*>(dst), nb);
+    launch_check();
+}
+
 void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 64);
@@ -3500,7 +3657,7 @@ bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 10 ||
            ggml_type == 11 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+           ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 143;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -3518,6 +3675,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 14: block_elems = 256; block_bytes = 210; break;
     case 23: block_elems = 256; block_bytes = 136; break;
     case 42: block_elems = 64; block_bytes = 18; break;
+    case 143: block_elems = 128; block_bytes = 28; break;   // PTQ1_0
     case 16: case 17: case 18: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
@@ -3559,6 +3717,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 14: native_q6_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 143: native_ptq1_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: case 17: case 18: case 21: case 22: case 29:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");

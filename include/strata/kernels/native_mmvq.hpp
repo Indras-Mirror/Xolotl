@@ -57,6 +57,11 @@ void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 
+/// PTQ1_0 (143, PrismML / llama-tq group-128 ternary, 1.75 bpw) x q8_1, 1..8 columns.
+void native_ptq1_0_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// PTQ1_0 -> Q2_0 (lossless: the same trits, each 128-block's d on both 64-blocks), n_values a multiple of 128; dst
+/// holds n_values / 64 * 18 bytes.  The dense prompt path multiplies the copy through the Q2_0 MMQ.
+void native_ptq1_0_to_q2_0(const void* src, void* dst, std::size_t n_values, void* stream);
 void native_q2_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream);
 

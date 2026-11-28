@@ -701,7 +701,8 @@ int argmax_of(const std::vector<float>& v) { return (int) (std::max_element(v.be
 // separated token ids.  Every position goes through run() in kMaxCols columns with all logits; out.tsv has one row per
 // position: pos, argmax, then the 64 most likely `id:logp` (natural log).  Honours --layer-schedule via
 // XOLOTL_LAYER_SCHEDULE.
-int logits_model(const std::string& gguf, const std::string& ids_path, const std::string& out_path, const std::string& kv) {
+int logits_model(const std::string& gguf, const std::string& ids_path, const std::string& out_path, const std::string& kv,
+                 long long kv_resident = 0) {
     using strata::core::Logits;
     std::vector<int32_t> ids;
     {
@@ -716,6 +717,7 @@ int logits_model(const std::string& gguf, const std::string& ids_path, const std
     std::string err;
     strata::core::DenseOptions opt;
     opt.kv = kv;
+    opt.kv_resident = kv_resident;            // --kv-resident N: parity of the spilled K/V path against all-VRAM
     if (!m.load(gguf, (int64_t) ids.size() + 64, err, opt)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     std::FILE* out = std::fopen(out_path.c_str(), "w");
     if (!out) { std::fprintf(stderr, "logits: cannot write %s\n", out_path.c_str()); return 2; }
@@ -953,10 +955,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") return selftest();
         if (std::string(argv[i]) == "--logits") {
-            if (i + 3 >= argc) { std::fprintf(stderr, "usage: xolotl-dense --logits <model.gguf> <ids.txt> <out.tsv> [--kv K]\n"); return 2; }
+            if (i + 3 >= argc) { std::fprintf(stderr, "usage: xolotl-dense --logits <model.gguf> <ids.txt> <out.tsv> [--kv K] [--kv-resident N]\n"); return 2; }
             std::string kv = "fp16";
-            for (int j = i + 4; j + 1 < argc; ++j) if (std::string(argv[j]) == "--kv") kv = argv[j + 1];
-            return logits_model(argv[i + 1], argv[i + 2], argv[i + 3], kv);
+            long long kvr = 0;
+            for (int j = i + 4; j + 1 < argc; ++j) {
+                if (std::string(argv[j]) == "--kv") kv = argv[j + 1];
+                if (std::string(argv[j]) == "--kv-resident") kvr = std::atoll(argv[j + 1]);
+            }
+            return logits_model(argv[i + 1], argv[i + 2], argv[i + 3], kv, kvr);
         }
         if (std::string(argv[i]) == "--check") {
             bool mtp = false;

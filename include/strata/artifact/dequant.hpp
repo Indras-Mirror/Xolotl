@@ -77,6 +77,23 @@ inline void dequantize_q2_0(const uint8_t* block, float* out) {
     }
 }
 
+// ---- PTQ1_0 (143): 128 elements from a 28-byte block (PrismML / llama-tq group-128 ternary; layout in
+// include/strata/kernels/cpu/ptq1_0.hpp): qs[0..15] trit t -> element 16t + m, qs[16..23] -> 80 + 8t + m,
+// qh[0..1] -> 120 + 2t + h; trit t of byte b = ((uint8)(b * 3^t) * 3) >> 8; weight (digit - 1) * d (d at byte 26).
+inline void dequantize_ptq1_0(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block + 26));
+    static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+    for (int e = 0; e < 128; ++e) {
+        uint8_t b;
+        int t;
+        if (e < 80) { b = block[e & 15]; t = e >> 4; }
+        else if (e < 120) { b = block[16 + ((e - 80) & 7)]; t = (e - 80) >> 3; }
+        else { b = block[24 + ((e - 120) & 1)]; t = (e - 120) >> 1; }
+        const int digit = ((int)(uint8_t)(b * pow3[t]) * 3) >> 8;
+        out[e] = (float)(digit - 1) * d;
+    }
+}
+
 // ---- Q8_0: 32 elements from a 34-byte block.
 inline void dequantize_q8_0(const uint8_t* block, float* out) {
     const float d = fp16_to_fp32(read_u16(block));
