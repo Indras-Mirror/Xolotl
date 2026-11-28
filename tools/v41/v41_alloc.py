@@ -153,8 +153,12 @@ def solve(items, budget, a, layer_n):
     while used > budget:
         cand = [(g, k) for k in range(len(items)) if items[k][3][sel[k]][0] == TIERS[-1] and (g := gain(k, -1)) is not None]
         if not cand:
+            # no top-tier pick to demote (a ladder whose top tier the DP never picks, e.g. ds4 + TQP: q3_k unused):
+            # demote any non-ternary pick instead, else the cap's promotions overshoot the budget (~7 GiB there)
+            cand = [(g, k) for k in range(len(items)) if (g := gain(k, -1)) is not None]
+        if not cand:
             break
-        _, k = min(cand)
+        _, k = max(cand)   # gain(k, -1) is minus the loss per byte saved: max = the cheapest demotion (min took the dearest)
         used += items[k][3][sel[k] - 1][2] - items[k][3][sel[k]][2]; sel[k] -= 1
     while True:
         cand = sorted(((g, k) for k in range(len(items)) if (g := gain(k, +1)) is not None and g > 0), reverse=True)

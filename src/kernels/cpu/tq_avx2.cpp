@@ -288,6 +288,84 @@ void rows_tqp3_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* 
     }
 }
 
+// ---- TQP, one token, two rows at a time (29 Nov) --------------------------------------------------------------
+// rows_tqp3_t at one token (decode) is latency-bound, not port-bound: Zen 3, 1 thread, IPC 2.6 with 0.8 loads and
+// ~1 vector uop per cycle (perf counters) - each block is one chain (window -> hash -> store -> reload -> point load ->
+// madd) and the reorder window holds about one block.  Two rows interleaved give two independent chains, and the
+// token's activations are loaded once for both.  Per row the arithmetic is rows_tqp3_t's: the same exact int32 group
+// sums (integer, any order) and the same float FMA sequence, so the outputs are bit-identical.
+template <int KB>
+inline void tqp_pass1(const uint8_t* x, int nb, uint32_t* ix) {
+    constexpr size_t bsz = 2 + 8 * KB;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* qs = x + (size_t) i * bsz + 2;
+        __m256i* d = (__m256i*) (ix + 64 * i);
+        _mm256_store_si256(d + 0, tqp_points8<KB, 0>(qs));
+        _mm256_store_si256(d + 1, tqp_points8<KB, 1>(qs));
+        _mm256_store_si256(d + 2, tqp_points8<KB, 2>(qs));
+        _mm256_store_si256(d + 3, tqp_points8<KB, 3>(qs));
+        _mm256_store_si256(d + 4, tqp_points8<KB, 4>(qs));
+        _mm256_store_si256(d + 5, tqp_points8<KB, 5>(qs));
+        _mm256_store_si256(d + 6, tqp_points8<KB, 6>(qs));
+        _mm256_store_si256(d + 7, tqp_points8<KB, 7>(qs));
+    }
+}
+
+inline __m128i tqp_block_sums(const int* pts, const uint32_t* bi, const __m256i* q) {
+    const __m256i p0 = _mm256_add_epi32(_mm256_madd_epi16(tqp_pairs_from(pts, bi + 0), _mm256_load_si256(q + 0)),
+                                        _mm256_madd_epi16(tqp_pairs_from(pts, bi + 8), _mm256_load_si256(q + 1)));
+    const __m256i p1 = _mm256_add_epi32(_mm256_madd_epi16(tqp_pairs_from(pts, bi + 16), _mm256_load_si256(q + 2)),
+                                        _mm256_madd_epi16(tqp_pairs_from(pts, bi + 24), _mm256_load_si256(q + 3)));
+    const __m256i p2 = _mm256_add_epi32(_mm256_madd_epi16(tqp_pairs_from(pts, bi + 32), _mm256_load_si256(q + 4)),
+                                        _mm256_madd_epi16(tqp_pairs_from(pts, bi + 40), _mm256_load_si256(q + 5)));
+    const __m256i p3 = _mm256_add_epi32(_mm256_madd_epi16(tqp_pairs_from(pts, bi + 48), _mm256_load_si256(q + 6)),
+                                        _mm256_madd_epi16(tqp_pairs_from(pts, bi + 56), _mm256_load_si256(q + 7)));
+    const __m256i hh = tqp_hadd(tqp_hadd(p0, p1), tqp_hadd(p2, p3));
+    return _mm_add_epi32(_mm256_castsi256_si128(hh), _mm256_extracti128_si256(hh, 1));
+}
+
+template <int KB>
+void rows_tqp4_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt, float* const* out, int r0,
+                 int r1) {
+    const int nb = n / 128;
+    constexpr size_t bsz = 2 + 8 * KB;
+    const int* pts = (const int*) tq_point_table();
+    alignas(64) uint32_t ixa[kTqMaxN / 2];
+    alignas(64) uint32_t ixb[kTqMaxN / 2];
+    const int16_t* aq = a[0]->q;
+    const float* ad = a[0]->d;
+    int r = r0;
+    for (; r + 1 < r1; r += 2) {
+        const uint8_t* xa = w + (size_t) r * row_bytes;
+        const uint8_t* xb = xa + row_bytes;
+        tqp_pass1<KB>(xa, nb, ixa);
+        tqp_pass1<KB>(xb, nb, ixb);
+        __m128 acca = _mm_setzero_ps(), accb = _mm_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const __m256i* q = (const __m256i*) (aq + 128 * i);
+            const __m128i sa = tqp_block_sums(pts, ixa + 64 * i, q);
+            const __m128i sb = tqp_block_sums(pts, ixb + 64 * i, q);
+            const __m128 d4 = _mm_loadu_ps(ad + 4 * i);
+            const __m128 sca = _mm_mul_ps(_mm_set1_ps(tq_half_to_float(tq_ld16(xa + (size_t) i * bsz))), d4);
+            const __m128 scb = _mm_mul_ps(_mm_set1_ps(tq_half_to_float(tq_ld16(xb + (size_t) i * bsz))), d4);
+            acca = _mm_fmadd_ps(_mm_cvtepi32_ps(sa), sca, acca);
+            accb = _mm_fmadd_ps(_mm_cvtepi32_ps(sb), scb, accb);
+        }
+        alignas(16) float va[4], vb[4];
+        _mm_store_ps(va, acca);
+        _mm_store_ps(vb, accb);
+        out[0][r] = ((va[0] + va[1]) + (va[2] + va[3])) * (1.0f / 8192.0f);
+        out[0][r + 1] = ((vb[0] + vb[1]) + (vb[2] + vb[3])) * (1.0f / 8192.0f);
+    }
+    if (r < r1) rows_tqp3_t<KB>(w, row_bytes, n, a, nt, out, r, r1);
+}
+
+bool tqp_2row() {   // the two-row one-token kernel: default ON since 29 Nov (ERNIE XQT-93 decode, 4090, t7: 11.44 tok/s vs
+                    // 10.92 off, same build; bit-exact, tqp_avx2_exact_test). STRATA_TQP_2ROW=0 = the one-row kernel.
+    static const bool on = [] { const char* e = std::getenv("STRATA_TQP_2ROW"); return !(e && *e == '0'); }();
+    return on;
+}
+
 bool tqp_old_kernel() {
     static const bool old = [] { const char* e = std::getenv("STRATA_TQP_OLD"); return e && *e == '1'; }();
     return old;
@@ -301,6 +379,12 @@ void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const T
         if (kb == 5) rows_tqp_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
         else if (kb == 6) rows_tqp_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
         else rows_tqp_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
+    if (nt == 1 && tqp_2row()) {
+        if (kb == 5) rows_tqp4_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
+        else if (kb == 6) rows_tqp4_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
+        else rows_tqp4_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
         return;
     }
     if (kb == 5) rows_tqp3_t<5>(w, row_bytes, n, a, nt, out, r0, r1);

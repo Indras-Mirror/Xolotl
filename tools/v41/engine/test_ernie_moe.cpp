@@ -31,7 +31,7 @@ namespace {
 
 size_t row_bytes(int type, int64_t n) {
     int be = 0, bb = 0;
-    block_geometry((uint32_t) type, be, bb);
+    if (!block_geometry((uint32_t) type, be, bb)) return ggml_row_size((ggml_type) type, n);   // Q8_K: an activation type only
     return (size_t) (n / be) * (size_t) bb;
 }
 
@@ -44,6 +44,15 @@ void lane_act(int act_type, const float* x, int64_t n, std::vector<float>& out) 
     out.resize((size_t) n);
     std::vector<uint8_t> buf(row_bytes(act_type, n));
     ggml_get_type_traits_cpu((ggml_type) act_type)->from_float(x, buf.data(), n);
+    if (act_type == (int) GGML_TYPE_Q8_K) {   // Q8_K (the i-quants' vec_dot_type) has no to_float: d * q per 256
+        for (int64_t b = 0; b < n / 256; ++b) {
+            const uint8_t* blk = buf.data() + (size_t) b * (4 + 256 + 32);
+            float d;
+            std::memcpy(&d, blk, 4);
+            for (int i = 0; i < 256; ++i) out[(size_t) (b * 256 + i)] = d * (float) (int8_t) blk[4 + i];
+        }
+        return;
+    }
     deq(act_type, buf.data(), out.data(), n);
 }
 

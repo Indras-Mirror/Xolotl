@@ -465,7 +465,12 @@ struct Drafter {
     int64_t steps = 0, drafted = 0, accepted = 0;
     double draft_ms = 0, verify_ms = 0, commit_ms = 0;
     std::vector<int64_t> hist;   // accepted-drafts histogram, 0..block
+    // ERNIE_DSPARK_DUMP=DIR (probe, 29 Nov): host copy of the committed main-hidden rows (last 256) for the reference
+    std::vector<float> mh_hist;
+    std::vector<int64_t> mh_pos;
 };
+bool write_dump(const std::string& dir, const std::vector<ErnieGraphTap>& taps, std::string& err);
+static const char* dspark_dump_dir() { static const char* e = std::getenv("ERNIE_DSPARK_DUMP"); return e && *e ? e : nullptr; }
 
 double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -539,6 +544,17 @@ bool drafter_commit(Drafter& d, const std::vector<float>& mh, int64_t pos0, int 
         return false;
     }
     if (!d.dg.dspark_commit(mh.data() + (size_t) r0 * W, pos0 + r0, rows - r0)) { err = d.dg.last_error(); return false; }
+    if (dspark_dump_dir()) {
+        for (int r = r0; r < rows; ++r) {
+            d.mh_hist.insert(d.mh_hist.end(), mh.begin() + (size_t) r * W, mh.begin() + (size_t) (r + 1) * W);
+            d.mh_pos.push_back(pos0 + r);
+        }
+        if (d.mh_pos.size() > 256) {
+            const size_t drop = d.mh_pos.size() - 256;
+            d.mh_hist.erase(d.mh_hist.begin(), d.mh_hist.begin() + (ptrdiff_t) (drop * (size_t) W));
+            d.mh_pos.erase(d.mh_pos.begin(), d.mh_pos.begin() + (ptrdiff_t) drop);
+        }
+    }
     d.commit_ms += ms_since(t0);
     return true;
 }
@@ -548,22 +564,51 @@ bool drafter_draft(Drafter& d, int anchor, int64_t P, int* out, std::string& err
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int> blk((size_t) d.block, d.noise);
     blk[0] = anchor;
-    if (!d.dg.begin(blk.data(), d.block, (int) P)) { err = "draft: " + d.dg.last_error(); return false; }
+    // probe (29 Nov): ERNIE_DSPARK_POSSHIFT=k starts the block's positions at P+k (0 = the reference's verify window)
+    static const int posshift = [] { const char * e = std::getenv("ERNIE_DSPARK_POSSHIFT"); return e ? std::atoi(e) : 0; }();
+    if (!d.dg.begin(blk.data(), d.block, (int) (P + posshift))) { err = "draft: " + d.dg.last_error(); return false; }
     const size_t nk = (size_t) d.dg.geom().n_used;
     const int64_t L = d.dg.geom().n_latent;
     std::vector<int32_t> ids((size_t) d.block * nk);
     std::vector<float> wts((size_t) d.block * nk), routed((size_t) d.block * L);
+    static const int dump_step = [] { const char* e = std::getenv("ERNIE_DSPARK_DUMP_STEP"); return e ? std::atoi(e) : 3; }();
+    const bool dump = dspark_dump_dir() && d.steps == dump_step;
+    std::vector<ErnieGraphTap> taps;
     for (int s = 0; s < (int) d.dg.n_layer(); ++s) {
         const float* fn = nullptr;
-        if (!d.dg.attn_router(s, ids.data(), wts.data(), &fn)) { err = "draft: " + d.dg.last_error(); return false; }
+        std::vector<ErnieGraphTap> t1, t2;
+        if (!d.dg.attn_router(s, ids.data(), wts.data(), &fn, dump ? &t1 : nullptr)) { err = "draft: " + d.dg.last_error(); return false; }
         std::fill(routed.begin(), routed.end(), 0.0f);
         if (!d.tier->run_multi(s, d.block, ids.data(), wts.data(), fn, routed.data())) {
             err = "draft tier run_multi failed at stage " + std::to_string(s);
             return false;
         }
-        if (!d.dg.finish(s, routed.data())) { err = "draft: " + d.dg.last_error(); return false; }
+        if (dump) {
+            ErnieGraphTap r; r.name = "dspark_routed-" + std::to_string(s); r.ne = { L, d.block, 1, 1 }; r.data = routed;
+            t1.push_back(r);
+            ErnieGraphTap e; e.name = "dspark_ids-" + std::to_string(s); e.ne = { (int64_t) nk, d.block, 1, 1 };
+            for (int32_t v : ids) e.data.push_back((float) v);
+            t1.push_back(e);
+        }
+        if (!d.dg.finish(s, routed.data(), dump ? &t2 : nullptr)) { err = "draft: " + d.dg.last_error(); return false; }
+        if (dump) { taps.insert(taps.end(), t1.begin(), t1.end()); taps.insert(taps.end(), t2.begin(), t2.end()); }
     }
     if (!d.dg.dspark_draft(anchor, out)) { err = "draft: " + d.dg.last_error(); return false; }
+    if (dump) {
+        const int64_t W = (int64_t) d.targets.size() * d.dg.geom().n_embd;
+        ErnieGraphTap m; m.name = "dspark_mh_window"; m.ne = { W, (int64_t) d.mh_pos.size(), 1, 1 }; m.data = d.mh_hist; taps.push_back(m);
+        ErnieGraphTap mp; mp.name = "dspark_mh_pos"; mp.ne = { (int64_t) d.mh_pos.size(), 1, 1, 1 };
+        for (int64_t v : d.mh_pos) mp.data.push_back((float) v);
+        taps.push_back(mp);
+        ErnieGraphTap b; b.name = "dspark_block"; b.ne = { (int64_t) d.block + 2 + d.block, 1, 1, 1 };   // P, anchor, block ids, drafts
+        b.data.push_back((float) P); b.data.push_back((float) anchor);
+        for (int v : blk) b.data.push_back((float) v);
+        for (int j = 0; j < d.block; ++j) b.data.push_back((float) out[j]);
+        taps.push_back(b);
+        if (!write_dump(dspark_dump_dir(), taps, err)) return false;
+        std::fprintf(stderr, "dspark: dumped draft step %d at P=%lld (%zu taps, %zu window rows) to %s\n", dump_step,
+                     (long long) P, taps.size(), d.mh_pos.size(), dspark_dump_dir());
+    }
     d.draft_ms += ms_since(t0);
     return true;
 }

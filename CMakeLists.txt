@@ -2321,6 +2321,14 @@ if(STRATA_NATIVE_EXPERTS)
       endif()
     endif()
   endif()
+  # the pinned ggml (FetchContent; STRATA_GGML_DIR then points at it) has the pair-trellis MMQ instances itself
+  # (mmq-instance-tqp5-7.cu, mmq.cu case TQP5) but not the APR tqk6 one the branch above keys on: without this its TQP
+  # layers (ERNIE XQT-93, DS4.1 TQP experts) stayed on MMVQ for prompts ("run_chunk: layer N stays on MMVQ")
+  if(NOT _strata_mmq_tqp AND STRATA_GGML_DIR
+     AND EXISTS "${STRATA_GGML_DIR}/ggml/src/ggml-cuda/template-instances/mmq-instance-tqp5.cu")
+    list(APPEND _strata_mmq_types tqp5 tqp6 tqp7)
+    set(_strata_mmq_tqp ON)
+  endif()
   # #296: OrcaRouter Q4_K_S's Q5_0 experts (Q4_K and Q5_1 come with STRATA_MMQ_KQUANTS on CUDA, S5's branch)
   if(STRATA_ORCA_Q4KS_MMQ)
     list(APPEND _strata_mmq_types q5_0)
