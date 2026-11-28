@@ -14,6 +14,7 @@
 
 One line each; the detail, numbers and credits are in [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
+- **28 Nov** - [Ternary Bonsai 2.5 27B](docs/BONSAI.md) on `xolotl-dense`: PrismML's Hadamard-folded ternary Q2_0 (7.9 GB, fits a 12 GB card with MTP and pictures), matched against PrismML's llama.cpp fork (512/512 top-1, KL 0.0002). New: LoRA adapters at run time (`--lora`).
 - **28 Nov** - Inkling-2-Mini: 512K context with only 32K of K/V on the card (`--kv-vram`, opt-in; 512K on an RTX 3060 12 GB at 11.6 GB of VRAM, needle found at 500K), an opt-in sparse decode for long documents (`--kv-sparse`), and the [12 GB XQT file](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQT-Uncensored) (Unbound v3, 10.94 GB, 48 tok/s on a 3060). [more](docs/xolotl/CHANGELOG.md#inkling-2-mini-512k-context-with-32k-of-kv-on-the-card---kv-vram---kv-sparse-the-12-gb-xqt-file-28-nov)
 - **27 Nov** - Second card as an expert tier, faster: DS4.1 on a 4090 + 3060 prefill 231 -> 253 tok/s, decode 25 -> 28-30; Engram tables in IQ4_NL (202 -> 110 GB, decode +7 %). [more](docs/xolotl/CHANGELOG.md#second-card-expert-tier-faster-engram-tables-in-iq4_nl-27-nov)
 - **27 Nov** - [ERNIE-5.5-Flash](docs/ERNIE.md) preview, now served: OpenAI- and Anthropic-compatible server with tool calls and thinking on or off (`configs/xol-ernie.json`), ~14 tok/s decode and 115-120 tok/s prefill on one RTX 4090 with our [XQ file](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQ-Uncensored) (99.9 GB). Speed work (DSpark, GPU prefill) is next.
@@ -163,6 +164,7 @@ pruning; the Qwen models get MTP speculative decoding. **[Read the full write-up
 | [LFM3-Omni engine](docs/LFM3.md)                   | pictures, audio, video and speech on a 2B model, park/unpark beside a big one     |
 | [Muse Glimmer engine](docs/GLIMMER.md)             | Meta's dense 30B at 512K on 24 GB, its channel / ATEM tool-call format, pictures  |
 | [Inkling-2-Mini engine](docs/INKLING.md)           | Thinking Machines' looped MoE: 512K on 24 GB, DSpark drafter, pictures, our quant |
+| [Ternary Bonsai 2.5 27B](docs/BONSAI.md)           | PrismML's ternary 27B on xolotl-dense: Hadamard-folded weights, MTP, pictures, LoRA adapters |
 | [ERNIE-5.5-Flash engine (preview)](docs/ERNIE.md)  | Baidu's 280B latent MoE: our [XQ file on HF](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQ-Uncensored), which GGUFs it reads, flags |
 | [Qwen3.8-27B dense howto](docs/dense/HOWTO.md)     | dense vs MoE paths, binaries, configs, MTP (by Mirko Perrone, also in Italian)    |
 | [Setting up with an agent](AGENTS.md)              | the build-and-serve steps for an AI agent (or a person) setting Xolotl up         |
