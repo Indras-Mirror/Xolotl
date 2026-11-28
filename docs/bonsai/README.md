@@ -43,9 +43,50 @@ are not yet as fast as the tuned Q2_0 ones (ENGINE.md, "PTQ1_0").
 
 ## Speed and the Gauntlet
 
-Being measured (29 Nov 2026): xolotl-dense vs PrismML's llama-server on the same file at 64K (3060 and 4090), 262K on
-the 4090, a long-context matrix on the 3060 (200K / 262K x k8v4 / q4_0 x MTP on/off with `--kv-resident auto`, needle at
-120K and 190K), and Gauntlet v3-small on the 4090 (served config: 262K, MTP 3, LoRA 1.25). Numbers land here.
+Same Q2_0 file, 29 Nov 2026, one request, thinking off, `speed.py`: a 6.1K-token prefill, then a 512-token Python
+answer (decode). Ours: k8v4 KV, MTP 3 drafts with the 131K shortlist; PrismML's llama-server (prism-b12128): q8_0 KV,
+`--spec-type draft-mtp --spec-draft-n-max 3`.
+
+| card, 64K context | prefill tok/s | decode tok/s | MTP drafts accepted |
+| --- | ---: | ---: | ---: |
+| RTX 4090, xolotl-dense, MTP | 2,054 | 152.4 | 346 / 494 |
+| RTX 4090, xolotl-dense, no MTP | 2,185 | 75.5 | - |
+| RTX 4090, xolotl-dense, MTP, **262K** | 2,052 | 150.7 | 346 / 494 |
+| RTX 4090, PrismML llama-server, MTP | 2,158 | **199.5** | 357 / 460 |
+| RTX 4090, PrismML llama-server, no MTP | **3,045** | 89.7 | - |
+| RTX 3060, xolotl-dense, MTP | 447 | 37.4 | 346 / 494 |
+| RTX 3060, xolotl-dense, no MTP | 462 | 33.5 | - |
+| RTX 3060, PrismML llama-server, MTP | 514 | **54.6** | 356 / 463 |
+| RTX 3060, PrismML llama-server, no MTP | **559** | 36.6 | - |
+
+PrismML's fork is faster today. Without MTP the decode gap is 9 % (3060) to 19 % (4090); with MTP it is 31-46 %,
+although both accept about as many drafts: on the 3060 MTP buys us +12 % and them +49 %. Our MTP verification pass (the
+same weights multiplied by 3-4 columns) is the slow part - the multi-column Q2_0 kernel that has its own fast path only
+on Turing. Prompt reading trails by 5-40 %. Both are kernel work items (ENGINE.md).
+
+Long context on the RTX 3060 with `--kv-resident auto` (cells per KV head kept in VRAM, the rest in pinned RAM):
+
+| 3060 configuration | resident cells |
+| --- | ---: |
+| 200K, q4_0 KV, no MTP | 195,584 of 200,000 |
+| 200K, k8v4 KV, no MTP | 135,168 |
+| 200K, q4_0 KV, MTP | 133,120 |
+| 262K, q4_0 KV, MTP | 126,976 |
+| 200K, k8v4 KV, MTP | 88,064 (PTQ1_0 file: 149,504) |
+
+Needle tests at ~120K / ~190K and decode at depth: being measured.
+
+### Gauntlet v3-small (29 Nov 2026)
+
+RTX 4090, the served config (Q2_0, 262K k8v4, MTP 3, AtomicChat LoRA x1.25, thinking on with a 32K budget), 6 hard
+agentic coding tasks graded by hidden tests, 10 turns ([tools/gauntlet](../../tools/gauntlet/README.md)):
+
+| run | solved | score (of 6) | per task (progress, solved at turn) | decode during the tasks |
+| --- | ---: | ---: | --- | ---: |
+| Bonsai 2.5 27B, LoRA 1.25 | 4/6 | 4.50 | 01 1.00@8, 03 0.50, 04 0.00, 06 1.00@4, 09 1.00@9, 10 1.00@4 | 107.3 tok/s |
+
+For scale, on the same tasks: DeepSeek-V4.1 V4 scores 4.99 (normal and fast mode); Inkling-2-Mini XQT 0.72. One run
+per configuration.
 
 ## Credits
 
