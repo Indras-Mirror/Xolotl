@@ -372,7 +372,8 @@ struct MetaValue {
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
 
-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
+// keep_all: store every array element (default: a 64-element sample; prism.hadamard needs its sign and name tables whole)
+inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, bool keep_all = false) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
     MetaValue v;
     v.type = t;
@@ -423,7 +424,7 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         v.items.reserve((size_t)std::min<uint64_t>(v.count, 64));
         for (uint64_t i = 0; i < v.count; ++i) {
             MetaValue e = read_value(c, v.elem, depth + 1);
-            if (i < 64) v.items.push_back(std::move(e)); // keep a sample; the count is what matters
+            if (i < 64 || keep_all) v.items.push_back(std::move(e)); // keep a sample; the count is what matters
         }
         break;
     }
@@ -536,7 +537,8 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
-            meta_.emplace(std::move(key), read_value(c, t));
+            const bool keep_all = key.rfind("prism.", 0) == 0;
+            meta_.emplace(std::move(key), read_value(c, t, 0, keep_all));
         }
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a

@@ -1628,4 +1628,58 @@ void dense_mhc_leave(const float* R, float* x, int S, int E, int n, void* stream
     check("dense_mhc_leave");
 }
 
+// ---- xolotl: blockwise Walsh-Hadamard of matmul inputs (prism.hadamard-folded weights, Ternary Bonsai)
+namespace {
+// One CUDA block per (row, Hadamard block); B/2 threads, each owning one butterfly pair per stage.
+template <int B>
+__global__ void hadamard_rows_kernel(const float* __restrict__ x, float* __restrict__ y, const float* __restrict__ signs,
+                                     int width, int perm_hd, int perm_nk, int perm_rep) {
+    __shared__ float buf[B];
+    const int nb = width / B;
+    const int row = blockIdx.x / nb, blk = blockIdx.x % nb;
+    const float* xr = x + (size_t) row * width;
+    for (int i = threadIdx.x; i < B; i += blockDim.x) {
+        const int j = blk * B + i;                       // grouped (output) feature index
+        int src = j;
+        if (perm_rep > 1) {                              // j = d + hd*(r + rep*k)  <-  src = d + hd*(k + nk*r)
+            const int d = j % perm_hd, g = j / perm_hd;
+            const int r = g % perm_rep, k = g / perm_rep;
+            src = d + perm_hd * (k + perm_nk * r);
+        }
+        float v = xr[src];
+        if (signs) v *= signs[j];
+        buf[i] = v;
+    }
+    __syncthreads();
+    const int t = threadIdx.x;                           // B/2 threads
+    for (int len = 1; len < B; len <<= 1) {
+        const int lo = (t / len) * (2 * len) + (t % len), hi = lo + len;
+        const float a = buf[lo], b = buf[hi];
+        buf[lo] = a + b;
+        buf[hi] = a - b;
+        __syncthreads();
+    }
+    const float sc = rsqrtf((float) B);
+    float* yr = y + (size_t) row * width + (size_t) blk * B;
+    for (int i = threadIdx.x; i < B; i += blockDim.x) yr[i] = buf[i] * sc;
+}
+}  // namespace
+
+void dense_hadamard_rows(const float* x, float* y, const float* signs, int width, int rows, int block,
+                         int perm_hd, int perm_nk, int perm_rep, void* stream) {
+    if (rows <= 0) return;
+    const unsigned grid = (unsigned) rows * (unsigned) (width / block);
+    cudaStream_t s = (cudaStream_t) stream;
+    switch (block) {
+    case 32: hadamard_rows_kernel<32><<<grid, 16, 0, s>>>(x, y, signs, width, perm_hd, perm_nk, perm_rep); break;
+    case 64: hadamard_rows_kernel<64><<<grid, 32, 0, s>>>(x, y, signs, width, perm_hd, perm_nk, perm_rep); break;
+    case 128: hadamard_rows_kernel<128><<<grid, 64, 0, s>>>(x, y, signs, width, perm_hd, perm_nk, perm_rep); break;
+    case 256: hadamard_rows_kernel<256><<<grid, 128, 0, s>>>(x, y, signs, width, perm_hd, perm_nk, perm_rep); break;
+    case 512: hadamard_rows_kernel<512><<<grid, 256, 0, s>>>(x, y, signs, width, perm_hd, perm_nk, perm_rep); break;
+    case 1024: hadamard_rows_kernel<1024><<<grid, 512, 0, s>>>(x, y, signs, width, perm_hd, perm_nk, perm_rep); break;
+    default: throw std::runtime_error("dense_hadamard_rows: unsupported block size " + std::to_string(block));
+    }
+    check("dense_hadamard_rows");
+}
+
 }  // namespace strata::kernels

@@ -235,6 +235,9 @@ namespace strata::core
         void set_embd_rows(const float *const *rows, int64_t n);
         /// The output head as native_mmvq reads it: weights (device or mapped), type, rows (= n_vocab).
         const void *head_weights() const;
+        /// xolotl: true for a prism.hadamard-folded file (Ternary Bonsai): the head reads H*(D*h), not h, so a drafter
+        /// that multiplies hidden states with head_weights() directly (DFlash2) cannot share it.
+        bool hadamard_folded() const;
         int head_type() const;
         int64_t head_rows() const;
 

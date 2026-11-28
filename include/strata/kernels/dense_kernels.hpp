@@ -38,6 +38,14 @@ void dense_argmax_prob(const float* logits, int n, int* out_id, float* out_p, vo
 /// out[i] = silu(gate[i]) * up[i]
 void dense_swiglu(const float* gate, const float* up, float* out, int64_t n, void* stream);
 
+// xolotl (Bonsai / prism.hadamard): y[r] = H_B * (D * P(x[r])) for `rows` rows of `width` floats, block size B (a power
+// of two, 32..1024, dividing width).  H_B is the normalized Sylvester Walsh-Hadamard matrix applied to every B-value
+// block, D the +/-1 `signs` (null = identity), P the GDN value-head regroup (perm_rep > 1: tiled [hd, nk, rep] ->
+// grouped [hd, rep, nk], llama.cpp build_hadamard_input).  A weight folded as W*D*H then gives W*x = W_f*y.
+// x and y must not overlap.
+void dense_hadamard_rows(const float* x, float* y, const float* signs, int width, int rows, int block,
+                         int perm_hd, int perm_nk, int perm_rep, void* stream);
+
 /// y[r] = sum_i W[r * n_in + i] * x[i]           W is a GGUF matrix stored as F32: ne0 = n_in is the contiguous axis
 void dense_gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out, void* stream);
 

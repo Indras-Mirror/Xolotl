@@ -1127,6 +1127,10 @@ int main(int argc, char** argv) {
         auto embed = [df2_stage, E](const int32_t*, int n, float* out, cudaStream_t cs) {
             cudaMemcpyAsync(out, df2_stage, (size_t) n * E * sizeof(float), cudaMemcpyHostToDevice, cs);
         };
+        if (model.hadamard_folded()) {
+            std::fprintf(stderr, "xolotl-dense: --dflash2 is not supported on a prism.hadamard file (Bonsai); use --mtp\n");
+            return 1;
+        }
         if (!df2.bind_raw(embed, model.head_weights(), model.head_type(), model.head_rows(), {}, err) ||
             !df2.prepare(model.run_taps(), err)) {
             std::fprintf(stderr, "xolotl-dense: %s\n", err.c_str());
