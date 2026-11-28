@@ -235,6 +235,9 @@ struct ErnieGraph::Impl {
     const Impl * trunk = nullptr;         // draft mode: the trunk (geometry, token_embd, output.weight)
     const GgufModel * emb_model = nullptr;   // where token_embd.weight is read (the trunk's file in draft mode)
     int64_t committed = 0;                // draft mode: positions whose window rows dspark_commit wrote
+    int noise_tok = -1;                   // draft mode: the block's mask token (ernie5_5.dspark.noise_token)
+    std::vector<float> noise_row;         // draft mode: its EXACT embedding (dspark.noise_embd.weight, F32): the
+                                          // checkpoint's row has norm ~3e-5, a quantized token_embd decodes it to 0
     int64_t DM = 0;                       // draft mode: keys per block query, RAW + NC (padded to 256 off the CPU)
     ggml_tensor * i_dmask = nullptr;      // F32 [DM, NC] the block's mask (the same for every query)
     ggml_tensor * i_mh = nullptr;         // F32 [3 D, RAW] main_hidden rows to commit
@@ -730,6 +733,19 @@ bool ErnieGraph::init(const std::string & gguf, const ErnieGraphConfig & cfg, st
         im.g.has_mla = false;
         im.emb_model = T.model.get();
         im.cfg.backend = T.backend;
+        // the noise token's embedding is ~1e-7 per element: the norms after it rescale it into a learned direction,
+        // so the draft must see the checkpoint's row, not the trunk's quantized one (Q8_0's fp16 scale underflows -> 0)
+        const MetaValue * nt = im.model->meta().get("ernie5_5.dspark.noise_token");
+        im.noise_tok = nt && nt->is_num() ? (int) nt->num() : 1024;
+        size_t ns_ = 0;
+        if (const TensorInfo * nr = im.model->find("dspark.noise_embd.weight", &ns_)) {
+            if (nr->type != GGML_TYPE_F32 || nr->elements() != (uint64_t) im.g.n_embd) {
+                err = gguf + ": dspark.noise_embd.weight must be F32 [n_embd]";
+                return false;
+            }
+            const float * src = (const float *) im.model->shard(ns_).tensor_data(*nr);
+            im.noise_row.assign(src, src + im.g.n_embd);
+        }
     } else {
         if (!im.g.load(*im.model, err)) return false;
         im.emb_model = im.model.get();
@@ -841,8 +857,21 @@ bool ErnieGraph::begin(const int * tids, int np, int p0) {
             return false;
         }
         float * row = xh.data() + (size_t) t * im.HC * im.D;
-        if (ety == GGML_TYPE_F32) std::memcpy(row, emb_base + (size_t) tok * emb_row, (size_t) im.D * 4);
+        if (im.draft && tok == im.noise_tok && !im.noise_row.empty())
+            std::memcpy(row, im.noise_row.data(), (size_t) im.D * 4);
+        else if (ety == GGML_TYPE_F32) std::memcpy(row, emb_base + (size_t) tok * emb_row, (size_t) im.D * 4);
         else etr->to_float(emb_base + (size_t) tok * emb_row, row, im.D);
+        if (im.draft && tok == im.noise_tok && im.noise_row.empty()) {
+            static bool warned = false;
+            bool zero = true;
+            for (int64_t i = 0; i < im.D && zero; ++i) zero = row[i] == 0.0f;
+            if (zero && !warned) {
+                warned = true;
+                std::fprintf(stderr, "WARNING: DSpark noise token %d embeds to all zeros (quantized token_embd) and the "
+                                     "sidecar has no dspark.noise_embd.weight: drafts past slot 0 will be poor. Re-convert "
+                                     "the sidecar or add the row with tools/ernie/dspark_add_noise_row.py\n", tok);
+            }
+        }
         for (int64_t s = 1; s < im.HC; ++s) std::memcpy(row + (size_t) s * im.D, row, (size_t) im.D * 4);
         preh[(size_t) t * im.HC] = 1.0f;
     }

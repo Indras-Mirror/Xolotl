@@ -1195,6 +1195,13 @@ def plan_dspark(cfg, opts, meta_src):
         pl.small([markov_w1], "dspark.markov_head.embed.weight", [rank, V], "Q8_0", lambda a: a[0].T.copy())
     if markov_w2:
         pl.small([markov_w2], "dspark.markov_head.head.weight", [rank, V], "Q8_0")   # stored [V, 256] = the Linear layout already (26 Nov: the .T scrambled it)
+    # the block's noise token embeds to a ~3e-5-norm row that the stage norms rescale into a learned direction; a
+    # quantized trunk token_embd decodes it to zeros (29 Nov: the cause of the poor DSpark acceptance), so the
+    # sidecar carries the exact row and the engine prefers it
+    noise = int(cfg.get("dspark_noise_token_id", 1024))
+    if "model.embed_tokens.weight" in store.index and not pl.check_only:
+        row = store.f32("model.embed_tokens.weight", noise, noise + 1).reshape(-1).astype(np.float32)
+        pl._add(Out("dspark.noise_embd.weight", [D], "F32", lambda r=row: iter((r.tobytes(),)), None))
     conf = src_name([pre + "confidence_head.projection.weight", pre + "confidence_head.proj.weight"])
     if conf:
         pl.small([conf], "dspark.confidence_head.proj.weight", [D + rank, 1], "F32")
