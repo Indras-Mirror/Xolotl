@@ -1,9 +1,3 @@
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#include <tlhelp32.h>
-#endif
-
 #include "bench_ds41_attn.cuh"
 #include "ds41_attn_dispatch.hpp"
 #include "ds41_ops.hpp"
@@ -46,31 +40,6 @@ void check(cudaError_t status) {
 bool enabled(const char * name) {
     const auto * value = std::getenv(name);
     return value && std::string(value) == "1";
-}
-
-void require_5080_idle() {
-#ifdef _WIN32
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    require(snapshot != INVALID_HANDLE_VALUE, "RTX 5080 refused: could not snapshot Windows processes");
-    PROCESSENTRY32W entry = {};
-    entry.dwSize = sizeof(entry);
-    bool found = false;
-    BOOL more = Process32FirstW(snapshot, &entry);
-    const bool started = more != FALSE;
-    for (; more; more = Process32NextW(snapshot, &entry)) {
-        if (_wcsicmp(entry.szExeFile, L"ds41_generate.exe") == 0 ||
-            _wcsicmp(entry.szExeFile, L"ds41_generate") == 0) {
-            found = true;
-            break;
-        }
-    }
-    const DWORD status = found ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(snapshot);
-    require(!found, "RTX 5080 refused: ds41_generate is running");
-    require(started && status == ERROR_NO_MORE_FILES, "RTX 5080 refused: could not enumerate Windows processes");
-#else
-    require(false, "RTX 5080 refused: this mode requires a Windows process check");
-#endif
 }
 
 constexpr int quick_repeats = 10;
@@ -636,9 +605,6 @@ int main(int argc, char ** argv) {
         const bool dispatch_test = argc == 4 && std::string(argv[3]) == "--dispatch-test";
         const bool quick = argc >= 2 && std::string(argv[argc - 1]) == "--quick";
         const bool single = argc == 7 && !quick;
-        const bool allow_5080 = enabled("BWL12_ALLOW_5080");
-        require(!dispatch_test || !allow_5080, "dispatch test requires the RTX 5060 Ti");
-        if (allow_5080) require_5080_idle();
         if (dry) {
             require(argc == (quick ? 3 : 2), "usage: bench_ds41_attn --dry-run [--quick]");
             std::cout << "occupied,rows,ratio,cache,repeats\n";
@@ -652,37 +618,16 @@ int main(int argc, char ** argv) {
         require(argc == 4 || single,
                 "usage: bench_ds41_attn latency.csv errors.csv {--dispatch-test | --quick | repeats [occupied rows ratio]}");
         const int repeats = quick ? quick_repeats : dispatch_test ? 3 : std::stoi(argv[3]);
-        const bool legacy = enabled("BWL12_FUSED_LEGACY");
+        const bool legacy = enabled("STRATA_BENCH_DS41_ATTN_LEGACY");
         require(!legacy || single, "legacy FUSED requires a single profile case");
         require(repeats >= 3 && repeats <= 1000, "repeats must be 3 through 1000");
-        const auto * visible = std::getenv("CUDA_VISIBLE_DEVICES");
-        require(visible && std::string(visible) == (allow_5080 ? "0" : "1"),
-                allow_5080 ? "RTX 5080 requires CUDA_VISIBLE_DEVICES=0" : "RTX 5060 Ti requires CUDA_VISIBLE_DEVICES=1");
-#ifdef _WIN32
-        const auto * token = std::getenv("BWL12_GPU_LOCK_TOKEN");
-        std::ifstream lock("C:/AI/ds41-ista/gpu1.lock");
-        std::string owner;
-        const auto * fallback = std::getenv("BWL12_GPU_LOCK_FALLBACK");
-        if (fallback && std::string(fallback) == "1") {
-            // The runner checks GPU1 memory before setting this flag.
-            require(!dispatch_test && !lock.is_open(), "requires ownership of the GPU1 benchmark lock");
-        } else {
-            require(token && *token && std::getline(lock, owner) && owner == token,
-                    "requires ownership of the GPU1 benchmark lock");
-        }
-        lock.close();
-#endif
         const auto * wmma = std::getenv("GGML_CUDA_MXFP4_WMMA");
         require(wmma && std::string(wmma) == "1" && !std::getenv("GGML_CUDA_INDEXER_VEC"),
                 "set GGML_CUDA_MXFP4_WMMA=1 and unset GGML_CUDA_INDEXER_VEC");
         int count;
         check(cudaGetDeviceCount(&count));
-        require(count == 1, "one CUDA device must be visible");
-        cudaDeviceProp device;
-        check(cudaGetDeviceProperties(&device, 0));
-        const std::string expected = allow_5080 ? "RTX 5080" : "RTX 5060 Ti";
-        require(device.name == expected || device.name == "NVIDIA GeForce " + expected,
-                allow_5080 ? "opt-in requires an RTX 5080" : "default mode requires an RTX 5060 Ti");
+        require(count > 0, "no CUDA device is visible");
+        // CUDA_VISIBLE_DEVICES controls which device is first in CUDA runtime order.
         check(cudaSetDevice(0));
         check(configure_fused(legacy));
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend_handle(

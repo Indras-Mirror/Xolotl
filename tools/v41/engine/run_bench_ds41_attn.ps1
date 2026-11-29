@@ -2,93 +2,41 @@
 param(
     [string]$Executable = "build-attn/bench_ds41_attn.exe",
     [ValidateRange(3, 1000)][int]$Repeats = 20,
-    [switch]$ProfileLegacy,
+    [string]$Device,
     [switch]$Quick,
     [switch]$DispatchTest
 )
 
 $ErrorActionPreference = "Stop"
-$allow5080 = $env:BWL12_ALLOW_5080 -ceq "1"
-if ($DispatchTest -and ($allow5080 -or $Quick -or $ProfileLegacy -or $PSBoundParameters.ContainsKey("Repeats"))) {
-    throw "Dispatch testing requires the RTX 5060 Ti and runs a fixed correctness fixture."
+if ($DispatchTest -and ($Quick -or $PSBoundParameters.ContainsKey("Repeats"))) {
+    throw "Dispatch testing runs a fixed correctness fixture."
 }
-if ($allow5080 -and (Get-Process | Where-Object ProcessName -eq "ds41_generate")) {
-    throw "RTX 5080 refused: ds41_generate is running."
-}
-if ($Quick -and ($ProfileLegacy -or $PSBoundParameters.ContainsKey("Repeats"))) {
-    throw "Quick mode uses 10 repeats and cannot be combined with -Repeats or -ProfileLegacy."
+if ($Quick -and $PSBoundParameters.ContainsKey("Repeats")) {
+    throw "Quick mode uses 10 repeats and cannot be combined with -Repeats."
 }
 
-$deviceIndex = if ($allow5080) { "0" } else { "1" }
-$expected = if ($allow5080) { "RTX 5080" } else { "RTX 5060 Ti" }
 $exePath = (Resolve-Path -LiteralPath $Executable).Path
 $exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exePath).Hash.ToLowerInvariant()
-$lockPath = "C:/AI/ds41-ista/gpu1.lock"
 $mode = if ($Quick) { "quick" } else { "full" }
-$stem = if ($DispatchTest) { "ATTN_DISPATCH_5060Ti" } elseif ($allow5080) { "ATTN_STEP3_5080_$mode" } else { "ATTN_STEP3_5060Ti_$mode" }
+$stem = if ($DispatchTest) { "ATTN_DISPATCH" } else { "ATTN_$mode" }
 $latencyPath = Join-Path (Get-Location) "$stem.csv"
 $errorsPath = Join-Path (Get-Location) "${stem}_ERR.csv"
 $reportPath = Join-Path (Get-Location) "$stem.md"
-$gpuNames = @(& nvidia-smi -i $deviceIndex --query-gpu=name --format=csv,noheader)
-if ($LASTEXITCODE -ne 0 -or $gpuNames.Count -ne 1 -or
-    $gpuNames[0].Trim() -cnotin @($expected, "NVIDIA GeForce $expected")) {
-    throw "Expected $expected at GPU index $deviceIndex."
-}
 
-$envNames = @("CUDA_VISIBLE_DEVICES", "GGML_CUDA_MXFP4_WMMA", "GGML_CUDA_INDEXER_VEC", "BWL12_GPU_LOCK_TOKEN", "BWL12_GPU_LOCK_FALLBACK", "BWL12_FUSED_LEGACY")
+$envNames = @("CUDA_VISIBLE_DEVICES", "GGML_CUDA_MXFP4_WMMA", "GGML_CUDA_INDEXER_VEC")
 $previous = @{}
 foreach ($name in $envNames) {
     $previous[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
-
-# CreateNew is atomic. A pre-existing lock belongs to another benchmark.
-$lockFile = $null
 try {
-    $lockFile = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-} catch {
-    if (Test-Path -LiteralPath $lockPath) { throw "GPU1 benchmark lock is active." }
-    if ($DispatchTest) { throw }
-    if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }
-    Write-Output "LOCK_UNWRITABLE"
-}
-try {
-    Remove-Item Env:BWL12_GPU_LOCK_FALLBACK, Env:BWL12_FUSED_LEGACY -ErrorAction SilentlyContinue
-    if ($lockFile) {
-        $env:BWL12_GPU_LOCK_TOKEN = "BWL-12 $env:USERNAME pid=$PID $([DateTimeOffset]::Now.ToString('o'))"
-        $label = [Text.Encoding]::UTF8.GetBytes($env:BWL12_GPU_LOCK_TOKEN)
-        $lockFile.Write($label, 0, $label.Length)
-        $lockFile.Flush()
-    } else {
-        $usedMiB = & nvidia-smi -i $deviceIndex --query-gpu=memory.used --format=csv,noheader,nounits
-        $used = 0
-        if ($LASTEXITCODE -ne 0 -or ![int]::TryParse(($usedMiB -join "").Trim(), [ref]$used) -or
-            $used -ge 954 -or (Test-Path -LiteralPath $lockPath)) {
-            throw "GPU fallback requires an absent lock and less than 1 GB used."
-        }
-        $env:BWL12_GPU_LOCK_FALLBACK = "1"
-    }
-    $env:CUDA_VISIBLE_DEVICES = $deviceIndex
+    if ($PSBoundParameters.ContainsKey("Device")) { $env:CUDA_VISIBLE_DEVICES = $Device }
+    $visibility = $env:CUDA_VISIBLE_DEVICES
     $env:GGML_CUDA_MXFP4_WMMA = "1"
     Remove-Item Env:GGML_CUDA_INDEXER_VEC -ErrorAction SilentlyContinue
-    if ($DispatchTest) {
-        & $exePath $latencyPath $errorsPath "--dispatch-test"
-    } elseif ($ProfileLegacy) {
-        $env:BWL12_FUSED_LEGACY = "1"
-        $profileArgs = @("--section", "LaunchStats", "--section", "Occupancy", "--section", "WarpStateStats",
-                         "--kernel-name", "regex:fused_kernel", "--launch-count", "1",
-                         "--export", "build-attn/step1", "--force-overwrite", $exePath,
-                         "build-attn/step1-profile.csv", "build-attn/step1-profile-err.csv", "3", "4096", "1", "1")
-        & ncu @profileArgs
-    } else {
-        $runArg = if ($Quick) { "--quick" } else { "$Repeats" }
-        & $exePath $latencyPath $errorsPath $runArg
-    }
+    $runArg = if ($DispatchTest) { "--dispatch-test" } elseif ($Quick) { "--quick" } else { "$Repeats" }
+    & $exePath $latencyPath $errorsPath $runArg
     $runStatus = $LASTEXITCODE
 } finally {
-    if ($lockFile) {
-        $lockFile.Dispose()
-        Remove-Item -LiteralPath $lockPath
-    }
     foreach ($name in $envNames) {
         [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process")
     }
@@ -101,7 +49,6 @@ if ($DispatchTest) {
     if ($runStatus -in 0, 1) { Get-Content -LiteralPath $latencyPath }
     exit $runStatus
 }
-if ($ProfileLegacy) { exit $runStatus }
 if ($runStatus -notin 0, 1) { throw "Benchmark exited with status $runStatus. CSVs may be incomplete." }
 $totals = @(Import-Csv -LiteralPath $latencyPath | Where-Object { $_.stage -eq "total" })
 $expectedTotals = if ($Quick) { 2 * 9 * 2 * 2 * 2 } else { 4 * 23 * 2 * 2 * 2 }
@@ -110,7 +57,9 @@ if ($totals.Count -ne $expectedTotals) {
 }
 
 $result = [Collections.Generic.List[string]]::new()
-$result.Add("# BWL-12 step 3, $expected $mode sweep")
+$result.Add("# DS4.1 attention $mode sweep")
+$result.Add("")
+$result.Add(('CUDA_VISIBLE_DEVICES: `{0}` (empty means unset)' -f $visibility))
 $result.Add("")
 $result.Add('Executable SHA-256 `{0}`' -f $exeHash)
 $result.Add("")

@@ -217,7 +217,7 @@ __global__ void fused_mma_kernel(Inputs in, float * out, float * lse, int splits
                 next[j] = fmaxf(next[j], __shfl_xor_sync(0xffffffff, next[j], delta));
             }
             // A -inf sink with a fully masked tile leaves next = -inf; exp(-inf - -inf) is NaN, so treat "nothing visible yet"
-            // as factor 1 / p 0 (review ATTN_DISPATCH_REVIEW.md item 3). Finite inputs are unchanged.
+            // as factor 1 / p 0. Finite inputs are unchanged.
             factor[j] = next[j] == -CUDART_INF_F ? 1.0f : expf(maximum[j] - next[j]);
             maximum[j] = next[j];
             sum[j] *= factor[j];
@@ -319,10 +319,9 @@ cudaError_t configure_fused(bool legacy) {
 }
 
 int fused_splits(int rows) {
-    // BWL-18 autotune hook (opt-in, default unchanged): STRATA_ATTN_FUSED_SPLITS=<n> forces n KV splits (1..max_fused_splits)
-    // for every row count, so the split sweep can measure each value; a per-GPU table replaces this once tuned.
-    // Read ONCE per process (review item 4): graph allocation and the launch callback must agree on the split count even if the
-    // environment changes after the graph is built. Accept a whole integer in 1..max_fused_splits; otherwise use the default policy.
+    // The diagnostic override forces the same split count for every row count.
+    // Cache it so graph allocation and launch agree even if the environment changes.
+    // Accept a base-10 value in 1..max_fused_splits with no trailing characters.
     static const int forced = [] {
         const char * s = std::getenv("STRATA_ATTN_FUSED_SPLITS");
         if (!s || !*s) return 0;

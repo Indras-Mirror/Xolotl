@@ -11,8 +11,13 @@ returns FP32 output to the same inverse RoPE.
 
 ## Dispatch
 
-Set `STRATA_ATTN_FUSED_MIN_ROWS=64` before starting the engine to opt in. The
-threshold applies to the actual width of each marked prefill or prompt chunk.
+Set `STRATA_ATTN_FUSED_MIN_ROWS=64` before starting the engine to opt in.
+`ds41_generate` also accepts `XOLOTL_ATTN_FUSED_MIN_ROWS`,
+`XOLOTL_ATTN_FUSED_SPLITS`, and `XOLOTL_ATTN_STATS`. When both forms are set,
+the `XOLOTL_` value takes precedence. The standalone benchmark reads its
+environment directly without alias translation.
+
+The threshold applies to the actual width of each marked prefill or prompt chunk.
 With the threshold unset or invalid, the engine uses the existing production
 attention graph and kernels. Single-token decode, lookup verification, DSpark
 verification, and shared rows-mode or mixed-slot graphs use CUR at every threshold.
@@ -22,19 +27,44 @@ Fused requires NVIDIA CUDA with the patched ggml custom-op hook and a ready devi
 The existing `STRATA_KV_GATHER=1` path must be enabled and F16 gather must stay
 enabled (the CUDA default). Fused uses 64 query heads of width 512, a 128-row
 sliding window, and up to 512 selected compressed slots in a contiguous NVFP4 cache. Window-only
-layers, CPU, widths above 2,048, and unsupported layouts use CUR. CUDA launch errors
-fail the active request. The VRAM fit estimator still sizes a CUR graph.
+layers, CPU, widths above 2,048, and unsupported layouts use CUR. Device readiness
+is an eligibility check. A CUDA error during launch checking or stream
+synchronization can abort the process through ggml, with no fused-to-CUR retry.
 
-- `STRATA_ATTN_STATS=1` reports executed CUR and fused nodes by row count. Shared
-  graphs can be counted for each participating request.
+With a positive threshold, `attn_router` disables graph caching, small-pass caching,
+and tail graph eligibility for passes marked by the coarse prefill predicate.
+This happens before the per-layer and device checks, so a marked pass can use
+CUR math with a different graph lifecycle or submission behavior. The VRAM fit
+estimator sizes CUR graphs only.
+
+- `STRATA_ATTN_STATS=1` reports `ATTNSTATS` graph-node counts for CUR and fused
+  attention by row count after successful submission or compute. Shared graphs
+  can be counted for each participating request. Asynchronous submission confirms
+  enqueueing. Kernel completion is separate.
 - `STRATA_ATTN_FUSED_SPLITS=1..10` forces a split count for diagnostics. Allocation
-  and launch share the value cached on first use. The default policy uses 10 splits for 1–3
-  rows, 4 for 4–16, and 1 above 16. The split sweep below is measurement data.
-- Remove the threshold and restart to return to CUR.
+  and launch share the value cached on first use. The default uses 10 splits for
+  1–3 rows, 4 for 4–16, and 1 above 16. At 2,048 rows and 10 splits, the additional
+  scratch alone is about 2.50 GiB.
+- Unset the threshold and its alias and restart to return to CUR.
 
 ## Measured attention speed
 
-Historical BWL-12 step 3 microbench results. Speedup is CUR time divided by fused
+The historical stage C canary on the frozen RTX 5080 build used live DSpark and
+lookup settings. For an 8,126-token prompt, mean prefill fell 2.7%, from 15.70 s
+off to 15.28 s on. Fused was faster in three of four interleaved pairs. Mean TTFT
+was 18.34 s off and 17.57 s on. DSpark accepted 2.516 versus 2.484 tokens per
+pass, and lookup accepted 0.885 versus 0.904. Decode throughput was within
+run-to-run variation. Vision, resumed chat, concurrent requests, and tool calls
+passed the live smoke checks. Live observation was ongoing.
+
+The earlier pre-fix stage X run gives historical context for the upper end of
+the observed prefill reductions. At threshold 64, the same prompt length averaged
+1.97 s (12%) faster across three pairs after excluding the initial cold pair.
+The historical VRAM check saw minimum cap-free memory of 5.88 GiB off and
+5.85 GiB on, with identical prompt-cap decisions and no graph allocation failures.
+Clean-port performance is pending measurement.
+
+Historical microbench results. Speedup is CUR time divided by fused
 time. The RTX 5060 Ti full sweep used occupied contexts from 4K through 128K and 20
 repeats. The RTX 5080 quick sweep used 4K and 128K and 10 repeats. Both used
 compression ratios 1 and 2. Cold runs evicted L2 between samples.
@@ -66,19 +96,6 @@ At 512 rows the 5080 favored one split.
 | 64 | 3 | 2 | 3 | 3 |
 | 512 | 6 | 4 | 1 | 1 |
 
-In the pre-fix RTX 5080 interleaved serve A/B at threshold 64, the 8,126-token
-prompt averaged 1.97 s (12%) faster over three pairs after excluding the initial
-cold pair. Decode throughput showed no systematic change. The historical VRAM
-check saw minimum cap-free memory of 5.88 GiB off and 5.85 GiB on, with identical
-prompt-cap decisions and no graph allocation failures.
-
-The later RTX 5080 canary on the frozen bwl3 build used live DSpark and lookup
-settings. Four interleaved pairs averaged 15.70 s off and 15.28 s on for prefill
-(2.7% faster), with mean TTFT of 18.34 s off and 17.57 s on. DSpark accepted
-2.516 versus 2.484 tokens per pass, and lookup acceptance was 0.885 versus
-0.904. Decode throughput was within run-to-run variation. Vision, resumed
-chat, concurrent requests, and tool calls passed the historical live smoke.
-
 ## Numerics and limits
 
 The post-fix RTX 5060 Ti fixture passed all 36 cases. At 64, 128 and 512 rows,
@@ -90,15 +107,34 @@ changes numerical results and can change tokens, routing, and downstream
 speculative acceptance. Repeat the historical canary checks on this clean
 production-base build.
 
-The kernel handles fully masked leading tiles with a negative-infinity sink.
-Production causal attention always exposes the current window token. The
-standalone split merge assumes at least one partition has a finite LSE.
+The production MMA kernel handles fully masked leading tiles with a
+negative-infinity sink. The legacy benchmark WMMA kernel keeps its original
+behavior and can produce a NaN for that case. Production causal attention always
+exposes the current window token. The standalone split merge assumes at least
+one partition has a finite LSE.
+
+Both fused kernel variants widen the Q row and packed-cache byte offset
+expressions before multiplication. The legacy WMMA kernel also uses the Q
+offset for output. Other index products and the benchmark references retain
+their existing bounds and rely on valid visible IDs and storage.
 
 ## How to test
 
-Configure the normal patched CUDA build with `-DCMAKE_CUDA_ARCHITECTURES=120`
-and `-DSTRATA_BENCH_DS41_ATTN=ON`. The benchmark target defaults to OFF.
-Run the dry modes with both the threshold and `BWL12_ALLOW_5080` unset.
+Use the pinned llama.cpp tree with the Xolotl ggml patch
+(`tools/xolotl/ggml/xolotl-ggml.patch`), applied by
+`bash tools/xolotl/fetch-llama.sh`. Configure the normal NVIDIA CUDA build with
+`-DSTRATA_ENABLE_CUDA=ON -DSTRATA_GGML_CUDA=ON -DSTRATA_MMQ_KQUANTS=ON`,
+`-DSTRATA_GGML_DIR=<path-to-patched-llama.cpp>`, and
+`-DCMAKE_CUDA_ARCHITECTURES=<your-SM>` (120 for the measured Blackwell GPUs).
+Production fused attention builds when ggml-cpu, NVIDIA ggml-cuda and the
+custom-op hook are available. CPU-only and HIP builds skip it. The standalone
+benchmark defaults to OFF. Enable it with `-DSTRATA_BENCH_DS41_ATTN=ON` and
+the patched backend, including its DS4.1 ops. Build validation covers Windows
+SM120 and CPU-only. Linux and other CUDA architectures remain unverified.
+
+Unset `STRATA_ATTN_FUSED_MIN_ROWS` for the host-only dry dispatch check. It
+compares synthetic graphs. Engine entry points and model output parity require
+separate checks.
 
 ```powershell
 cmake --build build-attn --target ds41_generate bench_ds41_attn
@@ -106,17 +142,25 @@ cmake --build build-attn --target ds41_generate bench_ds41_attn
 .\build-attn\bench_ds41_attn.exe --dry-run --quick
 ```
 
-The PowerShell runner retains the original two-GPU lab layout and lock path.
-On that setup, run the following on the idle RTX 5060 Ti with
-`BWL12_ALLOW_5080` unset.
+The benchmark uses the first visible CUDA device. The runner's optional
+`-Device` value sets `CUDA_VISIBLE_DEVICES` for the benchmark invocation
+and accepts a CUDA ordinal or GPU UUID. Without it, the runner inherits
+the current visibility setting.
 
 ```powershell
-.\tools\v41\engine\run_bench_ds41_attn.ps1 -DispatchTest
-.\tools\v41\engine\run_bench_ds41_attn.ps1 -Quick
+.\tools\v41\engine\run_bench_ds41_attn.ps1 -Device 0 -DispatchTest
+.\tools\v41\engine\run_bench_ds41_attn.ps1 -Device 0 -Quick
 ```
 
-For a deployment canary, first compare switch-off output bytes on the old and
-rebuilt binaries with the same inputs. Confirm fused dispatch separately with
+When invoking the executable directly for GPU tests, set
+`GGML_CUDA_MXFP4_WMMA=1` and unset `GGML_CUDA_INDEXER_VEC`.
+`STRATA_BENCH_DS41_ATTN_LEGACY=1` selects the legacy WMMA kernel in a
+single-case run for diagnostics.
+
+For a deployment canary, first compare deterministic switch-off output bytes
+(such as dumped logits or token IDs) on the old and rebuilt binaries with the
+same inputs. Leave the threshold and stats switches and their aliases unset.
+Confirm fused dispatch separately with
 `STRATA_ATTN_STATS=1`. Then interleave threshold unset and 64 on the rebuilt
 binary with the real lookup and DSpark settings. Cover cold and reused prompts,
 short and long prompts, and the deployed context caps. Compare prefill, TTFT,
