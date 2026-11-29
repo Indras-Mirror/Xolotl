@@ -230,6 +230,7 @@ public:
     /// layer reads the state finish just wrote, so the result is identical to finish() then predict(), with one graph
     /// launch / sync / readback less per layer.  top_ids gets the next layer's top n_top (<= 16) predicted experts.
     bool finish_predict(int il, const float * routed_sum, int next_il, int * top_ids, int n_top);
+    bool finish_predict_multi(int il, const float * routed_sum, int next_il, int * top_ids);
     /// STRATA_ATTN_AHEAD (decode, opt-in): finish_predict(), with next_il's attention graph and its readbacks queued
     /// right behind it on the same stream; returns once the prediction has landed, while that attention runs on, and
     /// the caller's attn_router(next_il) then only waits for it.  The same graphs in the same order: the same bits.
