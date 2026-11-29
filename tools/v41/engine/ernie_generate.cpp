@@ -514,6 +514,7 @@ bool drafter_init(Drafter& d, const Args& a, const ErnieGraph& trunk, const Ds41
     c.threads = a.threads;
     c.arena_gib = a.dspark_arena_gib;
     c.max_arena_gib = a.dspark_arena_gib;
+    c.slot_gib = a.dspark_slot_gib;   // before init: init opens the GPU draft cache at this budget (after init is too late)
     d.tier.reset(new Ds41MoeTier());
     if (!d.tier->init(d.gm, d.src.get(), c, err)) { err = "draft tier: " + err; return false; }
     if (!c.cpu_only) {
