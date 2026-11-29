@@ -69,7 +69,11 @@ struct Args {
     int remote_device = -1;
     double remote_gib = 0.0;
     int cuda_dev = 0;                   // --cuda-dev N: the dense backend's ggml device (default 0); dual runs pin the 4090
-    double pcie = -1.0;                 // --pcie F: share of the single-token decode misses computed on the card (-1 = the tier's 0.25)
+    // --pcie F: share of the single-token decode misses computed on the card.  ERNIE default 0.8 (29 Nov): its TQP experts
+    // cost the CPU pool ~0.32 ms each (the trellis kernel is compute-bound, ~11 GB/s at 8 threads) against ~0.2 ms for a
+    // PCIe copy + card compute, and the two legs overlap; one 4090, 128 tok: 0.25 10.8-11.2 tok/s (4 reps), 0.55 14.0-15.1,
+    // 0.8 14.95-15.14 (4 reps), 1.0 14.2-14.4 (PCIe becomes the wall).  The tier's own default (0.25) stays for DS4.1.
+    double pcie = 0.8;
     std::string kv_mla = "f16";         // --kv-mla f16|q8_0|q4_0 (ErnieGraphConfig::mla_kv_type)
     int kv_hadamard = -1;               // --kv-hadamard 0|1 (-1 = auto: on for q4_0)
     bool serve = false;                 // --serve: the server's engine line protocol on stdin/stdout (serve_loop)
@@ -132,7 +136,7 @@ void usage(std::FILE* out) {
         "  --skip-miss W         decode: drop a VRAM-miss expert weighing < W x the token's weight sum (0 = off; measure ppl)\n"
         "  --skip-file W         the same rule for file-tier (NVMe) experts only\n"
         "  --pcie F              share of the decode misses (arena-resident) computed on the card instead of the CPU pool\n"
-        "                        (default 0.25)\n"
+        "                        (default 0.8: ERNIE's TQP experts are cheaper on the card than in the CPU pool)\n"
         "  --vram-lru            a PCIe-share miss takes its layer's least-recently-used VRAM slot (the cache follows the chat)\n"
         "  --arena-adapt         a file-tier read replaces its layer's least-recently-used RAM arena expert\n"
         "  --arena-skip-resident the VRAM seed's experts stay out of the RAM arena (room for the next-ranked ones)\n"

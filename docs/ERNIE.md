@@ -70,13 +70,19 @@ chunks.
 
 ### XQT-93 on one and two cards (29 Nov 2026)
 
-Measured on the XQT-93 file (TQP expert tiers), 128-256-token greedy decodes, `--threads 7 --arena-gib 80 --pcie 0.55
---vram-lru`, with a route profile from `--rank-counts`:
+Measured on the XQT-93 file (TQP expert tiers), 128-token greedy decodes, `--threads 7 --arena-gib 80`, with a route
+profile from `--rank-counts`; the two-card rows add `--vram-lru`:
 
-| | decode tok/s | expert placement at decode |
-|---|---:|---|
-| 1 card (4090) | 10.6-11.3 | cpu ~19k lookups, pcie ~4k |
-| 2 cards (4090 dense + 3060 remote tier) | 20.4-22.1 | cpu ~3.5k, pcie ~3k |
+| | `--pcie` 0.25 (old default) | `--pcie` 0.55 | `--pcie` 0.8 (default since 29 Nov) | 1.0 |
+|---|---:|---:|---:|---:|
+| 1 card (4090) | 10.8-11.2 (4 runs) | 14.0-15.1 | **14.95-15.14** (4 runs) | 14.2-14.4 |
+| 2 cards (4090 dense + 3060 remote tier) | - | 19.6-21.3 | **21.3-21.4** | - |
+
+`--pcie` is the share of the decode misses (experts not in VRAM) that is copied over PCIe and run on the card instead
+of the CPU pool. ERNIE's TQP trellis experts are expensive on the CPU: the AVX2 kernel is compute-bound at ~11 GB/s on
+8 threads (~0.32 ms an expert on a Ryzen 7 5700X), while a PCIe copy plus the card's kernel takes ~0.2 ms, and the two
+paths run side by side. Raising the share from 0.25 to 0.8 moved the one-card tier from 8.3 to 5.4 s per 128 tokens;
+at 1.0 the PCIe copies become the wall. On two cards the 3060 already holds most of the misses, so the gain is small.
 
 Run the two-card arm with `--cuda-dev 0 --remote-device 1 --remote-gib 5..10` and both cards in `CUDA_VISIBLE_DEVICES`,
 large card first. Two things to know:

@@ -4454,7 +4454,19 @@ constexpr int kCat = 4;
 const char* const g_cat_name[kCat] = {"kept", "hits+pool", "pcie", "file"};
 int64_t g_cat_n[kCat] = {};
 double g_cat_prof[kCat][kProf] = {}, g_cat_wall[kCat] = {}, g_cat_hits[kCat] = {}, g_cat_pool[kCat] = {};
+double g_pool_prof[4] = {};   // gu, ff quant, down, the whole run_split_multi_native call (ms)
+int64_t g_pool_bytes = 0, g_pool_jobs = 0, g_pool_calls = 0;
+int g_pool_workers = 0;
 void tier_prof_print() {
+    if (g_pool_calls > 0) {
+        const double ph = g_pool_prof[0] + g_pool_prof[1] + g_pool_prof[2];
+        std::fprintf(stderr, "tier profile pool: %lld batches, %.2f experts/batch, %d threads | gu %.3f q %.3f down %.3f "
+                     "call %.3f ms/batch | %.2f MB/expert, %.1f MB total -> %.2f GB/s over the phases\n",
+                     (long long) g_pool_calls, (double) g_pool_jobs / g_pool_calls, g_pool_workers,
+                     g_pool_prof[0] / g_pool_calls, g_pool_prof[1] / g_pool_calls, g_pool_prof[2] / g_pool_calls,
+                     g_pool_prof[3] / g_pool_calls, g_pool_jobs ? (double) g_pool_bytes / g_pool_jobs / 1e6 : 0.0,
+                     (double) g_pool_bytes / 1e6, (double) g_pool_bytes / 1e6 / std::max(1e-9, ph));
+    }
     double tot = 0;
     for (double v : g_prof) tot += v;
     std::fprintf(stderr, "tier profile (%lld layer calls, %.3f ms/call):", (long long) g_prof_n, tot / g_prof_n);
@@ -5518,8 +5530,18 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
                 const int c = job_for(i, im.jobs[(size_t) nj++]);
                 if (first_c < 0) first_c = c;
             }
+            const cpu::ExpertPool& pl = *im.pool;
+            const double g0 = pl.ms_multi_gu, q0 = pl.ms_multi_q, d0 = pl.ms_multi_down;
+            const int64_t b0 = pl.multi_bytes;
+            const double r0 = now_ms();
             if (nj > 0) im.pool->run_split_multi_native(im.fl[(size_t) first_c], im.jobs.data(), nj);
             pool_ms += now_ms() - c0;
+            if (prof) {   // DS4_TIER_PROF: the pool's own phases + bytes, for tier_prof_print's weight-read rate
+                g_pool_prof[0] += pl.ms_multi_gu - g0; g_pool_prof[1] += pl.ms_multi_q - q0;
+                g_pool_prof[2] += pl.ms_multi_down - d0; g_pool_prof[3] += now_ms() - r0;
+                g_pool_bytes += pl.multi_bytes - b0; g_pool_jobs += nj; ++g_pool_calls;
+                g_pool_workers = pl.workers() + (pl.host_works() ? 1 : 0);
+            }
         };
         // STRATA_CPU_OVERLAP=3: file-tier expert fi[q]'s gate/up half (0) or down half (1), its intermediate in the
         // pool's split slot 16 + q in between (the batches above use slots from 0; top-k <= 6), one job object per
