@@ -9278,7 +9278,10 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
         err = "--vram-lru (needs STRATA_SERVE_KEEP_LRU=1)";
         return -1;
     }
-    if (!more && !im_->shrunk.empty()) { err = "still shrunk from the last batch (regrow_cache did not run)"; return -1; }
+    if (!more && !im_->shrunk.empty() && im_->shrunk.front()[0] < im_->gpu->cache->slots()) {
+        err = "still shrunk from the last batch (regrow_cache did not run)";
+        return -1;
+    }
     if (im_->cfg.cuda_device >= 0 && cudaSetDevice(im_->cfg.cuda_device) != cudaSuccess) {
         err = "shrink_cache_for: cudaSetDevice failed"; return -1;
     }
@@ -9312,9 +9315,12 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
     if (!c.shrink(keep_boundary, err)) return -1;
     im_->admitted = im_->admitted > n ? im_->admitted - n : 0;
     im_->pf_n = 0;   // staged prefetches may point at evicted experts' slots
-    if (more && !im_->shrunk.empty()) {   // a second round: its slots lie below the first round's
+    if (!im_->shrunk.empty()) {
         gone.insert(gone.end(), im_->shrunk.begin(), im_->shrunk.end());
         std::sort(gone.begin(), gone.end());
+        gone.erase(std::unique(gone.begin(), gone.end(),
+                               [](const auto& a, const auto& b) { return a[0] == b[0]; }),
+                   gone.end());
     }
     im_->shrunk = std::move(gone);
     return n;
@@ -9363,21 +9369,22 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
             if (fr >= (size_t) (1.5 * 1073741824.0)) {
                 std::fprintf(stderr, "serve: keep-cache regrow soft-fail (%s) - keeping %lld resident (%.2f GiB free)\n",
                              ge.c_str(), (long long) im_->admitted, fr / 1073741824.0);
-                im_->shrunk.clear();
                 err.clear();
-                return 0;
+            } else {
+                std::fprintf(stderr, "serve: keep-cache regrow fail (%s, %.2f GiB free) - re-seed needed\n",
+                             ge.c_str(), fr / 1073741824.0);
+                im_->shrunk.clear();
+                err = "regrow_cache: grow: " + ge;
+                return -1;
             }
-            std::fprintf(stderr, "serve: keep-cache regrow fail (%s, %.2f GiB free) - re-seed needed\n",
-                         ge.c_str(), fr / 1073741824.0);
-            im_->shrunk.clear();
-            err = "regrow_cache: grow: " + ge;
-            return -1;
         }
     }
     std::vector<std::array<int64_t, 3>> fjobs;   // slot, layer, expert (not in the arena: read from the file)
     int64_t added = 0;
-    for (const auto& j : im_->shrunk) {
-        if (j[0] >= c.slots()) break;   // a short grow (VRAM taken meanwhile): the rest stay out
+    size_t consumed = 0;
+    for (; consumed < im_->shrunk.size(); ++consumed) {
+        const auto& j = im_->shrunk[consumed];
+        if (j[0] >= c.slots()) break;   // a short grow (VRAM taken meanwhile): keep the tail for a later regrow
         if (c.admit_at(j[1], j[2], j[0]) < 0) continue;   // re-admitted elsewhere meanwhile - leave the slot empty
         const int64_t BL = im_->bl[(size_t) im_->g.cls(j[1], j[2])];
         if (const uint8_t* p = im_->gpu->arena.ptr(j[1], j[2])) {
@@ -9436,7 +9443,7 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
     im_->admitted += added;
     std::fprintf(stderr, "serve: cache regrown: %lld experts back (%zu from the file) in %.0f ms\n", (long long) added,
                  fjobs.size(), now_ms() - t0);
-    im_->shrunk.clear();
+    im_->shrunk.erase(im_->shrunk.begin(), im_->shrunk.begin() + (ptrdiff_t) consumed);
     return added;
 #else
     (void) err;

@@ -4026,6 +4026,13 @@ int main(int argc, char ** argv) {
             if (kept) {   // the batch is done: the tail slots back (exactly the evicted experts), decode biases on
                 std::string kerr;
                 for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
+                if (!ok) {
+                    if (dc.elastic_cols) {
+                        for (int st = 0; st < pipe.n_stages(); ++st) (void) pipe.dense(st).set_columns(0);
+                        if (rdev1) rdev1 = dense.routed_dev();
+                    }
+                    for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_chunk();
+                }
                 bool regrow_hard_fail = false;
                 for (int st = 0; st < pipe.n_stages(); ++st) {
                     std::string sk;
