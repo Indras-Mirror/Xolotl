@@ -14,6 +14,7 @@
 
 One line each; the detail, numbers and credits are in [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
+- **29 Nov** - Gauntlet v3-small: [ERNIE-5.5-Flash XQT](#what-one-pc-can-do) **5.50/6** on two cards (4090 + 3060), Ternary Bonsai 2.5 27B 4.50.
 - **29 Nov** - [ERNIE-5.5-Flash](docs/ERNIE.md) decode on the XQT-93 file: **11 -> 15 tok/s on one RTX 4090** and ~21 tok/s with an RTX 3060 as a second expert card. Its trellis experts cost the CPU more than a PCIe copy plus the card's kernel, so most misses now go to the card (`--pcie` default 0.25 -> 0.8). [more](docs/ERNIE.md#xqt-93-on-one-and-two-cards-29-nov-2026)
 - **28 Nov** - [Ternary Bonsai 2.5 27B](docs/BONSAI.md) on `xolotl-dense`: PrismML's Hadamard-folded ternary Q2_0 (7.9 GB, fits a 12 GB card with MTP and pictures), matched against PrismML's llama.cpp fork (512/512 top-1, KL 0.0002). New: LoRA adapters at run time (`--lora`).
 - **28 Nov** - Inkling-2-Mini: 512K context with only 32K of K/V on the card (`--kv-vram`, opt-in; 512K on an RTX 3060 12 GB at 11.6 GB of VRAM, needle found at 500K), an opt-in sparse decode for long documents (`--kv-sparse`), and the [12 GB XQT file](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQT-Uncensored) (Unbound v3, 10.94 GB, 48 tok/s on a 3060). [more](docs/xolotl/CHANGELOG.md#inkling-2-mini-512k-context-with-32k-of-kv-on-the-card---kv-vram---kv-sparse-the-12-gb-xqt-file-28-nov)
@@ -78,9 +79,12 @@ served. Decode is the generation speed during those tasks.
 | **[Qwen3.8-27B Swift-1.5 XQ 14 GB](https://huggingface.co/IndrasMirror/Qwen3.8-27B-Swift-1.5-XQ-Uncensored)** (ours, uncensored) | 27B dense |     6.00     |      120       |   1,840-2,120   |   200K  |     -     |
 | **[Muse Glimmer 30B](docs/GLIMMER.md)** (heretic IQ4_NL)                                                          | 30B dense |     4.89     |      148       |   3,330-3,410   |   512K  |     -     |
 | **[Inkling-2-Mini XQ Unbound 13.9 GB](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQ-Uncensored)** (ours, uncensored, [engine](docs/INKLING.md)) | 26B looped MoE, 3B active | 4.42 | 116.5 | 3,500-4,190 | 512K | - |
+| **[ERNIE-5.5-Flash XQT 93 GB](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored)** (ours, uncensored, [engine](docs/ERNIE.md); 4090 + 3060) | 280B MoE, 14B active | **5.50** | 21.6 | ~113 | 64K | - |
+| **[Ternary Bonsai 2.5 27B](docs/bonsai/README.md)** (PrismML Q2_0 + AtomicChat uncensor LoRA x1.25) | 27B dense | 4.50 | 107 | 2,050 | 262K | - |
 
 <sub>Inkling-2-Mini: one run on 22 Nov (solved 3/6, 09-dst-scheduler at 0.92), k8v4 K/V, plain decode, decode averaged over
 193K generated tokens; on the full 7-task Gauntlet v3 it solved 4/7. It is not on OpenRouter.
+ERNIE-5.5-Flash XQT: one run on 29 Nov, solved 5/6 (03-raytracer at 0.50) in 61.6K generated tokens and 51 min, on two cards (RTX 4090 dense half + RTX 3060 expert tier, `--pcie 0.8`; one 4090 decodes ~15 tok/s); its prefill is the in-run Gauntlet figure, not `tools/throughput.py`. Ternary Bonsai 2.5 27B: one run on 29 Nov, Q2_0 with the MTP head (3 drafts), k8v4 K/V at 262K, solved 4/6 (03 at 0.50, 04 at 0) in 148.8K tokens and 24 min; prefill from its [speed table](docs/bonsai/README.md#speed-and-the-gauntlet).
 Score (of 6) = each task's progress summed (1 per solve, partial credit from the hidden tests), averaged over the runs.
 API score = each model's own full-precision API through OpenRouter (DeepSeek-V4.1-Flash-1017, GLM-5.3-Flash, Qwen3.8-Flash,
 Qwen3.8-27B), the same tasks and turns, reasoning on (8 Nov).
