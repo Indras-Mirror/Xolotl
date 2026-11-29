@@ -6,6 +6,10 @@
 
 - **[Strata](https://github.com/Niko1221/Strata)** by Niko1221: its engine, server and kernels, merged at 0.1.44.1.
 - **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**.
+- **[Project Maya](https://github.com/alesha-pro/project-maya)** (MIT) by Peasant Smith (mw00), alesha-pro, Anbeeld and
+  Niko1221/the Strata contributors: the **Hy4 flash engine** vendored at `src/hy4f` (dense CUDA-graph decode, NVMe
+  Engram, DFly2 drafter, vision tower, the StrataEngine serve protocol), as the DeepSeek-V4.1 engine came from the
+  same authors (`third_party/project-maya`). Xolotl and Maya share the Strata lineage.
 - The **Qwen3.8-27B dense port** is [perronemirko](https://github.com/perronemirko/Strata)'s.
 - The **DeepSeek-V4.1 and GLM-5.3-Flash engines**, the **GSQ quant**, **Xolotl Direct**, **fast mode** and the
   unification are Indras Mirror's.
@@ -44,6 +48,11 @@
 
 ## Contributors, with thanks
 
+- **[ServeurpersoCom](https://github.com/ServeurpersoCom)**: llama.cpp's modern Hy4 flash memory type
+  ([#32960](https://github.com/ggml-org/llama.cpp/pull/32960), MERGED) and the short-row `soft_max` / `sum_rows`
+  kernels ([#33187](https://github.com/ggml-org/llama.cpp/pull/33187)): one thread per row below 8 columns, which the
+  Hy4 k-pool indexer's millions of 4-wide rows need. Ported into our ggml patch behind `HY4F_INDEXER_SHORTROW`
+  (`Hy4-port L1`).
 - **[NektoDron](https://github.com/NektoDron)**
   - MMQ id slack, forced tool calls, the arena pipe and indexer WMMA opt-ins (#48-#52); checked #55
   - the Q3_K + GPTQ Q2_0 lite calibration and allocation tooling (#58)

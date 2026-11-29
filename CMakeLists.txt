@@ -1173,6 +1173,43 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
 
+  # Hy4 flash (Project Maya's hy4f, MIT, vendored into src/hy4f; see src/hy4f/README.md).  The sources are imported
+  # unmodified from Maya's branch hy4-flash (v1.1.66) and the four missing expert type ids are added in
+  # src/hy4f/hy4f_row_bytes.hpp (Hy4-port A1).  XOLOTL_BUILD_HY4F is ON for CUDA builds as the slice asked, but the
+  # engine target is gated on XOLOTL_HY4F_COMPAT: hy4f calls Maya's strata_kernels API and ours differs (the exact
+  # list is in reports/hy4-port-a1.md and src/hy4f/README.md - native_expert_grouped's signature, the hy4_iq_grouped /
+  # *_mmvq_grouped family, router_sigmoid, moe_mmq::run_glu/IDS_PAD).  Flip XOLOTL_HY4F_COMPAT once that adapter
+  # lands; today the A1 type table is built and tested (tests/hy4f/hy4f_row_bytes_test.cpp).
+  set(_xolotl_hy4f_default OFF)
+  if(STRATA_ENABLE_CUDA)
+    set(_xolotl_hy4f_default ON)
+  endif()
+  option(XOLOTL_BUILD_HY4F "Build the vendored Hy4 flash engine (maya-hy4f / hy4f_generate)" ${_xolotl_hy4f_default})
+  option(XOLOTL_HY4F_COMPAT "src/hy4f compiles against Xolotl's strata_kernels API (after the adapter slice)" OFF)
+  if(XOLOTL_BUILD_HY4F AND STRATA_ENABLE_CUDA)
+    if(XOLOTL_HY4F_COMPAT)
+      set(HY4F_CUDA_ARCHITECTURES "86;89" CACHE STRING "Hy4 flash CUDA architectures (RTX 30/40 by default)")
+      add_executable(maya-hy4f EXCLUDE_FROM_ALL
+        src/hy4f/hy4f_main.cpp src/hy4f/hy4f_serve.cpp src/hy4f/hy4f.cu)
+      add_executable(hy4f_generate ALIAS maya-hy4f)   # the slice's name for the same binary
+      set_target_properties(maya-hy4f PROPERTIES CUDA_ARCHITECTURES "${HY4F_CUDA_ARCHITECTURES}"
+                            CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
+      target_include_directories(maya-hy4f PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4f ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+      target_link_libraries(maya-hy4f PRIVATE strata_engine strata_kernels strata_kernels_cpu
+        ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+      if(TARGET strata_mmq)
+        target_link_libraries(maya-hy4f PRIVATE strata_mmq)
+      endif()
+      target_compile_options(maya-hy4f PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+      find_package(Threads REQUIRED)
+      target_link_libraries(maya-hy4f PRIVATE Threads::Threads)
+    else()
+      message(STATUS "XOLOTL_BUILD_HY4F: src/hy4f vendored (Maya v1.1.66, MIT); the engine binary is gated on "
+                     "XOLOTL_HY4F_COMPAT (see reports/hy4-port-a1.md).  A1's type table is built and tested.")
+    endif()
+  endif()
+
   if(STRATA_ENABLE_HIP)
     enable_testing()
     set(_strata_hip_tests)
@@ -2222,6 +2259,16 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
     target_link_libraries(dequant_q5_1_test PRIVATE strata_artifact ggml-base)
     add_test(NAME dequant_q5_1_test COMMAND dequant_q5_1_test)
+    # Hy4-port A1: the vendored Hy4 type table (src/hy4f/hy4f_row_bytes.hpp) against ggml's own
+    # ggml_row_size/ggml_blck_size for every type the loader names, including the four A1 added
+    # (IQ1_S 19, IQ4_NL 20, IQ4_XS 23, IQ1_M 29).  CPU only: no GPU, no model.
+    if(TARGET ggml-base)
+      add_executable(hy4f_row_bytes_test tests/hy4f/hy4f_row_bytes_test.cpp)
+      target_include_directories(hy4f_row_bytes_test PRIVATE
+                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4f ${STRATA_GGML_DIR}/ggml/include)
+      target_link_libraries(hy4f_row_bytes_test PRIVATE ggml-base)
+      add_test(NAME hy4f_row_bytes_test COMMAND hy4f_row_bytes_test)
+    endif()
   endif()
   # the x86 kernels' parity programs and benches (to the matching endif below): not on arm64, which has none of those kernels
   if(STRATA_CPU_X86)
