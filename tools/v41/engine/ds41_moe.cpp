@@ -13,6 +13,7 @@
 #include "ds41_transcode.hpp"
 #include "ggml.h"   // ggml_row_size / ggml_type_name / quantize (the expert sidecar, --build-shadow)
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/ptq1_0.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -10223,6 +10224,49 @@ void shadow_q2_0_row(const float* x, uint8_t* out, int64_t n, const float* wt = 
     }
 }
 
+// A searched PTQ1_0 (ternary) encoder for --build-shadow (29 Nov, Mal: "Bonsai ternary on a new shadow").  Per 128-value
+// block: 12 scale ratios (the 1x level at 0.25 .. 0.91 x max; ternary is symmetric, so one sign), nearest level in
+// {-1, 0, +1}, d refitted by (imatrix-weighted) least squares for that assignment; the lowest squared error wins.  Same
+// search as shadow_q2_0_row and the XQ pipeline's PTQ1_0 tier; packed by cpu::ptq1_0_pack (llama-tq layout, type 143).
+void shadow_ptq1_row(const float* x, uint8_t* out, int64_t n, const float* wt = nullptr) {
+    constexpr int QK = 128;
+    std::vector<int8_t> t((size_t) n, 0);
+    std::vector<float> ds((size_t) (n / QK), 0.0f);
+    for (int64_t b = 0; b < n / QK; ++b) {
+        const float* v = x + b * QK;
+        float wv[QK];
+        for (int j = 0; j < QK; ++j) wv[j] = wt ? wt[b * QK + j] : 1.0f;
+        float amax = 0;
+        for (int j = 0; j < QK; ++j) amax = std::max(amax, std::fabs(v[j]));
+        float best_d = 0, best_e = 0;
+        for (int j = 0; j < QK; ++j) best_e += wv[j] * v[j] * v[j];   // d = 0: everything 0
+        int8_t q[QK], bq[QK];
+        std::fill(bq, bq + QK, (int8_t) 0);
+        if (amax > 0) {
+            for (int r = 0; r < 12; ++r) {
+                const float id = 1.0f / (amax * (0.25f + 0.06f * (float) r));
+                float sxq = 0, sqq = 0;
+                for (int j = 0; j < QK; ++j) {
+                    const int l = std::min(1, std::max(-1, (int) std::lround(v[j] * id)));
+                    q[j] = (int8_t) l;
+                    sxq += wv[j] * v[j] * (float) l;
+                    sqq += wv[j] * (float) (l * l);
+                }
+                if (sqq <= 0) continue;
+                const float d = sxq / sqq;
+                float e = 0;
+                for (int j = 0; j < QK; ++j) { const float u = v[j] - d * (float) q[j]; e += wv[j] * u * u; }
+                if (e < best_e) { best_e = e; best_d = d; std::memcpy(bq, q, QK); }
+            }
+        }
+        // the stored scale is fp16 and must stay >= 0 for the {-1,0,1} grid: a negative LS fit means a sign flip of the codes
+        if (best_d < 0) { best_d = -best_d; for (int j = 0; j < QK; ++j) bq[j] = (int8_t) -bq[j]; }
+        ds[(size_t) b] = best_d;
+        std::memcpy(t.data() + b * QK, bq, QK);
+    }
+    cpu::ptq1_0_pack(t.data(), ds.data(), out, n);
+}
+
 std::string shadow_tname(int t) {
     // ggml's enum has gaps (the TQP types sit at 147-149, so GGML_TYPE_COUNT is 150 and Xolotl's own PTQ1_0 = 143 is
     // inside the range): ggml_type_name is null for a gap, and std::string(nullptr) throws
@@ -10744,8 +10788,11 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
     if (fd_ < 0) { err = "source not open"; return false; }
     if (sfd_.size() > 1) { err = "build from the plain model (a split GGUF or an active STRATA_SHADOW is not supported)"; return false; }
     const int64_t NL = g_.n_layers, NE = g_.n_experts, D = g_.n_embd, FF = g_.n_ff;
-    if (to_gu < 0 || to_gu >= GGML_TYPE_COUNT || to_d < 0 || to_d >= GGML_TYPE_COUNT || !ggml_get_type_traits((ggml_type) to_gu)->to_float ||
-        !ggml_get_type_traits((ggml_type) to_d)->to_float || shadow_rb(to_gu, D) == 0 || shadow_rb(to_d, FF) == 0) {
+    // a target is a ggml type with a dequantizer, or Xolotl's own PTQ1_0 (143: shadow_ptq1_row + cpu::ptq1_0_dequant)
+    auto target_ok = [](int t) {
+        return t == cpu::kPtq1Type || (t >= 0 && t < GGML_TYPE_COUNT && ggml_get_type_traits((ggml_type) t)->to_float);
+    };
+    if (!target_ok(to_gu) || !target_ok(to_d) || shadow_rb(to_gu, D) == 0 || shadow_rb(to_d, FF) == 0) {
         err = "the target types must be ggml types that divide the expert rows"; return false;
     }
     for (int t : from)
@@ -10929,13 +10976,16 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
                 const uint64_t srb = shadow_rb(st, cols), drb = shadow_rb(dt, cols);
                 if (st == dt) { std::memcpy(d0, s0, (size_t) (srb * (uint64_t) rows)); return; }
                 const auto* tsrc = ggml_get_type_traits((ggml_type) st);
-                const auto* tdst = ggml_get_type_traits((ggml_type) dt);
+                const bool ptq1 = dt == cpu::kPtq1Type;
+                const auto* tdst = ptq1 ? nullptr : ggml_get_type_traits((ggml_type) dt);
                 double se = 0, sv = 0;
                 for (int64_t r = 0; r < rows; ++r) {
                     tsrc->to_float(s0 + (size_t) r * srb, f.data(), cols);
-                    if (dt == GGML_TYPE_Q2_0) shadow_q2_0_row(f.data(), d0 + (size_t) r * drb, cols, wt);   // searched scales (above)
+                    if (ptq1) shadow_ptq1_row(f.data(), d0 + (size_t) r * drb, cols, wt);                  // searched ternary (above)
+                    else if (dt == GGML_TYPE_Q2_0) shadow_q2_0_row(f.data(), d0 + (size_t) r * drb, cols, wt);   // searched scales (above)
                     else ggml_quantize_chunk((ggml_type) dt, f.data(), d0 + (size_t) r * drb, 0, 1, cols, wt);   // k-quants use the imatrix
-                    tdst->to_float(d0 + (size_t) r * drb, b.data(), cols);
+                    if (ptq1) cpu::ptq1_0_dequant(d0 + (size_t) r * drb, b.data(), cols);
+                    else tdst->to_float(d0 + (size_t) r * drb, b.data(), cols);
                     for (int64_t k = 0; k < cols; ++k) { const double v = f[(size_t) k], q = v - b[(size_t) k]; se += q * q; sv += v * v; }
                 }
                 auto& x = local[st];
