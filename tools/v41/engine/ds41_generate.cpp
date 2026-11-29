@@ -1350,7 +1350,10 @@ int main(int argc, char ** argv) {
     std::vector<std::pair<int, int>> pv_score;
     double pv_ms[4] = {0, 0, 0, 0};   // pass_v split: dense (begin/attn_router/finish), tier, taps (read_state), logits
     long pv_n = 0, pv_tok = 0;
-    auto pass_v = [&](const int * toks, int m, int pos, bool prefill = false) -> bool {
+    // prefill (no default): true only for prompt rows. Verify passes (DSpark, prompt lookup) pass kVerifyPass, so the
+    // opt-in fused prompt attention (STRATA_ATTN_FUSED_MIN_ROWS) can never run on them - ds41_attn::eligible needs it.
+    constexpr bool kPromptPass = true, kVerifyPass = false;
+    auto pass_v = [&](const int * toks, int m, int pos, bool prefill) -> bool {
         // D3 (the batched per-class verify tier) is the default: correct (bias-off verify-vs-prefill gate, near-ties
         // only) and faster (verify 167.6 -> ~100 ms/pass).  STRATA_TIER_BATCH=0 = the per-token run_to_dev path.
         static const bool no_tier_batch = [] { const char* v = std::getenv("STRATA_TIER_BATCH"); return v && v[0] == '0'; }();
@@ -4378,7 +4381,7 @@ int main(int argc, char ** argv) {
                 for (int i0 = total - sp_tail; ok && bcap == 0 && i0 < total; i0 += 16) {
                         if (stop_prefill()) { ok = false; break; }
                     const int m = std::min(16, total - i0);
-                    if (!pass_v(ids.data() + i0, m, i0, true)) { ok = false; break; }
+                    if (!pass_v(ids.data() + i0, m, i0, kPromptPass)) { ok = false; break; }
                     spos.resize((size_t) m);
                     for (int t = 0; t < m; ++t) spos[(size_t) t] = i0 + t;
                     const bool last = i0 + m == total;
@@ -4676,7 +4679,7 @@ int main(int argc, char ** argv) {
                     for (int i = 0; i < k; ++i) vt.push_back(dr[i]);
                     const int r0 = refeed ? 1 : 0, p0 = refeed ? P : P + 1;
                     const double tq0 = now_ms();
-                    if (!pass_v(vt.data(), (int) vt.size(), p0)) { finish = "error"; break; }
+                    if (!pass_v(vt.data(), (int) vt.size(), p0, kVerifyPass)) { finish = "error"; break; }
                     const double tq1 = now_ms();
                     int acc = 0, tn = -1;
                     Q36Grammar trial = grammar;
@@ -5063,7 +5066,7 @@ int main(int argc, char ** argv) {
         bias_now = false;
         apply_bias();
         const int i0 = (int) prompt.size() - sp_tail;
-        if (!pass_v(prompt.data() + i0, sp_tail, i0, true)) { std::fprintf(stderr, "ds41_generate: DFly2 tail: %s\n", ferr.c_str()); return 1; }
+        if (!pass_v(prompt.data() + i0, sp_tail, i0, kPromptPass)) { std::fprintf(stderr, "ds41_generate: DFly2 tail: %s\n", ferr.c_str()); return 1; }
         std::copy(vlog.end() - nv, vlog.end(), last_logits.begin());
         sp_bonus = (int) (std::max_element(last_logits.begin(), last_logits.end()) - last_logits.begin());
         if (!forced.empty()) sp_bonus = forced[0];
@@ -5080,7 +5083,7 @@ int main(int argc, char ** argv) {
         std::vector<int> spos;
         for (int i0 = (int) prompt.size() - sp_tail; i0 < (int) prompt.size(); i0 += 16) {
             const int m = std::min<int>(16, (int) prompt.size() - i0);
-            if (!pass_v(prompt.data() + i0, m, i0, true)) { std::fprintf(stderr, "ds41_generate: DSpark seed: %s\n", ferr.c_str()); return 1; }
+            if (!pass_v(prompt.data() + i0, m, i0, kPromptPass)) { std::fprintf(stderr, "ds41_generate: DSpark seed: %s\n", ferr.c_str()); return 1; }
             spos.resize((size_t) m);
             for (int t = 0; t < m; ++t) spos[(size_t) t] = i0 + t;
             const bool last = i0 + m == (int) prompt.size();
@@ -5244,7 +5247,7 @@ int main(int argc, char ** argv) {
             for (int i = 0; i < k; ++i) vt.push_back(sp_ids[i]);
             const int r0 = refeed ? 1 : 0, p0 = refeed ? P : P + 1;
             const double tv = now_ms();
-            if (!pass_v(vt.data(), (int) vt.size(), p0)) { std::fprintf(stderr, "ds41_generate: verify: %s\n", ferr.c_str()); return 1; }
+            if (!pass_v(vt.data(), (int) vt.size(), p0, kVerifyPass)) { std::fprintf(stderr, "ds41_generate: verify: %s\n", ferr.c_str()); return 1; }
             sp_vms += now_ms() - tv;
             // STRATA_DSPARK_DUMP=<file> (correctness tap): every verify row as {pos, m, row, refeed, nv floats} - row
             // `pos` predicts the token at pos+1, so it lines up with row `pos` of a --dump-logits prefill of the stream
