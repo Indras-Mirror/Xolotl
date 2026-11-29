@@ -68,6 +68,7 @@ struct Args {
     bool chunk_prefetch = true;
     int remote_device = -1;
     double remote_gib = 0.0;
+    int cuda_dev = 0;                   // --cuda-dev N: the dense backend's ggml device (default 0); dual runs pin the 4090
     double pcie = -1.0;                 // --pcie F: share of the single-token decode misses computed on the card (-1 = the tier's 0.25)
     std::string kv_mla = "f16";         // --kv-mla f16|q8_0|q4_0 (ErnieGraphConfig::mla_kv_type)
     int kv_hadamard = -1;               // --kv-hadamard 0|1 (-1 = auto: on for q4_0)
@@ -103,6 +104,7 @@ void usage(std::FILE* out) {
         "  --prefill-chunk N     prompt passes of at most N tokens (0 = one pass)\n"
         "  --layers lo:hi        run only layers [lo, hi) (a dev GGUF that holds just them)\n"
         "  --cuda                dense graphs on CUDA device 0 (default CPU)\n"
+        "  --cuda-dev N          --cuda's ggml device index (default 0; dual runs pin the 4090 so it is not device 0)\n"
         "  --experts cpu|gpu     the routed-expert tier's backend (default cpu)\n"
         "  --arena-gib G         host arena budget for the tier (default 8)\n"
         "  --slots N             VRAM expert slots (0 = auto)\n"
@@ -214,6 +216,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (f == "--no-chunk-mmq") a.chunk_mmq = false;
         else if (f == "--chunk-prestage") a.chunk_prestage = true;
         else if (f == "--no-chunk-prefetch") a.chunk_prefetch = false;
+        else if (f == "--cuda-dev") { if (!(v = next())) return false; a.cuda_dev = std::atoi(v); }
         else if (f == "--remote-device") { if (!(v = next())) return false; a.remote_device = std::atoi(v); }
         else if (f == "--remote-gib") { if (!(v = next())) return false; a.remote_gib = std::atof(v); }
         else if (!f.empty() && f[0] != '-') {
@@ -1165,8 +1168,8 @@ int main(int argc, char** argv) {
     cfg.mla_hadamard = a.kv_hadamard;
     if (a.cuda) {
 #ifdef ERNIE_HAVE_CUDA
-        cfg.backend = ggml_backend_cuda_init(0);
-        if (!cfg.backend) { std::fprintf(stderr, "--cuda: ggml_backend_cuda_init(0) failed\n"); return 1; }
+        cfg.backend = ggml_backend_cuda_init(a.cuda_dev);
+        if (!cfg.backend) { std::fprintf(stderr, "--cuda: ggml_backend_cuda_init(%d) failed\n", a.cuda_dev); return 1; }
 #else
         std::fprintf(stderr, "--cuda: this build has no CUDA backend\n");
         return 1;
