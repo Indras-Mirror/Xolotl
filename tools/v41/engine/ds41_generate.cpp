@@ -1316,8 +1316,10 @@ int main(int argc, char ** argv) {
         // Its row cap stays 8 (the old kMaxMulti, i.e. the passes it was measured on): since kMaxMulti 16 a 9-16-row
         // pass is ONE tier call too, but it ran without the prefetch before and still does (a separate experiment).
         static const int d3_pf = std::getenv("STRATA_D3_PF") ? std::atoi(std::getenv("STRATA_D3_PF")) : 1;
+        static const bool passv_fpred = std::getenv("STRATA_PASSV_FPRED") && std::getenv("STRATA_PASSV_FPRED")[0] == '1';
         constexpr int kD3PfRows = 8;
         static_assert(kD3PfRows <= Ds41MoeTier::kMaxMulti, "the prefetch is consumed by ONE tier call per layer");
+        bool pv_pred_ready = false;
         auto pv_layer = [&](int l) -> bool {
             Ds41Dense & d = ds41_dense_for(pipe, l);
             Ds41MoeTier & tr = ds41_tier_for(pipe, l);
@@ -1326,7 +1328,9 @@ int main(int argc, char ** argv) {
             const bool pf_now = rdev && !no_tier_batch && d3_pf > 0 && m <= kD3PfRows;
             if (pf_now) {
                 pv_pred.resize((size_t) m * 16);
-                if (d.predict_multi(l, pv_pred.data())) {
+                const bool have_pred = pv_pred_ready || d.predict_multi(l, pv_pred.data());
+                pv_pred_ready = false;
+                if (have_pred) {
                     pv_score.clear();
                     for (int t = 0; t < m; ++t)
                         for (int i = 0; i < 16; ++i) {
@@ -1340,6 +1344,8 @@ int main(int argc, char ** argv) {
                     for (const auto & p : pv_score) pv_rank.push_back(p.first);
                     tr.prefetch_multi(l, pv_rank.data(), (int) pv_rank.size(), d3_pf);
                 }
+            } else {
+                pv_pred_ready = false;
             }
             // D3 speculative NVMe reads (STRATA_D3_SPEC=n, default 0 = off; STRATA_D3_SPEC_AHEAD=k, default 2): the
             // pass's routing for layer l+k predicted from the state entering l (predict_multi, bias included), its
@@ -1545,7 +1551,13 @@ int main(int argc, char ** argv) {
                 }
             }
             lap(1);
-            if (!d.finish(l, rdev ? nullptr : crouted_m.data())) { ferr = d.last_error(); return false; }
+            if (passv_fpred && pf_now && l + 1 < stage_end) {
+                pv_pred.resize((size_t) m * 16);
+                if (!d.finish_predict_multi(l, rdev ? nullptr : crouted_m.data(), l + 1, pv_pred.data())) { ferr = d.last_error(); return false; }
+                pv_pred_ready = true;
+            } else {
+                if (!d.finish(l, rdev ? nullptr : crouted_m.data())) { ferr = d.last_error(); return false; }
+            }
             lap(0);
             // STRATA_DFLY2 (one-shot) reads the trunk's caches, not DSpark's main_hidden: no taps
             static const bool dfly_on = !a.serve && std::getenv("STRATA_DFLY2") && *std::getenv("STRATA_DFLY2");
@@ -1567,6 +1579,7 @@ int main(int argc, char ** argv) {
         for (int l = 0; l < n_layer; ++l) {
             const int st = ds41_stage_for_layer(pipe, l);
             if (pipe.enabled() && st != cur_st) {
+                pv_pred_ready = false;
                 if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
                 if (!ds41_begin_stage_continued(pipe, st, toks, m, pos, false, ferr)) return false;
                 cur_st = st;

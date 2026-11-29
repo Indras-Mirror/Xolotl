@@ -484,6 +484,7 @@ struct Ds41Dense::Impl {
     std::map<std::pair<int, int>, ggml_tensor *> predict_out_n;   // predict_multi output, by (layer, pass width)
     std::vector<int32_t> predict_readback_scratch;
     std::map<int, ggml_tensor *> fpredict_out; // finish_predict graph output, by the predicted layer
+    std::map<std::pair<int, int>, ggml_tensor *> fpredict_out_n;
     std::map<std::pair<int, int>, std::vector<ggml_tensor *>> fpredict_ahead; // finish_predict_ahead extra outputs
 
     ~Impl() {
@@ -1304,7 +1305,8 @@ static ggml_tensor * shexp_ffn(Ds41Dense::Impl & im, ggml_context * gc, int il, 
     // as ONE ggml_swiglu_clamp node, gate's matmul first - the {MUL_MAT, MUL_MAT, GLU} pattern ggml-cuda fuses into one
     // MMVQ launch for gate and up (the two clamps below keep it from matching).  Batches keep the old graph.
     static const bool shexp_glu = env_on("STRATA_SHEXP_GLU", false);
-    if (shexp_glu && lim > 0 && fn->ne[1] == 1) {
+    static const bool passv_fuse = env_on("STRATA_PASSV_FUSE", false);
+    if (shexp_glu && lim > 0 && (fn->ne[1] == 1 || (passv_fuse && fn->ne[1] <= 8))) {
         ggml_tensor * gt1 = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
         ggml_tensor * up1 = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
         return ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_clamp(gc, gt1, up1, lim));
@@ -1476,13 +1478,14 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     // ---- q (no per-head norm in V4.1).  STRATA_QKV_FUSE: one token's q_a and kv products as ONE product of the joint
     // matrix (the same rows: a row's dot product does not depend on the matrix's row count)
     ggml_tensor * qa_m = nullptr, * kv_m = nullptr;
-    if (n == 1) {
+    static const bool passv_fuse_qkv = env_on("STRATA_PASSV_FUSE", false);
+    if (n == 1 || (passv_fuse_qkv && n <= 8)) {
         const auto jt = im.w.t.find("blk." + std::to_string(il) + ".attn_qkv_a.weight");
         if (jt != im.w.t.end()) {
             const int64_t rqa = im.BL(il, "attn_q_a.weight")->ne[1], rkv = im.BL(il, "attn_kv.weight")->ne[1];
-            ggml_tensor * m = ggml_mul_mat(gc, jt->second, xn);   // [rqa + rkv, 1]
-            qa_m = ggml_view_2d(gc, m, rqa, 1, m->nb[1], 0);
-            kv_m = ggml_view_2d(gc, m, rkv, 1, m->nb[1], (size_t) rqa * m->nb[0]);
+            ggml_tensor * m = ggml_mul_mat(gc, jt->second, xn);
+            qa_m = ggml_view_2d(gc, m, rqa, n, m->nb[1], 0);
+            kv_m = ggml_view_2d(gc, m, rkv, n, m->nb[1], (size_t) rqa * m->nb[0]);
         }
     }
     ggml_tensor * qr = b.rms_w(qa_m ? qa_m : ggml_mul_mat(gc, im.BL(il, "attn_q_a.weight"), xn), im.BL(il, "attn_q_a_norm.weight"));
@@ -2114,6 +2117,30 @@ static ggml_cgraph * build_finish(Ds41Dense::Impl & im, ggml_context * gc, int64
 }
 
 // finish (n = 1) + the next layer's routing prediction on the state it writes (build_predict's ops on the cpy result)
+static ggml_cgraph * build_finish_predict_n(Ds41Dense::Impl & im, ggml_context * gc, int next_il, int64_t n, ggml_tensor ** pout) {
+    B b { &im, gc, &im.g };
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, 128, false);
+    const int64_t D = im.D, HC = im.HC;
+    ggml_tensor * out = ffn_write(im, gc, b.cols2(im.shexp, D, n, 0), b.cols2(im.routed, D, n, 0));
+    ggml_tensor * x = ggml_dsv4_hc_post(gc, out, b.cols3(im.hap, D, HC, n, 0), b.cols2(im.post_f, HC, n, 0),
+                                        b.cols3(im.comb_f, HC, HC, n, 0));
+    ggml_tensor * st = ggml_cpy(gc, x, b.cols3(im.x_state, D, HC, n, 0));
+    ggml_build_forward_expand(gf, st);
+    ggml_tensor * xp = ggml_dsv4_hc_pre(gc, st, b.cols2(im.pre_state, HC, n));
+    ggml_tensor * rl = ggml_mul_mat(gc, router_w(gc, im.BLpred(next_il), n), b.rms_w(xp, im.BL(next_il, "ffn_norm.weight")));
+    ggml_mul_mat_set_prec(rl, GGML_PREC_F32);
+    ggml_tensor * rb = ggml_reshape_2d(gc, im.ly[(size_t) next_il].rbias, im.NE, 1);
+    if (route_fuse() && !im.cpu) {
+        *pout = ggml_dsv41_route(gc, rl, im.BL(next_il, "exp_probs_b.bias"), rb, nullptr, nullptr, 16, false, 1.0f);
+    } else {
+        ggml_tensor * sc = ggml_add(gc, ggml_add(gc, ggml_sqrt(gc, ggml_softplus(gc, rl)), im.BL(next_il, "exp_probs_b.bias")), rb);
+        *pout = ds41_prediction_topk(gc, sc);
+    }
+    ggml_set_output(*pout);
+    ggml_build_forward_expand(gf, *pout);
+    return gf;
+}
+
 static ggml_cgraph * build_finish_predict(Ds41Dense::Impl & im, ggml_context * gc, int next_il, ggml_tensor ** pout,
                                           int ahead = 0, std::vector<ggml_tensor *> * aout = nullptr) {
     B b { &im, gc, &im.g };
@@ -2193,7 +2220,7 @@ static ggml_cgraph * build_init(Ds41Dense::Impl & im, ggml_context * gc, int64_t
 
 // ================================================================== cached pass graphs (1 < n <= kPassGraphN)
 
-static constexpr int64_t kPassGraphN = 8;
+static constexpr int64_t kPassGraphN = Ds41Dense::kMaxRows;
 static constexpr size_t kPassGraphCtx = (size_t) 256 << 20;
 
 /// DS41_PASS_GRAPH_MIB (default 256): the arena the cached pass graphs are built in.  This - not a graph count -
@@ -2360,6 +2387,7 @@ void Ds41Dense::Impl::reset_graphs() {
     im.predict_out.clear();
     im.predict_out_n.clear();
     im.fpredict_out.clear();
+    im.fpredict_out_n.clear();
     im.fpredict_ahead.clear();
     for (Allo * al : { &im.allo_dec, &im.allo_pass }) {
         if (al->a) ggml_gallocr_free(al->a);
@@ -2768,10 +2796,11 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
                 ggml_backend_cuda_register_host_buffer(im.host_xwts.data(), im.host_xwts.size() * 4);
             }
         }
-        if (!im.cpu && pin_rb()) {   // fn | ids | wts | 16 predicted ids, 256-byte aligned
+        if (!im.cpu && pin_rb()) {
             auto up = [](size_t b) { return (b + 255) & ~(size_t) 255; };
-            const size_t o_ids = up((size_t) D * 4), o_wts = o_ids + up((size_t) im.NU * 4), o_pred = o_wts + up((size_t) im.NU * 4);
-            const size_t o_flag = o_pred + up(16 * 4);   // STRATA_RB_HOOK: the route flag, then the prediction's at +128
+            const size_t mr = (size_t) Ds41Dense::kMaxRows;
+            const size_t o_ids = up(mr * (size_t) D * 4), o_wts = o_ids + up(mr * (size_t) im.NU * 4), o_pred = o_wts + up(mr * (size_t) im.NU * 4);
+            const size_t o_flag = o_pred + up(mr * 16 * 4);
             im.rb_buf = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_host_buffer_type(), o_flag + 256);
             if (im.rb_buf && ggml_backend_buffer_get_type(im.rb_buf) != ggml_backend_cuda_host_buffer_type()) {
                 ggml_backend_buffer_free(im.rb_buf);   // ggml fell back to a plain CPU buffer: no pinned memory
@@ -3730,7 +3759,7 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     if (gc) ggml_free(gc);
     if (!ok) return false;
     // one sync for the three readbacks (was one per tensor_get: 3 x 40 stream syncs per decode token)
-    const bool pin = im.rb_fn && n == 1 && !im.o_xids;   // STRATA_PIN_RB (the route meter reads the vectors)
+    const bool pin = im.rb_fn && n <= Ds41Dense::kMaxRows && !im.o_xids;
     float * h_fn = pin ? im.rb_fn : im.host_fn.data(), * h_wts = pin ? im.rb_wts : im.host_wts.data();
     int32_t * h_ids = pin ? im.rb_ids : im.host_ids.data();
     if (!hooked) {
@@ -3754,7 +3783,6 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
         if (hooked) { if (!rb_wait(im, im.rb_flag_route)) return false; }
         else ggml_backend_event_synchronize(im.ev_route);
     } else {
-        ggml_backend_synchronize(im.backend);
         ggml_backend_synchronize(im.backend);
     }
     if (late && !tail) {   // queued behind the readback; the caller's tier work runs beside it, the finish graph behind it
@@ -3814,6 +3842,13 @@ bool Ds41Dense::predict_multi(int il, int * top_ids) {
         im.predict_out_n[{ il, (int) n }] = o;
     }
     o = im.predict_out_n[{ il, (int) n }];
+    if (dense_async() && im.rb_pred && n <= Ds41Dense::kMaxRows && ggml_is_contiguous(o)) {
+        if (!im.compute(it->second, true, true)) return false;
+        ggml_backend_tensor_get_async(im.backend, o, im.rb_pred, 0, (size_t) (16 * n) * 4);
+        ggml_backend_synchronize(im.backend);
+        std::memcpy(top_ids, im.rb_pred, (size_t) (16 * n) * 4);
+        return true;
+    }
     if (!im.compute(it->second, true)) return false;
     ds41_prediction_readback(o, top_ids, im.predict_readback_scratch);
     return true;
@@ -3849,6 +3884,39 @@ bool Ds41Dense::finish(int il, const float * routed_sum) {
     const bool ok = im.compute(gf, cached || mcached);
     if (gc) ggml_free(gc);
     return ok;
+}
+
+bool Ds41Dense::finish_predict_multi(int il, const float * routed_sum, int next_il, int * top_ids) {
+    Impl & im = *p_;
+    if (!tail_flush(im)) return false;
+    (void) il;
+    const int64_t n = im.n;
+    if (n < 1 || next_il < 0 || next_il >= (int) im.ly.size()) return false;
+    if (n == 1) return finish_predict(il, routed_sum, next_il, top_ids, 16);
+    if (routed_sum) ggml_backend_tensor_set(im.routed, routed_sum, 0, (size_t) (im.D * n) * 4);
+    const Impl::GKey key { next_il, 5, 0, (int) n };
+    auto it = im.graphs.find(key);
+    if (it == im.graphs.end()) {
+        if (!im.gctx_room()) im.reset_graphs();
+        it = im.graphs.find(key);
+        if (it == im.graphs.end()) {
+            ggml_tensor * o = nullptr;
+            ggml_cgraph * gf = build_finish_predict_n(im, im.gctx, next_il, n, &o);
+            it = im.graphs.emplace(key, gf).first;
+            im.fpredict_out_n[{ next_il, (int) n }] = o;
+        }
+    }
+    ggml_tensor * o = im.fpredict_out_n[{ next_il, (int) n }];
+    if (dense_async() && im.rb_pred && n <= Ds41Dense::kMaxRows && ggml_is_contiguous(o)) {
+        if (!im.compute(it->second, true, true)) return false;
+        ggml_backend_tensor_get_async(im.backend, o, im.rb_pred, 0, (size_t) (16 * n) * 4);
+        ggml_backend_synchronize(im.backend);
+        std::memcpy(top_ids, im.rb_pred, (size_t) (16 * n) * 4);
+        return true;
+    }
+    if (!im.compute(it->second, true)) return false;
+    ds41_prediction_readback(o, top_ids, im.predict_readback_scratch);
+    return true;
 }
 
 bool Ds41Dense::finish_predict(int il, const float * routed_sum, int next_il, int * top_ids, int n_top) {
