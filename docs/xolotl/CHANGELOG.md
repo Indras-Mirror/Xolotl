@@ -8,6 +8,18 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
 
 ## November 2026
 
+### DeepSeek-V4.1 serving fixes and opt-ins from ElXreno (#156-#165, 30 Nov)
+
+- **Fixes (default path):** a cancelled keep-cache prefill now releases its batch staging before the cache regrow,
+  and the regrow keeps the slots it could not refill for the next shrink (a cancel stranded ~432 of 890 slots and
+  dropped decode ~45 -> ~30 tok/s, #156); the MMVQ scratch is sized by the call, not the widest batch (an OOM at ~475K
+  context, #157); pooled conversations keep their prefix identity and a stale STOP no longer cancels the turn-end save
+  (#160); prefix cache files are read and written outside the page cache on Linux (#161); pass_v uses pinned readbacks
+  and caches graphs up to 16 rows (#159).
+- **Opt-ins (default off):** `STRATA_D3_FILE_OVERLAP=1` (#158), `STRATA_PASSV_FUSE=1` / `STRATA_PASSV_FPRED=1` (#159),
+  `STRATA_PREFIX_CACHE_SAVE_GAP=<tokens>` with a shutdown flush (#162), `STRATA_POOL_UMWAIT` on GCC/Clang x86-64 (#164),
+  `XOLOTL_UMWAIT_SYNC=1|c01` (#165). Measured by ElXreno on an RTX 5090 Laptop; see [CREDITS](../../CREDITS.md).
+
 ### ERNIE-5.5-Flash: Gauntlet v3-small 5.50 of 6; decode 11 -> 15 tok/s on one 4090 (`--pcie 0.8`); a PTQ1_0 shadow target (29 Nov)
 
 - **Gauntlet v3-small, XQT-93 on a 4090 + 3060** (the served two-card setup, same settings as every other row: 6 tasks,

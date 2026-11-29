@@ -56,6 +56,12 @@
   - the uniform expert cache reopen after an explicit-slot release (#130); explicit CPU worker and host placement for native
     DeepSeek (#131); DeepSeek-V4.1 predictor IDs read at their row stride (#132); the upstream CUDA radix top-k cutoff-tie fix
     backport (#133)
+- **[ElXreno](https://github.com/ElXreno)**: DeepSeek-V4.1 serving fixes and opt-ins measured on an RTX 5090 Laptop -
+  cancelled-prefill staging released before the cache regrow (#156), per-call MMVQ scratch sizing (#157), the file-tier
+  wait overlapped with PCIe and CPU expert runs (`STRATA_D3_FILE_OVERLAP`, #158), pass_v dense fusion, pinned readbacks
+  and 16-row pass graphs (#159), pooled prefix identity and stale-STOP turn-end saves (#160), prefix cache files
+  outside the page cache (#161), `STRATA_PREFIX_CACHE_SAVE_GAP` and the shutdown flush (#162), `STRATA_POOL_UMWAIT` on
+  GCC/Clang x86-64 (#164) and `XOLOTL_UMWAIT_SYNC` for CUDA stream syncs (#165)
 - **[Keisawaakira](https://github.com/Keisawaakira)** (from their fork, ported 2026-11-19 on `field-ports-20261119`):
   the DeepSeek-V4.1 decode switches rb10-rb18 and rb28/rb30 (ROUTE_FUSE, X_DEV, META_PULL, PF_HOSTWAIT, HIT_FAST,
   RB_HOOK, ATTN_TAIL, GRAPH_CONC, QKV_FUSE, DEMOTE_ASYNC, HIT_PF, ROUTER_BF16, INPUT_PACK, EMBD_RAM, LRU_LATE, each
