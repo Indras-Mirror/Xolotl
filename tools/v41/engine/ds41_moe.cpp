@@ -6782,12 +6782,13 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         (void) b; (void) to; (void) BL;
 #endif
     };
-    auto launch_site = [&](int want) {
+    int si = 0;
+    auto launch_site = [&](int want, bool include_fileg = false) {
         bool used[kMaxEnt] = {};
-        auto in_site = [&](int u) { return cls[u] == want || (want == PCIE && cls[u] == FILEG); };
+        auto in_site = [&](int u) { return cls[u] == want || (include_fileg && want == PCIE && cls[u] == FILEG); };
+        const bool is_pcie = want == PCIE || want == FILEG;
         int left = 0;
         for (int u = 0; u < nu; ++u) if (in_site(u)) ++left;
-        int si = 0;   // the next d_stage slot (of the current bank)
         while (left > 0) {
             int c = -1;
             for (int u = 0; u < nu && c < 0; ++u)
@@ -6798,7 +6799,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             for (int u = 0; u < nu; ++u) {
                 if (used[u] || !in_site(u) || im.g.cls(layer, ue[u]) != c) continue;
                 used[u] = true; --left;
-                if (want == PCIE) {
+                if (is_pcie) {
                     const int32_t e = ue[u];
                     const int64_t BL = BLX(e);
                     const uint8_t* src = gp.arena.ptr(layer, e);
@@ -6864,7 +6865,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                 for (int j = 0; j < NE; ++j)
                     if (ent_u[j] == u) { dst.push_back(j); tok.push_back(j / (int) K); }
             }
-            if (want == PCIE) pcie_launch(c, ptr, start, dst, tok);
+            if (is_pcie) pcie_launch(c, ptr, start, dst, tok);
             else launch_group(c, ptr, start, dst, tok);
         }
     };
@@ -6890,125 +6891,139 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             lru_old[n_lru] = v; lru_dem[n_lru] = dem; lru_new[n_lru++] = e;
         }
     }
-    if (nfg > 0) {   // the file-tier blobs must be home before their DMAs are queued
-        const bool waited = nfr > 0 || n_pj > 0;
-        const double tw = (waited || npend > 0) ? now_ms() : 0.0;
-        if (waited) gp.rpool->wait();
+    static const bool d3_file_overlap = std::getenv("STRATA_D3_FILE_OVERLAP") && std::getenv("STRATA_D3_FILE_OVERLAP")[0] == '1';
+    auto finish_file_reads = [&]() {
+        if (nfg > 0) {
+            const bool waited = nfr > 0 || n_pj > 0;
+            const double tw = (waited || npend > 0) ? now_ms() : 0.0;
+            if (waited) gp.rpool->wait();
 #ifdef STRATA_XOLP2P
-        for (int i = 0; i < npend; ++i) {   // the stashed blobs, now that the demand reads ran beside them
-            const int b = fg_pend[i];
-            if (p2p_take_spec(b, fg_vs[b])) { ++im.st.spec_hits; continue; }
-            uint8_t* dst = fg_vs[b] ? fg_vs[b] : gp.h_fstage + (size_t) b * (size_t) B;   // its read failed: host read now
-            im.blobs->read(layer, ue[fg_u[b]], dst);
-            fg_src[b] = dst;
-        }
-#endif
-        if (waited || npend > 0) im.st.fwait_ms += now_ms() - tw;   // INSTRUMENT: the block on NVMe alone (not the HIT launches)
-        im.st.file_tier += nfg - nla;   // (STRATA_LA_ARENA's arena experts are not file-tier reads)
-        im.st.file_ms += now_ms() - tfg;
-    }
-#ifdef STRATA_XOLP2P
-    if (n_p2p > 0) {
-        static std::atomic<long> p2p_blobs{0}, p2p_fallback{0};
-        for (int i = 0; i < n_p2p; ++i) {
-            if (!p2p_failed[i].load()) continue;
-            P2PAsm& a = p2p_asm[i];   // the raw read failed: read it the host way, now
-            uint8_t* dst = a.vslot ? a.vslot : gp.h_fstage + (size_t) a.b * (size_t) B;
-            im.blobs->read(layer, ue[fg_u[a.b]], dst);
-            fg_src[a.b] = dst; fg_dev[a.b] = false; p2p_of[a.b] = -1; a.nr = 0; a.vslot = nullptr;
-            ++p2p_fallback;
-        }
-        const double tf = p2p_prof ? now_ms() : 0;
-        if (!xolp2p::flush()) { std::fprintf(stderr, "ds41: STRATA_P2P: cuFlushGPUDirectRDMAWrites failed\n"); std::abort(); }
-        if (p2p_prof) { const double d = now_ms() - tf; p2p_flush_ms += d; p2p_flush_max = std::max(p2p_flush_max, d); ++p2p_flush_n; }
-        for (int i = 0; i < n_p2p; ++i) if (p2p_asm[i].nr) ++p2p_blobs;
-        if (p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p)
-            std::fprintf(stderr, "ds41: STRATA_P2P %ld blobs NVMe -> VRAM, %ld host fallbacks, %ld ring-full (host path), most per call %d of %d slots%s\n",
-                         p2p_blobs.load(), p2p_fallback.load(), p2p_full.load(), p2p_want_max.load(), gp.p2p_slots,
-                         p2p_verify ? (", verified " + std::to_string(p2p_checked.load()) + ", MISMATCHES " + std::to_string(p2p_bad.load())).c_str() : "");
-        if (p2p_prof && p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p)
-            std::fprintf(stderr, "ds41: STRATA_P2P_PROF flush %ld calls, %.3f ms avg, %.3f ms max | spec take %ld calls, %.3f ms total\n",
-                         p2p_flush_n, p2p_flush_n ? p2p_flush_ms / p2p_flush_n : 0.0, p2p_flush_max, p2p_take_n, p2p_take_ms);
-        if (gp.pspec && p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p) {
-            std::lock_guard<std::mutex> lk(gp.pspec->mu);
-            std::fprintf(stderr, "ds41: STRATA_P2P spec stash: %ld guesses read, %ld used, %ld never taken, %ld failed, rejected %ld dup / %ld no slot / %ld drive busy (%d slots)\n",
-                         gp.pspec->issued, gp.pspec->used, gp.pspec->stale, gp.pspec->failed_n, gp.pspec->rej_dup, gp.pspec->rej_full, gp.pspec->rej_busy, gp.p2p_spec_slots);
-            if (la_arena)
-                std::fprintf(stderr, "ds41: STRATA_LA_ARENA: %ld of %ld arena misses (%.1f%%) ran from the NVMe lane instead of the CPU pool / PCIe, %ld fallbacks\n",
-                             la_arena_used, la_arena_seen, la_arena_seen ? 100.0 * la_arena_used / la_arena_seen : 0.0, la_arena_fallback);
-        }
-    }
-#endif
-    launch_site(PCIE);
-#ifdef STRATA_XOLP2P
-    // (the arena_adapt promotion of a P2P blob is p2p_put's, right after its assembly)
-#endif
-    if (dn) {   // belt and braces: `s` has waited on every PCIe-site copy, so the sync that ends this call covers s_dn
-        ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
-        ck(cudaStreamWaitEvent(gp.s, gp.dn_ev[1], 0), "d3 dn tail wait");
-    }
-    // stashed FILEG blobs -> their arena_adapt victim slots, on the CPU while the card runs the DMAs (both only read
-    // the stash slot; the slot is not reissued before this call has returned)
-    for (int b = 0; b < nfg; ++b)
-        if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
-    xmark(2);
-    // ---- the pool on the CPU misses: one job per distinct expert (split into jobs of <= cpu::MAXT tokens, kJobSplit),
-    // its class's fmt + per-(token,class) quant ----
-    int nj = 0, ns = 0;   // ns: the distinct CPU experts so far (acquire's staging slot; a split job shares its blob)
-    { int nc = 0; for (int u = 0; u < nu; ++u) nc += cls[u] == CPU; reserve_ftmp(im, nc); }
-    if ((int) im.jobs.size() < nu * kJobSplit) im.jobs.resize((size_t) nu * kJobSplit);
-    std::vector<char> act_done(im.nact_multi_act.size() * (size_t) kMaxTok, 0);
-    bool q2_done[kMaxTok] = {};   // a Q2_0-class job reads the token's ActQ (act_quant_any), not a native act slot
-    for (int u = 0; u < nu; ++u) {
-        if (cls[u] != CPU) continue;
-        const cpu::NativeFmt& fc = im.fl[(size_t) im.g.cls(layer, ue[u])];
-        bool from_file = false;
-        const uint8_t* blob = acquire(im, layer, ue[u], ns++, &from_file);
-        cpu::ExpertJobMulti* jb = nullptr;
-        for (int j = 0; j < NE; ++j) {
-            if (ent_u[j] != u) continue;
-            if (!jb || jb->nt == cpu::MAXT) {   // a new job: the first slice, or the previous one is full
-                jb = &im.jobs[(size_t) nj++];
-                jb->blob = blob;
-                jb->nt = 0;
-                jb->fmt = &fc;
-                for (int t = 0; t < cpu::MAXT; ++t) { jb->nact[t] = nullptr; jb->out[t] = nullptr; jb->act[t] = nullptr; }
+            for (int i = 0; i < npend; ++i) {
+                const int b = fg_pend[i];
+                if (p2p_take_spec(b, fg_vs[b])) { ++im.st.spec_hits; continue; }
+                uint8_t* dst = fg_vs[b] ? fg_vs[b] : gp.h_fstage + (size_t) b * (size_t) B;
+                im.blobs->read(layer, ue[fg_u[b]], dst);
+                fg_src[b] = dst;
             }
-            const int tt = j / (int) K;
-            if (cpu::q2_native_kernels(fc.gu_type)) {
-                if (!q2_done[tt]) { cpu::act_quant_any(gp.h_x + (size_t) tt * H, (int) fc.n_embd, im.actq_n[(size_t) tt]); q2_done[tt] = true; }
-                jb->act[jb->nt] = &im.actq_n[(size_t) tt];
-            } else {
-                uint8_t* slot = nact_slot_n(im, tt, fc.gu_act);
-                const size_t ai = (size_t) tt * im.nact_multi_act.size() + (size_t) std::max(0, nact_act_idx(im, fc.gu_act));
-                if (!act_done[ai]) {
-                    cpu::native_quant_act(fc, gp.h_x + (size_t) tt * H, slot);
-                    act_done[ai] = 1;
+#endif
+            if (waited || npend > 0) im.st.fwait_ms += now_ms() - tw;
+            im.st.file_tier += nfg - nla;
+            im.st.file_ms += now_ms() - tfg;
+        }
+#ifdef STRATA_XOLP2P
+        if (n_p2p > 0) {
+            static std::atomic<long> p2p_blobs{0}, p2p_fallback{0};
+            for (int i = 0; i < n_p2p; ++i) {
+                if (!p2p_failed[i].load()) continue;
+                P2PAsm& a = p2p_asm[i];
+                uint8_t* dst = a.vslot ? a.vslot : gp.h_fstage + (size_t) a.b * (size_t) B;
+                im.blobs->read(layer, ue[fg_u[a.b]], dst);
+                fg_src[a.b] = dst; fg_dev[a.b] = false; p2p_of[a.b] = -1; a.nr = 0; a.vslot = nullptr;
+                ++p2p_fallback;
+            }
+            const double tf = p2p_prof ? now_ms() : 0;
+            if (!xolp2p::flush()) { std::fprintf(stderr, "ds41: STRATA_P2P: cuFlushGPUDirectRDMAWrites failed\n"); std::abort(); }
+            if (p2p_prof) { const double d = now_ms() - tf; p2p_flush_ms += d; p2p_flush_max = std::max(p2p_flush_max, d); ++p2p_flush_n; }
+            for (int i = 0; i < n_p2p; ++i) if (p2p_asm[i].nr) ++p2p_blobs;
+            if (p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p)
+                std::fprintf(stderr, "ds41: STRATA_P2P %ld blobs NVMe -> VRAM, %ld host fallbacks, %ld ring-full (host path), most per call %d of %d slots%s\n",
+                             p2p_blobs.load(), p2p_fallback.load(), p2p_full.load(), p2p_want_max.load(), gp.p2p_slots,
+                             p2p_verify ? (", verified " + std::to_string(p2p_checked.load()) + ", MISMATCHES " + std::to_string(p2p_bad.load())).c_str() : "");
+            if (p2p_prof && p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p)
+                std::fprintf(stderr, "ds41: STRATA_P2P_PROF flush %ld calls, %.3f ms avg, %.3f ms max | spec take %ld calls, %.3f ms total\n",
+                             p2p_flush_n, p2p_flush_n ? p2p_flush_ms / p2p_flush_n : 0.0, p2p_flush_max, p2p_take_n, p2p_take_ms);
+            if (gp.pspec && p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p) {
+                std::lock_guard<std::mutex> lk(gp.pspec->mu);
+                std::fprintf(stderr, "ds41: STRATA_P2P spec stash: %ld guesses read, %ld used, %ld never taken, %ld failed, rejected %ld dup / %ld no slot / %ld drive busy (%d slots)\n",
+                             gp.pspec->issued, gp.pspec->used, gp.pspec->stale, gp.pspec->failed_n, gp.pspec->rej_dup, gp.pspec->rej_full, gp.pspec->rej_busy, gp.p2p_spec_slots);
+                if (la_arena)
+                    std::fprintf(stderr, "ds41: STRATA_LA_ARENA: %ld of %ld arena misses (%.1f%%) ran from the NVMe lane instead of the CPU pool / PCIe, %ld fallbacks\n",
+                                 la_arena_used, la_arena_seen, la_arena_seen ? 100.0 * la_arena_used / la_arena_seen : 0.0, la_arena_fallback);
+            }
+        }
+#endif
+    };
+    auto run_cpu_pool = [&]() {
+        int nj = 0, ns = 0;
+        { int nc = 0; for (int u = 0; u < nu; ++u) nc += cls[u] == CPU; reserve_ftmp(im, nc); }
+        if ((int) im.jobs.size() < nu * kJobSplit) im.jobs.resize((size_t) nu * kJobSplit);
+        std::vector<char> act_done(im.nact_multi_act.size() * (size_t) kMaxTok, 0);
+        bool q2_done[kMaxTok] = {};
+        for (int u = 0; u < nu; ++u) {
+            if (cls[u] != CPU) continue;
+            const cpu::NativeFmt& fc = im.fl[(size_t) im.g.cls(layer, ue[u])];
+            bool from_file = false;
+            const uint8_t* blob = acquire(im, layer, ue[u], ns++, &from_file);
+            cpu::ExpertJobMulti* jb = nullptr;
+            for (int j = 0; j < NE; ++j) {
+                if (ent_u[j] != u) continue;
+                if (!jb || jb->nt == cpu::MAXT) {
+                    jb = &im.jobs[(size_t) nj++];
+                    jb->blob = blob;
+                    jb->nt = 0;
+                    jb->fmt = &fc;
+                    for (int t = 0; t < cpu::MAXT; ++t) { jb->nact[t] = nullptr; jb->out[t] = nullptr; jb->act[t] = nullptr; }
                 }
-                jb->nact[jb->nt] = slot;
+                const int tt = j / (int) K;
+                if (cpu::q2_native_kernels(fc.gu_type)) {
+                    if (!q2_done[tt]) { cpu::act_quant_any(gp.h_x + (size_t) tt * H, (int) fc.n_embd, im.actq_n[(size_t) tt]); q2_done[tt] = true; }
+                    jb->act[jb->nt] = &im.actq_n[(size_t) tt];
+                } else {
+                    uint8_t* slot = nact_slot_n(im, tt, fc.gu_act);
+                    const size_t ai = (size_t) tt * im.nact_multi_act.size() + (size_t) std::max(0, nact_act_idx(im, fc.gu_act));
+                    if (!act_done[ai]) {
+                        cpu::native_quant_act(fc, gp.h_x + (size_t) tt * H, slot);
+                        act_done[ai] = 1;
+                    }
+                    jb->nact[jb->nt] = slot;
+                }
+                jb->out[jb->nt] = im.parts_n.data() + (size_t) j * (size_t) H;
+                ++jb->nt;
             }
-            jb->out[jb->nt] = im.parts_n.data() + (size_t) j * (size_t) H;
-            ++jb->nt;
         }
-    }
-    if (nj > 0 && std::getenv("DS41_DBG_X")) {
-        std::fprintf(stderr, "[dbg_x] nt=%d nu=%d nj=%d nact_multi_n=%zu nfmt=%zu\n", nt, nu, nj,
-                     im.nact_multi_n.size(), im.nact_multi_act.size());
-        for (int i = 0; i < nj; ++i) {
-            const cpu::ExpertJobMulti& j = im.jobs[(size_t) i];
-            std::fprintf(stderr, "[dbg_x] job%d blob=%p fmt=%p gu_act=%p gu_type=%d act_bytes=%d nt=%d nact0=%p out0=%p\n",
-                         i, (const void*) j.blob, (const void*) j.fmt, j.fmt ? (const void*) j.fmt->gu_act : nullptr,
-                         j.fmt ? j.fmt->gu_type : -9, j.fmt ? j.fmt->act_bytes : -9, j.nt, (void*) j.nact[0],
-                         (void*) j.out[0]);
+        if (nj > 0 && std::getenv("DS41_DBG_X")) {
+            std::fprintf(stderr, "[dbg_x] nt=%d nu=%d nj=%d nact_multi_n=%zu nfmt=%zu\n", nt, nu, nj,
+                         im.nact_multi_n.size(), im.nact_multi_act.size());
+            for (int i = 0; i < nj; ++i) {
+                const cpu::ExpertJobMulti& j = im.jobs[(size_t) i];
+                std::fprintf(stderr, "[dbg_x] job%d blob=%p fmt=%p gu_act=%p gu_type=%d act_bytes=%d nt=%d nact0=%p out0=%p\n",
+                             i, (const void*) j.blob, (const void*) j.fmt, j.fmt ? (const void*) j.fmt->gu_act : nullptr,
+                             j.fmt ? j.fmt->gu_type : -9, j.fmt ? j.fmt->act_bytes : -9, j.nt, (void*) j.nact[0],
+                             (void*) j.out[0]);
+            }
         }
+        xmark(3);
+        if (nj > 0) {
+            const double c0 = now_ms();
+            im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
+            st.cpu_ms = now_ms() - c0;
+        }
+        xmark(4);
+    };
+    if (d3_file_overlap) {
+        launch_site(PCIE, false);
+        run_cpu_pool();
+        finish_file_reads();
+        if (nfg > 0) launch_site(FILEG, false);
+        if (dn) {
+            ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
+            ck(cudaStreamWaitEvent(gp.s, gp.dn_ev[1], 0), "d3 dn tail wait");
+        }
+        for (int b = 0; b < nfg; ++b)
+            if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
+        xmark(2);
+    } else {
+        finish_file_reads();
+        launch_site(PCIE, true);
+        if (dn) {
+            ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
+            ck(cudaStreamWaitEvent(gp.s, gp.dn_ev[1], 0), "d3 dn tail wait");
+        }
+        for (int b = 0; b < nfg; ++b)
+            if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
+        xmark(2);
+        run_cpu_pool();
     }
-    xmark(3);
-    if (nj > 0) {
-        const double c0 = now_ms();
-        im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
-        st.cpu_ms = now_ms() - c0;
-    }
-    xmark(4);
     if (nr > 0) {
         Remote& r = *gp.remote;
         const double tw = now_ms();
