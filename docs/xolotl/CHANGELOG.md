@@ -8,6 +8,35 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
 
 ## November 2026
 
+### ERNIE-5.5-Flash: Gauntlet v3-small 5.50 of 6; decode 11 -> 15 tok/s on one 4090 (`--pcie 0.8`); a PTQ1_0 shadow target (29 Nov)
+
+- **Gauntlet v3-small, XQT-93 on a 4090 + 3060** (the served two-card setup, same settings as every other row: 6 tasks,
+  10 turns, 32K thinking budget): 5 solved, 03-raytracer at 0.50 = **5.50 of 6**, 61,621 completion tokens, 3,046 s,
+  21.6 tok/s decode, 113 tok/s in-task prefill, no truncation. Per task (progress, solved at turn): 01 1.00@4,
+  03 0.50, 04 1.00@10, 06 1.00@8, 09 1.00@4, 10 1.00@6. Level with Qwen3.8-27B GSQ-RCO and Qwen4-Max's API; behind our
+  Qwen3.8-27B Swift-1.5 XQ (6.00); ahead of DeepSeek-V4.1 V4 (4.99). The model is Baidu's preview.
+- **Decode: most expert misses now go to the card.** ERNIE's TQP trellis experts are compute-bound in the CPU pool (the
+  AVX2 kernel reads ~11 GB/s on 8 threads, ~0.32 ms an expert on a Ryzen 7 5700X, against 31 GB/s for Q2_K on the same
+  box) while a PCIe copy plus the card's kernel takes ~0.2 ms, and the two paths overlap. `ernie_generate`'s `--pcie`
+  default 0.25 -> 0.8 (DeepSeek-V4.1 keeps the tier's 0.25). 128-token greedy decode, XQT-93:
+
+  | | 0.25 | 0.55 | 0.8 (default) | 1.0 |
+  |---|---:|---:|---:|---:|
+  | 1 card (4090) | 10.8-11.2 | 14.0-15.1 | 14.95-15.14 | 14.2-14.4 |
+  | 2 cards (4090 + 3060 tier) | - | 19.6-21.3 | 21.3-21.4 | - |
+
+  `DS4_TIER_PROF=1` also prints a `tier profile pool:` line (the pool's gate/up, quant and down time per batch and its
+  weight-read GB/s).
+- **`--build-shadow` PTQ1_0 target** (`STRATA_SHADOW_TYPE=143`): a searched per-128 ternary row encoder (12 scale ratios,
+  imatrix-weighted least-squares refit), packed in llama-tq's PTQ1_0 layout. From the DeepSeek-V4.1 1017 parent FP4,
+  32 experts: relative error 0.439 (Q2_K from the same parent: 0.284), so a full shadow is ~120 GB vs 178 GB.
+  Experimental: the speed/quality test against V4 and fast mode is running.
+- **XQT-93 file on HF (28 Nov)**: [IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored),
+  92.9 GB, experts 2.445 bits a weight (TQP5 72 %, IQ2_XXS 16 %, IQ1_M 9.5 %, IQ2_XS 2.4 %); refusal gate 5/48 harmful
+  refused and 0/32 normal refused (= XQ-100), KL on normal prompts 0.381 vs 0.748 for XQ-100. DSpark: the noise token's
+  embedding is exact (df6d27ab4), acceptance 1.27 -> 1.83 drafts a step; DSpark still loses to plain decode on this
+  trunk and stays opt-in.
+
 ### Inkling-2-Mini: 512K context with 32K of K/V on the card (`--kv-vram`, `--kv-sparse`); the 12 GB XQT file (28 Nov)
 
 - **`--kv-vram N`** keeps the first N cells of the global layers' K/V in VRAM and the rest in pinned host RAM (opt-in;

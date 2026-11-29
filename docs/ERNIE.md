@@ -84,6 +84,12 @@ of the CPU pool. ERNIE's TQP trellis experts are expensive on the CPU: the AVX2 
 paths run side by side. Raising the share from 0.25 to 0.8 moved the one-card tier from 8.3 to 5.4 s per 128 tokens;
 at 1.0 the PCIe copies become the wall. On two cards the 3060 already holds most of the misses, so the gain is small.
 
+### Gauntlet v3-small (29 Nov 2026)
+
+The XQT-93 file on the 4090 + 3060 (served config, `--pcie 0.8`), the same 6 tasks / 10 turns / 32K thinking budget as
+every row in the README table: **5.50 of 6** - 01, 04, 06, 09 and 10 solved (at turns 4, 10, 8, 4 and 6), 03-raytracer
+at 0.50; 61,621 completion tokens in 51 min, 21.6 tok/s decode, no truncation. One greedy run.
+
 Run the two-card arm with `--cuda-dev 0 --remote-device 1 --remote-gib 5..10` and both cards in `CUDA_VISIBLE_DEVICES`,
 large card first. Two things to know:
 

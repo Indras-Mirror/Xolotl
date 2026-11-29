@@ -78,6 +78,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -1316,8 +1317,10 @@ int main(int argc, char ** argv) {
         // Its row cap stays 8 (the old kMaxMulti, i.e. the passes it was measured on): since kMaxMulti 16 a 9-16-row
         // pass is ONE tier call too, but it ran without the prefetch before and still does (a separate experiment).
         static const int d3_pf = std::getenv("STRATA_D3_PF") ? std::atoi(std::getenv("STRATA_D3_PF")) : 1;
+        static const bool passv_fpred = std::getenv("STRATA_PASSV_FPRED") && std::getenv("STRATA_PASSV_FPRED")[0] == '1';
         constexpr int kD3PfRows = 8;
         static_assert(kD3PfRows <= Ds41MoeTier::kMaxMulti, "the prefetch is consumed by ONE tier call per layer");
+        bool pv_pred_ready = false;
         auto pv_layer = [&](int l) -> bool {
             Ds41Dense & d = ds41_dense_for(pipe, l);
             Ds41MoeTier & tr = ds41_tier_for(pipe, l);
@@ -1326,7 +1329,9 @@ int main(int argc, char ** argv) {
             const bool pf_now = rdev && !no_tier_batch && d3_pf > 0 && m <= kD3PfRows;
             if (pf_now) {
                 pv_pred.resize((size_t) m * 16);
-                if (d.predict_multi(l, pv_pred.data())) {
+                const bool have_pred = pv_pred_ready || d.predict_multi(l, pv_pred.data());
+                pv_pred_ready = false;
+                if (have_pred) {
                     pv_score.clear();
                     for (int t = 0; t < m; ++t)
                         for (int i = 0; i < 16; ++i) {
@@ -1340,6 +1345,8 @@ int main(int argc, char ** argv) {
                     for (const auto & p : pv_score) pv_rank.push_back(p.first);
                     tr.prefetch_multi(l, pv_rank.data(), (int) pv_rank.size(), d3_pf);
                 }
+            } else {
+                pv_pred_ready = false;
             }
             // D3 speculative NVMe reads (STRATA_D3_SPEC=n, default 0 = off; STRATA_D3_SPEC_AHEAD=k, default 2): the
             // pass's routing for layer l+k predicted from the state entering l (predict_multi, bias included), its
@@ -1545,7 +1552,13 @@ int main(int argc, char ** argv) {
                 }
             }
             lap(1);
-            if (!d.finish(l, rdev ? nullptr : crouted_m.data())) { ferr = d.last_error(); return false; }
+            if (passv_fpred && pf_now && l + 1 < stage_end) {
+                pv_pred.resize((size_t) m * 16);
+                if (!d.finish_predict_multi(l, rdev ? nullptr : crouted_m.data(), l + 1, pv_pred.data())) { ferr = d.last_error(); return false; }
+                pv_pred_ready = true;
+            } else {
+                if (!d.finish(l, rdev ? nullptr : crouted_m.data())) { ferr = d.last_error(); return false; }
+            }
             lap(0);
             // STRATA_DFLY2 (one-shot) reads the trunk's caches, not DSpark's main_hidden: no taps
             static const bool dfly_on = !a.serve && std::getenv("STRATA_DFLY2") && *std::getenv("STRATA_DFLY2");
@@ -1567,6 +1580,7 @@ int main(int argc, char ** argv) {
         for (int l = 0; l < n_layer; ++l) {
             const int st = ds41_stage_for_layer(pipe, l);
             if (pipe.enabled() && st != cur_st) {
+                pv_pred_ready = false;
                 if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
                 if (!ds41_begin_stage_continued(pipe, st, toks, m, pos, false, ferr)) return false;
                 cur_st = st;
@@ -2357,11 +2371,21 @@ int main(int argc, char ** argv) {
                 if (command == "STOP" || (slot >= 0 && command == "BSTOP " + std::to_string(slot))) return true;
             return false;
         };
+        auto turn_end_cancelled = [&](int slot) {
+            std::lock_guard<std::mutex> guard(qm);
+            bool later = false;
+            for (const auto & command : q) {
+                const bool stop = command == "STOP" || (slot >= 0 && command == "BSTOP " + std::to_string(slot));
+                if (stop && later) return true;
+                if (!stop && !command.empty()) later = true;
+            }
+            return false;
+        };
         auto persistent_save = [&](const std::string & identity, const std::vector<int> & tokens,
                                    const std::vector<uint64_t> & images, int boundary,
                                    const std::vector<float> & logits, const std::vector<float> & seed, int seed_rows, int slot,
                                    bool force = false) {
-            auto cancelled = [&] { return persistent_cancelled(slot); };
+            auto cancelled = [&] { return turn_end_cancelled(slot); };
             if (identity.empty() || boundary < std::max(1, park_min) || tokens.size() < (size_t) boundary || cancelled()) return;
             try {
                 auto cells = ds41_persistent_cells(tokens, images, boundary);
@@ -2397,6 +2421,12 @@ int main(int argc, char ** argv) {
             } catch (...) { std::fprintf(stderr, "serve: persistent prefix save skipped (host allocation)\n"); }
         };
         std::vector<uint64_t> live_id;   // hist's position identities (its prompt part; past it: text = 0)
+        std::map<int64_t, std::string> pool_identity;
+        auto note_pool_identity = [&](int64_t id, const std::string & identity) {
+            if (id == 0) return;
+            pool_identity[id] = identity;
+            while (pool_identity.size() > 1024) pool_identity.erase(pool_identity.begin());
+        };
         // the live conversation's turn boundary into the pool (logged as serve/server.py ConvCacheLog reads it)
         auto save_live = [&](const char * why) {
             if (!pool_on || snap_len < std::max(1, park_min) || hist.size() < (size_t) snap_len) return;
@@ -2404,6 +2434,7 @@ int main(int argc, char ** argv) {
             std::string perr;
             const int64_t id = pool.save(dense, hist.data(), live_id.data(), live_id.size(), snap_len,
                                          snap_logits.empty() ? nullptr : snap_logits.data(), snap_logits.size(), perr);
+            note_pool_identity(id, live_prefix_identity);
             std::fprintf(stderr, "strata serve: conversation cache: %s %d tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu (%s%s%s)\n",
                          id ? "parked" : "skipped", snap_len, now_ms() - t0, pool.size(), pool.bytes(), pool.evictions(), why,
                          id ? "" : ": ", id ? "" : perr.c_str());
@@ -2607,6 +2638,7 @@ int main(int argc, char ** argv) {
             std::string perr;
             const int64_t id = pool.save(dense, c.hist.data(), c.live_id.data(), c.live_id.size(), c.snap_len,
                                          c.snap_logits.empty() ? nullptr : c.snap_logits.data(), c.snap_logits.size(), perr);
+            note_pool_identity(id, c.persistent_identity);
             std::fprintf(stderr, "strata serve: conversation cache: %s %d tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu (%s, slot %d%s%s)\n",
                          id ? "parked" : "skipped", c.snap_len, now_ms() - t0, pool.size(), pool.bytes(), pool.evictions(), why,
                          s, id ? "" : ": ", id ? "" : perr.c_str());
@@ -3400,7 +3432,11 @@ int main(int argc, char ** argv) {
                         live_id.assign(rid.begin(), rid.begin() + std::min<size_t>(rid.size(), (size_t) pr));
                         if (pr == rs.pos) { snap_len = (int) rs.pos; snap_logits = rs.logits; }
                         else snap_len = -1;
-                        live_prefix_identity.clear(); // RAM records predate computation identities
+                        {
+                            const auto known = pool_identity.find(m.rec);
+                            if (known != pool_identity.end()) live_prefix_identity = known->second;
+                            else live_prefix_identity.clear();
+                        }
                         snap_seed_n = 0;   // no DSpark seed rows in a record: a repeat decodes its first tokens draftless
                         live_dirty = false;
                         reuse_override = (int) pr;
@@ -4059,6 +4095,8 @@ int main(int argc, char ** argv) {
                     if (dense.snapshot(pfx))
                         id = pool.save(dense, ids.data(), rid.data(), std::min<size_t>(rid.size(), (size_t) pfx), pfx, nullptr, 0, perr);
                     else perr = "snapshot failed";
+                    note_pool_identity(id, reused == 0 || live_prefix_identity == request_prefix_identity
+                                               ? request_prefix_identity : std::string());
                     std::string ferr3;   // the rest of the read writes the spare compressor row the save copies
                     if (!pool.fence(&ferr3)) std::fprintf(stderr, "strata serve: conversation cache: fence: %s\n", ferr3.c_str());
                     std::fprintf(stderr, "strata serve: conversation cache: %s %d tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu (prefix%s%s)\n",
@@ -4075,6 +4113,13 @@ int main(int argc, char ** argv) {
             if (kept) {   // the batch is done: the tail slots back (exactly the evicted experts), decode biases on
                 std::string kerr;
                 for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
+                if (!ok) {
+                    if (dc.elastic_cols) {
+                        for (int st = 0; st < pipe.n_stages(); ++st) (void) pipe.dense(st).set_columns(0);
+                        if (rdev1) rdev1 = dense.routed_dev();
+                    }
+                    for (int st = 0; st < pipe.n_stages(); ++st) pipe.tier(st).release_chunk();
+                }
                 bool regrow_hard_fail = false;
                 for (int st = 0; st < pipe.n_stages(); ++st) {
                     std::string sk;

@@ -13,6 +13,7 @@
 #include "ds41_transcode.hpp"
 #include "ggml.h"   // ggml_row_size / ggml_type_name / quantize (the expert sidecar, --build-shadow)
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/ptq1_0.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -879,6 +880,7 @@ struct Gpu {
     /// run_chunk_xdev (STRATA_WIDE_PROMPT): c_x / c_out are not allocated (null) and c_xq / c_scratch only on a call's
     /// first MMVQ launch - each either null or at c_tok tokens.  c_xq_ok: c_xq holds this call's activations.
     bool c_xq_ok = false;
+    size_t c_scratch_cap = 0;
     uint8_t* c_bounce[2] = {};
     /// layer read-ahead (STRATA_LAYER_RA, default on; layer_ra_start): a prompt layer's WHOLE file tier - every format
     /// class - read into the bounce halves when the layer's first class pass starts, so the reads run back to back
@@ -6782,12 +6784,13 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         (void) b; (void) to; (void) BL;
 #endif
     };
-    auto launch_site = [&](int want) {
+    int si = 0;
+    auto launch_site = [&](int want, bool include_fileg = false) {
         bool used[kMaxEnt] = {};
-        auto in_site = [&](int u) { return cls[u] == want || (want == PCIE && cls[u] == FILEG); };
+        auto in_site = [&](int u) { return cls[u] == want || (include_fileg && want == PCIE && cls[u] == FILEG); };
+        const bool is_pcie = want == PCIE || want == FILEG;
         int left = 0;
         for (int u = 0; u < nu; ++u) if (in_site(u)) ++left;
-        int si = 0;   // the next d_stage slot (of the current bank)
         while (left > 0) {
             int c = -1;
             for (int u = 0; u < nu && c < 0; ++u)
@@ -6798,7 +6801,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             for (int u = 0; u < nu; ++u) {
                 if (used[u] || !in_site(u) || im.g.cls(layer, ue[u]) != c) continue;
                 used[u] = true; --left;
-                if (want == PCIE) {
+                if (is_pcie) {
                     const int32_t e = ue[u];
                     const int64_t BL = BLX(e);
                     const uint8_t* src = gp.arena.ptr(layer, e);
@@ -6864,7 +6867,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                 for (int j = 0; j < NE; ++j)
                     if (ent_u[j] == u) { dst.push_back(j); tok.push_back(j / (int) K); }
             }
-            if (want == PCIE) pcie_launch(c, ptr, start, dst, tok);
+            if (is_pcie) pcie_launch(c, ptr, start, dst, tok);
             else launch_group(c, ptr, start, dst, tok);
         }
     };
@@ -6890,125 +6893,139 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
             lru_old[n_lru] = v; lru_dem[n_lru] = dem; lru_new[n_lru++] = e;
         }
     }
-    if (nfg > 0) {   // the file-tier blobs must be home before their DMAs are queued
-        const bool waited = nfr > 0 || n_pj > 0;
-        const double tw = (waited || npend > 0) ? now_ms() : 0.0;
-        if (waited) gp.rpool->wait();
+    static const bool d3_file_overlap = std::getenv("STRATA_D3_FILE_OVERLAP") && std::getenv("STRATA_D3_FILE_OVERLAP")[0] == '1';
+    auto finish_file_reads = [&]() {
+        if (nfg > 0) {
+            const bool waited = nfr > 0 || n_pj > 0;
+            const double tw = (waited || npend > 0) ? now_ms() : 0.0;
+            if (waited) gp.rpool->wait();
 #ifdef STRATA_XOLP2P
-        for (int i = 0; i < npend; ++i) {   // the stashed blobs, now that the demand reads ran beside them
-            const int b = fg_pend[i];
-            if (p2p_take_spec(b, fg_vs[b])) { ++im.st.spec_hits; continue; }
-            uint8_t* dst = fg_vs[b] ? fg_vs[b] : gp.h_fstage + (size_t) b * (size_t) B;   // its read failed: host read now
-            im.blobs->read(layer, ue[fg_u[b]], dst);
-            fg_src[b] = dst;
-        }
-#endif
-        if (waited || npend > 0) im.st.fwait_ms += now_ms() - tw;   // INSTRUMENT: the block on NVMe alone (not the HIT launches)
-        im.st.file_tier += nfg - nla;   // (STRATA_LA_ARENA's arena experts are not file-tier reads)
-        im.st.file_ms += now_ms() - tfg;
-    }
-#ifdef STRATA_XOLP2P
-    if (n_p2p > 0) {
-        static std::atomic<long> p2p_blobs{0}, p2p_fallback{0};
-        for (int i = 0; i < n_p2p; ++i) {
-            if (!p2p_failed[i].load()) continue;
-            P2PAsm& a = p2p_asm[i];   // the raw read failed: read it the host way, now
-            uint8_t* dst = a.vslot ? a.vslot : gp.h_fstage + (size_t) a.b * (size_t) B;
-            im.blobs->read(layer, ue[fg_u[a.b]], dst);
-            fg_src[a.b] = dst; fg_dev[a.b] = false; p2p_of[a.b] = -1; a.nr = 0; a.vslot = nullptr;
-            ++p2p_fallback;
-        }
-        const double tf = p2p_prof ? now_ms() : 0;
-        if (!xolp2p::flush()) { std::fprintf(stderr, "ds41: STRATA_P2P: cuFlushGPUDirectRDMAWrites failed\n"); std::abort(); }
-        if (p2p_prof) { const double d = now_ms() - tf; p2p_flush_ms += d; p2p_flush_max = std::max(p2p_flush_max, d); ++p2p_flush_n; }
-        for (int i = 0; i < n_p2p; ++i) if (p2p_asm[i].nr) ++p2p_blobs;
-        if (p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p)
-            std::fprintf(stderr, "ds41: STRATA_P2P %ld blobs NVMe -> VRAM, %ld host fallbacks, %ld ring-full (host path), most per call %d of %d slots%s\n",
-                         p2p_blobs.load(), p2p_fallback.load(), p2p_full.load(), p2p_want_max.load(), gp.p2p_slots,
-                         p2p_verify ? (", verified " + std::to_string(p2p_checked.load()) + ", MISMATCHES " + std::to_string(p2p_bad.load())).c_str() : "");
-        if (p2p_prof && p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p)
-            std::fprintf(stderr, "ds41: STRATA_P2P_PROF flush %ld calls, %.3f ms avg, %.3f ms max | spec take %ld calls, %.3f ms total\n",
-                         p2p_flush_n, p2p_flush_n ? p2p_flush_ms / p2p_flush_n : 0.0, p2p_flush_max, p2p_take_n, p2p_take_ms);
-        if (gp.pspec && p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p) {
-            std::lock_guard<std::mutex> lk(gp.pspec->mu);
-            std::fprintf(stderr, "ds41: STRATA_P2P spec stash: %ld guesses read, %ld used, %ld never taken, %ld failed, rejected %ld dup / %ld no slot / %ld drive busy (%d slots)\n",
-                         gp.pspec->issued, gp.pspec->used, gp.pspec->stale, gp.pspec->failed_n, gp.pspec->rej_dup, gp.pspec->rej_full, gp.pspec->rej_busy, gp.p2p_spec_slots);
-            if (la_arena)
-                std::fprintf(stderr, "ds41: STRATA_LA_ARENA: %ld of %ld arena misses (%.1f%%) ran from the NVMe lane instead of the CPU pool / PCIe, %ld fallbacks\n",
-                             la_arena_used, la_arena_seen, la_arena_seen ? 100.0 * la_arena_used / la_arena_seen : 0.0, la_arena_fallback);
-        }
-    }
-#endif
-    launch_site(PCIE);
-#ifdef STRATA_XOLP2P
-    // (the arena_adapt promotion of a P2P blob is p2p_put's, right after its assembly)
-#endif
-    if (dn) {   // belt and braces: `s` has waited on every PCIe-site copy, so the sync that ends this call covers s_dn
-        ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
-        ck(cudaStreamWaitEvent(gp.s, gp.dn_ev[1], 0), "d3 dn tail wait");
-    }
-    // stashed FILEG blobs -> their arena_adapt victim slots, on the CPU while the card runs the DMAs (both only read
-    // the stash slot; the slot is not reissued before this call has returned)
-    for (int b = 0; b < nfg; ++b)
-        if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
-    xmark(2);
-    // ---- the pool on the CPU misses: one job per distinct expert (split into jobs of <= cpu::MAXT tokens, kJobSplit),
-    // its class's fmt + per-(token,class) quant ----
-    int nj = 0, ns = 0;   // ns: the distinct CPU experts so far (acquire's staging slot; a split job shares its blob)
-    { int nc = 0; for (int u = 0; u < nu; ++u) nc += cls[u] == CPU; reserve_ftmp(im, nc); }
-    if ((int) im.jobs.size() < nu * kJobSplit) im.jobs.resize((size_t) nu * kJobSplit);
-    std::vector<char> act_done(im.nact_multi_act.size() * (size_t) kMaxTok, 0);
-    bool q2_done[kMaxTok] = {};   // a Q2_0-class job reads the token's ActQ (act_quant_any), not a native act slot
-    for (int u = 0; u < nu; ++u) {
-        if (cls[u] != CPU) continue;
-        const cpu::NativeFmt& fc = im.fl[(size_t) im.g.cls(layer, ue[u])];
-        bool from_file = false;
-        const uint8_t* blob = acquire(im, layer, ue[u], ns++, &from_file);
-        cpu::ExpertJobMulti* jb = nullptr;
-        for (int j = 0; j < NE; ++j) {
-            if (ent_u[j] != u) continue;
-            if (!jb || jb->nt == cpu::MAXT) {   // a new job: the first slice, or the previous one is full
-                jb = &im.jobs[(size_t) nj++];
-                jb->blob = blob;
-                jb->nt = 0;
-                jb->fmt = &fc;
-                for (int t = 0; t < cpu::MAXT; ++t) { jb->nact[t] = nullptr; jb->out[t] = nullptr; jb->act[t] = nullptr; }
+            for (int i = 0; i < npend; ++i) {
+                const int b = fg_pend[i];
+                if (p2p_take_spec(b, fg_vs[b])) { ++im.st.spec_hits; continue; }
+                uint8_t* dst = fg_vs[b] ? fg_vs[b] : gp.h_fstage + (size_t) b * (size_t) B;
+                im.blobs->read(layer, ue[fg_u[b]], dst);
+                fg_src[b] = dst;
             }
-            const int tt = j / (int) K;
-            if (cpu::q2_native_kernels(fc.gu_type)) {
-                if (!q2_done[tt]) { cpu::act_quant_any(gp.h_x + (size_t) tt * H, (int) fc.n_embd, im.actq_n[(size_t) tt]); q2_done[tt] = true; }
-                jb->act[jb->nt] = &im.actq_n[(size_t) tt];
-            } else {
-                uint8_t* slot = nact_slot_n(im, tt, fc.gu_act);
-                const size_t ai = (size_t) tt * im.nact_multi_act.size() + (size_t) std::max(0, nact_act_idx(im, fc.gu_act));
-                if (!act_done[ai]) {
-                    cpu::native_quant_act(fc, gp.h_x + (size_t) tt * H, slot);
-                    act_done[ai] = 1;
+#endif
+            if (waited || npend > 0) im.st.fwait_ms += now_ms() - tw;
+            im.st.file_tier += nfg - nla;
+            im.st.file_ms += now_ms() - tfg;
+        }
+#ifdef STRATA_XOLP2P
+        if (n_p2p > 0) {
+            static std::atomic<long> p2p_blobs{0}, p2p_fallback{0};
+            for (int i = 0; i < n_p2p; ++i) {
+                if (!p2p_failed[i].load()) continue;
+                P2PAsm& a = p2p_asm[i];
+                uint8_t* dst = a.vslot ? a.vslot : gp.h_fstage + (size_t) a.b * (size_t) B;
+                im.blobs->read(layer, ue[fg_u[a.b]], dst);
+                fg_src[a.b] = dst; fg_dev[a.b] = false; p2p_of[a.b] = -1; a.nr = 0; a.vslot = nullptr;
+                ++p2p_fallback;
+            }
+            const double tf = p2p_prof ? now_ms() : 0;
+            if (!xolp2p::flush()) { std::fprintf(stderr, "ds41: STRATA_P2P: cuFlushGPUDirectRDMAWrites failed\n"); std::abort(); }
+            if (p2p_prof) { const double d = now_ms() - tf; p2p_flush_ms += d; p2p_flush_max = std::max(p2p_flush_max, d); ++p2p_flush_n; }
+            for (int i = 0; i < n_p2p; ++i) if (p2p_asm[i].nr) ++p2p_blobs;
+            if (p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p)
+                std::fprintf(stderr, "ds41: STRATA_P2P %ld blobs NVMe -> VRAM, %ld host fallbacks, %ld ring-full (host path), most per call %d of %d slots%s\n",
+                             p2p_blobs.load(), p2p_fallback.load(), p2p_full.load(), p2p_want_max.load(), gp.p2p_slots,
+                             p2p_verify ? (", verified " + std::to_string(p2p_checked.load()) + ", MISMATCHES " + std::to_string(p2p_bad.load())).c_str() : "");
+            if (p2p_prof && p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p)
+                std::fprintf(stderr, "ds41: STRATA_P2P_PROF flush %ld calls, %.3f ms avg, %.3f ms max | spec take %ld calls, %.3f ms total\n",
+                             p2p_flush_n, p2p_flush_n ? p2p_flush_ms / p2p_flush_n : 0.0, p2p_flush_max, p2p_take_n, p2p_take_ms);
+            if (gp.pspec && p2p_blobs > 0 && (p2p_blobs % 500) < n_p2p) {
+                std::lock_guard<std::mutex> lk(gp.pspec->mu);
+                std::fprintf(stderr, "ds41: STRATA_P2P spec stash: %ld guesses read, %ld used, %ld never taken, %ld failed, rejected %ld dup / %ld no slot / %ld drive busy (%d slots)\n",
+                             gp.pspec->issued, gp.pspec->used, gp.pspec->stale, gp.pspec->failed_n, gp.pspec->rej_dup, gp.pspec->rej_full, gp.pspec->rej_busy, gp.p2p_spec_slots);
+                if (la_arena)
+                    std::fprintf(stderr, "ds41: STRATA_LA_ARENA: %ld of %ld arena misses (%.1f%%) ran from the NVMe lane instead of the CPU pool / PCIe, %ld fallbacks\n",
+                                 la_arena_used, la_arena_seen, la_arena_seen ? 100.0 * la_arena_used / la_arena_seen : 0.0, la_arena_fallback);
+            }
+        }
+#endif
+    };
+    auto run_cpu_pool = [&]() {
+        int nj = 0, ns = 0;
+        { int nc = 0; for (int u = 0; u < nu; ++u) nc += cls[u] == CPU; reserve_ftmp(im, nc); }
+        if ((int) im.jobs.size() < nu * kJobSplit) im.jobs.resize((size_t) nu * kJobSplit);
+        std::vector<char> act_done(im.nact_multi_act.size() * (size_t) kMaxTok, 0);
+        bool q2_done[kMaxTok] = {};
+        for (int u = 0; u < nu; ++u) {
+            if (cls[u] != CPU) continue;
+            const cpu::NativeFmt& fc = im.fl[(size_t) im.g.cls(layer, ue[u])];
+            bool from_file = false;
+            const uint8_t* blob = acquire(im, layer, ue[u], ns++, &from_file);
+            cpu::ExpertJobMulti* jb = nullptr;
+            for (int j = 0; j < NE; ++j) {
+                if (ent_u[j] != u) continue;
+                if (!jb || jb->nt == cpu::MAXT) {
+                    jb = &im.jobs[(size_t) nj++];
+                    jb->blob = blob;
+                    jb->nt = 0;
+                    jb->fmt = &fc;
+                    for (int t = 0; t < cpu::MAXT; ++t) { jb->nact[t] = nullptr; jb->out[t] = nullptr; jb->act[t] = nullptr; }
                 }
-                jb->nact[jb->nt] = slot;
+                const int tt = j / (int) K;
+                if (cpu::q2_native_kernels(fc.gu_type)) {
+                    if (!q2_done[tt]) { cpu::act_quant_any(gp.h_x + (size_t) tt * H, (int) fc.n_embd, im.actq_n[(size_t) tt]); q2_done[tt] = true; }
+                    jb->act[jb->nt] = &im.actq_n[(size_t) tt];
+                } else {
+                    uint8_t* slot = nact_slot_n(im, tt, fc.gu_act);
+                    const size_t ai = (size_t) tt * im.nact_multi_act.size() + (size_t) std::max(0, nact_act_idx(im, fc.gu_act));
+                    if (!act_done[ai]) {
+                        cpu::native_quant_act(fc, gp.h_x + (size_t) tt * H, slot);
+                        act_done[ai] = 1;
+                    }
+                    jb->nact[jb->nt] = slot;
+                }
+                jb->out[jb->nt] = im.parts_n.data() + (size_t) j * (size_t) H;
+                ++jb->nt;
             }
-            jb->out[jb->nt] = im.parts_n.data() + (size_t) j * (size_t) H;
-            ++jb->nt;
         }
-    }
-    if (nj > 0 && std::getenv("DS41_DBG_X")) {
-        std::fprintf(stderr, "[dbg_x] nt=%d nu=%d nj=%d nact_multi_n=%zu nfmt=%zu\n", nt, nu, nj,
-                     im.nact_multi_n.size(), im.nact_multi_act.size());
-        for (int i = 0; i < nj; ++i) {
-            const cpu::ExpertJobMulti& j = im.jobs[(size_t) i];
-            std::fprintf(stderr, "[dbg_x] job%d blob=%p fmt=%p gu_act=%p gu_type=%d act_bytes=%d nt=%d nact0=%p out0=%p\n",
-                         i, (const void*) j.blob, (const void*) j.fmt, j.fmt ? (const void*) j.fmt->gu_act : nullptr,
-                         j.fmt ? j.fmt->gu_type : -9, j.fmt ? j.fmt->act_bytes : -9, j.nt, (void*) j.nact[0],
-                         (void*) j.out[0]);
+        if (nj > 0 && std::getenv("DS41_DBG_X")) {
+            std::fprintf(stderr, "[dbg_x] nt=%d nu=%d nj=%d nact_multi_n=%zu nfmt=%zu\n", nt, nu, nj,
+                         im.nact_multi_n.size(), im.nact_multi_act.size());
+            for (int i = 0; i < nj; ++i) {
+                const cpu::ExpertJobMulti& j = im.jobs[(size_t) i];
+                std::fprintf(stderr, "[dbg_x] job%d blob=%p fmt=%p gu_act=%p gu_type=%d act_bytes=%d nt=%d nact0=%p out0=%p\n",
+                             i, (const void*) j.blob, (const void*) j.fmt, j.fmt ? (const void*) j.fmt->gu_act : nullptr,
+                             j.fmt ? j.fmt->gu_type : -9, j.fmt ? j.fmt->act_bytes : -9, j.nt, (void*) j.nact[0],
+                             (void*) j.out[0]);
+            }
         }
+        xmark(3);
+        if (nj > 0) {
+            const double c0 = now_ms();
+            im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
+            st.cpu_ms = now_ms() - c0;
+        }
+        xmark(4);
+    };
+    if (d3_file_overlap) {
+        launch_site(PCIE, false);
+        run_cpu_pool();
+        finish_file_reads();
+        if (nfg > 0) launch_site(FILEG, false);
+        if (dn) {
+            ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
+            ck(cudaStreamWaitEvent(gp.s, gp.dn_ev[1], 0), "d3 dn tail wait");
+        }
+        for (int b = 0; b < nfg; ++b)
+            if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
+        xmark(2);
+    } else {
+        finish_file_reads();
+        launch_site(PCIE, true);
+        if (dn) {
+            ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
+            ck(cudaStreamWaitEvent(gp.s, gp.dn_ev[1], 0), "d3 dn tail wait");
+        }
+        for (int b = 0; b < nfg; ++b)
+            if (fg_copy[b]) std::memcpy(fg_copy[b], fg_src[b], (size_t) BLX(ue[fg_u[b]]));
+        xmark(2);
+        run_cpu_pool();
     }
-    xmark(3);
-    if (nj > 0) {
-        const double c0 = now_ms();
-        im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
-        st.cpu_ms = now_ms() - c0;
-    }
-    xmark(4);
     if (nr > 0) {
         Remote& r = *gp.remote;
         const double tw = now_ms();
@@ -7964,6 +7981,16 @@ static bool layer_ra_start(Ds41MoeImpl& im, int64_t layer, int n, const int32_t*
     return true;
 }
 
+static void gpu_ensure_scratch(Gpu& gp, int64_t entries, int64_t n_ff) {
+    const size_t need = strata::kernels::native_expert_scratch_bytes(entries, n_ff);
+    if (gp.c_scratch && gp.c_scratch_cap >= need) return;
+    if (gp.c_scratch) cudaFree(gp.c_scratch);
+    gp.c_scratch = nullptr;
+    gp.c_scratch_cap = 0;
+    ck(cudaMalloc(&gp.c_scratch, need), "c_scratch");
+    gp.c_scratch_cap = need;
+}
+
 // x_dev (run_chunk_xdev, a "wide" call): the n input rows are already on the card and the sums go to out_dev - no c_x,
 // no c_out, no pinned landing pad, and the MMVQ buffers only when a launch needs them (the MMQ path never does).
 // Same kernels on the same rows: the sums are the classic call's bits.
@@ -7992,12 +8019,13 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     if (n > gp.c_tok) {   // (re)allocate the DEVICE buffers for n tokens (release_chunk gives them back)
         for (void* p : {gp.c_x, gp.c_xq, gp.c_parts, gp.c_scratch, gp.c_dst, gp.c_tokv, gp.c_w, gp.c_out}) if (p) cudaFree(p);
         gp.c_x = gp.c_xq = gp.c_scratch = gp.c_out = nullptr;
+        gp.c_scratch_cap = 0;
         gp.c_tok = n;
         const int64_t ne = (int64_t) n * K;
         if (!wide) ck(cudaMalloc(&gp.c_x, (size_t) n * (size_t) H * 4), "c_x");
         if (!wide) ck(cudaMalloc(&gp.c_xq, (size_t) n * strata::kernels::native_q8_1_bytes((int) H, 1)), "c_xq");   // its ncols <= 8
         ck(cudaMalloc(&gp.c_parts, (size_t) ne * (size_t) H * 4), "c_parts");
-        if (!wide) ck(cudaMalloc(&gp.c_scratch, strata::kernels::native_expert_scratch_bytes(ne, im.g.n_ff)), "c_scratch");
+        if (!wide) gpu_ensure_scratch(gp, ne, im.g.n_ff);
         // c_dst + r0 is the MMQ down product's `ids`, and MMQ reads up to 127 ids past a run's last entry: for the run
         // ending at entry ne that read went past the allocation - an MMU fault ("chunk sync: an illegal memory access",
         // Xid 31 on a 2 MiB page boundary) whenever the driver had placed c_dst at the end of a mapped page.  c_tokv
@@ -8011,7 +8039,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
         const int64_t T = gp.c_tok;
         if (!gp.c_x) ck(cudaMalloc(&gp.c_x, (size_t) T * (size_t) H * 4), "c_x");
         if (!gp.c_xq) ck(cudaMalloc(&gp.c_xq, (size_t) T * strata::kernels::native_q8_1_bytes((int) H, 1)), "c_xq");
-        if (!gp.c_scratch) ck(cudaMalloc(&gp.c_scratch, strata::kernels::native_expert_scratch_bytes(T * K, im.g.n_ff)), "c_scratch");
+        gpu_ensure_scratch(gp, NE, im.g.n_ff);
         if (!gp.c_out) ck(cudaMalloc(&gp.c_out, (size_t) T * (size_t) H * 4), "c_out");
     }
     if (n > gp.c_pin_tok && !wide) {   // the PINNED landing pad persists across prompts (see Gpu::c_pin_tok)
@@ -8191,7 +8219,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
     auto ensure_mmvq = [&]() {
         if (gp.c_xq_ok) return;
         if (!gp.c_xq) ck(cudaMalloc(&gp.c_xq, (size_t) gp.c_tok * xq_col), "c_xq");
-        if (!gp.c_scratch) ck(cudaMalloc(&gp.c_scratch, strata::kernels::native_expert_scratch_bytes(gp.c_tok * K, im.g.n_ff)), "c_scratch");
+        gpu_ensure_scratch(gp, NE, im.g.n_ff);
         quantize_xq();
         gp.c_xq_ok = true;
     };
@@ -9278,7 +9306,10 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
         err = "--vram-lru (needs STRATA_SERVE_KEEP_LRU=1)";
         return -1;
     }
-    if (!more && !im_->shrunk.empty()) { err = "still shrunk from the last batch (regrow_cache did not run)"; return -1; }
+    if (!more && !im_->shrunk.empty() && im_->shrunk.front()[0] < im_->gpu->cache->slots()) {
+        err = "still shrunk from the last batch (regrow_cache did not run)";
+        return -1;
+    }
     if (im_->cfg.cuda_device >= 0 && cudaSetDevice(im_->cfg.cuda_device) != cudaSuccess) {
         err = "shrink_cache_for: cudaSetDevice failed"; return -1;
     }
@@ -9312,9 +9343,12 @@ int64_t Ds41MoeTier::shrink_cache_for(int64_t need_bytes, std::string& err, bool
     if (!c.shrink(keep_boundary, err)) return -1;
     im_->admitted = im_->admitted > n ? im_->admitted - n : 0;
     im_->pf_n = 0;   // staged prefetches may point at evicted experts' slots
-    if (more && !im_->shrunk.empty()) {   // a second round: its slots lie below the first round's
+    if (!im_->shrunk.empty()) {
         gone.insert(gone.end(), im_->shrunk.begin(), im_->shrunk.end());
         std::sort(gone.begin(), gone.end());
+        gone.erase(std::unique(gone.begin(), gone.end(),
+                               [](const auto& a, const auto& b) { return a[0] == b[0]; }),
+                   gone.end());
     }
     im_->shrunk = std::move(gone);
     return n;
@@ -9363,21 +9397,22 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
             if (fr >= (size_t) (1.5 * 1073741824.0)) {
                 std::fprintf(stderr, "serve: keep-cache regrow soft-fail (%s) - keeping %lld resident (%.2f GiB free)\n",
                              ge.c_str(), (long long) im_->admitted, fr / 1073741824.0);
-                im_->shrunk.clear();
                 err.clear();
-                return 0;
+            } else {
+                std::fprintf(stderr, "serve: keep-cache regrow fail (%s, %.2f GiB free) - re-seed needed\n",
+                             ge.c_str(), fr / 1073741824.0);
+                im_->shrunk.clear();
+                err = "regrow_cache: grow: " + ge;
+                return -1;
             }
-            std::fprintf(stderr, "serve: keep-cache regrow fail (%s, %.2f GiB free) - re-seed needed\n",
-                         ge.c_str(), fr / 1073741824.0);
-            im_->shrunk.clear();
-            err = "regrow_cache: grow: " + ge;
-            return -1;
         }
     }
     std::vector<std::array<int64_t, 3>> fjobs;   // slot, layer, expert (not in the arena: read from the file)
     int64_t added = 0;
-    for (const auto& j : im_->shrunk) {
-        if (j[0] >= c.slots()) break;   // a short grow (VRAM taken meanwhile): the rest stay out
+    size_t consumed = 0;
+    for (; consumed < im_->shrunk.size(); ++consumed) {
+        const auto& j = im_->shrunk[consumed];
+        if (j[0] >= c.slots()) break;   // a short grow (VRAM taken meanwhile): keep the tail for a later regrow
         if (c.admit_at(j[1], j[2], j[0]) < 0) continue;   // re-admitted elsewhere meanwhile - leave the slot empty
         const int64_t BL = im_->bl[(size_t) im_->g.cls(j[1], j[2])];
         if (const uint8_t* p = im_->gpu->arena.ptr(j[1], j[2])) {
@@ -9436,7 +9471,7 @@ int64_t Ds41MoeTier::regrow_cache(std::string& err) {
     im_->admitted += added;
     std::fprintf(stderr, "serve: cache regrown: %lld experts back (%zu from the file) in %.0f ms\n", (long long) added,
                  fjobs.size(), now_ms() - t0);
-    im_->shrunk.clear();
+    im_->shrunk.erase(im_->shrunk.begin(), im_->shrunk.begin() + (ptrdiff_t) consumed);
     return added;
 #else
     (void) err;
@@ -9541,6 +9576,7 @@ void Ds41MoeTier::release_chunk() {
     }
     if (gp.s_cp) cudaStreamDestroy(gp.s_cp);
     gp.c_x = gp.c_xq = gp.c_parts = gp.c_scratch = gp.c_ptr = gp.c_start = gp.c_ng = gp.c_dst = gp.c_tokv = nullptr;
+    gp.c_scratch_cap = 0;
     gp.c_w = gp.c_out = nullptr;
     gp.c_stage[0] = gp.c_stage[1] = nullptr;
     for (int i = 0; i < 2; ++i) gp.c_copied[i] = gp.c_used[i] = nullptr;
@@ -10223,6 +10259,49 @@ void shadow_q2_0_row(const float* x, uint8_t* out, int64_t n, const float* wt = 
     }
 }
 
+// A searched PTQ1_0 (ternary) encoder for --build-shadow (29 Nov, Mal: "Bonsai ternary on a new shadow").  Per 128-value
+// block: 12 scale ratios (the 1x level at 0.25 .. 0.91 x max; ternary is symmetric, so one sign), nearest level in
+// {-1, 0, +1}, d refitted by (imatrix-weighted) least squares for that assignment; the lowest squared error wins.  Same
+// search as shadow_q2_0_row and the XQ pipeline's PTQ1_0 tier; packed by cpu::ptq1_0_pack (llama-tq layout, type 143).
+void shadow_ptq1_row(const float* x, uint8_t* out, int64_t n, const float* wt = nullptr) {
+    constexpr int QK = 128;
+    std::vector<int8_t> t((size_t) n, 0);
+    std::vector<float> ds((size_t) (n / QK), 0.0f);
+    for (int64_t b = 0; b < n / QK; ++b) {
+        const float* v = x + b * QK;
+        float wv[QK];
+        for (int j = 0; j < QK; ++j) wv[j] = wt ? wt[b * QK + j] : 1.0f;
+        float amax = 0;
+        for (int j = 0; j < QK; ++j) amax = std::max(amax, std::fabs(v[j]));
+        float best_d = 0, best_e = 0;
+        for (int j = 0; j < QK; ++j) best_e += wv[j] * v[j] * v[j];   // d = 0: everything 0
+        int8_t q[QK], bq[QK];
+        std::fill(bq, bq + QK, (int8_t) 0);
+        if (amax > 0) {
+            for (int r = 0; r < 12; ++r) {
+                const float id = 1.0f / (amax * (0.25f + 0.06f * (float) r));
+                float sxq = 0, sqq = 0;
+                for (int j = 0; j < QK; ++j) {
+                    const int l = std::min(1, std::max(-1, (int) std::lround(v[j] * id)));
+                    q[j] = (int8_t) l;
+                    sxq += wv[j] * v[j] * (float) l;
+                    sqq += wv[j] * (float) (l * l);
+                }
+                if (sqq <= 0) continue;
+                const float d = sxq / sqq;
+                float e = 0;
+                for (int j = 0; j < QK; ++j) { const float u = v[j] - d * (float) q[j]; e += wv[j] * u * u; }
+                if (e < best_e) { best_e = e; best_d = d; std::memcpy(bq, q, QK); }
+            }
+        }
+        // the stored scale is fp16 and must stay >= 0 for the {-1,0,1} grid: a negative LS fit means a sign flip of the codes
+        if (best_d < 0) { best_d = -best_d; for (int j = 0; j < QK; ++j) bq[j] = (int8_t) -bq[j]; }
+        ds[(size_t) b] = best_d;
+        std::memcpy(t.data() + b * QK, bq, QK);
+    }
+    cpu::ptq1_0_pack(t.data(), ds.data(), out, n);
+}
+
 std::string shadow_tname(int t) {
     // ggml's enum has gaps (the TQP types sit at 147-149, so GGML_TYPE_COUNT is 150 and Xolotl's own PTQ1_0 = 143 is
     // inside the range): ggml_type_name is null for a gap, and std::string(nullptr) throws
@@ -10744,8 +10823,11 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
     if (fd_ < 0) { err = "source not open"; return false; }
     if (sfd_.size() > 1) { err = "build from the plain model (a split GGUF or an active STRATA_SHADOW is not supported)"; return false; }
     const int64_t NL = g_.n_layers, NE = g_.n_experts, D = g_.n_embd, FF = g_.n_ff;
-    if (to_gu < 0 || to_gu >= GGML_TYPE_COUNT || to_d < 0 || to_d >= GGML_TYPE_COUNT || !ggml_get_type_traits((ggml_type) to_gu)->to_float ||
-        !ggml_get_type_traits((ggml_type) to_d)->to_float || shadow_rb(to_gu, D) == 0 || shadow_rb(to_d, FF) == 0) {
+    // a target is a ggml type with a dequantizer, or Xolotl's own PTQ1_0 (143: shadow_ptq1_row + cpu::ptq1_0_dequant)
+    auto target_ok = [](int t) {
+        return t == cpu::kPtq1Type || (t >= 0 && t < GGML_TYPE_COUNT && ggml_get_type_traits((ggml_type) t)->to_float);
+    };
+    if (!target_ok(to_gu) || !target_ok(to_d) || shadow_rb(to_gu, D) == 0 || shadow_rb(to_d, FF) == 0) {
         err = "the target types must be ggml types that divide the expert rows"; return false;
     }
     for (int t : from)
@@ -10929,13 +11011,16 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
                 const uint64_t srb = shadow_rb(st, cols), drb = shadow_rb(dt, cols);
                 if (st == dt) { std::memcpy(d0, s0, (size_t) (srb * (uint64_t) rows)); return; }
                 const auto* tsrc = ggml_get_type_traits((ggml_type) st);
-                const auto* tdst = ggml_get_type_traits((ggml_type) dt);
+                const bool ptq1 = dt == cpu::kPtq1Type;
+                const auto* tdst = ptq1 ? nullptr : ggml_get_type_traits((ggml_type) dt);
                 double se = 0, sv = 0;
                 for (int64_t r = 0; r < rows; ++r) {
                     tsrc->to_float(s0 + (size_t) r * srb, f.data(), cols);
-                    if (dt == GGML_TYPE_Q2_0) shadow_q2_0_row(f.data(), d0 + (size_t) r * drb, cols, wt);   // searched scales (above)
+                    if (ptq1) shadow_ptq1_row(f.data(), d0 + (size_t) r * drb, cols, wt);                  // searched ternary (above)
+                    else if (dt == GGML_TYPE_Q2_0) shadow_q2_0_row(f.data(), d0 + (size_t) r * drb, cols, wt);   // searched scales (above)
                     else ggml_quantize_chunk((ggml_type) dt, f.data(), d0 + (size_t) r * drb, 0, 1, cols, wt);   // k-quants use the imatrix
-                    tdst->to_float(d0 + (size_t) r * drb, b.data(), cols);
+                    if (ptq1) cpu::ptq1_0_dequant(d0 + (size_t) r * drb, b.data(), cols);
+                    else tdst->to_float(d0 + (size_t) r * drb, b.data(), cols);
                     for (int64_t k = 0; k < cols; ++k) { const double v = f[(size_t) k], q = v - b[(size_t) k]; se += q * q; sv += v * v; }
                 }
                 auto& x = local[st];
