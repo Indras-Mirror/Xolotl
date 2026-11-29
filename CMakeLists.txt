@@ -1184,26 +1184,26 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_ENABLE_CUDA)
     set(_xolotl_hy4f_default ON)
   endif()
-  option(XOLOTL_BUILD_HY4F "Build the vendored Hy4 flash engine (maya-hy4f / hy4f_generate)" ${_xolotl_hy4f_default})
+  option(XOLOTL_BUILD_HY4F "Build Xolotl-hy4, the Hy4-flash engine (from Project Maya hy4f; binary xolotl-hy4)" ${_xolotl_hy4f_default})
   option(XOLOTL_HY4F_COMPAT "src/hy4f compiles against Xolotl's strata_kernels API (after the adapter slice)" OFF)
   if(XOLOTL_BUILD_HY4F AND STRATA_ENABLE_CUDA)
     if(XOLOTL_HY4F_COMPAT)
       set(HY4F_CUDA_ARCHITECTURES "86;89" CACHE STRING "Hy4 flash CUDA architectures (RTX 30/40 by default)")
-      add_executable(maya-hy4f EXCLUDE_FROM_ALL
+      add_executable(xolotl-hy4 EXCLUDE_FROM_ALL
         src/hy4f/hy4f_main.cpp src/hy4f/hy4f_serve.cpp src/hy4f/hy4f.cu)
-      add_executable(hy4f_generate ALIAS maya-hy4f)   # the slice's name for the same binary
-      set_target_properties(maya-hy4f PROPERTIES CUDA_ARCHITECTURES "${HY4F_CUDA_ARCHITECTURES}"
+      add_executable(hy4f_generate ALIAS xolotl-hy4)   # the slice's name for the same binary
+      set_target_properties(xolotl-hy4 PROPERTIES CUDA_ARCHITECTURES "${HY4F_CUDA_ARCHITECTURES}"
                             CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
-      target_include_directories(maya-hy4f PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+      target_include_directories(xolotl-hy4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4f ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
-      target_link_libraries(maya-hy4f PRIVATE strata_engine strata_kernels strata_kernels_cpu
+      target_link_libraries(xolotl-hy4 PRIVATE strata_engine strata_kernels strata_kernels_cpu
         ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
       if(TARGET strata_mmq)
-        target_link_libraries(maya-hy4f PRIVATE strata_mmq)
+        target_link_libraries(xolotl-hy4 PRIVATE strata_mmq)
       endif()
-      target_compile_options(maya-hy4f PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+      target_compile_options(xolotl-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
       find_package(Threads REQUIRED)
-      target_link_libraries(maya-hy4f PRIVATE Threads::Threads)
+      target_link_libraries(xolotl-hy4 PRIVATE Threads::Threads)
     else()
       message(STATUS "XOLOTL_BUILD_HY4F: src/hy4f vendored (Maya v1.1.66, MIT); the engine binary is gated on "
                      "XOLOTL_HY4F_COMPAT (see reports/hy4-port-a1.md).  A1's type table is built and tested.")

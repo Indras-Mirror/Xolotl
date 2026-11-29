@@ -1,5 +1,8 @@
-# src/hy4f - Project Maya's Hy4 flash engine, vendored (MIT)
+# src/hy4f - Xolotl-hy4: the Hy4-flash engine, built from Project Maya's hy4f (MIT)
 
+
+**Xolotl-hy4** (binary `xolotl-hy4`, CMake option `XOLOTL_BUILD_HY4F`) is Xolotl's name for this engine; the code
+comes from Project Maya and keeps their credit (CREDITS.md, LICENSE here).
 Imported from **Project Maya** (`alesha-pro/project-maya`, branch `hy4-flash`, MIT), worktree
 `/media/Crucial1TB/ext-src/project-maya-hy4` at commit `4c7cc48` ("hy4f: fall back to writable pinned
 RAM when read-only Engram pinning is unsupported"), engine version v1.1.66 (2026-11-29).  Engine files
