@@ -12,6 +12,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -318,6 +319,23 @@ private:
     // y[t*ldy + y_off + n] = x[t*ldx + :] . W[n]   (ldx defaults to K)
     void matmul(const Linear& W, const float* x, int T, float* y, int ldy, int y_off, int ldx = 0) {
         if (!ldx) ldx = int(W.K);
+#ifdef NOMIC_GEMM_AVX2
+        if (W.type == GGML_TYPE_F16 && W.K % 8 == 0 && !std::getenv("NOMIC_F16_GGML")) {   // f16 tile GEMM, f32 activations
+            const int64_t N = W.N, RBf = 16, nrbf = (N + RBf - 1) / RBf, TBf = 48;
+            std::atomic<int64_t> nextf{0};
+            pool_.run([&](int, int) {
+                for (;;) {
+                    const int64_t b = nextf.fetch_add(1, std::memory_order_relaxed);
+                    if (b >= nrbf) break;
+                    const int r0 = int(b * RBf), r1 = int(std::min<int64_t>(N, r0 + RBf));
+                    for (int t0 = 0; t0 < T; t0 += int(TBf))
+                        nomic_gemm::f16_rows(int(W.K), (const uint16_t*) W.data.data(), r0, r1, x + size_t(t0) * ldx, ldx,
+                                             std::min<int>(int(TBf), T - t0), y + size_t(t0) * ldy, ldy, y_off);
+                }
+            });
+            return;
+        }
+#endif
         const auto* tw = ggml_get_type_traits_cpu(W.type);
         const ggml_type vt = tw->vec_dot_type;
         const auto* tv = ggml_get_type_traits_cpu(vt);

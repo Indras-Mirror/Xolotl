@@ -96,4 +96,51 @@ inline void q8_0_rows(int K, const uint8_t* W, size_t wrb, const float* dW, int 
 #endif
 }
 
+
+// F16 weights x F32 activations: y[t*ldy + yoff + r] = W[r] . X[t*ldx], 4 rows x 3 tokens per tile, f32 FMA.  The
+// activations stay f32 (ggml's F16 vec_dot rounds them to f16 first), so this is also closer to the f32 reference.
+#ifdef NOMIC_GEMM_AVX2
+template <int RM, int RN>
+static inline void tile_f16(int K, const uint16_t* const* w, const float* const* x, float* const* y, int r0) {
+    __m256 acc[RN][RM];
+    for (int j = 0; j < RN; j++) for (int i = 0; i < RM; i++) acc[j][i] = _mm256_setzero_ps();
+    for (int k = 0; k < K; k += 8) {
+        __m256 wv[RM];
+        for (int i = 0; i < RM; i++) wv[i] = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (w[i] + k)));
+        for (int j = 0; j < RN; j++) {
+            const __m256 xv = _mm256_loadu_ps(x[j] + k);
+            for (int i = 0; i < RM; i++) acc[j][i] = _mm256_fmadd_ps(wv[i], xv, acc[j][i]);
+        }
+    }
+    for (int j = 0; j < RN; j++) for (int i = 0; i < RM; i++) y[j][r0 + i] = hsum(acc[j][i]);
+}
+#endif
+
+// Rows [r0, r1) of an F16 matrix (row stride K halves) against tokens [0, T) of f32 X (row stride ldx floats).
+// Needs K % 8 == 0 (nomic: 768 / 3072).  Returns false when the fast path does not apply (caller falls back).
+inline bool f16_rows(int K, const uint16_t* W, int r0, int r1, const float* X, int ldx, int T, float* y, int ldy, int yoff) {
+#ifdef NOMIC_GEMM_AVX2
+    if (K % 8) return false;
+    int r = r0;
+    for (; r + 4 <= r1; r += 4) {
+        const uint16_t* w[4]; for (int i = 0; i < 4; i++) w[i] = W + size_t(r + i) * K;
+        int t = 0;
+        for (; t + 3 <= T; t += 3) {
+            const float* x[3]; float* yy[3];
+            for (int j = 0; j < 3; j++) { x[j] = X + size_t(t + j) * ldx; yy[j] = y + size_t(t + j) * ldy + yoff; }
+            tile_f16<4, 3>(K, w, x, yy, r);
+        }
+        for (; t < T; t++) { const float* x[1] = {X + size_t(t) * ldx}; float* yy[1] = {y + size_t(t) * ldy + yoff}; tile_f16<4, 1>(K, w, x, yy, r); }
+    }
+    for (; r < r1; r++) {
+        const uint16_t* w[1] = {W + size_t(r) * K};
+        for (int t = 0; t < T; t++) { const float* x[1] = {X + size_t(t) * ldx}; float* yy[1] = {y + size_t(t) * ldy + yoff}; tile_f16<1, 1>(K, w, x, yy, r); }
+    }
+    return true;
+#else
+    (void) K; (void) W; (void) r0; (void) r1; (void) X; (void) ldx; (void) T; (void) y; (void) ldy; (void) yoff;
+    return false;
+#endif
+}
+
 }  // namespace nomic_gemm
