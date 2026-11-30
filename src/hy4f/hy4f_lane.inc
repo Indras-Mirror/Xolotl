@@ -34,6 +34,7 @@ struct Lane {
     std::vector<float> ff;
     uint64_t n_req = 0, n_groups = 0, n_slots = 0;
     double busy = 0, t_prep = 0, t_gu = 0, t_qh = 0, t_dn = 0;   // (seconds: a request's stages)
+    double gap = 0;   // HY4F_SPLIT_FIT: ack -> this request's arrival = device time the lane did not overlap
 
     static void idle(clk::time_point last) {
         const auto dt = clk::now() - last;
@@ -163,10 +164,13 @@ struct Lane {
         t_prep += sec(c0, c1), t_gu += sec(c1, c2), t_qh += sec(c2, c3), t_dn += sec(c3, c4);
         n_groups += ng;
         n_slots += mail->n_slots;
+        // HY4F_SPLIT_FIT: this layer's measured lane span and group/slot counts (hy4f_split_fit.hpp; Strata PR #7120)
+        if (m->split_on) m->split_observe(il, (uint64_t) mail->n_slots, (uint64_t) ng, sec(c0, c4), gap);
     }
     void boss_loop() {
         unsigned last = 0;
         auto t_last = clk::now();
+        auto t_ack = t_last;
         while (!quit.load(std::memory_order_relaxed)) {
             const unsigned r = *(volatile const unsigned*) &mail->req;
             if (r == last) {
@@ -174,11 +178,13 @@ struct Lane {
                 continue;
             }
             const auto a = clk::now();
+            // since the last ack: the device time the lane did not overlap (the fit's g0 proxy; polling bounds it)
+            if (n_req) gap = std::min(0.5, std::chrono::duration<double>(a - t_ack).count());
             serve();
             last = r;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             *(volatile unsigned*) &mail->ack = r;
-            t_last = clk::now();
+            t_last = t_ack = clk::now();
             busy += std::chrono::duration<double>(t_last - a).count();
             ++n_req;
         }

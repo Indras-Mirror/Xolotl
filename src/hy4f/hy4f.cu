@@ -28,6 +28,8 @@
 #include "hy4f_q3packed.cuh"
 #include "hy4f_expert_q8.cuh"
 #include "hy4f_row_bytes.hpp"   // T_* ids, row_bytes(), block_elems() (Hy4-port A1: IQ1_S/IQ4_NL/IQ4_XS/IQ1_M)
+#include "hy4f_split_fit.hpp"   // HY4F_SPLIT_FIT=1: per-layer CPU/PCIe miss split (Strata PR #7120, MIT)
+#include "hy4f_heat.hpp"        // HY4F_HEAT=1: online expert heat + admission (Strata PR #7120, MIT)
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "ggml.h"
@@ -256,6 +258,12 @@ struct Model::Impl {
     uint64_t win_picks = 0, win_hits = 0, win_hot = 0;
     double adapt_margin = 3.0;   // picks a host expert must lead a resident by (a swap costs about as much as ten misses)
     std::vector<uint8_t> swap_rows;
+    // HY4F_HEAT=1 (Strata PR #7120, MIT): the swap policy on online pick counts, miss-inclusive, instead of off_score's
+    // decayed counts with an age hysteresis.  HY4F_SPLIT_FIT=1: the split lane's per-layer PCIe share from the fit.
+    strata::hy4f::ExpertHeat expert_heat;
+    strata::hy4f::SplitFit split_fit;
+    bool heat_on = false, split_on = false, split_applied = false;
+    int split_every = 8, split_calls = 0;
     uint8_t* swap_pinned = nullptr;   // one base record on its way into a hot slot
     size_t swap_pinned_bytes = 0;
     std::map<int, std::vector<double>> off_score;  // layer -> [expert id in the engine] decayed picks
@@ -838,6 +846,12 @@ struct Model::Impl {
             });
             if (!off_auto) plan_residency(g, off_budget);
         }
+        if (const char* h = std::getenv("HY4F_HEAT")) heat_on = std::atoi(h) != 0;
+        if (heat_on) {
+            expert_heat.reset((size_t) (L + 1) * n_exp);   // keyed by the model's expert id, so a swap keeps an expert's heat
+            adapt = true;                           // (an admission swap needs the adapt window; HY4F_HEAT implies it)
+            if (o.verbose) std::fprintf(stderr, "hy4f: expert heat on: online pick counts, miss-inclusive admission\n");
+        }
     }
 
     // shard g's VRAM residents within `budget` bytes: the hybrid's hot tier first, then the next hottest experts
@@ -1038,6 +1052,101 @@ struct Model::Impl {
         s.w[name] = w;
     }
 
+    // HY4F_SPLIT_FIT=1: the pinned host-to-device bandwidth the PCIe side of the fit is priced with (GB/s). One 32 MiB
+    // copy, three samples, the best. A zero return disables the fit (today's fixed fraction stays in force).
+    static double measure_h2d_gbps(int dev) {
+        const size_t bytes = size_t(32) << 20;
+        void* d = nullptr;
+        void* h = nullptr;
+        cudaStream_t st = nullptr;
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        double best = 0;
+        if (cudaSetDevice(dev) != cudaSuccess) return 0;
+        if (cudaMalloc(&d, bytes) != cudaSuccess || cudaHostAlloc(&h, bytes, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            if (d) cudaFree(d);
+            if (h) cudaFreeHost(h);
+            return 0;
+        }
+        std::memset(h, 0xa5, bytes);
+        if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+            HY_CK(cudaMemcpyAsync(d, h, bytes, cudaMemcpyHostToDevice, st));
+            HY_CK(cudaStreamSynchronize(st));                     // (the first copy warms the mapping)
+            for (int i = 0; i < 3; ++i) {
+                HY_CK(cudaEventRecord(e0, st));
+                HY_CK(cudaMemcpyAsync(d, h, bytes, cudaMemcpyHostToDevice, st));
+                HY_CK(cudaEventRecord(e1, st));
+                HY_CK(cudaStreamSynchronize(st));
+                float ms = 0;
+                if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms > 0)
+                    best = std::max(best, (double) bytes / (ms * 1e6));
+            }
+        }
+        if (e0) cudaEventDestroy(e0);
+        if (e1) cudaEventDestroy(e1);
+        if (st) cudaStreamDestroy(st);
+        if (d) cudaFree(d);
+        if (h) cudaFreeHost(h);
+        HY_CK(cudaGetLastError());
+        return best;
+    }
+
+    // HY4F_SPLIT_FIT=1: start the per-layer CPU/PCIe split fit (Strata PR #7120, MIT; hy4f_split_fit.hpp).  Needs the
+    // split lane on one GPU over non-hybrid experts - the only path with k_split_lane's per-layer PCIe share - and the
+    // multi-shape capture the re-capture rides on; otherwise it stays off and HY4F_PCIE_FRAC keeps control.
+    void split_start() {
+        const char* v = std::getenv("HY4F_SPLIT_FIT");
+        if (!v || !std::atoi(v)) return;
+        if (!offload || lanes.empty()) {
+            std::fprintf(stderr, "hy4f: HY4F_SPLIT_FIT needs the expert offload and HY4F_CPU_LANE; off\n");
+            return;
+        }
+        if (S != 1 || hybrid) {
+            std::fprintf(stderr, "hy4f: HY4F_SPLIT_FIT fits the split lane of one GPU over non-hybrid experts; off\n");
+            return;
+        }
+        if (!short_graphs) {
+            std::fprintf(stderr, "hy4f: HY4F_SPLIT_FIT needs HY4F_SHORT_GRAPH (its re-capture); off\n");
+            return;
+        }
+        const double bw = measure_h2d_gbps(sh[0].dev);
+        if (bw <= 0) {
+            std::fprintf(stderr, "hy4f: HY4F_SPLIT_FIT could not measure the pinned H2D bandwidth; off\n");
+            return;
+        }
+        split_fit.init(L + 1, bw);
+        for (const auto& entry : off_stride) split_fit.set_stride(entry.first, entry.second);
+        if (const char* e = std::getenv("HY4F_SPLIT_EVERY")) split_every = std::max(1, std::atoi(e));
+        split_on = true;
+        if (o.verbose)
+            std::fprintf(stderr, "hy4f: split fit on: pinned H2D %.2f GB/s, %d layers, %d fitted by a previous run\n",
+                         bw, L + 1, split_fit.fitted_layers());
+    }
+    // one request of the CPU lane: its slots, groups and own span feed the per-layer CPU fit
+    void split_observe(int il, uint64_t slots, uint64_t groups, double ms, double gap_ms) {
+        if (split_on) split_fit.observe(il, slots, groups, ms, gap_ms);
+    }
+    // between steps: refit and, once it is ready, re-capture the decode graphs so the per-layer split is live
+    void split_update() {
+        if (!split_on || split_applied) return;
+        if (++split_calls % split_every) return;
+        if (split_fit.fitted_layers() < std::max(2, (L + 1) / 2)) return;
+        if (!split_fit.decide()) return;
+        if (!recapture_split()) {
+            std::fprintf(stderr, "hy4f: split fit: the decode re-capture failed; keeping the captured split\n");
+            return;
+        }
+        split_fit.commit();
+        split_applied = true;
+        if (o.verbose) {
+            std::fprintf(stderr, "hy4f: split fit applied (decision %llu): PCIe groups a layer",
+                         (unsigned long long) split_fit.decision_count());
+            for (int il = dense_lead; il < L; ++il) std::fprintf(stderr, " %d", split_fit.k(il));
+            std::fprintf(stderr, "\n");
+        }
+    }
+
     // the routing counts since the last call go to the cumulative statistics and the adaptation scores
     void harvest_routes() {
         if (sh.empty() || !sh[0].rstat) return;
@@ -1059,6 +1168,7 @@ struct Model::Impl {
                 for (int l = 0; l < own[s.g + 1] - own[s.g]; ++l) {
                     const int id = own[s.g] + l, e = offload ? off_perm.at(il)[id] : id;
                     const size_t i = (size_t) il * nl_max + l, k = (size_t) il * n_exp + e;
+                    if (heat_on && h[i]) expert_heat.observe(k, h[i]);   // (every routed pick: resident and host alike)
                     cum_dec[k] += h[i];
                     cum_rows[k] += s.pf_rows[i];
                     cum_touch[k] += s.pf_touch[i];
@@ -1077,6 +1187,7 @@ struct Model::Impl {
                 }
             }
         }
+        if (heat_on && tokens > 0) expert_heat.advance_tokens((uint64_t) std::llround(tokens));   // (the heat's lazy decay)
         if (!adapt) return;
         const double decay = std::exp(-tokens / adapt_horizon);
         for (auto& [il, score] : off_score) {
@@ -1094,11 +1205,12 @@ struct Model::Impl {
     };
     // pass 0: the best tier (the hybrid's hot one / the VRAM set) against everything below; pass 1: the hybrid's
     // cold VRAM tier against the host
-    void plan_swaps(std::vector<Swap>& plan, int pass) const {
+    void plan_swaps(std::vector<Swap>& plan, int pass) {
         const int nl = n_exp / S, last = L + (has_mtp ? 1 : 0);
         std::vector<int> res, host;
         for (int il = dense_lead; il < last; ++il) {
             const auto& score = off_score.at(il);
+            const auto& perm = off_perm.at(il);
             for (int g = 0; g < S; ++g) {
                 const OffLayer& ol = sh[g].off.at(il);
                 if (pass == 1 && !ol.hybrid) continue;
@@ -1110,12 +1222,20 @@ struct Model::Impl {
                     else host.push_back(l);
                 }
                 const int base = g * nl;
-                std::sort(res.begin(), res.end(), [&](int a, int b) { return score[base + a] < score[base + b]; });
-                std::sort(host.begin(), host.end(), [&](int a, int b) { return score[base + a] > score[base + b]; });
+                // HY4F_HEAT=1: an expert's weight is its online pick count (miss-inclusive; Strata PR #7120, MIT)
+                // rather than the decayed adaptation score, and admission needs a strict lead over the victim.
+                const bool use_heat = heat_on;
+                auto value = [&](int l) -> double {
+                    return use_heat ? (double) expert_heat.score((size_t) il * n_exp + perm[base + l]) : score[base + l];
+                };
+                std::sort(res.begin(), res.end(), [&](int a, int b) { return value(a) < value(b); });
+                std::sort(host.begin(), host.end(), [&](int a, int b) { return value(a) > value(b); });
                 const bool hot_tier = pass == 0 && ol.hybrid;   // (a quality tier: a wider hysteresis)
                 for (size_t i = 0; i < res.size() && i < host.size(); ++i) {
-                    if (score[base + host[i]] <= (hot_tier ? 1.5 : 1.25) * score[base + res[i]] + (hot_tier ? adapt_margin + 5.0 : adapt_margin)) break;
-                    plan.push_back({score[base + host[i]] - score[base + res[i]], il, g, res[i], host[i]});
+                    if (use_heat) {
+                        if (value(host[i]) <= value(res[i]) + (hot_tier ? 5.0 : 0.0)) break;
+                    } else if (score[base + host[i]] <= (hot_tier ? 1.5 : 1.25) * score[base + res[i]] + (hot_tier ? adapt_margin + 5.0 : adapt_margin)) break;
+                    plan.push_back({value(host[i]) - value(res[i]), il, g, res[i], host[i]});
                 }
             }
         }
@@ -1246,6 +1366,16 @@ struct Model::Impl {
             std::fprintf(stderr, "hy4f: CPU lane %d stages, ms a request: prepare %.3f, gate/up %.3f, quantize h %.3f, down %.3f\n", ln->g,
                          ln->n_req ? 1e3 * ln->t_prep / ln->n_req : 0.0, ln->n_req ? 1e3 * ln->t_gu / ln->n_req : 0.0,
                          ln->n_req ? 1e3 * ln->t_qh / ln->n_req : 0.0, ln->n_req ? 1e3 * ln->t_dn / ln->n_req : 0.0);
+        if (split_on) {
+            if (o.verbose) split_fit.report();
+            split_fit.dump();
+            std::fprintf(stderr, "hy4f: split fit: %llu decisions, %llu re-captures, %d of %d layers fitted\n",
+                         (unsigned long long) split_fit.decision_count(), (unsigned long long) split_fit.commit_count(),
+                         split_fit.fitted_layers(), L + 1);
+        }
+        if (heat_on && o.verbose)
+            std::fprintf(stderr, "hy4f: expert heat: %llu picks observed online\n",
+                         (unsigned long long) expert_heat.observed());
         if (route_stats.empty()) return;
         std::FILE* f = std::fopen(route_stats.c_str(), "w");
         if (!f) return;
@@ -2024,6 +2154,7 @@ bool Model::load(const Options& o, std::string& err) {
         }
         d.lane_start();
         d.abl_setup();
+        d.split_start();   // HY4F_SPLIT_FIT: before the decode graphs are captured, so a loaded fit is baked in
         if (d.graphs && std::getenv("HY4F_OLD_DECODE")) d.capture();
         if (d.graphs) d.dec_setup();
         if (o.verbose)
@@ -2218,6 +2349,7 @@ bool Model::verify(const int32_t* toks, int T, int64_t pos, float* logits, int32
         d.dec_launch(false, T, false, logits != nullptr);
         d.pos_next = pos + T;
         if (d.adapt && ++d.adapt_calls % d.adapt_every == 0) d.rebalance(d.adapt_step_swaps);
+        d.split_update();   // HY4F_SPLIT_FIT: refit after the step's lane requests (devices are idle here)
         if (logits) std::memcpy(logits, d.hlogT, sizeof(float) * T * d.V);
         if (argmax)
             for (int t = 0; t < T; ++t) {

@@ -1039,10 +1039,15 @@ void d_ffn(Shard& s, DShard& d, int il, int T, bool mtp, bool ready = false, con
         }();
         static const int heavy = [] { const char* h = std::getenv("HY4F_PCIE_HEAVY"); return h && std::atoi(h) ? 1 : 0; }();
         const int single_mapped = S == 1 && mapped_opt ? std::clamp(std::atoi(mapped_opt), 0, n_used) : 0;
+        // HY4F_SPLIT_FIT=1: this layer's PCIe group count from the measured fit (hy4f_split_fit.hpp, Strata PR #7120,
+        // MIT), heavy-first - one PCIe read serves every token of a group while the lane pays per token.  With the fit
+        // unset the fixed HY4F_SINGLE_PCIE_GROUPS / HY4F_PCIE_FRAC inputs are exactly as before.
+        const int mapped = split_on && S == 1 ? split_fit.k(il) : single_mapped;
+        const int heavy_first = split_on ? 1 : heavy;
         k_split_lane<<<1, 256, 0, s.st>>>(d.mg_n, d.mg_exp, d.mg_off, d.mg_slot, ofl->n_res, ofl->n_res, ofl->vmap, nullptr,
                                           d.ha_n, d.ha_exp, d.ha_off, d.ha_slot, d.hb_n, d.ne_ptr, d.hb_off, d.hb_slot,
-                                          d.mail, d.lane_seq, d.lane_info, d.xm, xmc, T, il, single_mapped, ofl->device_scratch_index,
-                                          S == 1 ? frac256 : 0, heavy);
+                                          d.mail, d.lane_seq, d.lane_info, d.xm, xmc, T, il, mapped, ofl->device_scratch_index,
+                                          S == 1 && !split_on ? frac256 : 0, heavy_first);
         g_n = d.ha_n, g_exp = d.ha_exp, g_off = d.ha_off, g_slot = d.ha_slot;
     }
     if (pipeline) {
@@ -1393,6 +1398,96 @@ void dec_setup() {
         if (df_nl) df_capture(s);
         HY_CK(cudaDeviceSynchronize());
     }
+}
+
+// HY4F_SPLIT_FIT: re-capture the decode graphs so the measured per-layer CPU/PCIe split takes effect.  The split is
+// k_split_lane's mapped-groups argument, baked into each captured graph, so the fit is applied by capturing the shape
+// set dec_setup() captured again - same calls, same flags - with the fit's per-layer group counts (hy4f_split_fit.hpp,
+// Strata PR #7120, MIT).  Runs between steps with every device idle (the caller syncs); on any failure the current
+// graphs stay in place and the caller leaves the fixed split in force.
+bool recapture_split() {
+    if (!short_graphs) return false;
+    auto swap = [&](DecodeGraph& g, int mode, cudaGraph_t gr) {
+        cudaGraphExec_t ne = nullptr;
+        if (g.active == mode) HY_CK(cudaGraphInstantiate(&ne, gr, 0));
+        cudaGraph_t old = g.shape[mode];
+        g.shape[mode] = gr;
+        if (ne) {
+            if (g.exec) HY_CK(cudaGraphExecDestroy(g.exec));
+            g.exec = ne;
+        }
+        if (old) HY_CK(cudaGraphDestroy(old));
+    };
+    bool ok = true;
+    for (auto& s : sh) {
+        DShard& d = dsh[s.g];
+        HY_CK(cudaSetDevice(s.dev));
+        if (cudaStreamSynchronize(s.st) != cudaSuccess) return false;
+        try {
+            for (int mode : {0, 2, 1}) {
+                if (mode == 2 && !sparse_limit) continue;
+                for (int T = 1; T <= DT; ++T) {
+                    const bool dense_dsa = mode == 1, sparse_dsa = mode == 2;
+                    const bool early_inputs = mode == 0 && short_graphs && sparse_limit &&
+                                              std::getenv("HY4F_INDEX_INPUT") && std::getenv("HY4F_INDEX_OVERLAP");
+                    cudaGraph_t gr = nullptr;
+                    kn::native_mmvq_set_multi_exact(T >= 5 && !std::getenv("HY4F_FAST_T56"));
+                    HY_CK(cudaStreamBeginCapture(s.st, cudaStreamCaptureModeThreadLocal));
+                    try {
+                        verify_ops(s, d, T, dense_dsa, sparse_dsa, early_inputs);
+                    } catch (...) {
+                        cudaGraph_t dropped = nullptr;
+                        cudaStreamEndCapture(s.st, &dropped);
+                        if (dropped) cudaGraphDestroy(dropped);
+                        kn::native_mmvq_set_multi_exact(false);
+                        throw;
+                    }
+                    HY_CK(cudaStreamEndCapture(s.st, &gr));
+                    kn::native_mmvq_set_multi_exact(false);
+                    swap(d.gv[T], mode, gr);
+                    if (has_mtp) {   // (the MTP layer's own experts take the same split)
+                        cudaGraph_t gm = nullptr;
+                        kn::native_mmvq_set_multi_exact(T >= 5 && !std::getenv("HY4F_FAST_T56"));
+                        HY_CK(cudaStreamBeginCapture(s.st, cudaStreamCaptureModeThreadLocal));
+                        try {
+                            mtp_ops(s, d, T, false, dense_dsa, sparse_dsa);
+                        } catch (...) {
+                            cudaGraph_t dropped = nullptr;
+                            cudaStreamEndCapture(s.st, &dropped);
+                            if (dropped) cudaGraphDestroy(dropped);
+                            kn::native_mmvq_set_multi_exact(false);
+                            throw;
+                        }
+                        HY_CK(cudaStreamEndCapture(s.st, &gm));
+                        kn::native_mmvq_set_multi_exact(false);
+                        swap(d.gm[T], mode, gm);
+                        if (T == 1) {
+                            cudaGraph_t gc = nullptr;
+                            kn::native_mmvq_set_multi_exact(false);
+                            HY_CK(cudaStreamBeginCapture(s.st, cudaStreamCaptureModeThreadLocal));
+                            try {
+                                mtp_ops(s, d, 1, true, dense_dsa, sparse_dsa);
+                            } catch (...) {
+                                cudaGraph_t dropped = nullptr;
+                                cudaStreamEndCapture(s.st, &dropped);
+                                if (dropped) cudaGraphDestroy(dropped);
+                                throw;
+                            }
+                            HY_CK(cudaStreamEndCapture(s.st, &gc));
+                            swap(d.gc, mode, gc);
+                        }
+                    }
+                }
+            }
+            HY_CK(cudaStreamSynchronize(s.st));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "hy4f: split fit re-capture: %s\n", e.what());
+            ok = false;
+            break;
+        }
+    }
+    kn::native_mmvq_set_multi_exact(false);
+    return ok;
 }
 
 float mtp_max(int rank) const { return hmargv[rank * (compact_io ? 2 : 1)]; }

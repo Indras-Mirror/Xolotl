@@ -6,8 +6,8 @@ comes from Project Maya and keeps their credit (CREDITS.md, LICENSE here).
 Imported from **Project Maya** (`alesha-pro/project-maya`, branch `hy4-flash`, MIT), worktree
 `/media/Crucial1TB/ext-src/project-maya-hy4` at commit `4c7cc48` ("hy4f: fall back to writable pinned
 RAM when read-only Engram pinning is unsupported"), engine version v1.1.66 (2026-11-29).  Engine files
-are unmodified except the type-table split described below; nothing under this directory is original to
-Xolotl.
+are unmodified except the type-table split described below and the two opt-in placement policies ported from Strata
+PR #7120 ("Placement policies from Strata PR #7120" below); nothing else under this directory is original to Xolotl.
 
 ## Licence
 
@@ -65,3 +65,41 @@ So the next slice is an adapter: port those five kernel families from Maya (MIT)
 under a `hy4f`-scoped namespace, or add a thin `src/hy4f/hy4f_xolotl_glue.{hpp,cu}` that maps hy4f's
 calls onto Xolotl's.  `reports/hy4-port-a1.md` records this with file:line evidence and the A0/A2 GPU
 gate the conductor runs once the engine links.
+
+## Placement policies from Strata PR #7120 (sjl623), MIT - both opt-in, both default OFF
+
+Two expert-placement policies were ported from **Strata PR #7120** (`sjl623/Strata`, head `f2420bc`, MIT,
+"Copyright (c) 2026 Niko1221 and the Strata contributors"): `engine/src/hy4flash_gguf/cpu_split_fit.hpp` +
+`engine/include/strata/hy4flash_gguf/pcie_model.hpp` + `window_supply.inc` `Balance`, and
+`engine/include/strata/hy4flash_gguf/expert_heat.hpp` + `forward.cu:957-1195`.  Their logic was rewritten to this
+engine's conventions; nothing is copied verbatim except the algorithm.  Placement only decides **where** an expert
+runs, never what it computes, so with either env set the model output must stay bit-identical (the gate's dump check).
+
+**`HY4F_SPLIT_FIT=1`** replaces the fixed `HY4F_PCIE_FRAC` / `HY4F_SINGLE_PCIE_GROUPS` share of an offload layer's
+host experts that the device reads in place over PCIe (the rest go to the CPU lane).  Per layer and online, a
+least-squares fit of the lane's own served span (`a + c*slots`, ridge and non-negativity as in their `PcieModel`)
+meets a PCIe cost measured once at load as record bytes / a pinned host-to-device bandwidth probe, and the split is
+the `k` host groups whose `max(lane, device)` time is smallest (their `pick`), heavy groups first.  The device side is
+`g0 + k*pcie`, where `g0` is the measured ack-to-next-request gap (the device time the lane did not overlap) and
+`pcie` the record bytes over the measured bandwidth; the model is honest about what it cannot see (see residuals).
+`k` is `k_split_lane`'s mapped-groups argument, i.e. baked into each captured decode graph, so the fit is applied by
+one re-capture of the shape set (`recapture_split()`); after that it keeps measuring and reports.  Needs
+`HY4F_EXPERT_VRAM_MB`, `HY4F_CPU_LANE`, one GPU, non-hybrid experts and `HY4F_SHORT_GRAPH`; otherwise it prints why
+and stays off.  `HY4F_SPLIT_FIT_OUT=<file>` writes the per-layer fit at exit and, pointed at an existing file (or
+`HY4F_SPLIT_FIT_IN=<file>`), seeds the next run's `a`, `c` and `k` like `HY4F_EXPERT_PROFILE` does for placement;
+`HY4F_SPLIT_EVERY=<n>` is the refit cadence in steps (default 8).
+
+**`HY4F_HEAT=1`** replaces the `HY4F_EXPERT_ADAPT` swap weight: an exact online pick count per (layer, expert) that
+halves every 100 processed tokens (their `ExpertHeat`) instead of `off_score`'s decayed picks with an age margin, and
+admission needs the incoming host expert to beat the victim's heat strictly (hot-tier swaps keep their lead of 5).
+The counts come from the same route-stat readback, so every routed pick counts - resident or host - exactly like a
+miss-inclusive count in their `plan_slots`.  It implies `HY4F_EXPERT_ADAPT` (the swap window is the adapt one); turn
+heat off to get the old hysteresis back.
+
+Residuals.  (1) The device's per-layer expert time is not measurable from the host inside a captured graph without
+a kernel change: the faithful `g` fit would need `k_split_lane`/`k_wait_lane` to write `clock64()`/`globaltimer`
+into the lane mail so the host could read the device's actual span.  Today the split fit prices PCIe from a measured
+memcpy bandwidth (an upper bound for kernel zero-copy reads) and a poll-quantised ack gap, so the chosen `k` is a
+model, not a measured optimum; the kernel change is the next step and belongs to the conductor (kernel lane).
+(2) The fit is applied by one re-capture, not continuously (also a kernel/parameter change: a device-resident
+split table would remove it).  (3) `HY4F_SPLIT_FIT` is single-GPU only, like the fraction it replaces.
