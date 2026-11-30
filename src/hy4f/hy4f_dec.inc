@@ -945,9 +945,47 @@ void d_ffn(Shard& s, DShard& d, int il, int T, bool mtp, bool ready = false, con
     const bool grouped = !std::getenv("HY4F_IDS_LOOP");
     const bool use_router16 = n_exp == 512 && K == 16 && !std::getenv("HY4F_OLD_ROUTER");
     const bool fuse_groups = use_router16 && T == 1 && grouped && std::getenv("HY4F_GROUP_MATCH");
+    // HY4F_ROUTE_RESIDENT=<margin> (Xolotl, EXPERIMENTAL, opt-in, LOSSY): residency-biased routing inside kd_router16 -
+    // a non-resident expert at rank >= HY4F_ROUTE_RESIDENT_LO (default 8) of the top-16 is swapped for the best resident
+    // one within <margin> of selection score (sigmoid prob + bias).  Expert offload with one shard only.
+    // HY4F_ROUTE_RESIDENT_STATS=1 prints the swap counters at exit.
+    static const float rr_margin = [] {
+        const char* v = std::getenv("HY4F_ROUTE_RESIDENT");
+        return v && *v ? (float) std::atof(v) : -1.0f;
+    }();
+    static const int rr_lo = [] {
+        const char* v = std::getenv("HY4F_ROUTE_RESIDENT_LO");
+        return v && *v ? std::clamp(std::atoi(v), 0, 16) : 8;
+    }();
+    static int rr_dev = 0;
+    static const bool rr_stats = [] {
+        const char* v = std::getenv("HY4F_ROUTE_RESIDENT_STATS");
+        if (!(v && std::atoi(v))) return false;
+        std::atexit([] {
+            unsigned long long h[4] = {};
+            if (cudaSetDevice(rr_dev) == cudaSuccess && cudaMemcpyFromSymbol(h, g_hy4_route_stats, sizeof h) == cudaSuccess)
+                std::fprintf(stderr, "hy4f: route-resident stats: tail non-resident %llu, swaps %llu, non-resident picks "
+                             "%llu -> %llu\n", h[0], h[1], h[2], h[3]);
+        });
+        return true;
+    }();
+    const OffLayer* rr_ofl = offload ? &s.off.at(il) : nullptr;
+    const bool rr_on = use_router16 && rr_margin >= 0.0f && rr_ofl && e0 == 0 && e1 == 512 && rr_ofl->n == 512 &&
+                       rr_ofl->n_res < rr_ofl->n;
+    if (rr_margin >= 0.0f) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            rr_dev = s.dev;
+            std::fprintf(stderr, "hy4f: HY4F_ROUTE_RESIDENT margin %g ranks %d..15 (LOSSY)%s\n", rr_margin, rr_lo,
+                         use_router16 && offload && S == 1 ? "" : " - inactive: needs the 512x16 router, expert offload, one shard");
+        }
+    }
     if (use_router16)
         kd_router16<<<T, 512, 0, s.st>>>(d.lg, f32(s, P + "exp_probs_b.bias"), w_scale, e0, e1, d.eloc, d.ew,
-                                         fuse_groups ? d.mg_n : nullptr, d.mg_exp, d.mg_off, d.mg_slot);
+                                         fuse_groups ? d.mg_n : nullptr, d.mg_exp, d.mg_off, d.mg_slot,
+                                         rr_on ? rr_ofl->n_res : -1, rr_on ? rr_ofl->device_scratch_index : nullptr,
+                                         rr_margin, rr_lo, rr_on && rr_stats);
     else {
         router(s, d.lg, f32(s, P + "exp_probs_b.bias"), T, d.eids, d.ew);
         kd_local_ids<<<1, 128, 0, s.st>>>(d.eids, d.eloc, T * K, e0, e1);

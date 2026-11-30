@@ -1204,6 +1204,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       target_compile_options(xolotl-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
       find_package(Threads REQUIRED)
       target_link_libraries(xolotl-hy4 PRIVATE Threads::Threads)
+      # HY4F_ROUTE_RESIDENT: kd_router16's residency bias against a host reference (synthetic, GPU, no model);
+      # the same arch list and --use_fast_math as the engine, so it tests the engine's code generation
+      add_executable(hy4f_route_resident_parity EXCLUDE_FROM_ALL tests/hy4f/hy4f_route_resident_parity.cu)
+      set_target_properties(hy4f_route_resident_parity PROPERTIES CUDA_ARCHITECTURES "${HY4F_CUDA_ARCHITECTURES}")
+      target_include_directories(hy4f_route_resident_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4f ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+      target_compile_options(hy4f_route_resident_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+      add_test(NAME hy4f_route_resident_parity COMMAND hy4f_route_resident_parity)
     else()
       message(STATUS "XOLOTL_BUILD_HY4F: src/hy4f vendored (Maya v1.1.66, MIT); the engine binary is gated on "
                      "XOLOTL_HY4F_COMPAT (see reports/hy4-port-a1.md).  A1's type table is built and tested.")

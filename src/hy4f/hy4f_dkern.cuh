@@ -1236,14 +1236,33 @@ __device__ __forceinline__ unsigned long long router_winner(unsigned long long v
     const unsigned long long other = __shfl_xor_sync(0xffffffffu, v, dist);
     return (other > v) == want_max ? other : v;
 }
+// HY4F_ROUTE_RESIDENT (Xolotl, EXPERIMENTAL, opt-in, LOSSY): residency-biased routing, the semantics of our
+// native_route_resident (src/kernels/cuda/native_router.cu) on Hy4's sigmoid top-16.  n_res >= 0 turns it on (single
+// shard only: e0 == 0, e1 == 512, so engine id == local id).  After the exact top-16, the ranks rank_lo..15 are visited
+// in order; a non-resident one (local >= n_res and no scratch copy) is replaced, in its slot, by the best resident
+// expert not already picked (selection score prob + bias, strictly greater wins, lower index on ties) when the score
+// gap is <= margin.  The weights are then the router's own normalisation over the final set, so a token without a swap
+// keeps the exact bits.  rstats -> g_hy4_route_stats (4 x u64): tail non-resident entries seen, swaps, non-resident
+// before, after (a __device__ global: no allocation, so it is safe inside a graph capture).
+__device__ unsigned long long g_hy4_route_stats[4];
 __global__ void kd_router16(const float* logits, const float* bias, float scale, int e0, int e1,
-                            int* local, float* weights, int* ng, int* gexp, int* goff, int* gslot) {
+                            int* local, float* weights, int* ng, int* gexp, int* goff, int* gslot,
+                            int n_res = -1, const int* scratch_index = nullptr, float margin = 0.0f, int rank_lo = 16,
+                            bool rstats = false) {
     __shared__ float prob[512];
     __shared__ unsigned long long run[2][256];
+    __shared__ float sc[512];
+    __shared__ unsigned char resf[512], used[512];
     const int i = threadIdx.x, warp = i >> 5, lane = i & 31, t = blockIdx.x;
     const float p = 1.0f / (1.0f + expf(-logits[t * 512 + i]));
     prob[i] = p;
     const float score = bias ? p + bias[i] : p;
+    const bool biased = n_res >= 0;
+    if (biased) {
+        sc[i] = score;
+        resf[i] = i < n_res || (scratch_index && scratch_index[i] >= 0);
+        used[i] = 0;
+    }
     const unsigned bits = __float_as_uint(score == 0.0f ? 0.0f : score);
     const unsigned ordered = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
     unsigned long long v = (static_cast<unsigned long long>(ordered) << 32) | (511 - i);
@@ -1265,7 +1284,42 @@ __global__ void kd_router16(const float* logits, const float* bias, float scale,
         }
     }
     if (warp == 0) {
-        const int id = 511 - static_cast<int>(static_cast<unsigned>(v));
+        int id = 511 - static_cast<int>(static_cast<unsigned>(v));
+        if (biased) {   // block-uniform branch; the shared tables were written before the merge's barriers
+            if (lane < 16) used[id] = 1;
+            __syncwarp();
+            const int before = __popc(__ballot_sync(0xffffffffu, lane < 16 && !resf[id]));
+            int tail = 0, swaps = 0;
+            for (int r = rank_lo; r < 16; ++r) {
+                const int er = __shfl_sync(0xffffffffu, id, r);
+                if (resf[er]) continue;   // uniform across the warp
+                ++tail;
+                float bv = -INFINITY;
+                int bi = -1;
+                for (int f = lane; f < 512; f += 32)   // f rises per lane: strict > keeps the lowest index on ties
+                    if (resf[f] && !used[f] && sc[f] > bv) bv = sc[f], bi = f;
+#pragma unroll
+                for (int off = 16; off; off >>= 1) {
+                    const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+                    const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) bv = ov, bi = oi;
+                }
+                bi = __shfl_sync(0xffffffffu, bi, 0);
+                bv = __shfl_sync(0xffffffffu, bv, 0);
+                if (bi >= 0 && sc[er] - bv <= margin) {
+                    if (lane == r) id = bi;
+                    if (lane == 0) used[bi] = 1;
+                    ++swaps;
+                }
+                __syncwarp();
+            }
+            if (rstats && lane == 0) {
+                atomicAdd(g_hy4_route_stats + 0, (unsigned long long) tail);
+                atomicAdd(g_hy4_route_stats + 1, (unsigned long long) swaps);
+                atomicAdd(g_hy4_route_stats + 2, (unsigned long long) before);
+                atomicAdd(g_hy4_route_stats + 3, (unsigned long long) (before - swaps));
+            }
+        }
         const float selected = prob[id];
         double sum = 0.0;
 #pragma unroll
