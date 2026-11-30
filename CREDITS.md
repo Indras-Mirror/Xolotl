@@ -33,8 +33,15 @@
   vLLM-ERNIE model code.
 - Muse Glimmer by Meta Superintelligence Labs; its engine follows llama.cpp's Muse Glimmer support (ggml-org/llama.cpp
   #26841: graph, chat parser, mtmd projector). The abliterated build it was measured with is darkc0de's, quantised by bartowski. Its DFlash drafter is Meta's; the drafter graph follows llama.cpp's `src/models/dflash.cpp`.
+- Hy4-flash by [Tencent](https://huggingface.co/tencent/Hy4-flash) (Tencent Hy licence); the engine is Project Maya's
+  (above). The uncensored Q3_K GGUF used as the XQ pipeline's stand-in, its tokenizer and its Engram/per-layer table
+  shard (served alongside the XQ) are [alesha-pro](https://huggingface.co/alesha-pro/Hy4-flash-Uncensored-GGUF)'s.
 
 ## Ideas
+
+- **[Strata PR #7120](https://github.com/Niko1221/Strata/pull/7120)** by [sjl623](https://github.com/sjl623) (MIT): the
+  measured CPU/PCIe miss-split fit (`HY4F_SPLIT_FIT`) and online expert heat (`HY4F_HEAT`) ported into `src/hy4f`.
+  Strata's own `spec/draft_policy.cpp` (Niko1221, MIT) is the model for `HY4F_SPEC_POLICY`'s cost-gated draft width.
 
 - **Ryan Flavell** ([PROMETHEVS](https://github.com/Magnvs7/Promethevs), MAGNVS Ltd): compress-then-correct, the idea
   behind fast mode's 2-bit expert shadow and the decode margin log.
