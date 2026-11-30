@@ -87,6 +87,89 @@ static int bench(const float* d_l, const float* d_b, int* d_loc, float* d_w, con
     return 0;
 }
 
+// HY4F_ROUTE_TAIL_SKIP in k_split_lane (no mail: every kept group lands in list A).  Random groups over T tokens x 16
+// ranks; checks list A = the kept groups in order with their slots, local = -1 exactly on the dropped groups' slots,
+// and the counters.  Returns the number of failing cases.
+static int tail_skip_cases(std::mt19937& rng, long long* dropped_total) {
+    const int K = 16;
+    int *d_ng, *d_exp, *d_off, *d_slot, *d_an, *d_aexp, *d_aoff, *d_aslot, *d_bn, *d_boff, *d_bslot, *d_info, *d_loc, *d_sidx;
+    unsigned long long* d_bptr;
+    unsigned* d_seq;
+    CK(cudaMalloc(&d_ng, 4)); CK(cudaMalloc(&d_exp, 512 * 4)); CK(cudaMalloc(&d_off, 513 * 4)); CK(cudaMalloc(&d_slot, 512 * 4));
+    CK(cudaMalloc(&d_an, 4)); CK(cudaMalloc(&d_aexp, 512 * 4)); CK(cudaMalloc(&d_aoff, 513 * 4)); CK(cudaMalloc(&d_aslot, 512 * 4));
+    CK(cudaMalloc(&d_bn, 4)); CK(cudaMalloc(&d_boff, 513 * 4)); CK(cudaMalloc(&d_bslot, 512 * 4)); CK(cudaMalloc(&d_info, 600 * 4));
+    CK(cudaMalloc(&d_loc, 512 * 4)); CK(cudaMalloc(&d_sidx, 512 * 4)); CK(cudaMalloc(&d_bptr, 512 * 8)); CK(cudaMalloc(&d_seq, 4));
+    int bad = 0;
+    for (int c = 0; c < 400; ++c) {
+        const int T = 1 + (int) (rng() % 6), skip = c % 5 == 4 ? 1 << 30 : (int) (rng() % 17), n_res = (int) (rng() % 512);
+        // routing: each token picks 16 distinct experts in rank order; groups = distinct experts in first-seen order
+        std::vector<int> loc(T * K), gexp, goff{0}, gslot;
+        std::vector<std::vector<int>> members;
+        for (int t = 0; t < T; ++t) {
+            const int m = 64 + (int) (rng() % 448);   // the token picks 16 distinct experts among the first m: skewed
+            std::vector<int> pool(m);
+            for (int i = 0; i < m; ++i) pool[i] = i;
+            std::shuffle(pool.begin(), pool.end(), rng);
+            for (int k = 0; k < K; ++k) loc[t * K + k] = pool[k];
+        }
+        for (int sl = 0; sl < T * K; ++sl) {
+            int g = (int) (std::find(gexp.begin(), gexp.end(), loc[sl]) - gexp.begin());
+            if (g == (int) gexp.size()) gexp.push_back(loc[sl]), members.emplace_back();
+            members[g].push_back(sl);
+        }
+        for (auto& m : members) { for (int sl : m) gslot.push_back(sl); goff.push_back((int) gslot.size()); }
+        std::vector<int> sidx(512, -1);
+        for (int i = 0; i < 512; ++i) if (rng() % 9 == 0) sidx[i] = 1;
+        const int ng = (int) gexp.size();
+        CK(cudaMemcpy(d_ng, &ng, 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_exp, gexp.data(), ng * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_off, goff.data(), (ng + 1) * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_slot, gslot.data(), gslot.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_loc, loc.data(), loc.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_sidx, sidx.data(), 512 * 4, cudaMemcpyHostToDevice));
+        const unsigned long long zero[2] = {};
+        CK(cudaMemcpyToSymbol(g_hy4_tail_skip, zero, sizeof zero));
+        k_split_lane<<<1, 256>>>(d_ng, d_exp, d_off, d_slot, n_res, n_res, nullptr, nullptr, d_an, d_aexp, d_aoff, d_aslot,
+                                 d_bn, d_bptr, d_boff, d_bslot, nullptr, d_seq, d_info, nullptr, 0, T, 0, 0, d_sidx, 0, 0,
+                                 skip, K, d_loc);
+        CK(cudaGetLastError());
+        int an;
+        std::vector<int> aexp(512), aoff(513), aslot(512), gloc(T * K);
+        CK(cudaMemcpy(&an, d_an, 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(aexp.data(), d_aexp, 512 * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(aoff.data(), d_aoff, 513 * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(aslot.data(), d_aslot, 512 * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(gloc.data(), d_loc, gloc.size() * 4, cudaMemcpyDeviceToHost));
+        unsigned long long st[2];
+        CK(cudaMemcpyFromSymbol(st, g_hy4_tail_skip, sizeof st));
+        // reference
+        std::vector<int> rexp, roff{0}, rslot, rloc = loc;
+        unsigned long long rg = 0, rs = 0;
+        for (int g = 0; g < ng; ++g) {
+            const int e = gexp[g];
+            const bool host = e >= n_res && sidx[e] < 0;
+            int best = K;
+            for (int sl : members[g]) best = std::min(best, sl % K);
+            if (skip < K && host && best >= skip) {
+                for (int sl : members[g]) rloc[sl] = -1;
+                ++rg, rs += members[g].size();
+                continue;
+            }
+            rexp.push_back(sidx[e] >= 0 ? sidx[e] : e);
+            for (int sl : members[g]) rslot.push_back(sl);
+            roff.push_back((int) rslot.size());
+        }
+        bool ok = an == (int) rexp.size() && gloc == rloc && st[0] == rg && st[1] == rs;
+        for (int g = 0; ok && g < an; ++g) ok = aexp[g] == rexp[g] && aoff[g] == roff[g];
+        for (int i = 0; ok && i < (int) rslot.size(); ++i) ok = aslot[i] == rslot[i];
+        if (!ok && bad < 3) std::printf("TAIL-SKIP MISMATCH case %d T %d skip %d n_res %d: groups %d vs %zu, skipped %llu vs %llu\n",
+                                        c, T, skip, n_res, an, rexp.size(), st[0], rg);
+        bad += !ok;
+        *dropped_total += (long long) rg;
+    }
+    return bad;
+}
+
 int main(int argc, char** argv) {
     const bool want_bench = argc > 1 && !std::strcmp(argv[1], "--bench");
     const int T = 256;
@@ -175,6 +258,11 @@ int main(int argc, char** argv) {
                     }
     }
     std::printf("hy4f_route_resident_parity: %d cases, %llu swaps, %d failing\n", cases, total_swaps, bad);
+    long long dropped = 0;
+    const int tbad = tail_skip_cases(rng, &dropped);
+    std::printf("hy4f tail-skip: 400 cases, %lld groups skipped, %d failing\n", dropped, tbad);
+    if (!dropped) { std::printf("no tail skips - that half proved nothing\n"); return 1; }
+    bad += tbad;
     if (!total_swaps) { std::printf("no swaps - the test proved nothing\n"); return 1; }
     std::printf(bad ? "hy4f_route_resident_parity: FAIL\n" : "hy4f_route_resident_parity OK\n");
     return bad ? 1 : 0;

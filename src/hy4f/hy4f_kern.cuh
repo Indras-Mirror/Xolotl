@@ -500,6 +500,7 @@ __global__ void k_group_ptrs(const int* ng, const int* experts, const uint8_t* b
 // HY4F_CPU_LANE: one shard's mailbox between the device and the host threads that compute the experts held in host
 // memory (host-mapped pinned memory; hy4f_lane.inc).  The device writes everything, then `req`; the host answers into
 // y, then `ack` = that request.
+__device__ unsigned long long g_hy4_tail_skip[2];   // HY4F_ROUTE_TAIL_SKIP: groups, slots skipped (k_split_lane)
 constexpr int LANE_T = 6, LANE_SLOTS = 96, LANE_DIM = 1536;
 struct LaneMail {
     unsigned req, ack;
@@ -518,8 +519,14 @@ __global__ void k_split_lane(const int* ng, const int* experts, const int* off, 
                              const int* vmap, const unsigned long long* cptr, int* an, int* aexp, int* aoff, int* aslot,
                              int* bn, unsigned long long* bptr, int* boff, int* bslot, LaneMail* mail, unsigned* seq,
                              int* info, const float* x, int ldx, int T, int layer, int mapped_groups = 0, const int* scratch_index = nullptr,
-                             int mapped_frac256 = 0, int heavy_first = 0) {
+                             int mapped_frac256 = 0, int heavy_first = 0, int skip_rank = 1 << 30, int K = 16,
+                             int* local = nullptr) {
     __shared__ int n_mail;
+    // HY4F_ROUTE_TAIL_SKIP (Xolotl, Strata's STRATA_ROUTE_TAIL_SKIP, opt-in, LOSSY): a host expert (not resident, no
+    // scratch copy) whose best rank over the step's tokens is >= skip_rank is not computed at all - neither lane nor
+    // PCIe - and its slots get local = -1, so kd_ffn_q8 leaves their contribution out (no renormalisation).  Needs
+    // kd_router16's slot order (slot = token * K + rank).  Counted in g_hy4_tail_skip (groups, slots).
+    __shared__ unsigned char drop[1024];
     // PCIe/CPU split of the host groups (Xolotl S1): `mapped_groups` host groups (at least, with mapped_frac256 > 0,
     // round(n_host * frac / 256)) are read over PCIe by the device kernels in place, the rest go to the CPU lane.
     // heavy_first: the PCIe share goes to the host groups with the most slots (one PCIe read serves every token of a
@@ -529,11 +536,27 @@ __global__ void k_split_lane(const int* ng, const int* experts, const int* off, 
         int na = 0, nb = 0, nm = 0, sa = 0, sb = 0, sm = 0;
         const int n = *ng;
         bool use_pick = false;
+        const bool skipping = local && skip_rank < K && n <= 1024;
+        if (skipping) {
+            int dg = 0, ds = 0;
+            for (int g = 0; g < n; ++g) {
+                const int e = experts[g];
+                const bool host = e >= n_res && !(scratch_index && scratch_index[e] >= 0);
+                int best = K;
+                for (int i = off[g]; i < off[g + 1]; ++i) best = min(best, slots[i] % K);
+                drop[g] = host && best >= skip_rank;
+                if (drop[g]) {
+                    for (int i = off[g]; i < off[g + 1]; ++i) local[slots[i]] = -1;
+                    ++dg, ds += off[g + 1] - off[g];
+                }
+            }
+            if (dg) atomicAdd(g_hy4_tail_skip + 0, (unsigned long long) dg), atomicAdd(g_hy4_tail_skip + 1, (unsigned long long) ds);
+        }
         if (mail && (mapped_groups > 0 || mapped_frac256 > 0) && n <= 1024) {
             int n_host = 0;
             for (int g = 0; g < n; ++g) {
                 const int e = experts[g];
-                const bool host = e >= n_res && !(scratch_index && scratch_index[e] >= 0);
+                const bool host = e >= n_res && !(scratch_index && scratch_index[e] >= 0) && !(skipping && drop[g]);
                 pcie_pick[g] = host ? 1 : 0;
                 n_host += host;
             }
@@ -560,6 +583,7 @@ __global__ void k_split_lane(const int* ng, const int* experts, const int* off, 
             mapped_groups = 0;
         }
         for (int g = 0; g < n; ++g) {
+            if (skipping && drop[g]) continue;
             const int e = experts[g], s0 = off[g], s1 = off[g + 1];
             const int cached = scratch_index ? scratch_index[e] : -1;
             bool mapped = e >= n_res && cached < 0 && mapped_groups > 0;

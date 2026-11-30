@@ -1082,10 +1082,34 @@ void d_ffn(Shard& s, DShard& d, int il, int T, bool mtp, bool ready = false, con
         // unset the fixed HY4F_SINGLE_PCIE_GROUPS / HY4F_PCIE_FRAC inputs are exactly as before.
         const int mapped = split_on && S == 1 ? split_fit.k(il) : single_mapped;
         const int heavy_first = split_on ? 1 : heavy;
+        // HY4F_ROUTE_TAIL_SKIP=<rank> (Xolotl, Strata's STRATA_ROUTE_TAIL_SKIP, opt-in, LOSSY): host experts whose best
+        // rank (0-based, over the step's tokens) is >= rank are left out (k_split_lane).  Needs kd_router16's slot order.
+        // HY4F_ROUTE_TAIL_SKIP_STATS=1 prints the skipped groups/slots at exit.
+        static const int tail_skip = [] {
+            const char* v = std::getenv("HY4F_ROUTE_TAIL_SKIP");
+            const int r = v && *v ? std::clamp(std::atoi(v), 0, 1 << 30) : 1 << 30;
+            if (r < (1 << 30)) std::fprintf(stderr, "hy4f: HY4F_ROUTE_TAIL_SKIP rank %d (LOSSY)\n", r);
+            return r;
+        }();
+        static int tail_dev = 0;
+        static const bool tail_stats = [] {
+            const char* v = std::getenv("HY4F_ROUTE_TAIL_SKIP_STATS");
+            if (!(v && std::atoi(v))) return false;
+            std::atexit([] {
+                unsigned long long h[2] = {};
+                if (cudaSetDevice(tail_dev) == cudaSuccess && cudaMemcpyFromSymbol(h, g_hy4_tail_skip, sizeof h) == cudaSuccess)
+                    std::fprintf(stderr, "hy4f: route-tail-skip stats: %llu host groups, %llu slots skipped\n", h[0], h[1]);
+            });
+            return true;
+        }();
+        (void) tail_stats;
+        tail_dev = s.dev;
+        const bool skip_on = use_router16 && tail_skip < K;
         k_split_lane<<<1, 256, 0, s.st>>>(d.mg_n, d.mg_exp, d.mg_off, d.mg_slot, ofl->n_res, ofl->n_res, ofl->vmap, nullptr,
                                           d.ha_n, d.ha_exp, d.ha_off, d.ha_slot, d.hb_n, d.ne_ptr, d.hb_off, d.hb_slot,
                                           d.mail, d.lane_seq, d.lane_info, d.xm, xmc, T, il, mapped, ofl->device_scratch_index,
-                                          S == 1 && !split_on ? frac256 : 0, heavy_first);
+                                          S == 1 && !split_on ? frac256 : 0, heavy_first, skip_on ? tail_skip : 1 << 30, K,
+                                          skip_on ? d.eloc : nullptr);
         g_n = d.ha_n, g_exp = d.ha_exp, g_off = d.ha_off, g_slot = d.ha_slot;
     }
     if (pipeline) {
