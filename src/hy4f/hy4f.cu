@@ -1279,7 +1279,7 @@ struct Model::Impl {
     void load_engram(const std::vector<int>& devs) {
         const strata::GgufFile* f = nullptr;
         const strata::TensorInfo* t = T("per_layer_token_embd.weight", &f);
-        if ((int) t->type != T_F8) throw std::runtime_error("hy4f: Engram table is not F8_E4M3");
+        if ((int) t->type != T_F8 && (int) t->type != T_F8X) throw std::runtime_error("hy4f: Engram table is not F8_E4M3");
         const size_t bytes = (size_t) t->shape[0] * (size_t) t->shape[1];
         if (bytes == 0) throw std::runtime_error("hy4f: empty Engram table");
         const char* mode = std::getenv("HY4F_ENGRAM_IO");

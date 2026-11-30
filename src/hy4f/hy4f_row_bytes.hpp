@@ -32,6 +32,7 @@ enum : int {
     T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q8_0 = 8, T_Q3_K = 11, T_Q4_K = 12, T_Q6_K = 14,
     T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_IQ1_S = 19, T_IQ4_NL = 20, T_IQ3_S = 21,
     T_IQ2_S = 22, T_IQ4_XS = 23, T_IQ1_M = 29, T_BF16 = 30, T_F8 = 43,
+    T_F8X = 243,   // xolotl: our GgufFile retags a 1-byte type-43 tensor (F8_E4M3) to strata::kTypeF8E4M3 = 243
     T_TQP5 = 147, T_TQP6 = 148, T_TQP7 = 149,   // Xolotl pair trellis (ggml-common-tq.h, QK_TQP 128)
 };
 
@@ -40,7 +41,8 @@ inline std::size_t row_bytes(int type, int64_t n) {
     case T_F32: return (std::size_t) n * 4;
     case T_F16:
     case T_BF16: return (std::size_t) n * 2;
-    case T_F8: return (std::size_t) n;
+    case T_F8:
+    case T_F8X: return (std::size_t) n;
     case T_Q4_0: return (std::size_t) n / 32 * 18;
     case T_Q8_0: return (std::size_t) n / 32 * 34;
     case T_Q3_K: return (std::size_t) n / 256 * 110;

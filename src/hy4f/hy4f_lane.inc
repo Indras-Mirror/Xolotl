@@ -207,7 +207,10 @@ void lane_start() {
         lane_fmt[il] = f;
     }
     const char* th = std::getenv("HY4F_CPU_THREADS");
-    const int per = std::max(1, (th ? std::atoi(th) : 40) / S);
+    // xolotl: default = the physical cores (Maya's fixed 40 oversubscribes an 8-core Ryzen: spinning lane threads
+    // steal cycles from each other and from the GPU feeder); HY4F_CPU_THREADS overrides
+    const int hw = std::max(2u, std::thread::hardware_concurrency()) / 2;
+    const int per = std::max(1, (th ? std::atoi(th) : hw) / S);
     for (int g = 0; g < S; ++g) {
         auto ln = std::make_unique<Lane>();
         ln->m = this;
