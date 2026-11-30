@@ -15,6 +15,7 @@
 #include <cuda_profiler_api.h>
 #include "hy4f_serve.hpp"
 #include "hy4f_draft_width.hpp"
+#include "hy4f_spec_policy.hpp"
 #include "hy4f_prompt_lookup.hpp"
 
 #include <algorithm>
@@ -359,16 +360,30 @@ int main(int argc, char** argv) {
         }
         // greedy speculative decode with DFly2 drafts: verify [bonus, d0..dk-1] -> accept the matching prefix + the new
         // bonus -> DFly block from the last accepted row
-        const int k = std::min(dfk, 5);
+        // The DFly2 block is 5 drafts; verifying it whole takes 6 rows, which needs the -DHY4F_DT6 build.  The macro is
+        // visible here only when it is defined for the host TU too (the engine's DT lives in hy4f_dec.inc); without it
+        // stay at the default build's 4 rows.  HY4F_SPEC_POLICY=1 picks k per round within that limit.
+#ifdef HY4F_DT6
+        constexpr int kDflyMax = 5;
+#else
+        constexpr int kDflyMax = 3;
+#endif
+        strata::hy4f::SpecStats stats(strata::hy4f::spec_env_on("HY4F_SPEC_STATS"));
+        strata::hy4f::SpecPolicy policy(strata::hy4f::spec_env_on("HY4F_SPEC_POLICY"));
+        const int k_fixed = std::min(dfk, kDflyMax);
+        int k = k_fixed;
         using clk = std::chrono::steady_clock;
         std::vector<int32_t> out;
         int32_t last = (int32_t) (std::max_element(logits.begin(), logits.end()) - logits.begin()), dr[8], am[8];
         out.push_back(last);
         int row = 0, steps2 = 0;
-        std::vector<int> acc_hist(k + 1, 0);
+        long long offered_total = 0;
+        std::vector<int> acc_hist(kDflyMax + 1, 0);
         double t_dr = 0, t_vf = 0;
         const auto a = clk::now();
         while ((int) out.size() < gen) {
+            // choose() returns verify rows; the DFly block drafts k of them (k + 1 rows verified) and needs k >= 1
+            if (policy.enabled()) k = std::max(1, policy.choose(kDflyMax + 1) - 1);
             auto b = clk::now();
             if (!m.dfly(row, last, pos, k, dr, err)) {
                 std::fprintf(stderr, "maya-hy4f: dfly failed: %s\n", err.c_str());
@@ -383,11 +398,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "maya-hy4f: verify failed: %s\n", err.c_str());
                 return 1;
             }
-            t_vf += std::chrono::duration<double>(clk::now() - b).count();
+            const double vms = 1000.0 * std::chrono::duration<double>(clk::now() - b).count();
+            t_vf += vms / 1000.0;
             ++steps2;
             int n = 0;
             while (n < k && am[n] == dr[n]) ++n;
             ++acc_hist[n];
+            offered_total += k;
+            stats.add(k + 1, vms, n);
+            policy.observe(k + 1, n, vms);
             for (int i = 0; i < n; ++i) out.push_back(dr[i]);
             out.push_back(am[n]);
             last = am[n];
@@ -395,17 +414,20 @@ int main(int argc, char** argv) {
             pos += n + 1;
         }
         int acc = 0;
-        for (int i = 0; i <= k; ++i) acc += i * acc_hist[i];
+        for (int i = 0; i <= kDflyMax; ++i) acc += i * acc_hist[i];
         std::printf("accepted per step:");
-        for (int i = 0; i <= k; ++i) std::printf(" %d:%d", i, acc_hist[i]);
+        for (int i = 0; i <= kDflyMax; ++i) std::printf(" %d:%d", i, acc_hist[i]);
         std::printf("\n");
         const double dt = std::chrono::duration<double>(clk::now() - a).count();
         std::printf("gen:");
         for (int32_t t : out) std::printf(" %d", t);
-        std::printf("\ndfly k=%d: %zu tokens in %d steps, %.2f tokens/step, draft accept %.1f%%, %.2f tok/s, %.2f ms/step "
-                    "(drafter %.2f ms, verify %.2f ms)\n", k, out.size() - 1, steps2,
-                    (double) (out.size() - 1) / std::max(1, steps2), 100.0 * acc / std::max(1, steps2 * k), (out.size() - 1) / dt,
-                    1000.0 * dt / std::max(1, steps2), 1000.0 * t_dr / std::max(1, steps2), 1000.0 * t_vf / std::max(1, steps2));
+        stats.print("dfly");
+        std::printf("\ndfly k=%s: %zu tokens in %d steps, %.2f tokens/step, draft accept %.1f%%, %.2f tok/s, %.2f ms/step "
+                    "(drafter %.2f ms, verify %.2f ms)\n",
+                    policy.enabled() ? "auto" : std::to_string(k_fixed).c_str(), out.size() - 1, steps2,
+                    (double) (out.size() - 1) / std::max(1, steps2), 100.0 * acc / std::max(1LL, offered_total),
+                    (out.size() - 1) / dt, 1000.0 * dt / std::max(1, steps2), 1000.0 * t_dr / std::max(1, steps2),
+                    1000.0 * t_vf / std::max(1, steps2));
         return 0;
     }
     if (spec > 0 && gen > 0) {

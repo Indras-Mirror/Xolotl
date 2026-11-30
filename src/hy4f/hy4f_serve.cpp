@@ -42,6 +42,7 @@
 #include "hy4f_serve.hpp"
 #include "hy4f_host_prefix.hpp"
 #include "hy4f_draft_width.hpp"
+#include "hy4f_spec_policy.hpp"
 #include "hy4f_prompt_lookup.hpp"
 #include "hy4f_jacobi_probe.hpp"
 
@@ -608,6 +609,11 @@ int serve(Model& m, const ServeOptions& so) {
     size_t saved_prompt = 0;
     bool prefix_mark = std::getenv("HY4F_PREFIX_CHECKPOINT") != nullptr;
     std::string line;
+    // HY4F_SPEC_STATS=1 / HY4F_SPEC_POLICY=1 (hy4f_spec_policy.hpp).  The policy's cost and acceptance EMs last the
+    // session (the model does not change); the telemetry is per request plus a session total printed at exit.
+    const bool spec_stats_on = spec_env_on("HY4F_SPEC_STATS");
+    SpecStats spec_total(spec_stats_on);
+    SpecPolicy spec_policy(spec_env_on("HY4F_SPEC_POLICY"));
     std::vector<float> lgT((size_t) 4 * V);   // verify's rows (sampling, penalties, a bias)
     struct Held {
         long long start, n;
@@ -883,6 +889,9 @@ int serve(Model& m, const ServeOptions& so) {
         const bool adapt = so.spec < 0 && r.spec < 0;
         if (r.spec >= 0) kc.k = std::min(std::max(r.spec - 1, 0), 3);
         const bool spec = mtp && kc.k > 0;
+        // HY4F_SPEC_POLICY: the cost-gated width replaces the per-request k adaptation and DraftWidth's fixed costs.
+        const bool use_policy = spec && spec_policy.enabled();
+        SpecStats stats(spec_stats_on);
         auto stat_line = [&]() {
             const double ms = now_ms() - t1;
             std::printf("STAT tok_s=%.2f ms_tok=%.2f", ms > 0 ? 1000.0 * (double) produced / ms : 0.0,
@@ -948,8 +957,9 @@ int serve(Model& m, const ServeOptions& so) {
         (void) 0;   // (default: the same temperature - measured best: 0.6 and 0.8 accepted less)
         std::vector<float> mlg(ssamp ? (size_t) V : 0);
         std::vector<std::vector<float>> Q(ssamp ? 4 : 0);
-        DraftWidth width(adapt && spec && !rows);
+        DraftWidth width(adapt && spec && !rows && !use_policy);
         if (width.enabled()) kc.k = 3;
+        const bool margin_hint = use_policy && !rows;   // draft_margin is a greedy-head value
         int offered = kc.k;
         auto draft = [&](const int32_t* nt, int T, int64_t mpos) {
             if (!m.mtp(nt, T, mpos, &dr[0], err, ssamp && !ranked ? mlg.data() : nullptr))
@@ -961,6 +971,10 @@ int serve(Model& m, const ServeOptions& so) {
                 sampler.probs(mlg.data(), V, rq, state, Q[0]);
                 dr[0] = Sampler::draw(Q[0], rng);
             }
+            // HY4F_SPEC_POLICY: d0 is known now, so its greedy margin can inform this window's width.  choose()
+            // returns verify rows within serve's four (its d0 is already drafted; at least one draft is offered).
+            if (margin_hint) spec_policy.hint_margin(m.draft_margin(dr[0]));
+            if (use_policy) kc.k = std::max(1, spec_policy.choose(4) - 1);
             const int64_t next = mpos + T;
             width.begin();
             offered = 1;
@@ -994,8 +1008,10 @@ int serve(Model& m, const ServeOptions& so) {
             if (pos >= C) break;   // (the context is full: length)
             const int kk = spec ? (int) std::min<long long>({(long long) offered, C - pos - 1, r.max_new - produced}) : 0;
             const int32_t vt[4] = {tok, dr[0], dr[1], dr[2]};
+            const double v0 = now_ms();
             if (!m.verify(vt, kk + 1, pos, rows && !ranked ? lgT.data() : nullptr, am, err))
                 fatal("verify at " + std::to_string(pos) + ": " + err, produced, n);
+            const double vms = now_ms() - v0;   // the round's measured cost: verify launch + sync (HY4F_SPEC_STATS)
             state.push_back(tok);
             int acc = 0;
             for (int i = 0;; ++i) {
@@ -1053,9 +1069,14 @@ int serve(Model& m, const ServeOptions& so) {
             jacobi.step(int(pos - (int64_t)n), kk, acc, am, dr);
             d_off += kk;
             d_acc += acc;
+            if (spec_stats_on) {
+                stats.add(kk + 1, vms, acc);
+                spec_total.add(kk + 1, vms, acc);
+            }
+            if (use_policy) spec_policy.observe(kk + 1, acc, vms);
             if (!more || !spec) continue;
             if (width.enabled()) width.observe(borrowed ? std::min(1, kk) : kk, acc);
-            else if (adapt) kc.step(kk, acc);
+            else if (!use_policy && adapt) kc.step(kk, acc);
             int32_t nt[4];
             for (int i = 0; i < acc; ++i) nt[i] = dr[i];
             nt[acc] = tok;
@@ -1064,6 +1085,11 @@ int serve(Model& m, const ServeOptions& so) {
         stat_line();
         const double t2 = now_ms();
         jacobi.report(counter, n);
+        if (stats.on()) {   // HY4F_SPEC_STATS: the width lines and the width chooser's state
+            if (width.enabled()) stats.set_bins("draftwidth " + width.state());
+            else if (use_policy) stats.set_bins("policy " + spec_policy.state());
+            stats.print("request");
+        }
         in.finished();   // A WRAP after DONE can only belong to a later queued request.
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0\n", produced, n, t1 - t0, t2 - t1, finish, d_acc, d_off,
                     from);
@@ -1074,6 +1100,7 @@ int serve(Model& m, const ServeOptions& so) {
                      n, from, n - from, t1 - t0, t1 > t0 ? 1000.0 * (double) (n - from) / (t1 - t0) : 0.0, produced,
                      t2 - t1, t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0, d_acc, d_off, kc.k, finish);
     }
+    spec_total.print("exit");   // HY4F_SPEC_STATS: the session's per-width totals
     return 0;
 }
 

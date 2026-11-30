@@ -103,3 +103,35 @@ memcpy bandwidth (an upper bound for kernel zero-copy reads) and a poll-quantise
 model, not a measured optimum; the kernel change is the next step and belongs to the conductor (kernel lane).
 (2) The fit is applied by one re-capture, not continuously (also a kernel/parameter change: a device-resident
 split table would remove it).  (3) `HY4F_SPLIT_FIT` is single-GPU only, like the fraction it replaces.
+
+### Measured cost/acceptance telemetry and the cost-gated width (Strata draft_policy, Xolotl) - both opt-in
+
+`src/hy4f/hy4f_spec_policy.hpp` ports **Strata draft_policy (Xolotl)** (MIT, Copyright (c) 2026 Niko1221 and the
+Strata contributors): `src/spec/draft_policy.cpp`'s per-width cost EMA (`cost_ms`/`clamp_sample`/`observe`, a
+running mean for the first samples), its probe rule (`kProbes`/`kStaleRounds`, `draft_policy.cpp:141-150`, #1252)
+so a width is never priced out by an initial guess or one slow stretch, and `src/spec/controller.cpp`'s
+`(1 + expected accepted) / cost(T)` with the per-position acceptance EMA (including its pull-down of positions past
+a fully accepted window).  hy4f's own greedy draft margin (`hy4f.cu draft_margin`) enters position 0's estimate as
+a prior through the same margin bins as `hy4f_draft_width.hpp`.  Both switches only choose how many rows are
+verified; the tokens still come from the target's exact verify, so greedy output is unchanged with either on.
+
+**`HY4F_SPEC_STATS=1`** prints, for every verify width T seen (1..8), one parsable line per request and a session
+total at exit: `hy4f-spec T=<n> rounds=<r> ms=<mean verify ms> acc=<kept drafts per round> pos=<kept>/<reached>,..`
+(position 1 is the first draft; `ms` is host `steady_clock` around the verify launch+sync).  A second line
+`hy4f-spec-src tag=request|exit ...` carries the chooser's state (DraftWidth's margin bins, or the policy's
+measured costs and acceptance).  `--serve` and `hy4f_main --dfly-k` both report.
+
+**`HY4F_SPEC_POLICY=1`** replaces the fixed `DraftWidth::verify_cost` table `{0.29, 0.39, 0.45}` with the measured
+per-T EMA normalised to T=1, and chooses the width maximising `(1 + expected accepted) / cost(T)`.  In `--serve` it
+takes over the per-request k adaptation (`KCtl`) and `DraftWidth` on the MTP draft lambda; the width ramps up by
+probing unmeasured widths while their expected rate at the guessed cost stays within 10 % of the best measured one
+(at most 3 tries each), and a measured width unused for 300 rounds is re-measured.  Serve verifies at most four rows
+(four `vt` slots), so it chooses within T <= 4 and always drafts d0 (a policy pick of one row still offers that
+draft).  On `hy4f_main --dfly-k` it picks
+k per round within the build's verify width: 5 drafts (6 rows) with `-DHY4F_DT6` defined for the host TU too,
+otherwise 3 (4 rows); DFly2 itself requires the DT6 build.  The DFly2 path has no confidence head in our GGUF
+loader (`hy4f_dfly.inc:58-75`), so the policy there uses costs and acceptance only, not a margin.
+
+The unit test is CPU-only: `g++ -std=c++17 -O2 -I src/hy4f tests/hy4f/hy4f_spec_policy_test.cpp -o /tmp/t && /tmp/t`
+(synthetic per-T costs/acceptances checking chosen widths, the probe ramp, the kProbes cap and the stale re-probe).
+`~/.quetza-data/hy4-xq/s1-bench/spec-policy-arms.sh` is the (unrun) arms script against `hy4_speed.py`.

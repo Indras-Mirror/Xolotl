@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 #include "hy4f.hpp"
 
 namespace strata::hy4f {
@@ -37,7 +39,8 @@ public:
         bin_[depth] = b;
         probabilities_[depth] = p;
         prefix_ *= p;
-        // Delta verify time 2.0 / 2.7 / 3.1 ms per row at ~145 tok/s.
+        // Delta verify time 2.0 / 2.7 / 3.1 ms per row at ~145 tok/s.  HY4F_SPEC_POLICY=1 replaces this table with the
+        // measured per-T EMA (hy4f_spec_policy.hpp), so serve's draft loop does not use DraftWidth then.
         constexpr double verify_cost[3] = {0.29, 0.39, 0.45};
         return depth == 0 || prefix_ >= verify_cost[depth];
     }
@@ -55,6 +58,22 @@ public:
             ++b.seen;
             b.kept += i < kept;
         }
+    }
+    // The bins as telemetry (HY4F_SPEC_STATS): depth:kept/seen, the last margin bin and the acceptance it gave.
+    std::string state() const {
+        std::string out;
+        char b[96];
+        for (int d = 0; d < 3; ++d) {
+            int seen = 0, kept = 0;
+            for (const Bin& x : bins_[d]) {
+                seen += x.seen;
+                kept += x.kept;
+            }
+            std::snprintf(b, sizeof b, "%sd%d=%d/%d(b%d,%.2f)", d ? "," : "", d, kept, seen, bin_[d],
+                          probabilities_[d]);
+            out += b;
+        }
+        return out;
     }
 };
 
