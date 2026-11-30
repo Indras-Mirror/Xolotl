@@ -109,6 +109,7 @@ public:
             // exact while k < n_host; a window where the lane saw nothing keeps the last full-split estimate)
             const int n_host = (int) std::lround((double) l.win_groups / reqs) + l.k;
             if (n_host < 2 || l.win_slots == 0) { l.k_next = l.k; continue; }
+            l.n_host = n_host;                                                  // (reported and carried to the next run)
             const double avg = (double) l.win_slots / (double) l.win_groups;    // slots in one host group
             const double slots = avg * n_host;                                  // the layer's host slots
             const double pcie = (double) l.stride / (bw * 1e6);                 // ms for one host group over PCIe
