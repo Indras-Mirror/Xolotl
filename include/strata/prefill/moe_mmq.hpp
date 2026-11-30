@@ -86,6 +86,13 @@ struct Product {
 };
 
 /// The launch context (llama.cpp's MMQ keeps a small scratch pool for its stream-k fixup).  One per prompt path.
+/// Xolotl-hy4: this build + device fuse the gate/up product with its SwiGLU in MMQ's write-back for `ggml_type`
+/// (llama.cpp's fused MMQ: Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS on Turing or later, n_ff a multiple of 128).
+bool glu_supported(int ggml_type, int64_t n_ff);
+/// The readable entries an `ids` table needs past its last row: MMQ reads whole column tiles of row ids (up to 128)
+/// and its stream-k fixup about two more without bounds checks (Project Maya issue #645).  Values there are unused.
+constexpr int64_t IDS_PAD = 512;
+
 class Context {
 public:
     Context();
@@ -93,9 +100,19 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
+    /// Xolotl-hy4: the gate/up product of each expert's [2 n_ff, n_embd] gate-then-up rows (w_rows = 2 n_ff) with the
+    /// clamped SwiGLU applied: dst row r (ld_dst >= n_ff) gets h = silu(min(gate, limit)) * clamp(up, -limit, limit)
+    /// (limit = INFINITY: plain SwiGLU).  Where glu_supported(): llama.cpp's fused MMQ write-back
+    /// (GGML_GLU_OP_SWIGLU_CLAMP); otherwise the plain product into a scratch buffer + swiglu_clamp (every MMQ type,
+    /// IQ1_M included).  STRATA_MMQ_GLU=0 forces the two-pass path.
+    void run_glu(const Product& p, float limit, void* stream);
 
 private:
     void* ctx_ = nullptr;
+    const void* glu_gate_ = nullptr;   // run_glu's fused path: the gate rows (x = the up rows)
+    float glu_limit_ = 0.0f;
+    void* glu_scratch_ = nullptr;      // run_glu's two-pass path: [rows, 2 n_ff] floats
+    size_t glu_scratch_bytes_ = 0;
 };
 
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's

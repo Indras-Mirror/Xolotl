@@ -570,6 +570,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/s2_gemv_quads.cu
                           src/kernels/cuda/s2_gemv_fast.cu
                           src/kernels/cuda/router_top10.cu
+                          src/kernels/cuda/router_sigmoid.cu
                           src/kernels/cuda/quantize_act.cu
                           src/kernels/cuda/rope.cu
                           src/kernels/cuda/sampler.cu
@@ -1198,9 +1199,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4f ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
       target_link_libraries(xolotl-hy4 PRIVATE strata_engine strata_kernels strata_kernels_cpu
         ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
-      if(TARGET strata_mmq)
-        target_link_libraries(xolotl-hy4 PRIVATE strata_mmq)
-      endif()
+      # (strata_mmq is defined further down: resolve it at generate time, not here)
+      target_link_libraries(xolotl-hy4 PRIVATE $<TARGET_NAME_IF_EXISTS:strata_mmq>)
       target_compile_options(xolotl-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
       find_package(Threads REQUIRED)
       target_link_libraries(xolotl-hy4 PRIVATE Threads::Threads)
@@ -1656,6 +1656,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME route_resident_parity COMMAND route_resident_parity)
   set_tests_properties(route_resident_parity PROPERTIES TIMEOUT 120)
 
+  add_executable(router_sigmoid_parity src/kernels/router_sigmoid_parity.cpp)
+  target_include_directories(router_sigmoid_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(router_sigmoid_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME router_sigmoid_parity COMMAND router_sigmoid_parity --selftest)
   add_executable(router_top10_parity src/kernels/router_top10_parity.cpp)
   target_include_directories(router_top10_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(router_top10_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

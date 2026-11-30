@@ -60,10 +60,10 @@ struct Lane {
                 fetch(rec[gi] + (size_t) t.r0 * fmt->gu_row, (size_t) (t.r1 - t.r0) * fmt->gu_row);
                 fetch(rec[gi] + half + (size_t) t.r0 * fmt->gu_row, (size_t) (t.r1 - t.r0) * fmt->gu_row);
             }
-            kc::native_gu_rows_split(*fmt, rec[gi], rec[gi] + half, act_p[gi], nt[gi], ff_p[gi], t.r0, t.r1, m->clampv);
+            kc::native_gu_rows(*fmt, rec[gi], act_p[gi], nt[gi], ff_p[gi], t.r0, t.r1);   // xolotl: clamp + layout live in the fmt
         } else {
             if (prefetch) fetch(rec[gi] + 2 * half + (size_t) t.r0 * fmt->d_row, (size_t) (t.r1 - t.r0) * fmt->d_row);
-            kc::native_down_rows_split(*fmt, rec[gi] + 2 * half, hq_p[gi], nt[gi], out_p[gi], t.r0, t.r1);
+            kc::native_down_rows(*fmt, rec[gi], hq_p[gi], nt[gi], out_p[gi], t.r0, t.r1);
         }
     }
     void drain() {
@@ -117,6 +117,8 @@ struct Lane {
         fmt = &m->lane_fmt.at(il);
         const size_t st = ol.hybrid ? ol.cstride : ol.stride;
         half = (ol.hybrid ? ol.cgu_bytes : ol.gu_bytes) / 2;
+        if (half != fmt->up_off || 2 * half != fmt->down_off)   // xolotl: our rows read up/down at the fmt's offsets
+            throw std::runtime_error("hy4f: CPU lane: expert record layout != NativeFmt offsets");
         const uint8_t* host = ol.hybrid ? ol.chost : ol.host;
         const std::vector<int>& home = ol.hybrid ? ol.chome : ol.home;
         const auto c0 = clk::now();
@@ -200,6 +202,8 @@ void lane_start() {
         if (!kc::native_fmt(src.gu_type, src.dn_type, latent, n_ffx, f, err)) throw std::runtime_error("hy4f: CPU lane: " + err);
         if (f.act_bytes > kc::kNativeActBytes || f.h_bytes > kc::kNativeHBytes)
             throw std::runtime_error("hy4f: CPU lane: the activation does not fit");
+        f.swiglu_limit = clampv;   // xolotl: Hy4's swiglu clamp (gate <= lim, |up| <= lim) on every CPU row path
+        f.layer = il;
         lane_fmt[il] = f;
     }
     const char* th = std::getenv("HY4F_CPU_THREADS");

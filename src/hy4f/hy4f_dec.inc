@@ -1088,16 +1088,20 @@ void d_ffn(Shard& s, DShard& d, int il, int T, bool mtp, bool ready = false, con
         if (!offload || !grouped) throw std::runtime_error("hy4f: expert type " + std::to_string(gu.type) + " needs the expert offload");
         const OffLayer& ol = s.off.at(il);
         k_group_ptrs<<<1, 128, 0, s.st>>>(g_n, g_exp, static_cast<const uint8_t*>(gu.d), ol.stride, d.ne_ptr);
-        const kn::NativeExpertLayout layout = kn::native_expert_layout(gu.type, down.type, latent, n_ffx);
+        kn::NativeExpertLayout layout = kn::native_expert_layout(gu.type, down.type, latent, n_ffx);
+        layout.swiglu_limit = clampv;   // xolotl: our grouped kernels take the clamp in the layout
         if (kn::hy4_iq_supported(gu.type) && kn::hy4_iq_supported(down.type) && latent == 1536 && n_ffx == 1536 && T <= 4 &&
             !std::getenv("HY4F_IQ_GENERIC")) {
             // (the Hy4 kernels: gate | up as one 3072-row matrix, SwiGLU, down - the K-quant path's three stages)
             kn::hy4_iq_grouped(gu.type, d.ne_ptr, 0, 2 * n_ffx, g_n, g_off, g_slot, d.xlq, d.ga16, moe_blocks, s.st);
             k_swiglu_gu_q8<<<nb(T*K*n_ffx),256,0,s.st>>>(d.ga16,n_ffx,T*K*n_ffx,clampv,d.q16);
             kn::hy4_iq_grouped(down.type, d.ne_ptr, ol.gu_bytes, latent, g_n, g_off, g_slot, d.q16, d.dn16, moe_blocks, s.st);
-        } else if (!kn::native_expert_grouped(layout, d.ne_ptr, g_off, g_n, g_slot, g_slot, T * K, T * K, d.xlq,
-                                       d.ne_scratch, d.dn16, s.st, clampv))
-            throw std::runtime_error("hy4f: no native kernel for expert type " + std::to_string(gu.type));
+        } else {
+            if (!kn::native_expert_supported(gu.type, down.type, latent, n_ffx))
+                throw std::runtime_error("hy4f: no native kernel for expert type " + std::to_string(gu.type));
+            kn::native_expert_grouped(layout, d.ne_ptr, g_off, g_n, g_slot, g_slot, T * K, T * K, d.xlq,
+                                      d.ne_scratch, d.dn16, s.st);
+        }
     } else {
         ids_mmvq(gu,d.xlq,d.ga16,latent,2*n_ffx,g_n,g_exp,g_off,g_slot);
         k_swiglu_gu_q8<<<nb(T*K*n_ffx),256,0,s.st>>>(d.ga16,n_ffx,T*K*n_ffx,clampv,d.q16);

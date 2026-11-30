@@ -74,6 +74,12 @@ struct NativeExpertLayout {
     const float* d_signs = nullptr;
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+/// Xolotl-hy4 (imported from Project Maya, MIT): Hy4's grouped IQ2_XXS (16) / IQ2_S (22) experts over 1536 inputs.
+/// y[slot][r] for the gate|up (rows 3072) or down (rows 1536) matrix at grp_ptr[g] + offset, groups of at most 4 rows,
+/// x_q8_1 = the slots' 1536-wide q8_1 activations.  False (nothing launched) for any other type / row count.
+bool hy4_iq_supported(int ggml_type) noexcept;
+bool hy4_iq_grouped(int ggml_type, const unsigned long long* grp_ptr, size_t offset, int rows, const int* ng,
+                    const int* goff, const int* gslot, const void* x_q8_1, float* y, int blocks, void* stream);
 /// STRATA_EXPERT_NIBBLE: a converted VRAM slot - gate/up as 4-bit codes, scales and d (expert_nibble.hpp's layout:
 /// up_off = the up rows' codes, down_off = kGuBytes, bytes = the slot), the GGUF down rows after them.  IQ2_S /
 /// IQ3_XXS / IQ3_S at n_embd 2560, n_ff 640 only, and only in a build with the kernels (`native_expert_nib_supported`).

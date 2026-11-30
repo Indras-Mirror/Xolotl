@@ -476,6 +476,27 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
+    /// A metadata value with EVERY item of its arrays (meta_ keeps a 64-item sample of most arrays): the header walked
+    /// again to the key.  For the few readers that need a whole array (Xolotl-hy4: hy_v4_flash.* and dfly.target_layers;
+    /// imported from Project Maya, MIT).  false: no such key.
+    bool get_full(const std::string& key, MetaValue& out) const {
+        if (meta_.find(key) == meta_.end()) return false;
+        Cursor c(base_, (size_t) size_);
+        c.read<uint32_t>();   // magic, version, n_tensors (parse() checked them)
+        c.read<uint32_t>();
+        c.read<uint64_t>();
+        const uint64_t n_kv = c.read<uint64_t>();
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            const std::string k = c.str();
+            const MetaType t = (MetaType) c.read<uint32_t>();
+            MetaValue v = read_value(c, t, 0, k == key);
+            if (k == key) {
+                out = std::move(v);
+                return true;
+            }
+        }
+        return false;
+    }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:

@@ -188,4 +188,37 @@ void native_mmvq_il_tune(int rows);
 // STRATA_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
 
+// Xolotl-hy4: imported from Project Maya (MIT).
+// hy4f: routed experts picked on the device.  weights: a 3-D expert tensor {n_in, n_out, n_expert} in GGUF blocks,
+// expert_bytes apart; ids: n_ids device int32 expert indices; x_q8_1: one shared column (x_shared) or n_ids
+// contiguous columns; y: n_ids output columns of n_out.  n_in a multiple of 256 below 2048 (the small-K kernel).
+// Column k is bitwise the ncols=1 native_*_mmvq of expert ids[k] on its column.
+void native_q3_k_mmvq_ids(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids,
+                          const void* x_q8_1, bool x_shared, float* y, int n_in, int n_out, void* stream);
+void native_q4_k_mmvq_ids(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids,
+                          const void* x_q8_1, bool x_shared, float* y, int n_in, int n_out, void* stream);
+// the slot loop inside the block (one block per rows, all n_ids slots; id < 0 slots skipped and NOT written)
+void native_q3_k_mmvq_ids_loop(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids,
+                               const void* x_q8_1, bool x_shared, float* y, int n_in, int n_out, void* stream);
+void native_q4_k_mmvq_ids_loop(const void* weights, std::size_t expert_bytes, const int* ids, int n_ids,
+                               const void* x_q8_1, bool x_shared, float* y, int n_in, int n_out, void* stream);
+// the experts of a few tokens read once per (row, distinct expert): groups g < *ng of expert gexp[g] with the slots
+// gslot[goff[g] .. goff[g+1]) (<= 4); x row / y column = the slot; persistent warps over (row, group), `blocks` blocks
+void native_q3_k_mmvq_grouped(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                              const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int blocks, void* stream);
+void native_q4_k_mmvq_grouped(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                              const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int blocks, void* stream);
+// T2–4 grouped Q4_K, reusing Q8 activation operands for repeated expert slots.
+void native_q4_k_mmvq_grouped_repeated(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                                       const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in,
+                                       int n_out, int blocks, void* stream);
+// (the same with any number of slots per expert, in passes of 4: hy4f's verify steps of more than 4 tokens)
+void native_q3_k_mmvq_grouped_mp(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                              const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int blocks, void* stream);
+void native_q4_k_mmvq_grouped_mp(const void* weights, std::size_t expert_bytes, const int* ng, const int* gexp,
+                              const int* goff, const int* gslot, const void* x_q8_1, float* y, int n_in, int n_out,
+                              int blocks, void* stream);
 } // namespace strata::kernels

@@ -515,7 +515,55 @@ Context::Context() {
     cudaGetDevice(&dev);
     ctx_ = new ggml_backend_cuda_context(dev);
 }
-Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
+Context::~Context() {
+    if (glu_scratch_) cudaFree(glu_scratch_);
+    delete (ggml_backend_cuda_context*) ctx_;
+}
+
+bool glu_supported(int t, int64_t n_ff) {
+#if defined(GGML_USE_HIP)
+    (void) t; (void) n_ff;
+    return false;
+#else
+    if (t < 0 || t >= GGML_TYPE_COUNT || !ggml_cuda_mmq_fusion_supported((ggml_type) t) || n_ff <= 0 || n_ff % 128)
+        return false;
+    if (t == GGML_TYPE_IQ4_XS && iq4_w4a8_mode() == 1) return false;   // that unit takes the product and has no GLU
+    const int dev = ggml_cuda_get_device();
+    return turing_mma_available(ggml_cuda_info().devices[dev].cc) && !ggml_cuda_mmq_needs_fallback(n_ff);
+#endif
+}
+
+void Context::run_glu(const Product& p, float limit, void* stream) {
+    if (p.n <= 0 || p.max_rows <= 0) return;
+    const int64_t n_ff = p.w_rows / 2;
+    static const bool split = [] { const char* e = std::getenv("STRATA_MMQ_GLU"); return e && !std::atoi(e); }();
+    if (!split && !p.tab && glu_supported(p.type, n_ff)) {
+        const ggml_type t = (ggml_type) p.type;
+        const size_t row = (size_t) (p.w_cols / ggml_blck_size(t)) * ggml_type_size(t);
+        Product q = p;
+        q.w = (const char*) p.w + (size_t) n_ff * row;   // x = the up rows, the gate rows ride in fusion.gate
+        q.w_rows = n_ff;
+        glu_gate_ = p.w;
+        glu_limit_ = limit;
+        run(q, stream);
+        glu_gate_ = nullptr;
+        return;
+    }
+    const size_t need = (size_t) p.total_rows * (size_t) (2 * n_ff) * sizeof(float);
+    if (need > glu_scratch_bytes_) {
+        if (glu_scratch_) {
+            ck(cudaStreamSynchronize((cudaStream_t) stream), "run_glu scratch sync");
+            cudaFree(glu_scratch_);
+        }
+        ck(cudaMalloc(&glu_scratch_, need), "run_glu scratch");
+        glu_scratch_bytes_ = need;
+    }
+    Product q = p;
+    q.dst = (float*) glu_scratch_;
+    q.ld_dst = 2 * n_ff;
+    run(q, stream);
+    swiglu_clamp((const float*) glu_scratch_, p.dst, p.total_rows, n_ff, false, limit, stream);
+}
 
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
@@ -557,11 +605,16 @@ void Context::run(const Product& p, void* stream) {
         if (J_best <= 0) throw std::runtime_error("moe_mmq: no MMQ tile fits");
     }
 #endif
-    const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, p.y_scale,
+    mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, p.y_scale,
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, p.tab ? 0 : (int64_t) (p.expert_bytes / type_bytes((int) t)), 0, 0,
                         1, 1, 0, 0, 0,
                         p.max_rows, J_best};
+    if (glu_gate_) {   // run_glu's fused path (glu_supported checked there)
+        a.fusion.gate = glu_gate_;
+        a.fusion.glu_op = GGML_GLU_OP_SWIGLU_CLAMP;
+        a.fusion.glu_limit = glu_limit_;
+    }
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
     if (p.tab) {
