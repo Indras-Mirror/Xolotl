@@ -116,6 +116,10 @@ namespace strata::core
         /// Empty = env STRATA_DENSE_LORA (and STRATA_DENSE_LORA_SCALE), else none.
         std::string lora;
         float lora_scale = 1.0f;
+        /// xolotl: further adapters stacked on top of `lora` (repeat --lora on the command line).  Each keeps its own
+        /// scale and alpha; on a projection more than one adapts, their terms are summed (y += sum_i s_i B_i (A_i x)).
+        struct LoraSpec { std::string path; float scale = 1.0f; };
+        std::vector<LoraSpec> more_loras;   // + env STRATA_DENSE_LORA_MORE="a.gguf@1.25,b.gguf" (test modes)
         std::string looped;              // xolotl: Looped-Qwen3.8 retrofit adapter GGUF (tools/looped/looped_to_gguf.py)
     };
 

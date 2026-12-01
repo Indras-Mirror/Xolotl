@@ -707,42 +707,52 @@ struct DenseModel::Impl {
     float* hbuf = nullptr;                          // decode scratch for the transformed activations, NC * max_in
     bool hadamard() const { return !hd_weights.empty(); }
 
-    // ---- LoRA adapter (DenseOptions::lora): weight name -> its A/B on the device
-    std::unique_ptr<strata::GgufFile> lora_file;
-    float lora_scale = 1.0f, lora_alpha = 0.0f;
+    // ---- LoRA adapters (DenseOptions::lora + more_loras): weight name -> a chain of A/B on the device
+    struct Adapter {
+        std::unique_ptr<strata::GgufFile> file;
+        std::string path;
+        float scale = 1.0f, alpha = 0.0f;
+        std::set<std::string> used;
+    };
+    std::vector<Adapter> adapters;
     std::deque<Lora> loras;
-    std::set<std::string> lora_used;
+    std::set<std::string> lora_used;               // projections any adapter touches
     const Lora* lora_for(const std::string& name, int n_in, int n_out) {
-        if (!lora_file) return nullptr;
-        const strata::TensorInfo* ta = nullptr;
-        const strata::TensorInfo* tb = nullptr;
-        for (const auto& t : lora_file->tensors()) {
-            if (t.name == name + ".lora_a") ta = &t;
-            else if (t.name == name + ".lora_b") tb = &t;
+        const Lora* head = nullptr;
+        for (auto& ad : adapters) {
+            const strata::TensorInfo* ta = nullptr;
+            const strata::TensorInfo* tb = nullptr;
+            for (const auto& t : ad.file->tensors()) {
+                if (t.name == name + ".lora_a") ta = &t;
+                else if (t.name == name + ".lora_b") tb = &t;
+            }
+            if (!ta && !tb) continue;
+            if (!ta || !tb) throw std::runtime_error("LoRA " + ad.path + ": " + name + " has only one of lora_a / lora_b");
+            // ggml order: lora_a ne = {n_in, rank}, lora_b ne = {rank, n_out}
+            if (ta->shape.size() != 2 || tb->shape.size() != 2) throw std::runtime_error("LoRA " + ad.path + ": " + name + " is not 2-D");
+            const int64_t r = (int64_t) ta->shape[1];
+            if ((int64_t) ta->shape[0] != n_in || (int64_t) tb->shape[0] != r || (int64_t) tb->shape[1] != n_out || r < 1 || r > 16)
+                throw std::runtime_error("LoRA " + ad.path + ": " + name + " has the wrong shape (or rank > 16)");
+            std::vector<float> ha((size_t) (r * n_in)), hb((size_t) (r * n_out));
+            if (!dequant_row(ta->type, ad.file->tensor_data(*ta), (int) ha.size(), ha.data()) ||
+                !dequant_row(tb->type, ad.file->tensor_data(*tb), (int) hb.size(), hb.data()))
+                throw std::runtime_error("LoRA " + ad.path + ": " + name + " is not F32 / F16 / BF16");
+            Lora L;
+            L.rank = (int) r;
+            L.scale = ad.scale * (ad.alpha > 0.0f ? ad.alpha / (float) r : 1.0f);
+            if (cudaMalloc(&L.a, ha.size() * 4) != cudaSuccess || cudaMalloc(&L.b, hb.size() * 4) != cudaSuccess)
+                throw std::runtime_error("LoRA: no VRAM for " + name);
+            allocations.push_back(L.a);
+            allocations.push_back(L.b);
+            cudaMemcpy(L.a, ha.data(), ha.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(L.b, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice);
+            L.next = head;                          // adapters on the same projection chain; lora_add sums them
+            ad.used.insert(name);
+            lora_used.insert(name);
+            loras.push_back(L);
+            head = &loras.back();
         }
-        if (!ta && !tb) return nullptr;
-        if (!ta || !tb) throw std::runtime_error("LoRA: " + name + " has only one of lora_a / lora_b");
-        // ggml order: lora_a ne = {n_in, rank}, lora_b ne = {rank, n_out}
-        if (ta->shape.size() != 2 || tb->shape.size() != 2) throw std::runtime_error("LoRA: " + name + " is not 2-D");
-        const int64_t r = (int64_t) ta->shape[1];
-        if ((int64_t) ta->shape[0] != n_in || (int64_t) tb->shape[0] != r || (int64_t) tb->shape[1] != n_out || r < 1 || r > 16)
-            throw std::runtime_error("LoRA: " + name + " has the wrong shape (or rank > 16)");
-        std::vector<float> ha((size_t) (r * n_in)), hb((size_t) (r * n_out));
-        if (!dequant_row(ta->type, lora_file->tensor_data(*ta), (int) ha.size(), ha.data()) ||
-            !dequant_row(tb->type, lora_file->tensor_data(*tb), (int) hb.size(), hb.data()))
-            throw std::runtime_error("LoRA: " + name + " is not F32 / F16 / BF16");
-        Lora L;
-        L.rank = (int) r;
-        L.scale = lora_scale * (lora_alpha > 0.0f ? lora_alpha / (float) r : 1.0f);
-        if (cudaMalloc(&L.a, ha.size() * 4) != cudaSuccess || cudaMalloc(&L.b, hb.size() * 4) != cudaSuccess)
-            throw std::runtime_error("LoRA: no VRAM for " + name);
-        allocations.push_back(L.a);
-        allocations.push_back(L.b);
-        cudaMemcpy(L.a, ha.data(), ha.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(L.b, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice);
-        lora_used.insert(name);
-        loras.push_back(L);
-        return &loras.back();
+        return head;
     }
     void lora_add(const QMat& w, const float* x, float* y, int cols, void* s) {
         for (const Lora* l = w.lora; l; l = l->next) dense_lora_apply(x, l->a, l->b, y, w.n_in, w.n_out, l->rank, cols, l->scale, s);
@@ -1660,25 +1670,43 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                          I.hd_v_grouped ? ", GDN v-grouped" : "");
         }
 
-        // ---- 2c. a LoRA adapter (llama.cpp adapter GGUF), applied on the projections' outputs at run time
+        // ---- 2c. LoRA adapters (llama.cpp adapter GGUFs), applied on the projections' outputs at run time
         {
-            std::string lp = opt.lora;
-            float ls = opt.lora_scale;
-            if (lp.empty()) {
-                if (const char* e = std::getenv("STRATA_DENSE_LORA")) lp = e;
-                if (const char* e = std::getenv("STRATA_DENSE_LORA_SCALE")) ls = (float) std::atof(e);
+            std::vector<DenseOptions::LoraSpec> specs;
+            if (!opt.lora.empty()) specs.push_back({opt.lora, opt.lora_scale});
+            else if (const char* e = std::getenv("STRATA_DENSE_LORA")) {
+                const char* sc = std::getenv("STRATA_DENSE_LORA_SCALE");
+                specs.push_back({e, sc ? (float) std::atof(sc) : opt.lora_scale});
             }
-            if (!lp.empty()) {
-                I.lora_file.reset(new strata::GgufFile(lp));
-                const strata::MetaValue* ty = I.lora_file->get("adapter.type");
-                const strata::MetaValue* la = I.lora_file->get("general.architecture");
-                if (!ty || ty->s != "lora") { err = "dense model: " + lp + " is not a LoRA adapter GGUF"; return false; }
-                if (!la || la->s != cfg_.arch) { err = "dense model: the LoRA is for " + (la ? la->s : std::string("?")) + ", the model is " + cfg_.arch; return false; }
-                const strata::MetaValue* al = I.lora_file->get("adapter.lora_alpha");
-                I.lora_alpha = al ? (float) al->num() : 0.0f;
-                I.lora_scale = ls;
-                std::fprintf(stderr, "xolotl-dense: LoRA %s, scale %.3f, alpha %.3f, %zu tensors\n", lp.c_str(), ls, I.lora_alpha,
-                             I.lora_file->tensors().size());
+            for (const auto& m : opt.more_loras) specs.push_back(m);
+            // STRATA_DENSE_LORA_MORE="a.gguf@1.25,b.gguf": more adapters for the test modes (--logits, --wsp-capture)
+            if (const char* e = std::getenv("STRATA_DENSE_LORA_MORE")) {
+                std::string v = e;
+                for (size_t p0 = 0; p0 < v.size();) {
+                    size_t p1 = v.find(',', p0);
+                    if (p1 == std::string::npos) p1 = v.size();
+                    std::string item = v.substr(p0, p1 - p0);
+                    float sc = 1.0f;
+                    if (const size_t at = item.rfind('@'); at != std::string::npos) { sc = (float) std::atof(item.c_str() + at + 1); item.resize(at); }
+                    if (!item.empty()) specs.push_back({item, sc});
+                    p0 = p1 + 1;
+                }
+            }
+            for (const auto& sp : specs) {
+                if (sp.path.empty()) continue;
+                Impl::Adapter ad;
+                ad.path = sp.path;
+                ad.file.reset(new strata::GgufFile(sp.path));
+                const strata::MetaValue* ty = ad.file->get("adapter.type");
+                const strata::MetaValue* la = ad.file->get("general.architecture");
+                if (!ty || ty->s != "lora") { err = "dense model: " + sp.path + " is not a LoRA adapter GGUF"; return false; }
+                if (!la || la->s != cfg_.arch) { err = "dense model: the LoRA " + sp.path + " is for " + (la ? la->s : std::string("?")) + ", the model is " + cfg_.arch; return false; }
+                const strata::MetaValue* al = ad.file->get("adapter.lora_alpha");
+                ad.alpha = al ? (float) al->num() : 0.0f;
+                ad.scale = sp.scale;
+                std::fprintf(stderr, "xolotl-dense: LoRA %s, scale %.3f, alpha %.3f, %zu tensors\n", sp.path.c_str(), ad.scale,
+                             ad.alpha, ad.file->tensors().size());
+                I.adapters.push_back(std::move(ad));
             }
         }
 
@@ -2141,19 +2169,23 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
             }
         }
 
-        if (I.lora_file) {
+        for (const auto& ad : I.adapters) {
             size_t sites = 0;
-            for (const auto& t : I.lora_file->tensors()) {
+            for (const auto& t : ad.file->tensors()) {
                 if (!t.name.ends_with(".lora_a")) continue;
                 const std::string w = t.name.substr(0, t.name.size() - 7);
-                if (!I.lora_used.count(w) && !(w.rfind(mp, 0) == 0 && !with_mtp)) {
-                    err = "dense model: the LoRA adapts " + w + ", which this engine does not load as a projection";
+                if (!ad.used.count(w) && !(w.rfind(mp, 0) == 0 && !with_mtp)) {
+                    err = "dense model: the LoRA " + ad.path + " adapts " + w + ", which this engine does not load as a projection";
                     return false;
                 }
                 ++sites;
             }
-            std::fprintf(stderr, "xolotl-dense: LoRA on %zu projections (%zu in the adapter)\n", I.lora_used.size(), sites);
+            std::fprintf(stderr, "xolotl-dense: LoRA on %zu projections (%zu in the adapter %s)\n", ad.used.size(), sites,
+                         ad.path.c_str());
         }
+        if (I.adapters.size() > 1)
+            std::fprintf(stderr, "xolotl-dense: %zu LoRA adapters stacked, %zu projections adapted\n", I.adapters.size(),
+                         I.lora_used.size());
 
         // ---- 8. activations and scratch (NC columns each)
         const int max_in = std::max({2 * E, cfg_.n_ff, V, H * D});

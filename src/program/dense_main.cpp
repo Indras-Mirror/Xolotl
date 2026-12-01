@@ -127,7 +127,8 @@ void usage() {
                  "                  host RAM (one address range, read over PCIe only once the context passes N); auto = every\n"
                  "                  cell that fits beside the weights.  Full attention reads every cell, so past N each token\n"
                  "                  costs the spilled bytes over PCIe (about 1 ms per 24 MB).  0 = all in VRAM (the default).\n"
-                 "  --lora F [--lora-scale S]: a llama.cpp LoRA adapter GGUF (rank <= 16) applied at run time.\n"
+                 "  --lora F [--lora-scale S]: a llama.cpp LoRA adapter GGUF (rank <= 16) applied at run time.  Repeat it to\n"
+                 "                  stack adapters (each --lora-scale applies to the --lora before it; --lora-scaled F S sets both).\n"
                  "  --looped F: a Looped-Qwen3.8 retrofit adapter (tools/looped/looped_to_gguf.py): core layers re-run T times.\n"
                  "  --vram-reserve-mib N: leave N MiB of VRAM free for another program (the vision encoder) when budgeting.\n"
                  "  --prompt-chunk N feeds the prompt N tokens at a time through MMQ instead of 8 at a time through\n"
@@ -1025,7 +1026,7 @@ int main(int argc, char** argv) {
             return logits_model(argv[i + 1], argv[i + 2], argv[i + 3], kv, kvr);
         }
         if (std::string(argv[i]) == "--wsp-capture") {
-            if (i + 3 >= argc) { std::fprintf(stderr, "usage: xolotl-dense --wsp-capture <model.gguf> <traces.txt> <out.bin> [--lora F --lora-scale S]\n"); return 2; }
+            if (i + 3 >= argc) { std::fprintf(stderr, "usage: xolotl-dense --wsp-capture <model.gguf> <traces.txt> <out.bin> [--lora F --lora-scale S] (more adapters: STRATA_DENSE_LORA_MORE)\n"); return 2; }
             std::string lora;
             float ls = 1.0f;
             for (int j = i + 4; j + 1 < argc; ++j) {
@@ -1062,8 +1063,8 @@ int main(int argc, char** argv) {
     std::string draft_vocab;                           // xolotl: --draft-vocab <file of int32 token ids>, MTP shortlist head
     bool draft_max_set = false;
     bool vision = false;                               // --vision: GENI requests (image embeddings + M-RoPE table)
-    std::string lora_path;                             // xolotl: --lora <adapter.gguf> [--lora-scale S] (llama.cpp LoRA GGUF)
-    float lora_scale = 1.0f;
+    std::vector<strata::core::DenseOptions::LoraSpec> lora_specs;   // xolotl: --lora <adapter.gguf> [--lora-scale S], repeatable
+    float lora_scale_pending = 1.0f;                   // a --lora-scale given before any --lora (the old CLI allowed it)
     std::string looped_path;                           // xolotl: --looped <adapter.gguf> (Looped-Qwen3.8 retrofit)
     long long kv_resident = 0;                         // --kv-resident N|auto: KV cells per head in VRAM (0 = all, -1 = auto)
     std::string layer_schedule;                        // xolotl --layer-schedule "0-3,4-27,4-27,28-31" (empty = the file's)
@@ -1090,8 +1091,15 @@ int main(int argc, char** argv) {
         else if (a == "--layer-schedule") layer_schedule = next("--layer-schedule");
         else if (a == "--vram-reserve-mib") vram_reserve_mib = std::max(0, std::atoi(next("--vram-reserve-mib")));
         else if (a == "--draft-vocab") draft_vocab = next("--draft-vocab");
-        else if (a == "--lora") lora_path = next("--lora");
-        else if (a == "--lora-scale") lora_scale = (float) std::atof(next("--lora-scale"));
+        else if (a == "--lora") lora_specs.push_back({next("--lora"), lora_scale_pending});
+        else if (a == "--lora-scale") {
+            const float v = (float) std::atof(next("--lora-scale"));
+            if (lora_specs.empty()) lora_scale_pending = v; else lora_specs.back().scale = v;
+        }
+        else if (a == "--lora-scaled") {
+            const std::string f = next("--lora-scaled");
+            lora_specs.push_back({f, (float) std::atof(next("--lora-scaled"))});
+        }
         else if (a == "--looped") looped_path = next("--looped");
         else if (a == "--ngram-n") ngram_n = std::atoi(next("--ngram-n"));
         else if (a == "--ngram-max") ngram_max = std::atoi(next("--ngram-max"));
@@ -1149,8 +1157,11 @@ int main(int argc, char** argv) {
     opt.kv_resident = kv_resident;
     opt.vram_reserve_mib = vram_reserve_mib;
     opt.layer_schedule = layer_schedule;
-    opt.lora = lora_path;
-    opt.lora_scale = lora_scale;
+    if (!lora_specs.empty()) {
+        opt.lora = lora_specs[0].path;
+        opt.lora_scale = lora_specs[0].scale;
+        opt.more_loras.assign(lora_specs.begin() + 1, lora_specs.end());
+    } else opt.lora_scale = lora_scale_pending;      // STRATA_DENSE_LORA keeps its own scale variable
     opt.looped = looped_path;
     if (use_df2) { opt.spec_snapshots = true; opt.taps = df2.tap_layers(); }
     // XOLOTL_TAP_DUMP=<file> (research only, off by default): every request appends its prompt's tap rows (the residual

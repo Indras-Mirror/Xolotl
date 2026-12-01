@@ -57,6 +57,19 @@ k8v4 26.6 KB (16 attention layers x 4 KV heads x 416 B), q4_0 18.4 KB. 262K at k
 adapter lives in the unfolded basis). Decode and the prompt path both apply it. Test modes take the environment
 variables `STRATA_DENSE_LORA` and `STRATA_DENSE_LORA_SCALE`.
 
+**Several adapters at once (2 Dec 2026):** repeat `--lora`; each `--lora-scale` applies to the `--lora` before it
+(`--lora-scaled F S` sets both), and adapters on the same projection are summed. For example Bonsai with AtomicChat's
+uncensoring adapter and Concept's think-less edit:
+
+```bash
+xolotl-dense --serve --native Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf ... \
+    --lora Ternary-Bonsai-2.5-27B-Uncensored-LoRA.gguf --lora-scale 1.25 --lora qwen38-27b-concept-r1-lora.gguf
+```
+
+Test modes: `STRATA_DENSE_LORA_MORE="b.gguf@1.25,c.gguf"`. For an engine that takes one adapter,
+`tools/lora/merge_loras.py out.gguf a.gguf@1.25 b.gguf` writes the same stack as one file (ranks concatenated, each
+adapter's scale and alpha baked into its `lora_b`); xolotl-dense's stacked adapters are checked against that file.
+
 Checked with AtomicChat's rank-1 uncensoring adapter for Bonsai (128 sites, `ffn_down` / `ssm_out` /
 `attn_output`) at scale 1.25 against PrismML's fork with the same adapter: 27/27 top-1, KL 0.0006. On a refusal
 prompt the original refuses and the adapter answers on both engines. On that prompt the model sits on the edge
