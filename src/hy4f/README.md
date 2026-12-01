@@ -136,11 +136,12 @@ device is required and checked.  `HY4F_EXCHANGE=p2p` restores the old hard requi
 payload stores are PCIe posted writes, so a CTA barrier alone does not publish another thread's stores system-wide
 (the batch and decode push kernels already fenced per thread; this makes the plain path match them).
 
-Measured on 4090 (24 GB, PCIe 4.0 x16) + 3060 (12 GB, PCIe 3.0 x4), Hy4-flash-XQ-60 + engram-IQ4NL, 1024 context,
-no route profile, auto expert budget: loads in 74 s, 2 shards of 200/312 experts (the split follows free VRAM), and
-decode runs at **1.03 tok/s against 4.77 tok/s on the 4090 alone** - the 3060's x4 lane and the per-layer
-tensor-parallel sync cost far more than the 12 GB of extra residency returns.  Output is deterministic run to run and
-matched the 4090-only 32-token greedy sequence exactly on a 5-token prompt.  The path adds VRAM capacity, not speed.
+Measured 2 Dec 2026 on 4090 (24 GB, PCIe 4.0 x16) + 3060 (12 GB, PCIe 3.0 x4), Hy4-flash-XQ-60 + the IQ4_NL Engram
+read with direct I/O, `--chunk 8192` (the default 57600-token prefill arena does not fit the 3060): it loads in 26 s
+as 2 tensor-parallel shards and decodes at **9.6 tok/s (9.3 with 16 CPU threads) against 25.3 tok/s on the 4090
+alone**. The per-layer all-reduce through host memory (42 a token) costs far more than the 3060's extra 12 GB of
+residency returns: the path adds VRAM capacity, not speed. Known issue: the automatic probe can still pick P2P on
+this pair and refuse with `no P2P between GPUs 0 and 1`; set `HY4F_EXCHANGE=host` explicitly.
 The `hy4f_dec.inc` (MTP verify) allocations were converted the same way but are not runtime-exercised here: this GGUF
 has no MTP layer, so `--spec` refuses with `--spec needs the MTP layer`.
 
