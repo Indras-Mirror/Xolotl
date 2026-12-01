@@ -18330,6 +18330,44 @@ int main(int argc, char** argv) {
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
         }
 #endif
+        // ---- xolotl: STRATA_WSP_CAPTURE=<out.bin> + STRATA_WSP_CATS=<comma list, one cat per prompt position: 0 none,
+        // 1 think, 2 pre-</think>>: weight-space-programming capture (Concept Country's cc direction) from the prefill
+        // taps (every layer's output, the mean of the hc streams).  out.bin: int64 n_layers, n_embd, n1, n2, then
+        // f64 s1[n_layers][n_embd] (cat 1 sums), f64 s2 (cat 2 sums).  Use with --max-new 1.
+        std::vector<double> wsp_s1, wsp_s2;
+        std::vector<int8_t> wsp_cat;
+        int64_t wsp_n1 = 0, wsp_n2 = 0;
+        const char* wsp_out = std::getenv("STRATA_WSP_CAPTURE");
+        if (wsp_out != nullptr && *wsp_out) {
+            if (const char* cf = std::getenv("STRATA_WSP_CATS")) {
+                std::ifstream in(cf);
+                std::string tok;
+                while (std::getline(in, tok, ',')) wsp_cat.push_back((int8_t) std::atoi(tok.c_str()));
+            }
+            const int64_t Ly = g.n_layers, N = g.n_embd;
+            wsp_s1.assign((size_t) (Ly * N), 0.0);
+            wsp_s2.assign((size_t) (Ly * N), 0.0);
+            std::vector<int> layers((size_t) Ly);
+            for (int64_t l = 0; l < Ly; ++l) layers[(size_t) l] = (int) l;
+            const int64_t cap = o.prefill_chunk > 0 ? o.prefill_chunk : 512;
+            prefill.set_taps(layers, 0, cap);
+            prefill.on_taps = [&, Ly, N](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                std::vector<float> h((size_t) (rows * Ly * N));
+                if (cudaMemcpy(h.data(), taps, h.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { e = "wsp: tap copy"; return false; }
+                for (int64_t r = 0; r < rows; ++r) {
+                    const int64_t pos = pos0 + r;
+                    const int c = pos < (int64_t) wsp_cat.size() ? wsp_cat[(size_t) pos] : 0;
+                    if (c == 0) continue;
+                    std::vector<double>& acc = c == 2 ? wsp_s2 : wsp_s1;
+                    (c == 2 ? wsp_n2 : wsp_n1) += 1;
+                    const float* x = h.data() + (size_t) (r * Ly * N);
+                    for (int64_t k = 0; k < Ly * N; ++k) acc[(size_t) k] += x[k];
+                }
+                return true;
+            };
+            std::fprintf(stderr, "strata generate: WSP capture on (%zu position cats, %lld layers, %lld rows per chunk)\n",
+                         wsp_cat.size(), (long long) Ly, (long long) cap);
+        }
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)
             kvg_started = true;
             kvg_start(xcache.slots());
@@ -18339,6 +18377,16 @@ int main(int argc, char** argv) {
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (wsp_out != nullptr && *wsp_out) {
+            std::FILE* wf = std::fopen(wsp_out, "wb");
+            if (!wf) { std::fprintf(stderr, "strata generate: cannot write %s\n", wsp_out); return 1; }
+            const int64_t hdr[4] = {(int64_t) g.n_layers, (int64_t) g.n_embd, wsp_n1, wsp_n2};
+            std::fwrite(hdr, 8, 4, wf);
+            std::fwrite(wsp_s1.data(), 8, wsp_s1.size(), wf);
+            std::fwrite(wsp_s2.data(), 8, wsp_s2.size(), wf);
+            std::fclose(wf);
+            std::fprintf(stderr, "strata generate: WSP capture %lld think + %lld pre rows -> %s\n", (long long) wsp_n1, (long long) wsp_n2, wsp_out);
         }
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
