@@ -1,6 +1,8 @@
 # Think-less edits: Concept's weight-space programming, Looped-Qwen, and our ports (Dec 2026)
 
-Three ways to change how long a reasoning model thinks, all served by Xolotl at run time with no requant:
+Three ways to change how long a reasoning model thinks, all served by Xolotl at run time with no requant. All of them
+are opt-in: the engines load an edit only when you pass its file (`--lora`, `--looped`, `XOLOTL_INKLING_OVERRIDE`,
+`--control-vector-scaled`); without one, nothing changes.
 
 | model | edit | how it loads | AIME25 (greedy, 32K cap) |
 |---|---|---|---|

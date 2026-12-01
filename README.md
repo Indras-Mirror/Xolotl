@@ -21,38 +21,60 @@
 
 ## Latest
 
-One line each; the detail, numbers and credits are in [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
+The short version; every item with its numbers, PR links and credits is in [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
-- **2 Dec** - [Think-less edits](docs/WSP.md): Concept Country's Qwen3.8-27B edit as a run-time LoRA (AIME 12/12 at 35 % fewer tokens), Looped-Qwen3.8-27B (`--looped`), and our own fits of the same recipe for Inkling-2-Mini (24 -> 26 of 30 AIME, -28 % tokens) and Qwen3.8-Flash-Next (-18 % tokens). Hy4-flash runs on two cards without P2P (`HY4F_EXCHANGE=host`).
-- **29 Nov** - Gauntlet v3-small: [ERNIE-5.5-Flash XQT](#what-one-pc-can-do) **5.50/6** on two cards (4090 + 3060), Ternary Bonsai 2.5 27B 4.50.
-- **29 Nov** - `--build-shadow` writes a PTQ1_0 (Bonsai-style ternary) shadow: `STRATA_SHADOW_TYPE=143`, a searched per-128 ternary encoder with the imatrix (experimental; a DeepSeek-V4.1 speed/quality test is running).
-- **29 Nov** - [ERNIE-5.5-Flash](docs/ERNIE.md) decode on the XQT-93 file: **11 -> 15 tok/s on one RTX 4090** and ~21 tok/s with an RTX 3060 as a second expert card. Its trellis experts cost the CPU more than a PCIe copy plus the card's kernel, so most misses now go to the card (`--pcie` default 0.25 -> 0.8). [more](docs/ERNIE.md#xqt-93-on-one-and-two-cards-29-nov-2026)
-- **28 Nov** - ERNIE-5.5-Flash [XQT-93 file](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored) (92.9 GB, trellis TQP5 experts at 2.45 bits a weight): the same refusal gate as the XQ-100 file and half its KL on normal prompts (0.38 vs 0.75). DSpark drafter fix: the noise token's embedding is now exact (acceptance 1.27 -> 1.83 drafts a step).
-- **28 Nov** - [Ternary Bonsai 2.5 27B](docs/BONSAI.md) on `xolotl-dense`: PrismML's Hadamard-folded ternary Q2_0 (7.9 GB, fits a 12 GB card with MTP and pictures), matched against PrismML's llama.cpp fork (512/512 top-1, KL 0.0002). New: LoRA adapters at run time (`--lora`).
-- **28 Nov** - Inkling-2-Mini: 512K context with only 32K of K/V on the card (`--kv-vram`, opt-in; 512K on an RTX 3060 12 GB at 11.6 GB of VRAM, needle found at 500K), an opt-in sparse decode for long documents (`--kv-sparse`), and the [12 GB XQT file](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQT-Uncensored) (Unbound v3, 10.94 GB, 48 tok/s on a 3060). [more](docs/xolotl/CHANGELOG.md#inkling-2-mini-512k-context-with-32k-of-kv-on-the-card---kv-vram---kv-sparse-the-12-gb-xqt-file-28-nov)
-- **27 Nov** - Second card as an expert tier, faster: DS4.1 on a 4090 + 3060 prefill 231 -> 253 tok/s, decode 25 -> 28-30; Engram tables in IQ4_NL (202 -> 110 GB, decode +7 %). [more](docs/xolotl/CHANGELOG.md#second-card-expert-tier-faster-engram-tables-in-iq4_nl-27-nov)
-- **27 Nov** - [ERNIE-5.5-Flash](docs/ERNIE.md) preview, now served: OpenAI- and Anthropic-compatible server with tool calls and thinking on or off (`configs/xol-ernie.json`), ~14 tok/s decode and 115-120 tok/s prefill on one RTX 4090 with our [XQ file](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQ-Uncensored) (99.9 GB). Speed work (DSpark, GPU prefill) is next.
-- **27 Nov** - Windows: the rest of #148 (POSIX shims for MSVC, positional reads in `ds4_moe`, the LFM3 speech helper, the GLM census), thanks mehzhure (#149-#154). [more](docs/xolotl/CHANGELOG.md#windows-the-rest-of-148-lands-27-nov)
-- **27 Nov** - Trellis-coded tensor types TQP5/6/7 in Xolotl's ggml (decode kernels, opt-in `XOLOTL_TQP_MMQ=1` prompt kernel). [more](docs/xolotl/CHANGELOG.md#trellis-coded-tensor-types-tqp567-27-nov)
-- **26 Nov** - [ERNIE-5.5-Flash](docs/ERNIE.md) preview: Baidu's 280B MoE on its own engine, `ernie_generate`, reading llama.cpp PR #31925 GGUFs (checked against the PR: KL 0.004).
-- **24 Nov** - Windows fixes for the V4.1 engine + picture reader (thanks kelheor, #144-#146) and a tool-call loop guard (from Delta / Project Maya). [more](docs/xolotl/CHANGELOG.md#windows-fixes-for-the-deepseek-v41-engine-and-its-picture-reader-a-tool-call-loop-guard-in-the-server-24-nov)
-- **24 Nov** - Inkling-2-Mini LoRA training behind the real 23K-token harness prompt, bit for bit with the engine: held-out loss -15.6 %, LiveCodeBench level. [more](docs/xolotl/CHANGELOG.md#inkling-2-mini-lora-training-behind-the-real-harness-prompt-prompt-carry-bit-for-bit-with-the-engine-24-nov)
-- **23 Nov** - [LoRA training](docs/LORA_TRAINING.md#inkling-2-mini-the-whole-model-on-one-4090) for the whole Inkling-2-Mini on one RTX 4090 (-16.7 % held-out loss in 100 steps), served with `--lora`. [more](docs/xolotl/CHANGELOG.md#lora-training-for-inkling-2-mini-the-whole-model-on-one-rtx-4090-and---lora-at-serve-time-23-nov)
-- **23 Nov** - Inkling-2-Mini: `--vram-budget-mib` for 12-16 GB cards works again, 96 fewer decode launches a token, numeric `reasoning_effort`.
-- **22 Nov** - Inkling-2-Mini decode 118 -> **127 tok/s** (fused loop controllers, folded expert scales). [more](docs/xolotl/CHANGELOG.md#inkling-2-mini-decode-118---127-toks-fused-loop-controllers-folded-expert-scales-bf16-router-22-nov-late)
-- **22 Nov** - Inkling-2-Mini at **512K context** on one 4090: `k8v4` on the fast kernels, 477K-token decode 30 -> 55 tok/s. [more](docs/xolotl/CHANGELOG.md#inkling-2-mini-512k-context-on-one-rtx-4090-with-k8v4-on-the-fast-kernels-4-bit-v-leg-hadamard-rotated-22-nov-evening)
-- **22 Nov** - Inkling-2-Mini XQ re-released as **"Unbound"** ([HF](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQ-Uncensored)): KL 0.028, MATH-24 88.9 %. [more](docs/xolotl/CHANGELOG.md#inkling-2-mini-xq-re-released-as-unbound-22-nov)
-- **22 Nov** - Inkling-2-Mini prefill 1.2K -> **4.2K tok/s** at 32K, decode 93 -> 113 (136 with DSpark). [more](docs/xolotl/CHANGELOG.md#inkling-2-mini-prefill-12k---42k-toks-at-32k-decode-93---113-toks-dspark-136-toks-22-nov)
-- **21 Nov** - [Inkling-2-Mini](docs/INKLING.md) on its own engine, `xolotl-inkling`: 93 tok/s decode on one 4090, plus our 13.93 GB XQ quant. [more](docs/xolotl/CHANGELOG.md#inkling-2-mini-decode-67---93-toks-fused-conv-situ-and-stream-stack-kernels-21-nov-evening)
-- **21 Nov** - [LoRA training](docs/LORA_TRAINING.md) on the served MoE models, proven end to end on QFN. [more](docs/xolotl/CHANGELOG.md#lora-training-proven-end-to-end-on-qfn-a-harness-adapter-trained-from-the-served-engines-activations-21-nov-later)
-- **19 Nov** - DeepSeek-V4.1 decode switches on by default: agent tasks ~40 -> **42.7 tok/s**. [more](docs/xolotl/CHANGELOG.md#deepseek-v41-decode-switches-on-by-default-agent-tasks-427-toks-19-nov)
-- **18 Nov** - Looped transformers in the dense engine (SenseNova-Loop-9B). [more](docs/xolotl/CHANGELOG.md#looped-transformers-in-the-dense-engine-sensenova-loop-9b-18-nov)
-- **14 Nov** - Qwen3.8-27B with DFlash2: 171 -> **204 tok/s**, same text bit for bit. [more](docs/xolotl/CHANGELOG.md#qwen38-27b-with-dflash2-the-8-token-verify-gets-cheaper-171---204-toks-14-nov)
-- **13 Nov** - [Muse Glimmer 30B](docs/GLIMMER.md) at 512K on one 24 GB card, up to 379 tok/s. [more](docs/xolotl/CHANGELOG.md#muse-glimmer-30b-natively-at-512k-13-nov)
-- **8 Nov** - [Gauntlet v3](#what-one-pc-can-do) is the main table. **7 Nov** - [V4.1 fast mode](#fast-mode-deepseek-v41) (41 tok/s on agent tasks) and [Xolotl Direct](docs/XOLOTL_DIRECT.md).
+- **2 Dec** - [Think-less edits](docs/WSP.md), all loaded at run time with no requant: Concept Country's Qwen3.8-27B edit as a 0.8 MB LoRA (AIME 12/12 at 35 % fewer tokens), Looped-Qwen3.8-27B (`--looped`), and our own fits of the recipe for Inkling-2-Mini (24 -> 26 of 30 AIME, -28 % tokens) and Qwen3.8-Flash-Next (-18 % tokens), both opt-in. Files in each model's HF `think-less/` folder. Hy4-flash ([`xolotl-hy4`](src/hy4f/README.md), from Project Maya) builds in-tree and runs on two cards without P2P (`HY4F_EXCHANGE=host`, 9.6 tok/s vs 25.3 on the 4090 alone: it adds VRAM, not speed).
+- **26-29 Nov** - [ERNIE-5.5-Flash](docs/ERNIE.md) on its own engine: the [XQT-93 file](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored) scores **5.50/6** on Gauntlet v3-small, decode 11 -> 15 tok/s on one 4090 (~21 with a 3060 expert tier); trellis types TQP5/6/7 and a PTQ1_0 ternary shadow (`--build-shadow`); [Ternary Bonsai 2.5 27B](docs/BONSAI.md) on `xolotl-dense` (4.50/6).
+- **27-28 Nov** - A second card as an **expert tier** (DS4.1 4090 + 3060: prefill 231 -> 253, decode 25 -> 28-30), Engram tables in IQ4_NL (202 -> 110 GB); Inkling-2-Mini at 512K with 32K of K/V on the card (`--kv-vram`, `--kv-sparse`) and the [12 GB XQT](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQT-Uncensored) (48 tok/s on a 3060); Windows fixes (#144-#154).
+- **21-24 Nov** - [Inkling-2-Mini](docs/INKLING.md) on its own engine: decode 93 -> **127 tok/s**, prefill 4.2K tok/s, 512K on one 4090, the XQ "Unbound" release; [LoRA training](docs/LORA_TRAINING.md) for QFN and the whole Inkling on one 4090, `--lora` at serve time.
+- **13-19 Nov** - DeepSeek-V4.1 decode on by default (42.7 tok/s on agent tasks); looped transformers in the dense engine (SenseNova-Loop-9B); Qwen3.8-27B with DFlash2 171 -> **204 tok/s**; [Muse Glimmer 30B](docs/GLIMMER.md) at 512K (up to 379 tok/s).
+- **7-8 Nov** - [Gauntlet v3](#what-one-pc-can-do) is the main table; [V4.1 fast mode](#fast-mode-deepseek-v41) (41 tok/s) and [Xolotl Direct](docs/XOLOTL_DIRECT.md).
 
-Everything else, in full, with PR numbers and who did it: [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md)
-(web search choices, the L20 tables, the 10-11 Nov fixes, CPU expert splits, LFM3-Omni and more).
+Older items (web search choices, the L20 tables, the 10-11 Nov fixes, CPU expert splits, LFM3-Omni and more): [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
+
+## Concept: think less (opt-in)
+
+[Concept Country](https://concept.country/research/weight-space-programming)'s weight-space programming reads a
+"wrap up the thinking" direction off a model's own reasoning traces and writes it into a few `down_proj` matrices,
+with no training. On Qwen3.8-27B their edit is a rank-1 term on nine layers, so Xolotl loads it as a 0.8 MB LoRA on
+any 27B GGUF, our XQ quants included. Nothing changes unless you pass it:
+
+```bash
+xolotl-dense --native Qwen3.8-27B.gguf --lora qwen38-27b-concept-r1-lora.gguf ...
+```
+
+| Qwen3.8-27B Swift-1.5 XQ, AIME25 first 12, greedy | correct | mean tokens | wall |
+|---|---|---|---|
+| base | 11/12 | 4809 | 8.7 min |
+| **+ Concept LoRA** | **12/12** | **3132** | **5.7 min** |
+
+We reproduced the recipe (`xolotl-dense --wsp-capture`, `tools/wsp/`: 320 traces land at cos 0.92-0.94 to Concept's
+direction) and ported it to two MoE models nobody had published an edit for, as small steering vectors:
+Inkling-2-Mini (AIME25 x30: 24 -> 26 correct, -28 % tokens, `XOLOTL_INKLING_OVERRIDE`) and Qwen3.8-Flash-Next
+(27/30 both, -18 % tokens, `--control-vector-scaled`). The files are in each model's HF `think-less/` folder.
+Method, tools and every number: [docs/WSP.md](docs/WSP.md).
+
+## Looped-Qwen3.8-27B (opt-in)
+
+[Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) (sliderforthewin / Jason Titus) runs
+layers 24-39 several times with per-pass LoRA deltas. `xolotl-dense --looped <adapter.gguf>` runs it (every pass has its
+own KV and DeltaNet state; a zero adapter is bit-exact with stock), and `--lora` stacks on top, so Concept + looped is
+one model:
+
+```bash
+xolotl-dense --native Qwen3.8-27B.gguf --looped looped-v31-T3.gguf [--lora qwen38-27b-concept-r1-lora.gguf] ...
+```
+
+| Qwen3.8-27B Swift-1.5 XQ, AIME25 first 12, greedy | correct | mean tokens | wall |
+|---|---|---|---|
+| base | 11/12 | 4809 | 8.7 min |
+| looped x3 | 12/12 | 5520 | 23.2 min |
+| looped x3 + Concept | 12/12 | 3708 | 15.8 min |
+
+On harder problems (AIME25 #13-17) looped x3 + Concept solved 5/5 against base 4/5 with half the thinking (22.0K vs
+44.1K tokens), so the wall time came out about the same (8.5 vs 7.4 min): on easy problems looping only costs time, on
+hard ones it looks like the same time and more right. n = 5; the Concept-only and looped-only arms on that set are
+still to come. Each looped token runs 32 extra layers, so wall time is the cost. Details: [docs/WSP.md](docs/WSP.md#looped-qwen38-27b).
 
 ## Fast mode (DeepSeek-V4.1)
 
