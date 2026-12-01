@@ -71,10 +71,9 @@ xolotl-dense --native Qwen3.8-27B.gguf --looped looped-v31-T3.gguf [--lora qwen3
 | looped x3 | 12/12 | 5520 | 23.2 min |
 | looped x3 + Concept | 12/12 | 3708 | 15.8 min |
 
-On harder problems (AIME25 #13-17) looped x3 + Concept solved 5/5 against base 4/5 with half the thinking (22.0K vs
-44.1K tokens), so the wall time came out about the same (8.5 vs 7.4 min): on easy problems looping only costs time, on
-hard ones it looks like the same time and more right. n = 5; the Concept-only and looped-only arms on that set are
-still to come. Each looped token runs 32 extra layers, so wall time is the cost. Details: [docs/WSP.md](docs/WSP.md#looped-qwen38-27b).
+On harder problems (AIME25 #13-18) looped x3 + Concept solved 6/6 against base 5/6 with a third less thinking (46.1K
+vs 69.5K tokens), but the wall time was still higher (19.2 vs 12.4 min): the extra layers cost most where Concept does
+not shorten the thinking. n = 6; the Concept-only and looped-only arms on that set are still to come. Each looped token runs 32 extra layers, so wall time is the cost. Details: [docs/WSP.md](docs/WSP.md#looped-qwen38-27b).
 
 ## Fast mode (DeepSeek-V4.1)
 
