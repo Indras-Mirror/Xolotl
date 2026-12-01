@@ -335,14 +335,15 @@ void dec_alloc(Shard& s, DShard& d) {
         // can wrap even when only one width has been running for a long time.
         const size_t extra = ar_ll4 && E % 4 == 0 ? (size_t)S * E * (3+4)
                            : ar_ll3 && E % 3 == 0 ? (size_t)S * (E/3) * (3+4) * 2 : 0;
-        d.ar_buf[p] = dalloc((size_t) S * DT * E + extra);
-        d.cb_buf[p] = dalloc((size_t) S * DT * (Hd / S) * CBW());
+        d.ar_buf[p] = xalloc((size_t) S * DT * E + extra);
+        d.cb_buf[p] = xalloc((size_t) S * DT * (Hd / S) * CBW());
     }
-    d.ar_flag = ia(4);
+    d.ar_flag = host_exchange ? xalloc_i(4) : ia(4);
     d.ysc = dalloc((size_t) DT * E);
     d.tpart = dalloc((size_t) DT * 16 * 32);
     d.tppost = dalloc((size_t) DT * 4);
-    d.cb_flag = ia(std::getenv("HY4F_HEAD_SEND") ? 4+DT*Hd : 4);
+    d.cb_flag = host_exchange ? xalloc_i(std::getenv("HY4F_HEAD_SEND") ? 4+DT*Hd : 4)
+                              : ia(std::getenv("HY4F_HEAD_SEND") ? 4+DT*Hd : 4);
     d.ar_ctr = ia(ar_ll3 || ar_ll4 ? 3 : 1);
     if (ar_ll4 && E % 4 == 0) {
         const size_t bytes = (size_t)(E/4) * (3+4) * 2;
@@ -817,7 +818,8 @@ void d_attention(Shard& s, DShard& d, int il, const int* pp, int T, bool mtp, bo
                 for (int r=1; r<S; ++r) {
                     const int peer = (s.g+r) % S;
                     HY_CK(cudaMemcpyAsync(cb.buf[peer][0] + s.g * span, d.part + peer * span,
-                                          span * sizeof(float), cudaMemcpyDeviceToDevice, s.st));
+                                          span * sizeof(float),
+                                          host_exchange ? cudaMemcpyDefault : cudaMemcpyDeviceToDevice, s.st));
                 }
             } else if (sent) { /* kd_mqa_fold published each remote head. */ }
             else if (std::getenv("HY4F_CB_DMA") && push_seq) {
@@ -827,15 +829,23 @@ void d_attention(Shard& s, DShard& d, int il, const int* pp, int T, bool mtp, bo
                 for (int j=0;j<S;++j) cb.buf[j][1]=cb.buf[j][0];
                 for (int r=1;r<S;++r) {
                     const int j=(s.g+r)%S;
-                    cudaMemcpy3DPeerParms copy{};
-                    copy.srcDevice=s.dev;
-                    copy.dstDevice=sh[j].dev;
-                    copy.srcPtr=make_cudaPitchedPtr(d.part+(size_t)j*slice,
-                        (size_t)Hd*CBW()*sizeof(float),(size_t)Hd*CBW()*sizeof(float),T);
-                    copy.dstPtr=make_cudaPitchedPtr(cb.buf[j][0]+(size_t)s.g*T*slice,
-                        slice*sizeof(float),slice*sizeof(float),T);
-                    copy.extent=make_cudaExtent(slice*sizeof(float),T,1);
-                    HY_CK(cudaMemcpy3DPeerAsync(&copy,s.st));
+                    if (host_exchange) {
+                        // no P2P: dst is mapped host memory, so a Default 2D copy stages the device rows through the
+                        // driver instead of a peer DMA
+                        HY_CK(cudaMemcpy2DAsync(cb.buf[j][0]+(size_t)s.g*T*slice, slice*sizeof(float),
+                                                d.part+(size_t)j*slice, (size_t)Hd*CBW()*sizeof(float),
+                                                slice*sizeof(float), (size_t)T, cudaMemcpyDefault, s.st));
+                    } else {
+                        cudaMemcpy3DPeerParms copy{};
+                        copy.srcDevice=s.dev;
+                        copy.dstDevice=sh[j].dev;
+                        copy.srcPtr=make_cudaPitchedPtr(d.part+(size_t)j*slice,
+                            (size_t)Hd*CBW()*sizeof(float),(size_t)Hd*CBW()*sizeof(float),T);
+                        copy.dstPtr=make_cudaPitchedPtr(cb.buf[j][0]+(size_t)s.g*T*slice,
+                            slice*sizeof(float),slice*sizeof(float),T);
+                        copy.extent=make_cudaExtent(slice*sizeof(float),T,1);
+                        HY_CK(cudaMemcpy3DPeerAsync(&copy,s.st));
+                    }
                     kd_cb_publish<<<1,32,0,s.st>>>(cb.flag[j],s.g,d.cb_ctr);
                 }
             } else if (push_seq)
@@ -1649,9 +1659,9 @@ void dec_launch(bool mtp, int T, bool chain, bool full_logits) {
                     const int count = (sparse_high + S - 1 - owner)/S;
                     if (count <= sparse_skip) continue;
                     const int base = replica_row_base(owner,s.g,sparse_base,sparse_pitch);
-                    HY_CK(cudaMemcpyPeerAsync(s.kv[il]+(size_t)(base+sparse_skip)*KV_RB,s.dev,
-                                              sh[owner].kv[il]+(size_t)sparse_skip*KV_RB,sh[owner].dev,
-                                              (size_t)(count-sparse_skip)*KV_RB,s.st));
+                    pcopy(s.kv[il]+(size_t)(base+sparse_skip)*KV_RB,s.dev,
+                          sh[owner].kv[il]+(size_t)sparse_skip*KV_RB,sh[owner].dev,
+                          (size_t)(count-sparse_skip)*KV_RB,s.st);
                 }
             }
             HY_CK(cudaStreamSynchronize(s.st));

@@ -86,6 +86,24 @@ namespace {
         if (e_ != cudaSuccess) throw std::runtime_error(std::string(#x) + ": " + cudaGetErrorString(e_));               \
     } while (0)
 
+// Do any two shards lack a direct device-to-device path (NVLink / P2P over PCIe)?  Such a pair cannot use the raw
+// peer pointers of the all-reduce, the attention combine or the exchange flags.  The fallback is mapped pinned host
+// memory: every device may read and write it through PCIe, and the exchange kernels already fence system-scope and
+// poll the flags volatile, so their protocol is unchanged - only the memory the buffers live in moves.
+static bool hy4f_no_peer_access(const std::vector<int>& devs) {
+    for (const int a : devs)
+        for (const int b : devs) {
+            if (a == b) continue;
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, a, b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return true;
+            }
+            if (!can) return true;
+        }
+    return false;
+}
+
 // the expert types of the tuned Hy4 kernels; any other one runs through Maya's native grouped expert kernels
 inline bool tuned_expert_type(int t) { return t == T_Q3_K || t == T_Q4_K || t == T_Q8_0; }
 
@@ -193,6 +211,7 @@ struct Model::Impl {
     size_t eg_mmap_bytes = 0;
     std::unique_ptr<EngramDisk> eg_disk;
     int S = 4;
+    bool host_exchange = false;   // no P2P between the shards: the exchange buffers are mapped pinned host memory
     std::vector<int> ebound;   // shard g owns the experts [ebound[g], ebound[g+1])
     std::vector<int> mtp_ebound;
     const std::vector<int>& expert_bounds(int layer) const { return layer == L ? mtp_ebound : ebound; }
@@ -433,6 +452,41 @@ struct Model::Impl {
         HY_CK(cudaMalloc(&p, n * sizeof(float)));
         HY_CK(cudaMemset(p, 0, n * sizeof(float)));
         return p;
+    }
+    // Exchange memory a peer writes: VRAM with P2P, mapped pinned host memory without it.  The kernels use the
+    // cudaHostGetDevicePointer address, and the mapping is portable so every shard's context can reach it.
+    float* xalloc(size_t n) {
+        if (!host_exchange) return dalloc(n);
+        void* h = nullptr;
+        HY_CK(cudaHostAlloc(&h, n * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable));
+        void* d = nullptr;
+        HY_CK(cudaHostGetDevicePointer(&d, h, 0));
+        HY_CK(cudaMemset(d, 0, n * sizeof(float)));
+        return static_cast<float*>(d);
+    }
+    int* xalloc_i(size_t n) {
+        if (!host_exchange) {
+            int* p = nullptr;
+            HY_CK(cudaMalloc(&p, sizeof(int) * n));
+            HY_CK(cudaMemset(p, 0, sizeof(int) * n));
+            return p;
+        }
+        void* h = nullptr;
+        HY_CK(cudaHostAlloc(&h, n * sizeof(int), cudaHostAllocMapped | cudaHostAllocPortable));
+        void* d = nullptr;
+        HY_CK(cudaHostGetDevicePointer(&d, h, 0));
+        HY_CK(cudaMemset(d, 0, sizeof(int) * n));
+        return static_cast<int*>(d);
+    }
+    // A copy between two GPUs' VRAM: direct with P2P, otherwise the driver stages it through host memory (cudaMemcpy
+    // with unified addressing does that; the synchronous form keeps the caller's ordering before its own sync).
+    void pcopy(void* dst, int dst_dev, const void* src, int src_dev, size_t len, cudaStream_t st) {
+        if (!host_exchange) {
+            HY_CK(cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, len, st));
+            return;
+        }
+        HY_CK(cudaStreamSynchronize(st));
+        HY_CK(cudaMemcpy(dst, src, len, cudaMemcpyDefault));
     }
     // a weight's device memory with a zeroed tail: MMQ reads whole 256-value k iterations, past the last row's end
     void* walloc(size_t bytes) {
@@ -1691,13 +1745,11 @@ struct Model::Impl {
         s.head_x = dalloc(E);
         s.logits = dalloc(V / S);
         for (int p = 0; p < 2; ++p) {   // receive areas: [src shard][payload]
-            s.ar_buf[p] = dalloc((size_t) S * E);
-            s.cb_buf[p] = dalloc((size_t) S * (Hd / S) * (kvl + 2));
+            s.ar_buf[p] = xalloc((size_t) S * E);
+            s.cb_buf[p] = xalloc((size_t) S * (Hd / S) * (kvl + 2));
         }
-        HY_CK(cudaMalloc(&s.ar_flag, sizeof(int) * 4));
-        HY_CK(cudaMemset(s.ar_flag, 0, sizeof(int) * 4));
-        HY_CK(cudaMalloc(&s.cb_flag, sizeof(int) * 4));
-        HY_CK(cudaMemset(s.cb_flag, 0, sizeof(int) * 4));
+        s.ar_flag = xalloc_i(4);
+        s.cb_flag = xalloc_i(4);
         HY_CK(cudaMalloc(&s.ar_ctr, sizeof(int)));
         HY_CK(cudaMemset(s.ar_ctr, 0, sizeof(int)));
         HY_CK(cudaMalloc(&s.cb_ctr, sizeof(int)));
@@ -1922,19 +1974,20 @@ struct Model::Impl {
     }
 
     void setup_peers() {
-        for (auto& a : sh) {
-            HY_CK(cudaSetDevice(a.dev));
-            for (auto& b : sh)
-                if (a.dev != b.dev) {
-                    int can = 0;
-                    HY_CK(cudaDeviceCanAccessPeer(&can, a.dev, b.dev));
-                    if (!can) throw std::runtime_error("hy4f: no P2P between GPUs " + std::to_string(a.dev) + " and " +
-                                                       std::to_string(b.dev));
-                    const cudaError_t e = cudaDeviceEnablePeerAccess(b.dev, 0);
-                    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) HY_CK(e);
-                    cudaGetLastError();
-                }
-        }
+        if (!host_exchange)
+            for (auto& a : sh) {
+                HY_CK(cudaSetDevice(a.dev));
+                for (auto& b : sh)
+                    if (a.dev != b.dev) {
+                        int can = 0;
+                        HY_CK(cudaDeviceCanAccessPeer(&can, a.dev, b.dev));
+                        if (!can) throw std::runtime_error("hy4f: no P2P between GPUs " + std::to_string(a.dev) + " and " +
+                                                           std::to_string(b.dev) + " (HY4F_EXCHANGE=host overrides)");
+                        const cudaError_t e = cudaDeviceEnablePeerAccess(b.dev, 0);
+                        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) HY_CK(e);
+                        cudaGetLastError();
+                    }
+            }
         Peers ar{}, cb{};
         for (int j = 0; j < S; ++j) {
             ar.buf[j][0] = sh[j].ar_buf[0];
@@ -2108,6 +2161,22 @@ bool Model::load(const Options& o, std::string& err) {
             for (int i = 0; i < ndev; ++i) devs.push_back(i);
         d.S = (int) devs.size();
         if (d.S != 4 && d.S != 2 && d.S != 1) throw std::runtime_error("hy4f: 1, 2 or 4 GPUs");
+        {   // no P2P between some pair (e.g. 4090 + 3060 through the host bridge): exchange over mapped host memory
+            const char* ex = std::getenv("HY4F_EXCHANGE");
+            d.host_exchange = ex && !std::strcmp(ex, "host") ? true
+                            : ex && !std::strcmp(ex, "p2p") ? false
+                            : hy4f_no_peer_access(devs);
+            if (d.host_exchange)
+                for (const int dv : devs) {
+                    int uva = 0;
+                    HY_CK(cudaDeviceGetAttribute(&uva, cudaDevAttrUnifiedAddressing, dv));
+                    if (!uva)
+                        throw std::runtime_error("hy4f: the GPUs have no P2P and device " + std::to_string(dv) +
+                                                 " has no unified addressing (the mapped host exchange needs it)");
+                }
+            if (d.host_exchange && d.o.verbose)
+                std::fprintf(stderr, "hy4f: no P2P between the GPUs: exchange buffers are mapped host memory\n");
+        }
         d.geometry();
         d.load_draft_experts(std::getenv("HY4F_MTP_EXPERT_GGUF"), false);
         d.load_draft_experts(std::getenv("HY4F_MTP_DOWN_GGUF"), true);

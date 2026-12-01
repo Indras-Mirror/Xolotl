@@ -738,7 +738,8 @@ struct PeersD : Peers {   // the decode exchanges' (hy4f_dkern.cuh): + the all-r
 };
 
 __device__ __forceinline__ void peers_signal_wait(const Peers& P, int me, int n_shards, int step) {
-    __syncthreads();
+    __threadfence_system();   // EVERY thread's payload store must land before the flag: over mapped host memory the
+    __syncthreads();          // stores are PCIe posted writes, so a barrier alone does not publish them system-wide
     if (threadIdx.x < n_shards) {
         __threadfence_system();
         volatile int* f = P.flag[threadIdx.x];

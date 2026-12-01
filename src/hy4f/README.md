@@ -121,6 +121,29 @@ total at exit: `hy4f-spec T=<n> rounds=<r> ms=<mean verify ms> acc=<kept drafts 
 `hy4f-spec-src tag=request|exit ...` carries the chooser's state (DraftWidth's margin bins, or the policy's
 measured costs and acceptance).  `--serve` and `hy4f_main --dfly-k` both report.
 
+## Shards without P2P: the exchange over mapped host memory (Xolotl)
+
+The tensor-parallel exchange (all-reduce, attention combine, the sparse/full KV mirror copies) originally required
+`cudaDeviceCanAccessPeer` both ways and threw `hy4f: no P2P between GPUs` otherwise, so a 4090 + 3060 pair (both under
+the same PCIe host bridge, no P2P) could not run at all.  With `HY4F_EXCHANGE=host` (the default when the probe says
+some pair lacks peer access) the receive areas and flags are `cudaHostAlloc(Mapped|Portable)` memory instead of VRAM,
+and the kernels receive the `cudaHostGetDevicePointer` address: every GPU reads and writes them through PCIe, so the
+push/flag protocol is unchanged.  `setup_peers` then skips `cudaDeviceEnablePeerAccess`, and the three
+`cudaMemcpyPeerAsync` mirror restores stage through the driver with `cudaMemcpyDefault`.  Unified addressing on every
+device is required and checked.  `HY4F_EXCHANGE=p2p` restores the old hard requirement (refuse without P2P).
+
+`peers_signal_wait` gained a per-thread `__threadfence_system()` before its barrier: over mapped host memory the
+payload stores are PCIe posted writes, so a CTA barrier alone does not publish another thread's stores system-wide
+(the batch and decode push kernels already fenced per thread; this makes the plain path match them).
+
+Measured on 4090 (24 GB, PCIe 4.0 x16) + 3060 (12 GB, PCIe 3.0 x4), Hy4-flash-XQ-60 + engram-IQ4NL, 1024 context,
+no route profile, auto expert budget: loads in 74 s, 2 shards of 200/312 experts (the split follows free VRAM), and
+decode runs at **1.03 tok/s against 4.77 tok/s on the 4090 alone** - the 3060's x4 lane and the per-layer
+tensor-parallel sync cost far more than the 12 GB of extra residency returns.  Output is deterministic run to run and
+matched the 4090-only 32-token greedy sequence exactly on a 5-token prompt.  The path adds VRAM capacity, not speed.
+The `hy4f_dec.inc` (MTP verify) allocations were converted the same way but are not runtime-exercised here: this GGUF
+has no MTP layer, so `--spec` refuses with `--spec needs the MTP layer`.
+
 **`HY4F_SPEC_POLICY=1`** replaces the fixed `DraftWidth::verify_cost` table `{0.29, 0.39, 0.45}` with the measured
 per-T EMA normalised to T=1, and chooses the width maximising `(1 + expected accepted) / cost(T)`.  In `--serve` it
 takes over the per-request k adaptation (`KCtl`) and `DraftWidth` on the MTP draft lambda; the width ramps up by

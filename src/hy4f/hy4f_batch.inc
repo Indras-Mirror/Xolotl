@@ -271,22 +271,25 @@ void batch_alloc(Shard& s, BShard& b, int Tmax) {
         b.row_of = m.take<int>((size_t) T * K);
         b.eg_ids = m.take<int64_t>((size_t) T * ncol);
         b.emask = m.take<int>(T);
-        // exchanges: one buffer each (the alternation RS -> AG -> RS .. and the waits order every reuse)
+        // exchanges: one buffer each (the alternation RS -> AG -> RS .. and the waits order every reuse).
+        // Without P2P they are mapped pinned host memory instead of VRAM (see xalloc in hy4f.cu).
         if (!sliced) {
-            b.ar_buf[0] = b.ar_buf[1] = m.take<float>((size_t) S * ts * E / 2 + 64);
-            b.ag_buf[0] = b.ag_buf[1] = m.take<float>((size_t) T * E / 2 + 64);
-            b.cb_buf[0] = b.cb_buf[1] = m.take<float>(std::getenv("HY4F_CB32") ? (size_t) S * TA * (Hd / S) * CBW()
-                                                                               : (size_t) S * TA * (Hd / S) * CB_SLOT / 4);
+            const size_t ar_n = (size_t) S * ts * E / 2 + 64, ag_n = (size_t) T * E / 2 + 64;
+            const size_t cb_n = std::getenv("HY4F_CB32") ? (size_t) S * TA * (Hd / S) * CBW()
+                                                         : (size_t) S * TA * (Hd / S) * CB_SLOT / 4;
+            b.ar_buf[0] = b.ar_buf[1] = host_exchange ? xalloc(ar_n) : m.take<float>(ar_n);
+            b.ag_buf[0] = b.ag_buf[1] = host_exchange ? xalloc(ag_n) : m.take<float>(ag_n);
+            b.cb_buf[0] = b.cb_buf[1] = host_exchange ? xalloc(cb_n) : m.take<float>(cb_n);
             b.yn = m.take<__half>((size_t) ts * E);
         }
-        b.ag_flag = m.take<int>(4);
-        b.ar_flag = m.take<int>(4);
-        b.cb_flag = m.take<int>(4);
+        b.ag_flag = host_exchange ? xalloc_i(4) : m.take<int>(4);
+        b.ar_flag = host_exchange ? xalloc_i(4) : m.take<int>(4);
+        b.cb_flag = host_exchange ? xalloc_i(4) : m.take<int>(4);
         b.ctr = m.take<int>(16);
-        b.cl_flag = m.take<int>(4);
+        b.cl_flag = host_exchange ? xalloc_i(4) : m.take<int>(4);
         if (S > 1) {
-            b.cellsx[0] = m.take<int>((size_t) TA * n_cap);
-            b.cellsx[1] = m.take<int>((size_t) TA * n_cap);
+            b.cellsx[0] = host_exchange ? xalloc_i((size_t) TA * n_cap) : m.take<int>((size_t) TA * n_cap);
+            b.cellsx[1] = host_exchange ? xalloc_i((size_t) TA * n_cap) : m.take<int>((size_t) TA * n_cap);
         }
         b.wdq = m.take<float>(std::max((size_t) Hd, (size_t) Hmax / S) * kvl * nope + (size_t) Hmax / S * vh * kvl);
         b.mr = has_mtp ? (compact_arena ? b.X : m.take<float>((size_t) T * E)) : nullptr;
@@ -465,9 +468,9 @@ void bgemm(BShard& b, int m, int n, int k, const float* A, int lda, long long sA
 void b_copy(Shard& s, BShard& b, Peers& P, int j, const void* src, size_t offset, size_t len) {
     auto dst = reinterpret_cast<uint8_t*>(P.buf[j][b.step & 1]) + offset;
     if (len && j == s.g)
-        HY_CK(cudaMemcpyAsync(dst, src, len, cudaMemcpyDeviceToDevice, b.st));
+        HY_CK(cudaMemcpyAsync(dst, src, len, host_exchange ? cudaMemcpyDefault : cudaMemcpyDeviceToDevice, b.st));
     else if (len)
-        HY_CK(cudaMemcpyPeerAsync(dst, sh[j].dev, src, s.dev, len, b.st));
+        pcopy(dst, sh[j].dev, src, s.dev, len, b.st);
     kb_copy_done<<<1, 32, 0, b.st>>>(P.flag[j], s.g, b.step);
     if (paired && j != s.g) kb_wait_one<<<1, 32, 0, b.st>>>(P, s.g, j, b.step);
 }
