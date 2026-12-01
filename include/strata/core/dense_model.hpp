@@ -116,6 +116,7 @@ namespace strata::core
         /// Empty = env STRATA_DENSE_LORA (and STRATA_DENSE_LORA_SCALE), else none.
         std::string lora;
         float lora_scale = 1.0f;
+        std::string looped;              // xolotl: Looped-Qwen3.8 retrofit adapter GGUF (tools/looped/looped_to_gguf.py)
     };
 
     class DenseModel

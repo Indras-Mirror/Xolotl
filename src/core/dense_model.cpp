@@ -5,6 +5,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/dense_arch.hpp"
 #include "strata/kernels/dense_kernels.hpp"
+#include "strata/kernels/dense_looped.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/native_gdn.hpp"
@@ -745,6 +746,147 @@ struct DenseModel::Impl {
     void lora_add(const QMat& w, const float* x, float* y, int cols, void* s) {
         if (w.lora) dense_lora_apply(x, w.lora->a, w.lora->b, y, w.n_in, w.n_out, w.lora->rank, cols, w.lora->scale, s);
     }
+
+    // ---- xolotl: Looped-Qwen3.8 retrofit adapter (DenseOptions::looped, tools/looped/looped_to_gguf.py).  The plan is
+    // [0, cs) + T x [cs, ce) + [ce, n): every execution of a core layer has its own KV / GDN state (the layer-schedule
+    // machinery).  Pass 0 is the stock model; passes p >= 1 enter through the WorkspaceEntry, run a CrossPassMixer
+    // before each core layer and carry pass-gated LoRA; the coda layers carry their own LoRA; LoopCD-Hidden (omega)
+    // extrapolates the last pass before the coda.  All pass-dependent gates are folded into the file for one T.
+    struct LoopSlot { int pass = -1, core = -1; };
+    struct LoopMix { float *norm = nullptr, *a = nullptr, *b = nullptr; std::vector<float*> g, dk; };
+    std::unique_ptr<strata::GgufFile> loop_file;
+    int loop_T = 0, loop_cs = 0, loop_ce = 0, loop_R = 0;
+    float loop_omega = 0.0f;
+    bool loop_ref_first = false;
+    std::vector<LoopSlot> loop_slots;
+    float *ws_norm_s = nullptr, *ws_norm_a = nullptr, *ws_ea = nullptr, *ws_eb = nullptr;
+    std::vector<float*> ws_tg, ws_gm;
+    std::vector<LoopMix> loop_mix;
+    std::deque<Lora> loop_loras;
+    std::map<std::string, float*> loop_dev;         // loaded loop tensors by name (lora_a shared across passes)
+    float *lp_anchor = nullptr, *lp_mprev = nullptr, *lp_mref = nullptr, *lp_t1 = nullptr, *lp_t2 = nullptr, *lp_h = nullptr;
+    int lp_cap = 0, lp_E = 0;
+    const strata::TensorInfo* loop_find(const std::string& name) const {
+        for (const auto& t : loop_file->tensors()) if (t.name == name) return &t;
+        return nullptr;
+    }
+    // a loop tensor on the device (F32), `count` values expected; cached by name
+    float* loop_tensor(const std::string& name, uint64_t count, std::vector<float>* host = nullptr) {
+        const strata::TensorInfo* t = loop_find(name);
+        if (!t) throw std::runtime_error("looped: the adapter has no " + name);
+        uint64_t n = 1;
+        for (auto d : t->shape) n *= d;
+        if (n != count) throw std::runtime_error("looped: " + name + " has " + std::to_string(n) + " values, expected " + std::to_string(count));
+        std::vector<float> h(n);
+        if (!dequant_row(t->type, loop_file->tensor_data(*t), (int) n, h.data())) throw std::runtime_error("looped: " + name + " is not F32");
+        if (host) *host = h;
+        const auto it = loop_dev.find(name);
+        if (it != loop_dev.end()) return it->second;
+        float* d = nullptr;
+        if (cudaMalloc(&d, n * 4) != cudaSuccess) throw std::runtime_error("looped: no VRAM for " + name);
+        allocations.push_back(d);
+        cudaMemcpy(d, h.data(), n * 4, cudaMemcpyHostToDevice);
+        loop_dev[name] = d;
+        return d;
+    }
+    int loop_rank(const std::string& name) const {
+        const strata::TensorInfo* t = loop_find(name);
+        return t ? (int) t->shape[1] : 0;   // numpy [r, n_in] -> ggml ne {n_in, r}
+    }
+    // attach pass p's (or the coda's, tag "coda") LoRA to one quantized projection of a slot
+    void loop_attach(QMat& w, const std::string& base, const std::string& tag) {
+        const int r = loop_rank(base + ".lora_a");
+        if (!r) return;
+        if (r > 16) throw std::runtime_error("looped: " + base + " rank > 16");
+        Lora L;
+        L.rank = r;
+        L.scale = 1.0f;                             // the file's B already carries alpha/r and the pass gate
+        L.a = loop_tensor(base + ".lora_a", (uint64_t) r * w.n_in);
+        L.b = loop_tensor(base + "." + tag + ".lora_b", (uint64_t) w.n_out * r);
+        loop_loras.push_back(L);
+        w.lora = &loop_loras.back();
+    }
+    // ssm_alpha / ssm_beta are float matrices [VH][E] used directly; the slot gets its own folded copy W + B A
+    float* loop_fold(const float* W, int n_out, int n_in, const std::string& base, const std::string& tag) {
+        const int r = loop_rank(base + ".lora_a");
+        if (!r) return const_cast<float*>(W);
+        std::vector<float> a, b, w((size_t) n_out * n_in);
+        loop_tensor(base + ".lora_a", (uint64_t) r * n_in, &a);
+        loop_tensor(base + "." + tag + ".lora_b", (uint64_t) n_out * r, &b);
+        cudaMemcpy(w.data(), W, w.size() * 4, cudaMemcpyDeviceToHost);
+        for (int o = 0; o < n_out; ++o)
+            for (int k = 0; k < r; ++k) {
+                const float bk = b[(size_t) o * r + k];
+                const float* ak = a.data() + (size_t) k * n_in;
+                float* wo = w.data() + (size_t) o * n_in;
+                for (int j = 0; j < n_in; ++j) wo[j] += bk * ak[j];
+            }
+        float* d = nullptr;
+        if (cudaMalloc(&d, w.size() * 4) != cudaSuccess) throw std::runtime_error("looped: no VRAM for " + base);
+        allocations.push_back(d);
+        cudaMemcpy(d, w.data(), w.size() * 4, cudaMemcpyHostToDevice);
+        return d;
+    }
+    void loop_ensure(int cols, void* s) {
+        if (cols <= lp_cap) return;
+        cudaStreamSynchronize((cudaStream_t) s);
+        for (float* p : {lp_anchor, lp_mprev, lp_mref, lp_t1, lp_t2, lp_h}) if (p) cudaFree(p);
+        const size_t eb = (size_t) cols * lp_E * 4;
+        if (cudaMalloc(&lp_anchor, eb) != cudaSuccess || cudaMalloc(&lp_mprev, eb) != cudaSuccess ||
+            cudaMalloc(&lp_mref, eb) != cudaSuccess || cudaMalloc(&lp_t1, eb) != cudaSuccess ||
+            cudaMalloc(&lp_t2, eb) != cudaSuccess || cudaMalloc(&lp_h, (size_t) cols * loop_R * 4) != cudaSuccess)
+            throw std::runtime_error("looped: no VRAM for the pass buffers (" + std::to_string(cols) + " columns)");
+        lp_cap = cols;
+    }
+    // XOLOTL_LOOPED_DUMP=<dir>: the first call of the hooks on (pass 1, core 0) writes x_in, anchor, m_prev, x_out
+    // (n x E float32 each) so tools/looped/check_hook.py can recompute WorkspaceEntry + mixer 0 in numpy
+    int loop_dumped = 0;
+    void loop_dump(const char* tag, const float* d, int n) {
+        const char* dir = std::getenv("XOLOTL_LOOPED_DUMP");
+        if (!dir) return;
+        std::vector<float> h((size_t) n * lp_E);
+        cudaDeviceSynchronize();
+        cudaMemcpy(h.data(), d, h.size() * 4, cudaMemcpyDeviceToHost);
+        const std::string f = std::string(dir) + "/" + tag + ".f32";
+        if (FILE* fp = std::fopen(f.c_str(), "wb")) { std::fwrite(h.data(), 4, h.size(), fp); std::fclose(fp); }
+    }
+    void loop_pre(int si, float* x, int n, void* s) {
+        const LoopSlot& ls = loop_slots[(size_t) si];
+        if (ls.core < 0) return;
+        const bool dump = !loop_dumped && ls.pass == 1 && ls.core == 0 && std::getenv("XOLOTL_LOOPED_DUMP");
+        if (dump) { loop_dump("x_in", x, n); loop_dump("anchor", lp_anchor, n); loop_dump("mprev", lp_mprev, n); }
+        struct Done { DenseModel::Impl* I; bool on; float* x; int n; ~Done() { if (on) { I->loop_dump("x_out", x, n); I->loop_dumped = 1; } } } done{this, dump, x, n};
+        const int E = lp_E, R = loop_R;
+        loop_ensure(n, s);
+        if (ls.pass == 0) {
+            if (ls.core == 0) cudaMemcpyAsync(lp_anchor, x, (size_t) n * E * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
+            return;
+        }
+        if (ls.core == 0) {   // WorkspaceEntry(anchor, m_prev)
+            dense_rms_norm(lp_mprev, ws_norm_s, lp_t1, n, E, 1e-5f, s);    // ns
+            dense_rms_norm(lp_anchor, ws_norm_a, lp_t2, n, E, 1e-5f, s);   // na
+            looped_lowrank_a(lp_t1, E, ws_ea, 2 * E, E, lp_h, R, n, false, s);
+            looped_lowrank_a(lp_t2, E, ws_ea + E, 2 * E, E, lp_h, R, n, true, s);
+            looped_lowrank_b(lp_h, R, ws_eb, lp_t2, E, n, s);             // delta (na is spent)
+            looped_ws_combine(x, lp_anchor, lp_t1, lp_t2, ws_tg[(size_t) ls.pass], ws_gm[(size_t) ls.pass], E, n, s);
+        }
+        const LoopMix& m = loop_mix[(size_t) ls.core];   // CrossPassMixer_i(x, m_prev)
+        dense_rms_norm(lp_mprev, m.norm, lp_t1, n, E, 1e-5f, s);
+        looped_lowrank_a(lp_t1, E, m.a, E, E, lp_h, R, n, false, s);
+        looped_lowrank_b(lp_h, R, m.b, lp_t2, E, n, s);
+        looped_mix_combine(x, lp_t2, m.g[(size_t) ls.pass], m.dk[(size_t) ls.pass], E, n, s);
+    }
+    void loop_post(int si, float* x, int n, void* s) {
+        const LoopSlot& ls = loop_slots[(size_t) si];
+        if (ls.core != loop_ce - loop_cs - 1) return;
+        const size_t b = (size_t) n * lp_E * 4;
+        if (ls.pass == loop_T - 1) {
+            if (loop_omega != 0.0f) looped_loopcd(x, loop_ref_first ? lp_mref : lp_mprev, loop_omega, lp_E, n, s);
+            return;
+        }
+        if (ls.pass == 0 && loop_ref_first) cudaMemcpyAsync(lp_mref, x, b, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
+        cudaMemcpyAsync(lp_mprev, x, b, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
+    }
     const float* act_primal = nullptr;              // the rows the last quantize() was given, before any transform
     int act_cols = 0;
 
@@ -1293,6 +1435,28 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                 std::string why;
                 cfg_.plan = strata::core::dense_loop_plan(cfg_.n_layer, (int) ls, (int) le, (int) lc, why);
                 if (!why.empty()) { err = why; return false; }
+            }
+            {   // xolotl: --looped <adapter.gguf> (or XOLOTL_LOOPED) sets the plan [0,cs) + T x [cs,ce) + [ce,n)
+                std::string lp = opt.looped;
+                if (const char* e = std::getenv("XOLOTL_LOOPED"); lp.empty() && e && *e) lp = e;
+                if (!lp.empty()) {
+                    I.loop_file.reset(new strata::GgufFile(lp));
+                    const strata::MetaValue* ty = I.loop_file->get("adapter.type");
+                    const strata::MetaValue* la = I.loop_file->get("general.architecture");
+                    if (!ty || ty->s != "looped") { err = "dense model: " + lp + " is not a looped adapter GGUF"; return false; }
+                    if (!la || la->s != cfg_.arch) { err = "dense model: the looped adapter is for " + (la ? la->s : std::string("?")); return false; }
+                    auto u = [&](const char* k) { const strata::MetaValue* m = I.loop_file->get(k); return m ? (int) m->num() : 0; };
+                    I.loop_T = u("loop.passes"); I.loop_cs = u("loop.core_start"); I.loop_ce = u("loop.core_end");
+                    if (const strata::MetaValue* m = I.loop_file->get("loop.omega")) I.loop_omega = (float) m->num();
+                    if (const char* e = std::getenv("XOLOTL_LOOPED_OMEGA")) I.loop_omega = (float) std::atof(e);
+                    if (const strata::MetaValue* m = I.loop_file->get("loop.cd_ref")) I.loop_ref_first = m->s == "first";
+                    if (!cfg_.plan.empty()) { err = "dense model: --looped on a file that already loops"; return false; }
+                    std::string why;
+                    cfg_.plan = strata::core::dense_loop_plan(cfg_.n_layer, I.loop_cs, I.loop_ce, I.loop_T, why);
+                    if (!why.empty()) { err = why; return false; }
+                    std::fprintf(stderr, "xolotl-dense: looped adapter %s: core [%d, %d) x %d passes, LoopCD omega %.3f (%s)\n",
+                                 lp.c_str(), I.loop_cs, I.loop_ce, I.loop_T, I.loop_omega, I.loop_ref_first ? "first" : "prev");
+                }
             }
             std::string sched = opt.layer_schedule;   // XOLOTL_LAYER_SCHEDULE: the same, for --check / --selftest runs
             if (const char* e = std::getenv("XOLOTL_LAYER_SCHEDULE"); sched.empty() && e && *e) sched = e;
@@ -1892,6 +2056,78 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
             }
         }
 
+        if (I.loop_file) {
+            try {
+                const int E = cfg_.n_embd, VH = cfg_.ssm_v_heads, NCORE = I.loop_ce - I.loop_cs;
+                I.lp_E = E;
+                I.loop_R = (int) I.loop_find("loop.ws.entry_b")->shape[0];   // numpy [E, R] -> ne {R, E}
+                I.ws_norm_s = I.loop_tensor("loop.ws.norm_s", E);
+                I.ws_norm_a = I.loop_tensor("loop.ws.norm_a", E);
+                I.ws_ea = I.loop_tensor("loop.ws.entry_a", (uint64_t) I.loop_R * 2 * E);
+                I.ws_eb = I.loop_tensor("loop.ws.entry_b", (uint64_t) E * I.loop_R);
+                I.ws_tg.assign((size_t) I.loop_T, nullptr);
+                I.ws_gm.assign((size_t) I.loop_T, nullptr);
+                for (int p = 1; p < I.loop_T; ++p) {
+                    I.ws_tg[(size_t) p] = I.loop_tensor("loop.ws.p" + std::to_string(p) + ".tg", E);
+                    I.ws_gm[(size_t) p] = I.loop_tensor("loop.ws.p" + std::to_string(p) + ".gm", E);
+                }
+                I.loop_mix.resize((size_t) NCORE);
+                for (int i = 0; i < NCORE; ++i) {
+                    auto& m = I.loop_mix[(size_t) i];
+                    const std::string mp = "loop.mix." + std::to_string(i) + ".";
+                    m.norm = I.loop_tensor(mp + "norm", E);
+                    m.a = I.loop_tensor(mp + "mix_a", (uint64_t) I.loop_R * E);
+                    m.b = I.loop_tensor(mp + "mix_b", (uint64_t) E * I.loop_R);
+                    m.g.assign((size_t) I.loop_T, nullptr);
+                    m.dk.assign((size_t) I.loop_T, nullptr);
+                    for (int p = 1; p < I.loop_T; ++p) {
+                        m.g[(size_t) p] = I.loop_tensor(mp + "p" + std::to_string(p) + ".g", E);
+                        m.dk[(size_t) p] = I.loop_tensor(mp + "p" + std::to_string(p) + ".dk", E);
+                    }
+                }
+                I.loop_slots.assign((size_t) cfg_.n_slot(), Impl::LoopSlot{});
+                std::vector<int> seen((size_t) cfg_.n_layer, 0);
+                size_t attached = 0;
+                for (int si = 0; si < cfg_.n_slot(); ++si) {
+                    const int l = cfg_.phys(si);
+                    const int occ = seen[(size_t) l]++;
+                    Layer& L = I.layers[(size_t) si];
+                    std::string tag;
+                    if (l >= I.loop_cs && l < I.loop_ce) {
+                        I.loop_slots[(size_t) si] = {occ, l - I.loop_cs};
+                        if (occ == 0) continue;                       // pass 0 = the stock model
+                        tag = "p" + std::to_string(occ);
+                    } else if (l >= I.loop_ce) tag = "coda";
+                    else continue;
+                    const std::string p = "blk." + std::to_string(l) + ".";
+                    if (!I.loop_find(p + "ffn_up.weight.lora_a")) continue;   // coda layers past the adapted ones
+                    const bool has_coda = !I.loop_find(p + "ffn_up.weight." + tag + ".lora_b") ? false : true;
+                    if (!has_coda) throw std::runtime_error("looped: no " + p + "ffn_up.weight." + tag + ".lora_b");
+                    I.loop_attach(L.ffn_up, p + "ffn_up.weight", tag);
+                    I.loop_attach(L.ffn_down, p + "ffn_down.weight", tag);
+                    if (L.attn) {
+                        I.loop_attach(L.q, p + "attn_q.weight", tag);
+                        I.loop_attach(L.k, p + "attn_k.weight", tag);
+                        I.loop_attach(L.v, p + "attn_v.weight", tag);
+                        I.loop_attach(L.o, p + "attn_output.weight", tag);
+                    } else {
+                        I.loop_attach(L.qkv, p + "attn_qkv.weight", tag);
+                        I.loop_attach(L.ssm_out, p + "ssm_out.weight", tag);
+                        if (L.ab_quant) throw std::runtime_error("looped: quantized ssm_alpha/ssm_beta are not wired");
+                        L.alpha_w = I.loop_fold(L.alpha_w, VH, E, p + "ssm_alpha.weight", tag);
+                        L.beta_w = I.loop_fold(L.beta_w, VH, E, p + "ssm_beta.weight", tag);
+                    }
+                    ++attached;
+                }
+                I.loop_ensure(NC, I.stream);
+                std::fprintf(stderr, "xolotl-dense: looped: %d executions, adapter on %zu layer executions, %zu LoRA sites, rank %d\n",
+                             cfg_.n_slot(), attached, I.loop_loras.size(), I.loop_R);
+            } catch (const std::exception& e) {
+                err = std::string("dense model: ") + e.what();
+                return false;
+            }
+        }
+
         if (I.lora_file) {
             size_t sites = 0;
             for (const auto& t : I.lora_file->tensors()) {
@@ -2116,6 +2352,7 @@ bool DenseModel::run(const int32_t* tokens, int n, Logits lg, bool keep_hidden, 
             Layer& L = I.layers[(size_t) l];
             const int pl = cfg_.phys(l);
             const bool mhc = L.mhc_attn_w != nullptr;
+            if (I.loop_T) I.loop_pre(l, I.x, n, s);
             if (mhc) {
                 // the reference's MHCDecoderLayer: the first layer of the block expands x into the streams, the router
                 // reads one branch out of them, the layer's own norm and mixer run on it, and the write mixes the
@@ -2155,6 +2392,7 @@ bool DenseModel::run(const int32_t* tokens, int n, Logits lg, bool keep_hidden, 
             if (I.n_taps && I.tap_slot[(size_t) l] >= 0)   // this layer's output rows for the drafter
                 cudaMemcpy2DAsync(I.taps_run + (size_t) I.tap_slot[(size_t) l] * E, (size_t) I.n_taps * E * 4, I.x, (size_t) E * 4,
                                   (size_t) E * 4, (size_t) n, cudaMemcpyDeviceToDevice, (cudaStream_t) s);
+            if (I.loop_T) I.loop_post(l, I.x, n, s);
             if (dbg) trace_vec("x", pos0, l, L.attn ? "attn" : "gdn", I.x, n * E, s);
         }
         pos_ += n;
@@ -2383,6 +2621,7 @@ bool DenseModel::prefill(const int32_t* tokens, int64_t n, Logits lg, std::strin
                 const int pl = cfg_.phys(l);
                 const bool mhc = L.mhc_attn_w != nullptr;
                 const int MS = cfg_.mhc_streams, Tn = (int) T;
+                if (I.loop_T) I.loop_pre(l, P.x, Tn, s);
                 if (mhc) {   // run()'s mHC sequence over the chunk's T columns (the kernels are per column)
                     if (pl == cfg_.mhc_start) dense_mhc_enter(P.x, P.mhc_R, MS, E, Tn, s);
                     dense_mhc_read(P.mhc_R, L.mhc_attn_w, L.mhc_attn_b, MS, E, cfg_.mhc_iters, cfg_.mhc_fixed_identity,
@@ -2403,6 +2642,7 @@ bool DenseModel::prefill(const int32_t* tokens, int64_t n, Logits lg, std::strin
                     add_inplace(P.x, P.mix, T * E, s);
                     I.pf_ffn_block(cfg_, L.ffn_gate, L.ffn_up, L.ffn_down, L.post_norm, T, s);
                 }
+                if (I.loop_T) I.loop_post(l, P.x, Tn, s);
                 if (I.n_taps && I.tap_slot[(size_t) l] >= 0) {   // the drafter's rows: the chunk's last kTapRing, at position % ring
                     const int64_t R = DenseModel::kTapRing;
                     for (int64_t r = std::max<int64_t>(0, T - R); r < T;) {
