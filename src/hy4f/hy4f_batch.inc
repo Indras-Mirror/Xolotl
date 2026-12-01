@@ -618,12 +618,12 @@ void b_engram(Shard& s, BShard& b, int e, int il, int pos0, int T) {
     if (eg_disk) {
         for (int i=0; i<T; i+=EngramDisk::Batch) {
             const int n = std::min<int>(EngramDisk::Batch,T-i);
-            const auto* table = eg_disk->stage(b.eg_ids + size_t(i)*ncol,n,0,b.st);
+            const auto* table = eg_disk->stage(b.eg_ids + size_t(i)*ncol,n,0,b.st,(unsigned) s.g);
             kb_engram_rows<<<dim3(ncol,n),128,0,b.st>>>(table,eg_disk->indices(),norm,b.eg_r + size_t(i)*ncol*eg_D,
-                                                       eg_D,ncol,1.1920929e-07f);
+                                                       eg_D,ncol,1.1920929e-07f,eg_iq4nl);
         }
     } else {
-        kb_engram_rows<<<dim3(ncol,T),128,0,b.st>>>(eg_table,b.eg_ids,norm,b.eg_r,eg_D,ncol,1.1920929e-07f);
+        kb_engram_rows<<<dim3(ncol,T),128,0,b.st>>>(eg_table,b.eg_ids,norm,b.eg_r,eg_D,ncol,1.1920929e-07f,eg_iq4nl);
     }
     blin(s, b, P + "engram_kv.weight", b.eg_r, ncol * eg_D, b.eg_kv, (hc + 1) * E, T);
     kb_engram_mix<<<T, 1024, 0, b.st>>>(b.X, b.R, b.eg_kv, f32(s, P + "engram_kv_b.weight"), f32(s, P + "engram_gate.weight"),

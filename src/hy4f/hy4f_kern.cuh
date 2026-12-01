@@ -55,6 +55,17 @@ __device__ __forceinline__ float block_max(float v) {
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + __expf(-x)); }
 __device__ __forceinline__ float bf16f(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
+// IQ4_NL Engram rows (1 Dec). ggml's block_iq4_nl is {half d; uint8_t qs[16]} = 18 B per 32 elements; element j of a
+// block takes the LOW nibble of qs[j] and element j+16 the HIGH nibble (not interleaved - dequantize_row_iq4_nl_ref).
+// The Hy4 table is ne=[96, rows], so a row is 3 blocks = 54 contiguous bytes.
+__constant__ int8_t k_eg_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+__device__ __forceinline__ float eg_iq4nl_elem(const uint8_t* table, size_t row, int d, int D) {
+    const size_t base = row * (size_t) (D / 32 * 18) + (size_t) (d >> 5) * 18;
+    const float sc = __half2float(*reinterpret_cast<const __half*>(table + base));
+    const int e = d & 31;
+    const uint8_t q = table[base + 2 + (e & 15)];
+    return (float) k_eg_iq4nl[(e < 16) ? (q & 15) : (q >> 4)] * sc;
+}
 __device__ __forceinline__ float fp8e4m3f(uint8_t v) {
     const int s = v >> 7, e = (v >> 3) & 15, m = v & 7;
     float f;
@@ -440,9 +451,11 @@ __global__ void k_engram_hash(const int* hist, const Io* io, const int64_t* map,
     }
     ids[col] = (int64_t) (rolling % vsz[col] + off[col]);
 }
-__global__ void k_engram_rows(const uint8_t* table, const int64_t* ids, const float* lnorm, float* r, int D, float eps) {
+__global__ void k_engram_rows(const uint8_t* table, const int64_t* ids, const float* lnorm, float* r, int D, float eps,
+                              int iq4) {
     const int col = blockIdx.x, d = threadIdx.x;
-    const float v = d < D ? fp8e4m3f(table[(size_t) ids[col] * D + d]) : 0.0f;
+    const float v = d < D ? (iq4 ? eg_iq4nl_elem(table, (size_t) ids[col], d, D)
+                                 : fp8e4m3f(table[(size_t) ids[col] * D + d])) : 0.0f;
     const float k = rsqrtf(block_sum(v * v) / D + eps);
     if (d < D) r[(size_t) col * D + d] = v * k * lnorm[(size_t) col * D + d];
 }

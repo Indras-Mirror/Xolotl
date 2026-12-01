@@ -48,9 +48,10 @@ __global__ void kb_engram_hash(const int* hist, const int* pos0p, const int64_t*
     ids[(size_t) t * ncol + col] = (int64_t) (rolling % vsz[col] + off[col]);
 }
 __global__ void kb_engram_rows(const uint8_t* table, const int64_t* ids, const float* lnorm, float* r, int D, int ncol,
-                               float eps) {
+                               float eps, int iq4) {
     const int col = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
-    const float v = d < D ? fp8e4m3f(table[(size_t) ids[(size_t) t * ncol + col] * D + d]) : 0.0f;
+    const size_t row = (size_t) ids[(size_t) t * ncol + col];
+    const float v = d < D ? (iq4 ? eg_iq4nl_elem(table, row, d, D) : fp8e4m3f(table[row * D + d])) : 0.0f;
     const float k = rsqrtf(block_sum(v * v) / D + eps);
     if (d < D) r[((size_t) t * ncol + col) * D + d] = v * k * lnorm[(size_t) col * D + d];
 }

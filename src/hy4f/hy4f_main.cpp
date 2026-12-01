@@ -1,8 +1,8 @@
-// src/hy4f/hy4f_main.cpp - maya-hy4f v0 driver: feed token ids one by one, optionally dump the seams, generate greedily.
+// src/hy4f/hy4f_main.cpp - xolotl-hy4f v0 driver: feed token ids one by one, optionally dump the seams, generate greedily.
 //
-//   maya-hy4f --gguf <shard-00001.gguf> [--gguf <shard-00002.gguf>] (--tokens-i32 FILE | --ids 1,2,3)
+//   xolotl-hy4f --gguf <shard-00001.gguf> [--gguf <shard-00002.gguf>] (--tokens-i32 FILE | --ids 1,2,3)
 //             [--gen N] [--dump DIR] [--max-context N] [--gpus 0,1,2,3] [--split 11,22,33] [-v]
-//   maya-hy4f --serve --gguf ... [--max-context N] [--eos 120025] [--chunk 2048] [--spec-k auto|0..3] [--mmproj F]
+//   xolotl-hy4f --serve --gguf ... [--max-context N] [--eos 120025] [--chunk 2048] [--spec-k auto|0..3] [--mmproj F]
 //             [--model-name NAME]
 //
 // --serve: Maya's engine protocol on stdin / stdout for serve/server.py (hy4f_serve.cpp has the protocol).
@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "maya-hy4f: %s needs a value\n", a.c_str());
+                std::fprintf(stderr, "xolotl-hy4f: %s needs a value\n", a.c_str());
                 std::exit(2);
             }
             return argv[++i];
@@ -98,14 +98,14 @@ int main(int argc, char** argv) {
         }
         else if (a == "--model-name") so.model_name = next();
         else {
-            std::fprintf(stderr, "maya-hy4f: unknown argument %s\n", a.c_str());
+            std::fprintf(stderr, "xolotl-hy4f: unknown argument %s\n", a.c_str());
             return 2;
         }
     }
     if (o.shards.empty() || (toks.empty() && !serve_mode)) {
-        std::fprintf(stderr, "usage: maya-hy4f --gguf SHARD1 [--gguf SHARD2] (--tokens-i32 F | --ids a,b) [--gen N] "
+        std::fprintf(stderr, "usage: xolotl-hy4f --gguf SHARD1 [--gguf SHARD2] (--tokens-i32 F | --ids a,b) [--gen N] "
                              "[--dump DIR] [--max-context N] [--gpus ..] [--split ..] [-v]\n"
-                             "       maya-hy4f --serve --gguf SHARD1 [--gguf SHARD2] [--max-context N] [--eos ID,..] "
+                             "       xolotl-hy4f --serve --gguf SHARD1 [--gguf SHARD2] [--max-context N] [--eos ID,..] "
                              "[--chunk N] [--spec-k auto|0..3] [--mmproj F] [--model-name NAME]\n");
         return 2;
     }
@@ -114,19 +114,19 @@ int main(int argc, char** argv) {
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
     if (!m.load(o, err)) {
-        std::fprintf(stderr, "maya-hy4f: load failed: %s\n", err.c_str());
+        std::fprintf(stderr, "xolotl-hy4f: load failed: %s\n", err.c_str());
         return 1;
     }
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (serve_mode) {   // (stdout is the protocol's: the load's note goes as a NOTE line, and to the log)
-        std::fprintf(stderr, "maya-hy4f: %s (loaded in %.1f s)\n", m.summary().c_str(), load_s);
-        std::printf("NOTE maya-hy4f: %s (loaded in %.1f s)\n", m.summary().c_str(), load_s);
+        std::fprintf(stderr, "xolotl-hy4f: %s (loaded in %.1f s)\n", m.summary().c_str(), load_s);
+        std::printf("NOTE xolotl-hy4f: %s (loaded in %.1f s)\n", m.summary().c_str(), load_s);
         if (!mmproj.empty()) {   // (pictures: GENI; the encoder's weights in pinned host RAM)
             if (!m.load_vision(mmproj, err)) {
-                std::fprintf(stderr, "maya-hy4f: vision: %s\n", err.c_str());
-                std::printf("NOTE maya-hy4f: the vision encoder did not load (%s): text only\n", err.c_str());
+                std::fprintf(stderr, "xolotl-hy4f: vision: %s\n", err.c_str());
+                std::printf("NOTE xolotl-hy4f: the vision encoder did not load (%s): text only\n", err.c_str());
             } else {
-                std::printf("NOTE maya-hy4f: vision encoder %s loaded\n", mmproj.c_str());
+                std::printf("NOTE xolotl-hy4f: vision encoder %s loaded\n", mmproj.c_str());
             }
         }
         return strata::hy4f::serve(m, so);
@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
     auto run = [&](int32_t t) {
         const auto a = std::chrono::steady_clock::now();
         if (!m.step(t, pos++, logits.data(), err)) {
-            std::fprintf(stderr, "maya-hy4f: step %lld failed: %s\n", (long long) pos - 1, err.c_str());
+            std::fprintf(stderr, "xolotl-hy4f: step %lld failed: %s\n", (long long) pos - 1, err.c_str());
             std::exit(1);
         }
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
             if (prof) cudaProfilerStart();
             auto a = clk::now();
             if (!m.prefill(toks.data() + cur, d - (int) cur, cur, lg.data(), ch, err)) {
-                std::fprintf(stderr, "maya-hy4f: prefill failed: %s\n", err.c_str());
+                std::fprintf(stderr, "xolotl-hy4f: prefill failed: %s\n", err.c_str());
                 return 1;
             }
             const double pf = (d - cur) / secs(a);
@@ -213,21 +213,21 @@ int main(int argc, char** argv) {
     std::vector<strata::hy4f::EmbdSpan> spans;
     if (!image.empty()) {
         if (mmproj.empty() || !m.load_vision(mmproj, err)) {
-            std::fprintf(stderr, "maya-hy4f: vision: %s\n", mmproj.empty() ? "--image needs --mmproj" : err.c_str());
+            std::fprintf(stderr, "xolotl-hy4f: vision: %s\n", mmproj.empty() ? "--image needs --mmproj" : err.c_str());
             return 1;
         }
         if (pchunk <= 0) pchunk = 2048;
         int nimg = 0;
         const auto a = std::chrono::steady_clock::now();
         if (!m.encode_image(image, img_rows, nimg, err)) {
-            std::fprintf(stderr, "maya-hy4f: encode_image: %s\n", err.c_str());
+            std::fprintf(stderr, "xolotl-hy4f: encode_image: %s\n", err.c_str());
             return 1;
         }
         std::printf("image: %d tokens, encoded in %.0f ms\n", nimg,
                     1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count());
         const auto it = std::find(toks.begin(), toks.end(), 120120);
         if (it == toks.end()) {
-            std::fprintf(stderr, "maya-hy4f: the prompt has no image pad token 120120\n");
+            std::fprintf(stderr, "xolotl-hy4f: the prompt has no image pad token 120120\n");
             return 1;
         }
         const int at = (int) (it - toks.begin());
@@ -243,7 +243,7 @@ int main(int argc, char** argv) {
         const int np = (int) toks.size() - std::min(ptail, (int) toks.size() - 1);
         const auto a = std::chrono::steady_clock::now();
         if (!m.prefill(toks.data(), np, 0, logits.data(), pchunk, err, spans.empty() ? nullptr : &spans)) {
-            std::fprintf(stderr, "maya-hy4f: prefill failed: %s\n", err.c_str());
+            std::fprintf(stderr, "xolotl-hy4f: prefill failed: %s\n", err.c_str());
             return 1;
         }
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
@@ -255,7 +255,7 @@ int main(int argc, char** argv) {
             for (size_t i = np; i < toks.size();) {
                 const int T = std::min<int>(vtail, (int) (toks.size() - i));
                 if (!m.verify(toks.data() + i, T, pos, lg.data(), am, err)) {
-                    std::fprintf(stderr, "maya-hy4f: verify failed: %s\n", err.c_str());
+                    std::fprintf(stderr, "xolotl-hy4f: verify failed: %s\n", err.c_str());
                     return 1;
                 }
                 if (!o.dump_dir.empty()) {
@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
             const auto a = std::chrono::steady_clock::now();
             for (int r = 0; r < vbench; ++r)
                 if (!m.verify(vt, T, pos, nullptr, am, err)) {
-                    std::fprintf(stderr, "maya-hy4f: verify failed: %s\n", err.c_str());
+                    std::fprintf(stderr, "xolotl-hy4f: verify failed: %s\n", err.c_str());
                     return 1;
                 }
             const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() / vbench;
@@ -295,7 +295,7 @@ int main(int argc, char** argv) {
                 const auto a = std::chrono::steady_clock::now();
                 for (int r = 0; r < vbench; ++r)
                     if (!m.dfly(0, vt[0], pos, n, dr, err)) {
-                        std::fprintf(stderr, "maya-hy4f: dfly failed: %s\n", err.c_str());
+                        std::fprintf(stderr, "xolotl-hy4f: dfly failed: %s\n", err.c_str());
                         return 1;
                     }
                 std::printf("dfly n=%d: %.2f ms\n", n,
@@ -355,7 +355,7 @@ int main(int argc, char** argv) {
     }
     if (dfk > 0 && gen > 0) {
         if (!m.has_dfly() || vtail != 1) {
-            std::fprintf(stderr, "maya-hy4f: --dfly-k needs --dfly and --prefill-tail N --verify-tail 1\n");
+            std::fprintf(stderr, "xolotl-hy4f: --dfly-k needs --dfly and --prefill-tail N --verify-tail 1\n");
             return 1;
         }
         // greedy speculative decode with DFly2 drafts: verify [bonus, d0..dk-1] -> accept the matching prefix + the new
@@ -386,7 +386,7 @@ int main(int argc, char** argv) {
             if (policy.enabled()) k = std::max(1, policy.choose(kDflyMax + 1) - 1);
             auto b = clk::now();
             if (!m.dfly(row, last, pos, k, dr, err)) {
-                std::fprintf(stderr, "maya-hy4f: dfly failed: %s\n", err.c_str());
+                std::fprintf(stderr, "xolotl-hy4f: dfly failed: %s\n", err.c_str());
                 return 1;
             }
             t_dr += std::chrono::duration<double>(clk::now() - b).count();
@@ -395,7 +395,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < k; ++i) vt[i + 1] = dr[i];
             b = clk::now();
             if (!m.verify(vt, k + 1, pos, nullptr, am, err)) {
-                std::fprintf(stderr, "maya-hy4f: verify failed: %s\n", err.c_str());
+                std::fprintf(stderr, "xolotl-hy4f: verify failed: %s\n", err.c_str());
                 return 1;
             }
             const double vms = 1000.0 * std::chrono::duration<double>(clk::now() - b).count();
@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
     }
     if (spec > 0 && gen > 0) {
         if (!m.has_mtp()) {
-            std::fprintf(stderr, "maya-hy4f: --spec needs the MTP layer\n");
+            std::fprintf(stderr, "xolotl-hy4f: --spec needs the MTP layer\n");
             return 1;
         }
         // greedy speculative decode with k = spec MTP drafts per step: verify [last, d0..dk-1] -> accept the matching
@@ -455,7 +455,7 @@ int main(int argc, char** argv) {
             if (borrowed) { offered += copied; return; }
             for (int i = 1; i < k && width.extend(i - 1); ++i) {
                 if (!m.mtp_chain(dr[i - 1], mpos_next + i - 1, &dr[i], err, nullptr)) {
-                    std::fprintf(stderr, "maya-hy4f: mtp_chain failed: %s\n", err.c_str());
+                    std::fprintf(stderr, "xolotl-hy4f: mtp_chain failed: %s\n", err.c_str());
                     std::exit(1);
                 }
                 if (!width.offer(i, m, dr[i])) break;
@@ -463,7 +463,7 @@ int main(int argc, char** argv) {
             }
         };
         if (!m.mtp(&last, 1, pos - 1, &dr[0], err, nullptr)) {
-            std::fprintf(stderr, "maya-hy4f: mtp failed: %s\n", err.c_str());
+            std::fprintf(stderr, "xolotl-hy4f: mtp failed: %s\n", err.c_str());
             return 1;
         }
         draft_chain(pos);
@@ -473,7 +473,7 @@ int main(int argc, char** argv) {
         while ((int) out.size() < gen) {
             int32_t vt[4] = {last, dr[0], dr[1], dr[2]};
             if (!m.verify(vt, offered + 1, pos, nullptr, am, err)) {
-                std::fprintf(stderr, "maya-hy4f: verify failed: %s\n", err.c_str());
+                std::fprintf(stderr, "xolotl-hy4f: verify failed: %s\n", err.c_str());
                 return 1;
             }
             ++steps2;
@@ -491,7 +491,7 @@ int main(int argc, char** argv) {
             nt[n] = am[n];
             for (int i = 0; i <= n; ++i) { out.push_back(nt[i]); lookup.append(nt[i]); }
             if (!m.mtp(nt, n + 1, pos, &dr[0], err, nullptr)) {
-                std::fprintf(stderr, "maya-hy4f: mtp failed: %s\n", err.c_str());
+                std::fprintf(stderr, "xolotl-hy4f: mtp failed: %s\n", err.c_str());
                 return 1;
             }
             last = nt[n];

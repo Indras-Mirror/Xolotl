@@ -186,6 +186,7 @@ struct Model::Impl {
     std::vector<uint64_t> eg_mult, eg_off, eg_vsz;
     std::vector<int64_t> eg_map;
     int eg_ngram = 3, eg_heads = 8, eg_D = 96, eg_pad = 0;
+    int eg_iq4nl = 0;             // 1 = the Engram table is IQ4_NL (54 B/row) instead of F8_E4M3 (96 B/row)
     uint8_t* eg_table = nullptr;
     void* eg_reg = nullptr;       // cudaHostRegister base to unregister in ~Impl
     void* eg_mmap = nullptr;      // anonymous writable copy when read-only pinning is unsupported
@@ -1409,17 +1410,24 @@ struct Model::Impl {
     void load_engram(const std::vector<int>& devs) {
         const strata::GgufFile* f = nullptr;
         const strata::TensorInfo* t = T("per_layer_token_embd.weight", &f);
-        if ((int) t->type != T_F8 && (int) t->type != T_F8X) throw std::runtime_error("hy4f: Engram table is not F8_E4M3");
-        const size_t bytes = (size_t) t->shape[0] * (size_t) t->shape[1];
+        if ((int) t->type != T_F8 && (int) t->type != T_F8X && (int) t->type != T_IQ4_NL)
+            throw std::runtime_error("hy4f: Engram table is not F8_E4M3 or IQ4_NL");
+        eg_iq4nl = (int) t->type == T_IQ4_NL ? 1 : 0;
+        if (eg_iq4nl && (int) t->shape[0] % 32)
+            throw std::runtime_error("hy4f: IQ4_NL Engram needs dim0 % 32 == 0");
+        // F8: one byte per element. IQ4_NL: 18 bytes per 32-element block (3 blocks per 96-wide row = 54 B/row).
+        const size_t bytes = eg_iq4nl
+            ? (size_t) t->shape[1] * ((size_t) t->shape[0] / 32 * 18)
+            : (size_t) t->shape[0] * (size_t) t->shape[1];
         if (bytes == 0) throw std::runtime_error("hy4f: empty Engram table");
         const char* mode = std::getenv("HY4F_ENGRAM_IO");
         if (mode && std::strcmp(mode,"ram") != 0) {
-            if (std::strcmp(mode,"direct") != 0) throw std::runtime_error("HY4F_ENGRAM_IO expects ram or direct");
-            if (S != 1) throw std::runtime_error("Engram direct I/O currently supports one GPU");
+            if (std::strcmp(mode,"direct") != 0) throw std::runtime_error("hy4f: HY4F_ENGRAM_IO expects ram or direct");
             const uint64_t start = f->data_start() + t->offset;
             if (start > f->file_size() || bytes > f->file_size()-start || int(t->shape[0]) != eg_D)
                 throw std::runtime_error("invalid GGUF Engram tensor");
-            eg_disk = std::make_unique<EngramDisk>(f->path(), start, t->shape[1], eg_D, (eg_ngram-1)*eg_heads, devs.front());
+            eg_disk = std::make_unique<EngramDisk>(f->path(), start, t->shape[1], eg_D, (eg_ngram-1)*eg_heads, devs,
+                                                   eg_iq4nl ? unsigned(eg_D / 32 * 18) : unsigned(eg_D));
             return;
         }
         HY_CK(cudaSetDevice(devs.front()));
@@ -1753,10 +1761,10 @@ struct Model::Impl {
         k_engram_hash<<<1, 32, 0, s.st>>>(s.hist, s.dio, s.eg_map, (int64_t) eg_map.size(), eg_pad,
                                           s.eg_mult + (size_t) e * ng, s.eg_vsz + (size_t) e * ncol,
                                           s.eg_off + (size_t) e * ncol, ng, nh, s.eg_ids);
-        const auto* table = eg_disk ? eg_disk->stage(s.eg_ids,1,1,s.st) : eg_table;
+        const auto* table = eg_disk ? eg_disk->stage(s.eg_ids,1,1,s.st,(unsigned) s.g) : eg_table;
         const auto* ids = eg_disk ? eg_disk->indices() : s.eg_ids;
         k_engram_rows<<<ncol, 128, 0, s.st>>>(table, ids, f32(s, P + "engram_lookup_norm.weight"), s.eg_r, eg_D,
-                                              1.1920929e-07f);
+                                              1.1920929e-07f, eg_iq4nl);
         gemv(s, P + "engram_kv.weight", s.eg_r, s.eg_kv);
         k_engram_mix<<<1, 1024, 0, s.st>>>(s.X, s.R, s.eg_kv, f32(s, P + "engram_kv_b.weight"), f32(s, P + "engram_gate.weight"),
                                            f32(s, P + "engram_hc_scale.weight"), f32(s, P + "engram_pre_gamma.weight"), E,
