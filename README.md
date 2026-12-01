@@ -23,6 +23,7 @@
 
 One line each; the detail, numbers and credits are in [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
+- **2 Dec** - [Think-less edits](docs/WSP.md): Concept Country's Qwen3.8-27B edit as a run-time LoRA (AIME 12/12 at 35 % fewer tokens), Looped-Qwen3.8-27B (`--looped`), and our own fits of the same recipe for Inkling-2-Mini (24 -> 26 of 30 AIME, -28 % tokens) and Qwen3.8-Flash-Next (-18 % tokens). Hy4-flash runs on two cards without P2P (`HY4F_EXCHANGE=host`).
 - **29 Nov** - Gauntlet v3-small: [ERNIE-5.5-Flash XQT](#what-one-pc-can-do) **5.50/6** on two cards (4090 + 3060), Ternary Bonsai 2.5 27B 4.50.
 - **29 Nov** - `--build-shadow` writes a PTQ1_0 (Bonsai-style ternary) shadow: `STRATA_SHADOW_TYPE=143`, a searched per-128 ternary encoder with the imatrix (experimental; a DeepSeek-V4.1 speed/quality test is running).
 - **29 Nov** - [ERNIE-5.5-Flash](docs/ERNIE.md) decode on the XQT-93 file: **11 -> 15 tok/s on one RTX 4090** and ~21 tok/s with an RTX 3060 as a second expert card. Its trellis experts cost the CPU more than a PCIe copy plus the card's kernel, so most misses now go to the card (`--pcie` default 0.25 -> 0.8). [more](docs/ERNIE.md#xqt-93-on-one-and-two-cards-29-nov-2026)

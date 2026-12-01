@@ -4,7 +4,7 @@ and compare with the engine's x_out.  Formulas copied from looped_qwen38.py (Wor
 usage: check_hook.py <dump dir> <adapter.gguf> [E]"""
 import sys
 import numpy as np
-sys.path.insert(0, "/home/mal/AI/llama.cpp-qwen4exp/gguf-py")
+import os as _os, pathlib as _pl; sys.path.insert(0, _os.environ.get("GGUF_PY", str(_pl.Path(__file__).resolve().parents[2] / "third_party/llama.cpp/gguf-py")))
 import gguf  # noqa: E402
 
 d, f = sys.argv[1], sys.argv[2]

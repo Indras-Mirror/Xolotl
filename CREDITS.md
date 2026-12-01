@@ -19,6 +19,10 @@
   tower follow llama.cpp PR #32694 by [Pedro Cuenca](https://github.com/pcuenca) (MIT). Our release's refusal edit
   is [nokeep](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)'s convolution-aware "Unbound" edit; its DSpark
   drafter GGUF was converted by [unsloth](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF).
+- The think-less edit is [Concept Country](https://concept.country/research/weight-space-programming)'s weight-space
+  programming (Justin Bennington et al., Apache 2.0): their Qwen3.8-27B edit ships as a LoRA, and our Inkling /
+  Flash-Next ports follow their recipe. Looped-Qwen3.8-27B is [sliderforthewin](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B)'s
+  (MIT, code [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen)).
 - ERNIE-5.5-Flash by [Baidu](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview) (Apache 2.0); the engine reads the GGUF
   layout of llama.cpp PR [#31925](https://github.com/ggml-org/llama.cpp/pull/31925) by
   [FakerVSdonk](https://github.com/FakerVSdonk), and was checked tensor by tensor against that PR's build and the

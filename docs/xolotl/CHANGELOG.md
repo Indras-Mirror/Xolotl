@@ -6,6 +6,25 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
 - [Model releases](#model-releases)
 - [October 2026](#october-2026)
 
+## December 2026
+
+### Think-less edits: Concept's weight-space programming, Looped-Qwen3.8-27B, Inkling and QFN ports; Hy4 on two cards without P2P (2 Dec)
+
+- **Qwen3.8-27B:** Concept Country's rank-1 `down_proj` edit loads as a LoRA (`tools/concept/concept_lora_gguf.py`);
+  on our Swift-1.5 XQ, AIME25 first 12 (greedy, 32K): base 11/12, 4809 mean tokens, 8.7 min -> 12/12, 3132, 5.7 min.
+  `xolotl-dense --looped` runs sliderforthewin's Looped-Qwen3.8-27B adapter (T=3: 12/12, 5520 tokens, 23.2 min);
+  `--lora` now stacks on a projection the loop adapts (T=3 + Concept: 12/12, 3708 tokens, 15.8 min).
+- **The recipe, reproduced:** `xolotl-dense --wsp-capture` and `tools/wsp/`. 320 on-policy traces give a direction at
+  cos 0.92-0.94 to Concept's published one (AIME first 12: 11/12, 3210 tokens).
+- **Inkling-2-Mini:** the same contrast as 4 `attn_output` steering biases on loop layers 10-16
+  (`XOLOTL_INKLING_OVERRIDE`): AIME25 all 30, 24/30 -> 26/30, mean tokens 9616 -> 6940.
+- **Qwen3.8-Flash-Next:** a control vector (layers 24-36, half strength), captured with the new `STRATA_WSP_CAPTURE`
+  prefill taps in `strata`: 27/30 both, mean tokens 12342 -> 10090.
+- **Hy4-flash on a 4090 + 3060 (no P2P):** the tensor-parallel exchange can live in mapped host memory
+  (`HY4F_EXCHANGE=host`, prefill `--chunk 8192` so the 3060's arena fits). It runs, but at 9.6 tok/s against 25.3 on
+  the 4090 alone: an all-reduce per layer through host RAM. It adds VRAM, not speed.
+- Details: [docs/WSP.md](../WSP.md). Credits: Concept Country, sliderforthewin / Jason Titus (see [CREDITS](../../CREDITS.md)).
+
 ## November 2026
 
 ### DeepSeek-V4.1 serving fixes and opt-ins from ElXreno (#156-#165, 30 Nov)

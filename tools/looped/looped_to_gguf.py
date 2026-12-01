@@ -20,7 +20,7 @@ import argparse, json, math, sys
 import numpy as np
 from safetensors.numpy import load_file
 
-sys.path.insert(0, "/home/mal/AI/llama.cpp-qwen4exp/gguf-py")
+import os as _os, pathlib as _pl; sys.path.insert(0, _os.environ.get("GGUF_PY", str(_pl.Path(__file__).resolve().parents[2] / "third_party/llama.cpp/gguf-py")))
 import gguf  # noqa: E402
 
 PROJ = {  # HF name -> GGUF base name
