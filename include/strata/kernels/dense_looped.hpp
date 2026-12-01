@@ -8,4 +8,7 @@ void looped_ws_combine(float* x, const float* anchor, const float* ns, const flo
                        int E, int cols, void* stream);
 void looped_mix_combine(float* x, const float* delta, const float* g, const float* dk, int E, int cols, void* stream);
 void looped_loopcd(float* x, const float* ref, float omega, int E, int cols, void* stream);
+// weight-space-programming capture: acc[c] += sum_t w[t] X[t][c];  acc[0] += sum_t w[t] |X[t]|
+void wsp_colsum(const float* X, int C, const float* w, int T, float* acc, void* stream);
+void wsp_rownorm(const float* X, int C, const float* w, int T, float* acc, void* stream);
 }  // namespace strata::kernels

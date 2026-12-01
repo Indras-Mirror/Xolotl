@@ -218,6 +218,7 @@ struct Lora {
     float* b = nullptr;             // [n_out][rank]
     int rank = 0;
     float scale = 1.0f;             // adapter scale * alpha / rank
+    const Lora* next = nullptr;     // stacked adapter on the same projection (--lora under a --looped pass LoRA)
 };
 
 struct Layer {
@@ -744,7 +745,7 @@ struct DenseModel::Impl {
         return &loras.back();
     }
     void lora_add(const QMat& w, const float* x, float* y, int cols, void* s) {
-        if (w.lora) dense_lora_apply(x, w.lora->a, w.lora->b, y, w.n_in, w.n_out, w.lora->rank, cols, w.lora->scale, s);
+        for (const Lora* l = w.lora; l; l = l->next) dense_lora_apply(x, l->a, l->b, y, w.n_in, w.n_out, l->rank, cols, l->scale, s);
     }
 
     // ---- xolotl: Looped-Qwen3.8 retrofit adapter (DenseOptions::looped, tools/looped/looped_to_gguf.py).  The plan is
@@ -803,6 +804,7 @@ struct DenseModel::Impl {
         L.scale = 1.0f;                             // the file's B already carries alpha/r and the pass gate
         L.a = loop_tensor(base + ".lora_a", (uint64_t) r * w.n_in);
         L.b = loop_tensor(base + "." + tag + ".lora_b", (uint64_t) w.n_out * r);
+        L.next = w.lora;                            // keep a --lora adapter (e.g. Concept) on this projection
         loop_loras.push_back(L);
         w.lora = &loop_loras.back();
     }
@@ -841,6 +843,14 @@ struct DenseModel::Impl {
     // XOLOTL_LOOPED_DUMP=<dir>: the first call of the hooks on (pass 1, core 0) writes x_in, anchor, m_prev, x_out
     // (n x E float32 each) so tools/looped/check_hook.py can recompute WorkspaceEntry + mixer 0 in numpy
     int loop_dumped = 0;
+    // ---- xolotl: --wsp-capture accumulators (device).  Masks are float per sequence position.
+    float *wsp_think = nullptr, *wsp_pre = nullptr;            // [cap]
+    int64_t wsp_cap = 0, wsp_off = 0;                          // mask capacity; the chunk's first position
+    int wsp_l = -1;                                            // the slot whose FFN runs (-1 = off)
+    float *wsp_res_think = nullptr, *wsp_res_pre = nullptr;    // [n_slot][E]
+    float *wsp_ffn_in = nullptr, *wsp_ffn_norm = nullptr;      // [n_slot][n_ff], [n_slot]
+    double wsp_n_think = 0, wsp_n_pre = 0;
+    bool wsp_on() const { return wsp_think != nullptr; }
     void loop_dump(const char* tag, const float* d, int n) {
         const char* dir = std::getenv("XOLOTL_LOOPED_DUMP");
         if (!dir) return;
@@ -1282,8 +1292,11 @@ void DenseModel::Impl::pf_ffn_matmul(const DenseConfig& c, const QMat& g, const 
     if (u.type != g.type || u.hr != g.hr) pf_quantize(pf->xn, u.type, E, T, s, u.hr);
     pf_gemv(u, pf->ffn_u, T, s);
     dense_swiglu(pf->ffn_g, pf->ffn_u, pf->ffn_h, (int64_t) T * c.n_ff, s);
+    if (wsp_on() && wsp_l >= 0)
+        strata::kernels::wsp_colsum(pf->ffn_h, c.n_ff, wsp_think + wsp_off, (int) T, wsp_ffn_in + (size_t) wsp_l * c.n_ff, s);
     pf_quantize(pf->ffn_h, d.type, c.n_ff, T, s, d.hr);
     pf_gemv(d, pf->mix, T, s);
+    if (wsp_on() && wsp_l >= 0) strata::kernels::wsp_rownorm(pf->mix, c.n_embd, wsp_think + wsp_off, (int) T, wsp_ffn_norm + wsp_l, s);
 }
 #endif  // STRATA_DENSE_MMQ
 
@@ -2590,6 +2603,58 @@ bool DenseModel::prefill_setup(int64_t chunk, std::string& err) {
 #endif
 }
 
+bool DenseModel::wsp_set(const int8_t* cat, int64_t n, std::string& err) {
+    Impl& I = *impl_;
+    const int E = cfg_.n_embd, S = cfg_.n_slot(), F = cfg_.n_ff;
+    if (!I.wsp_res_think) {
+        const size_t bytes[4] = {(size_t) S * E * 4, (size_t) S * E * 4, (size_t) S * F * 4, (size_t) S * 4};
+        float** dst[4] = {&I.wsp_res_think, &I.wsp_res_pre, &I.wsp_ffn_in, &I.wsp_ffn_norm};
+        for (int k = 0; k < 4; ++k) {
+            if (cudaMalloc(dst[k], bytes[k]) != cudaSuccess) { err = "wsp: no VRAM for the accumulators"; return false; }
+            cudaMemset(*dst[k], 0, bytes[k]);
+        }
+    }
+    if (n > I.wsp_cap) {
+        if (I.wsp_think) { cudaFree(I.wsp_think); cudaFree(I.wsp_pre); }
+        if (cudaMalloc(&I.wsp_think, n * 4) != cudaSuccess || cudaMalloc(&I.wsp_pre, n * 4) != cudaSuccess) { err = "wsp: no VRAM for the masks"; return false; }
+        I.wsp_cap = n;
+    }
+    std::vector<float> th((size_t) n), pr((size_t) n);
+    for (int64_t k = 0; k < n; ++k) {
+        th[(size_t) k] = cat[k] >= 1 ? 1.0f : 0.0f;
+        pr[(size_t) k] = cat[k] == 2 ? 1.0f : 0.0f;
+        I.wsp_n_think += th[(size_t) k];
+        I.wsp_n_pre += pr[(size_t) k];
+    }
+    cudaMemcpy(I.wsp_think, th.data(), n * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(I.wsp_pre, pr.data(), n * 4, cudaMemcpyHostToDevice);
+    return true;
+}
+
+bool DenseModel::wsp_dump(const std::string& path, std::string& err) {
+    Impl& I = *impl_;
+    if (!I.wsp_res_think) { err = "wsp: nothing captured"; return false; }
+    cudaDeviceSynchronize();
+    const int E = cfg_.n_embd, S = cfg_.n_slot(), F = cfg_.n_ff;
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { err = "wsp: cannot write " + path; return false; }
+    const int32_t hdr[4] = {S, E, F, 1};
+    const double cnt[2] = {I.wsp_n_think, I.wsp_n_pre};
+    std::fwrite(hdr, 4, 4, f);
+    std::fwrite(cnt, 8, 2, f);
+    const size_t n[4] = {(size_t) S * E, (size_t) S * E, (size_t) S * F, (size_t) S};
+    float* src[4] = {I.wsp_res_think, I.wsp_res_pre, I.wsp_ffn_in, I.wsp_ffn_norm};
+    for (int k = 0; k < 4; ++k) {
+        std::vector<float> h(n[k]);
+        cudaMemcpy(h.data(), src[k], n[k] * 4, cudaMemcpyDeviceToHost);
+        std::fwrite(h.data(), 4, n[k], f);
+        cudaMemset(src[k], 0, n[k] * 4);
+    }
+    std::fclose(f);
+    I.wsp_n_think = I.wsp_n_pre = 0;
+    return true;
+}
+
 bool DenseModel::prefill(const int32_t* tokens, int64_t n, Logits lg, std::string& err) {
 #ifdef STRATA_DENSE_MMQ
     Impl& I = *impl_;
@@ -2622,6 +2687,8 @@ bool DenseModel::prefill(const int32_t* tokens, int64_t n, Logits lg, std::strin
                 const bool mhc = L.mhc_attn_w != nullptr;
                 const int MS = cfg_.mhc_streams, Tn = (int) T;
                 if (I.loop_T) I.loop_pre(l, P.x, Tn, s);
+                I.wsp_l = I.wsp_on() ? l : -1;
+                I.wsp_off = i;
                 if (mhc) {   // run()'s mHC sequence over the chunk's T columns (the kernels are per column)
                     if (pl == cfg_.mhc_start) dense_mhc_enter(P.x, P.mhc_R, MS, E, Tn, s);
                     dense_mhc_read(P.mhc_R, L.mhc_attn_w, L.mhc_attn_b, MS, E, cfg_.mhc_iters, cfg_.mhc_fixed_identity,
@@ -2643,6 +2710,11 @@ bool DenseModel::prefill(const int32_t* tokens, int64_t n, Logits lg, std::strin
                     I.pf_ffn_block(cfg_, L.ffn_gate, L.ffn_up, L.ffn_down, L.post_norm, T, s);
                 }
                 if (I.loop_T) I.loop_post(l, P.x, Tn, s);
+                if (I.wsp_on()) {
+                    strata::kernels::wsp_colsum(P.x, E, I.wsp_think + i, Tn, I.wsp_res_think + (size_t) l * E, s);
+                    strata::kernels::wsp_colsum(P.x, E, I.wsp_pre + i, Tn, I.wsp_res_pre + (size_t) l * E, s);
+                    I.wsp_l = -1;
+                }
                 if (I.n_taps && I.tap_slot[(size_t) l] >= 0) {   // the drafter's rows: the chunk's last kTapRing, at position % ring
                     const int64_t R = DenseModel::kTapRing;
                     for (int64_t r = std::max<int64_t>(0, T - R); r < T;) {

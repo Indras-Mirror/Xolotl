@@ -156,6 +156,12 @@ namespace strata::core
 
         /// Forgets the conversation: zeroes the recurrent state, the last hidden state and the position.
         void reset();
+        /// xolotl: weight-space-programming capture (--wsp-capture).  The next prefill() of `n` tokens accumulates,
+        /// per execution slot, the residual after the slot summed over positions with cat >= 1 (think) and cat == 2
+        /// (pre-</think>), the FFN down-projection input summed over think positions, and |down output| summed over
+        /// think positions.  wsp_dump() writes the sums (float32) and resets them.
+        bool wsp_set(const int8_t* cat, int64_t n, std::string &err);
+        bool wsp_dump(const std::string &path, std::string &err);
         /// Number of tokens the state has consumed (= the next position).
         int64_t position() const { return pos_; }
 

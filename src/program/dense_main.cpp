@@ -46,6 +46,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <fstream>
+#include <sstream>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -764,6 +766,63 @@ int logits_model(const std::string& gguf, const std::string& ids_path, const std
     return 0;
 }
 
+// ---- xolotl `xolotl-dense --wsp-capture <model.gguf> <traces.txt> <out.bin> [--lora F --lora-scale S]`: weight-space-
+// programming capture (Concept Country's recipe).  traces.txt: one trace per line, `id:cat` pairs (cat 0 = prompt / answer,
+// 1 = think token, 2 = think token in the pre-</think> region).  Every trace goes through prefill() once; out.bin holds
+// the per-slot sums DenseModel::wsp_dump() writes (tools/wsp/wsp_fit.py reads it).
+int wsp_capture(const std::string& gguf, const std::string& in_path, const std::string& out_path, const std::string& lora,
+                float lora_scale) {
+    using strata::core::Logits;
+    std::vector<std::vector<int32_t>> ids;
+    std::vector<std::vector<int8_t>> cats;
+    size_t longest = 0;
+    {
+        std::ifstream f(in_path);
+        if (!f) { std::fprintf(stderr, "wsp: cannot read %s\n", in_path.c_str()); return 2; }
+        std::string line;
+        while (std::getline(f, line)) {
+            std::istringstream ss(line);
+            std::string tok;
+            std::vector<int32_t> a;
+            std::vector<int8_t> c;
+            while (ss >> tok) {
+                const size_t k = tok.find(':');
+                a.push_back((int32_t) std::atol(tok.substr(0, k).c_str()));
+                c.push_back(k == std::string::npos ? 0 : (int8_t) std::atoi(tok.c_str() + k + 1));
+            }
+            if (a.empty()) continue;
+            longest = std::max(longest, a.size());
+            ids.push_back(std::move(a));
+            cats.push_back(std::move(c));
+        }
+    }
+    if (ids.empty()) { std::fprintf(stderr, "wsp: no traces\n"); return 2; }
+    strata::core::DenseModel m;
+    std::string err;
+    strata::core::DenseOptions opt;
+    opt.kv = "fp16";
+    opt.lora = lora;
+    opt.lora_scale = lora_scale;
+    if (!m.load(gguf, (int64_t) longest + 64, err, opt)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
+    if (!m.prefill_setup(0, err)) { std::fprintf(stderr, "prefill_setup: %s\n", err.c_str()); return 1; }
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t tokens = 0;
+    for (size_t k = 0; k < ids.size(); ++k) {
+        m.reset();
+        if (!m.wsp_set(cats[k].data(), (int64_t) cats[k].size(), err) ||
+            !m.prefill(ids[k].data(), (int64_t) ids[k].size(), Logits::None, err)) { std::fprintf(stderr, "wsp: trace %zu: %s\n", k, err.c_str()); return 1; }
+        tokens += ids[k].size();
+        if ((k + 1) % 16 == 0 || k + 1 == ids.size()) {
+            m.sync(err);
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "wsp: %zu/%zu traces, %zu tokens, %.0f tok/s\n", k + 1, ids.size(), tokens, tokens / dt);
+        }
+    }
+    if (!m.wsp_dump(out_path, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    std::fprintf(stderr, "wsp: wrote %s\n", out_path.c_str());
+    return 0;
+}
+
 int check_model(const std::string& gguf, bool with_mtp, const std::string& kv) {
     using strata::core::Logits;
     strata::core::DenseModel m;
@@ -964,6 +1023,16 @@ int main(int argc, char** argv) {
                 if (std::string(argv[j]) == "--kv-resident") kvr = std::atoll(argv[j + 1]);
             }
             return logits_model(argv[i + 1], argv[i + 2], argv[i + 3], kv, kvr);
+        }
+        if (std::string(argv[i]) == "--wsp-capture") {
+            if (i + 3 >= argc) { std::fprintf(stderr, "usage: xolotl-dense --wsp-capture <model.gguf> <traces.txt> <out.bin> [--lora F --lora-scale S]\n"); return 2; }
+            std::string lora;
+            float ls = 1.0f;
+            for (int j = i + 4; j + 1 < argc; ++j) {
+                if (std::string(argv[j]) == "--lora") lora = argv[j + 1];
+                if (std::string(argv[j]) == "--lora-scale") ls = (float) std::atof(argv[j + 1]);
+            }
+            return wsp_capture(argv[i + 1], argv[i + 2], argv[i + 3], lora, ls);
         }
         if (std::string(argv[i]) == "--check") {
             bool mtp = false;

@@ -148,4 +148,39 @@ void looped_loopcd(float* x, const float* ref, float omega, int E, int cols, voi
     check("looped_loopcd");
 }
 
+
+// ---- xolotl: weight-space-programming capture (xolotl-dense --wsp-capture).  X is [T][C] (token-contiguous).
+static __global__ void wsp_colsum_kernel(const float* X, int C, const float* w, int T, float* acc) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float s = 0.0f;
+    for (int t = 0; t < T; ++t) {
+        const float wt = w[t];
+        if (wt != 0.0f) s += wt * X[(size_t) t * C + c];
+    }
+    acc[c] += s;
+}
+static __global__ void wsp_rownorm_kernel(const float* X, int C, const float* w, float* acc) {
+    const int t = blockIdx.x;
+    const float wt = w[t];
+    if (wt == 0.0f) return;
+    __shared__ float red[256];
+    float s = 0.0f;
+    for (int c = threadIdx.x; c < C; c += 256) { const float v = X[(size_t) t * C + c]; s += v * v; }
+    red[threadIdx.x] = s;
+    __syncthreads();
+    for (int k = 128; k > 0; k >>= 1) { if (threadIdx.x < k) red[threadIdx.x] += red[threadIdx.x + k]; __syncthreads(); }
+    if (threadIdx.x == 0) atomicAdd(acc, wt * sqrtf(red[0]));
+}
+void wsp_colsum(const float* X, int C, const float* w, int T, float* acc, void* stream) {
+    if (T <= 0 || C <= 0) return;
+    wsp_colsum_kernel<<<(unsigned) ((C + 255) / 256), 256, 0, (cudaStream_t) stream>>>(X, C, w, T, acc);
+    check("wsp_colsum");
+}
+void wsp_rownorm(const float* X, int C, const float* w, int T, float* acc, void* stream) {
+    if (T <= 0 || C <= 0) return;
+    wsp_rownorm_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(X, C, w, acc);
+    check("wsp_rownorm");
+}
+
 }  // namespace strata::kernels
