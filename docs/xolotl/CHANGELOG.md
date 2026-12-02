@@ -8,6 +8,45 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
 
 ## December 2026
 
+### Qwen3.8-27B long context on the tensor cores: decode at 115K 29.6 -> 61 tok/s, prompt 192 -> 76 s; Hy4-flash expert tier on a second card (+19 %) (3 Dec)
+
+- **Decode attention on the tensor cores (`xolotl-dense`, on by default).** The old decode kernel ran a block per query
+  head with a serial warp reduction per (head, cell): at 115K context, attention was 21 of a 40 ms token (46 of 68 ms
+  with an MTP window of 4). `attn_decode_tc_kernel`: a block owns one KV head, one 256-cell split and up to 48 (column,
+  head) rows; 32-cell K/V tiles arrive by `cp.async`, Q8/Q4 dequantize to half in exact pairs, S = QK^T and O += PV on
+  WMMA with an online softmax. Splits stay fixed at 256 cells so a verify-window column is **bitwise** the same as that
+  step alone (MTP stays lossless against plain greedy; `--selftest` "window x8"). `STRATA_DENSE_TC_SPLIT=auto` (one
+  wave of blocks) is a further +5-12 % at 58-115K but gives up that bitwise property; opt-in only.
+- **Prompt attention, FlashAttention-2 style** (`attn_prompt_fa_kernel`): a warp owns 16 (token, head) rows and keeps
+  Q, S, the softmax, P and O (16 x 256) in registers (raw `mma.sync` m16n8k16 + `ldmatrix`, 254 registers, no spills);
+  4 warps share each K/V tile, dequantized once per block. One pass over the prefix where the old kernel made two.
+- **Prompt chunk cap 512 -> 2048** (`--prompt-chunk N`, engine default stays 512 so a 12 GB card keeps its weight
+  room; 2048 reserves ~900 MiB more and fits on a 24 GB card with Swift XQ 3.8, ~2.7 GB to spare).
+- Served Swift-1.5 XQ 3.8 on a 4090 (MTP draft 3, k8v4 K/V, 131K context); passkey PASS at 1K / 58K / 115K in every arm:
+
+  | | before | TC decode + FA prompt | + `--prompt-chunk 2048` |
+  |---|---:|---:|---:|
+  | decode at 1K (tok/s) | 79.6 | 92.8 | 88.2 |
+  | decode at 58K | | 65.1 | |
+  | decode at 115K | 29.6 | 61.0 | 55.0 (run-to-run 55-61, MTP acceptance) |
+  | prompt 58K (s) | 56 | 35 | 30 |
+  | prompt 115K (s) | 192 | 88 | 76 |
+
+  Per attention layer (24 query heads over 4 KV heads, head_dim 256): one decode column at 115K 1.365 -> 0.549 ms, four
+  columns 2.99 -> 0.695 ms; a 512-token prompt chunk at a 100K prefix 72 -> 18 ms, a 2048 chunk 262 -> 54 ms.
+- **Quality:** teacher-forced 16K tokens of `docs/DETAILS.md` (k8v4): KL against the old kernels 0.00137 (top-1
+  98.0 %); against an fp16 cache 0.00206, where the old kernels give 0.00200 - the new kernels add nothing measurable
+  on top of the k8v4 cache. Prompt path (16 fresh prefills, 1K-16K): KL 0.00096 vs the two-pass kernel, top-1 16/16;
+  chunk 2048 is bitwise identical to 512 on those logits.
+- `STRATA_DENSE_TC_ATTN=0` brings back every old kernel; `STRATA_DENSE_FA_PROMPT=0` runs prompts through the decode
+  kernel instead. Test: `tests/cuda/dense_attn_tc_check.cu` (every KV format, decode / bench / prefill modes).
+- **Hy4-flash: expert tier on a second card** (`HY4F_TIER_DEVICE`, off by default; the `xol-hy4` launcher sets it).
+  4090 + RTX 3060 (130 W), 5 of 5 interleaved pairs of 256-token generations: decode 19.99 -> 23.81 tok/s (+19 %); the
+  3060's share is fully overlapped (~0.1 ms/step waiting). Served with the tier: ~38 tok/s on short prompts, Gauntlet
+  v3-small 4.50. Serving: Hy4-flash has its own family (`serve/hy4.py`: template, end token, tool calls), and every
+  model now keeps the ids it sampled for the next turn's prompt (a reply re-encoded differently had made agent turns
+  reuse 0 cached tokens; now 1026 of 1039).
+
 ### Think-less edits: Concept's weight-space programming, Looped-Qwen3.8-27B, Inkling and QFN ports; Hy4 on two cards without P2P (2 Dec)
 
 - **Qwen3.8-27B:** Concept Country's rank-1 `down_proj` edit loads as a LoRA (`tools/concept/concept_lora_gguf.py`);
