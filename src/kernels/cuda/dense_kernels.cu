@@ -936,7 +936,7 @@ void launch_attn_chunk_tc(const float* q, const uint8_t* K, const uint8_t* V, fl
     attn_chunk_tc_kernel<KF, VF, G><<<dim3(n_kv, (T + BQ - 1) / BQ), 256, kTcSmem, st>>>(q, K, V, out, T, n_head, pos0, max_ctx, scale);
 }
 
-// ---- xolotl (3 Dec 2026): tensor-core flash decode (STRATA_DENSE_TC_ATTN=1).  attn_partial_multi_kernel runs one
+// ---- xolotl (3 Dec 2026): tensor-core flash decode (default; STRATA_DENSE_TC_ATTN=0 = the scalar / two-pass kernels).  attn_partial_multi_kernel runs one
 // block per QUERY head and per 256-cell split and pays a serial warp reduction per (head, cell): at 115K context its
 // loop took 21 of a 40 ms token (46 of 68 ms with an MTP window of 4 columns).  Here a block owns one KV head, one
 // split of `spl` cells (sized so the grid is about one wave) and up to MT * 16 rows, a row being a (column c, query
@@ -951,6 +951,12 @@ void launch_attn_chunk_tc(const float* q, const uint8_t* K, const uint8_t* V, fl
 // head_dim == 256, 256 threads.  Not bit-identical to the scalar kernel (half Q / K / P / V; rel ~6e-4 on random
 // data, tests/cuda/dense_attn_tc_check.cu).
 constexpr int kDtLd = 264, kDtSl = 40, kDtTile = 32, kDtSmemMax = 101376;
+// The split length of the verify-window / decode path.  Default kChunk (256), the scalar kernel's: a column's splits,
+// and so its bits, do not depend on how many columns share the launch (a window column == the same step alone, the
+// engine's invariant; --selftest "window x8").  STRATA_DENSE_TC_SPLIT=auto sizes the splits to one wave of the GPU
+// instead: at 115K context (24 heads over 4 KV heads, k8v4, 4090) 0.394 vs 0.549 ms per layer for one column, 0.462 vs
+// 0.695 for four, but a window column then differs from the same step alone in the last bits.  A number = that length.
+int g_dtc_spl = -1;                                       // -1: read STRATA_DENSE_TC_SPLIT on first use; 0: auto
 
 __host__ __device__ constexpr bool dtc_needs_kvs(int kf, int vf) { return kf != kF16 || vf != kF16; }
 __host__ __device__ constexpr int dtc_stage_bytes(int kf, int vf) {
@@ -1270,6 +1276,11 @@ int launch_attn_decode_tc(const float* q, const uint8_t* K, const uint8_t* V, fl
     const int want = std::max(1, slots[dev] / (n_kv * groups));
     int spl = (L + want - 1) / want;
     spl = std::max(kChunk, (spl + kDtTile - 1) / kDtTile * kDtTile);
+    if (g_dtc_spl < 0) {
+        const char* e = std::getenv("STRATA_DENSE_TC_SPLIT");
+        g_dtc_spl = !e ? kChunk : std::string(e) == "auto" ? 0 : std::max(kChunk, std::atoi(e) / kDtTile * kDtTile);
+    }
+    if (g_dtc_spl > 0) spl = g_dtc_spl;
     if (out) spl = (L + kDtTile - 1) / kDtTile * kDtTile;
     if (!out && (L + spl - 1) / spl > max_splits) throw std::runtime_error("dense_attn_decode_tc: splits exceed the scratch");
     const dim3 grid(n_kv, (L + spl - 1) / spl, groups);
@@ -1289,12 +1300,12 @@ int launch_attn_decode_tc_mt(const float* q, const uint8_t* K, const uint8_t* V,
     return launch_attn_decode_tc<KF, VF, (mtmax == 3 ? 3 : 2)>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st, out);
 }
 
-int g_dense_tc_attn = -1;                                 // -1: read STRATA_DENSE_TC_ATTN on first use
+int g_dense_tc_attn = -1;                                 // -1: read STRATA_DENSE_TC_ATTN on first use (default on)
 
 bool dense_tc_attn_on() {
     if (g_dense_tc_attn < 0) {
         const char* e = std::getenv("STRATA_DENSE_TC_ATTN");
-        g_dense_tc_attn = (e && e[0] == '1') ? 1 : 0;
+        g_dense_tc_attn = (e && e[0] == '0') ? 0 : 1;
     }
     return g_dense_tc_attn == 1;
 }
@@ -1735,7 +1746,7 @@ void dense_attn_chunk_fmt(const float* q, const void* k_cache, const void* v_cac
                           int T, int pos0, int n_head, int n_kv, int head_dim, int max_ctx, float scale, void* stream) {
     if (T < 1 || pos0 < 0 || pos0 + T > max_ctx)
         throw std::runtime_error("dense_attn_chunk: positions outside the cache");
-    // xolotl (3 Dec 2026): STRATA_DENSE_TC_ATTN=1 also runs the prompt through the flash decode kernel (the T tokens as
+    // xolotl (3 Dec 2026): the flash attention (default; STRATA_DENSE_TC_ATTN=0 = off) also runs the prompt through the flash decode kernel (the T tokens as
     // its columns, token t sees cells [0, pos0 + t]; one split, direct output): single pass with cp.async tiles where
     // attn_chunk_tc_kernel makes two passes over the prefix.  4090, Swift 27B geometry, T 512: prefix 100K 71 -> 29 ms,
     // 32K 15.3 -> 9.8 ms per layer.

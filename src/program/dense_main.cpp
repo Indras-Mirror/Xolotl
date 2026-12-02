@@ -528,7 +528,9 @@ int selftest() {
                     report(nm, dm, 0.5);
                     Diff dd{}; dd.abs = old_abs;
                     std::snprintf(nm, sizeof nm, "%s window vs old kernel", f.name);
-                    report(nm, dd, 1e-4);
+                    // the tensor-core flash decode (default; STRATA_DENSE_TC_ATTN=0 = off) works in half: ~1e-3, like the tc chunk
+                    const char* tce = std::getenv("STRATA_DENSE_TC_ATTN");
+                    report(nm, dd, (tce && tce[0] == '0') ? 1e-4 : 5e-3);
                     cudaFree(dqw); cudaFree(dow); cudaFree(do1); cudaFree(dold); cudaFree(dscr8);
                 }
                 cudaFree(dq); cudaFree(dkf); cudaFree(dvf); cudaFree(dk); cudaFree(dv); cudaFree(dout); cudaFree(dscr);

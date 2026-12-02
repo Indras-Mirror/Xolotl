@@ -6,12 +6,15 @@
 // prefill: the tensor-core chunk (prompt) attention attn_chunk_tc_kernel (G 6 and 12) against attn_chunk_kernel.
 #include "../../src/kernels/cuda/dense_kernels.cu"
 
+#include <cstring>
 #include <random>
 #include <vector>
 
 using namespace strata::kernels;
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("CUDA %s at %d\n", cudaGetErrorString(e_), __LINE__); std::exit(2); } } while (0)
+
+static long window_bits_off = 0;
 
 struct Case { int n_head, n_kv, n_ctx0, n, kf, vf, max_ctx = 4096; };
 
@@ -62,6 +65,19 @@ static double run_case(const Case& cs, bool bench) {
     const double rel = nan ? 1e9 : std::sqrt(num / std::max(den, 1e-30));
     std::printf("H %2d HK %d n_ctx0 %6d n %d kv %d%d : rel_l2 %.2e max_abs %.2e%s", H, HK, cs.n_ctx0, cs.n, cs.kf,
                 cs.vf, rel, mx, nan ? " NaN!" : "");
+    if (cs.n > 1 && !bench) {                              // window column c == the same step alone, bit for bit?
+        long off = 0;
+        for (int c = 0; c < cs.n; ++c) {
+            dense_attn_decode_multi_fmt(dq + (size_t) c * H * D, kc, vc, cs.kf, cs.vf, o0, scr, H, HK, D, cs.n_ctx0 + c, 1,
+                                        max_ctx, scale, nullptr);
+            std::vector<float> one((size_t) H * D);
+            CK(cudaMemcpy(one.data(), o0, one.size() * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < one.size(); ++i)
+                off += std::memcmp(&one[i], &r1[(size_t) c * H * D + i], 4) != 0;
+        }
+        std::printf("  window-vs-alone bits off %ld", off);
+        if (off) window_bits_off += off;
+    }
     if (bench) {
         cudaEvent_t a, b;
         cudaEventCreate(&a); cudaEventCreate(&b);
@@ -180,6 +196,7 @@ static double run_prefill(int H, int HK, int pos0, int T, int kf, int vf, bool t
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "bench";
+    if (const char* e = std::getenv("DTC_SPL")) g_dtc_spl = std::atoi(e);   // 0 = auto (default: kChunk)
     if (argc > 1 && std::string(argv[1]) == "prefill") {
         double worst = 0;
         for (int f = 0; f < 9; ++f)
@@ -199,7 +216,7 @@ int main(int argc, char** argv) {
     std::vector<Case> cases;
     if (bench) {
         for (int ctx : {1024, 4096, 8192, 32768, 115000})
-            for (int n : {1, 4}) cases.push_back({24, 2, ctx, n, 1, 2, 131072});
+            for (int n : {1, 4}) cases.push_back({24, 4, ctx, n, 1, 2, 131072});
         cases.push_back({24, 2, 115000, 4, 2, 2, 131072});
         cases.push_back({24, 2, 115000, 4, 0, 0, 131072});
     } else {
@@ -213,6 +230,8 @@ int main(int argc, char** argv) {
     }
     double worst = 0;
     for (const auto& c : cases) worst = std::max(worst, run_case(c, bench));
+    std::printf("window columns differing from the same step alone: %ld values%s\n", window_bits_off,
+                g_dtc_spl == 0 ? " (split auto: expected)" : "");
     std::printf("worst rel_l2 %.2e -> %s\n", worst, worst < 5e-3 ? "PASS" : "FAIL");
-    return worst < 5e-3 ? 0 : 1;
+    return worst < 5e-3 && (g_dtc_spl == 0 || window_bits_off == 0) ? 0 : 1;
 }
