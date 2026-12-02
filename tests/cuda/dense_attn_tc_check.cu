@@ -2,7 +2,8 @@
 // attn_partial_multi_kernel on random caches, every KV format, GQA groups of 6 and 12, 1..8 columns.
 // Build + run (needs a GPU):
 //   nvcc -O2 -std=c++17 -arch=sm_89 -Iinclude tests/cuda/dense_attn_tc_check.cu -o /tmp/dense_attn_tc_check
-//   /tmp/dense_attn_tc_check [bench]
+//   /tmp/dense_attn_tc_check [bench | prefill]
+// prefill: the tensor-core chunk (prompt) attention attn_chunk_tc_kernel (G 6 and 12) against attn_chunk_kernel.
 #include "../../src/kernels/cuda/dense_kernels.cu"
 
 #include <random>
@@ -84,8 +85,117 @@ static double run_case(const Case& cs, bool bench) {
     return rel;
 }
 
+static double worst_flash = 0;
+// Prompt attention: T query tokens at positions pos0.. over a cache holding cells [0, pos0 + T).
+static double run_prefill(int H, int HK, int pos0, int T, int kf, int vf, bool timeit) {
+    const int D = 256, max_ctx = pos0 + T + 64, fill = pos0 + T;
+    std::mt19937 rng(77 + pos0 + T);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> hk((size_t) fill * HK * D), hv(hk.size()), hq((size_t) T * H * D);
+    for (auto& x : hk) x = nd(rng);
+    for (auto& x : hv) x = nd(rng);
+    for (auto& x : hq) x = 2.0f * nd(rng);
+    void *kc, *vc;
+    float *dk, *dv, *dq, *o0, *o1;
+    CK(cudaMalloc(&kc, (size_t) HK * max_ctx * cell_bytes(kf, D))); CK(cudaMalloc(&vc, (size_t) HK * max_ctx * cell_bytes(vf, D)));
+    CK(cudaMalloc(&dk, hk.size() * 4)); CK(cudaMalloc(&dv, hv.size() * 4)); CK(cudaMalloc(&dq, hq.size() * 4));
+    CK(cudaMalloc(&o0, hq.size() * 4)); CK(cudaMalloc(&o1, hq.size() * 4));
+    CK(cudaMemcpy(dk, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dv, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
+    for (int t0 = 0; t0 < fill; t0 += 32768)
+        dense_kv_append_rows_fmt(kc, vc, kf, vf, dk + (size_t) t0 * HK * D, dv + (size_t) t0 * HK * D,
+                                 std::min(32768, fill - t0), t0, HK, D, max_ctx, nullptr);
+    const float scale = 1.0f / 16.0f;
+    const uint8_t *K = (const uint8_t*) kc, *V = (const uint8_t*) vc;
+    auto scalar = [&] {
+#define SC(A, B) attn_chunk_kernel<A, B><<<dim3(H, T), kWarps * 32>>>(dq, K, V, o0, H, HK, D, pos0, max_ctx, scale)
+        switch (kf * 3 + vf) { case 0: SC(kF16, kF16); break; case 1: SC(kF16, kQ8); break; case 2: SC(kF16, kQ4); break;
+            case 3: SC(kQ8, kF16); break; case 4: SC(kQ8, kQ8); break; case 5: SC(kQ8, kQ4); break;
+            case 6: SC(kQ4, kF16); break; case 7: SC(kQ4, kQ8); break; default: SC(kQ4, kQ4); }
+#undef SC
+    };
+    auto tc = [&] {
+#define TC(A, B) (H / HK == 12 ? launch_attn_chunk_tc<A, B, 12>(dq, K, V, o1, T, H, HK, pos0, max_ctx, scale, nullptr) \
+                               : launch_attn_chunk_tc<A, B, 6>(dq, K, V, o1, T, H, HK, pos0, max_ctx, scale, nullptr))
+        switch (kf * 3 + vf) { case 0: TC(kF16, kF16); break; case 1: TC(kF16, kQ8); break; case 2: TC(kF16, kQ4); break;
+            case 3: TC(kQ8, kF16); break; case 4: TC(kQ8, kQ8); break; case 5: TC(kQ8, kQ4); break;
+            case 6: TC(kQ4, kF16); break; case 7: TC(kQ4, kQ8); break; default: TC(kQ4, kQ4); }
+#undef TC
+    };
+    scalar(); tc();
+    CK(cudaDeviceSynchronize());
+    std::vector<float> r0(hq.size()), r1(hq.size());
+    CK(cudaMemcpy(r0.data(), o0, r0.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(r1.data(), o1, r1.size() * 4, cudaMemcpyDeviceToHost));
+    double num = 0, den = 0;
+    bool nan = false;
+    for (size_t i = 0; i < r0.size(); ++i) {
+        if (!std::isfinite(r1[i])) nan = true;
+        num += (double) (r1[i] - r0[i]) * (r1[i] - r0[i]);
+        den += (double) r0[i] * r0[i];
+    }
+    const double rel = nan ? 1e9 : std::sqrt(num / std::max(den, 1e-30));
+    std::printf("prefill H %2d HK %d pos0 %6d T %4d kv %d%d : rel_l2 %.2e%s", H, HK, pos0, T, kf, vf, rel, nan ? " NaN!" : "");
+    // the flash decode kernel with the T tokens as columns (token t sees cells [0, pos0 + t]): the prompt path
+    float* o2;
+    CK(cudaMalloc(&o2, hq.size() * 4));
+    auto flash = [&] {                                     // the prompt path: one split, direct output
+#define FL(A, B) launch_attn_decode_tc_mt<A, B>(dq, K, V, nullptr, 0, 1, H, HK, pos0 + 1, T, max_ctx, scale, nullptr, o2)
+        switch (kf * 3 + vf) { case 0: FL(kF16, kF16); break; case 1: FL(kF16, kQ8); break; case 2: FL(kF16, kQ4); break;
+            case 3: FL(kQ8, kF16); break; case 4: FL(kQ8, kQ8); break; case 5: FL(kQ8, kQ4); break;
+            case 6: FL(kQ4, kF16); break; case 7: FL(kQ4, kQ8); break; default: FL(kQ4, kQ4); }
+#undef FL
+    };
+    flash();
+    CK(cudaDeviceSynchronize());
+    {
+        std::vector<float> r2(hq.size());
+        CK(cudaMemcpy(r2.data(), o2, r2.size() * 4, cudaMemcpyDeviceToHost));
+        double nm = 0;
+        for (size_t i = 0; i < r0.size(); ++i) nm += (double) (r2[i] - r0[i]) * (r2[i] - r0[i]);
+        const double rel2 = std::sqrt(nm / std::max(den, 1e-30));
+        std::printf(" flash rel_l2 %.2e", rel2);
+        worst_flash = std::max(worst_flash, rel2);
+    }
+    if (timeit) {
+        cudaEvent_t a, b;
+        cudaEventCreate(&a); cudaEventCreate(&b);
+        float t[3];
+        for (int m = 0; m < 3; ++m) {
+            cudaEventRecord(a);
+            for (int w = 0; w < 3; ++w) m == 2 ? flash() : m ? tc() : scalar();
+            cudaEventRecord(b);
+            cudaEventSynchronize(b);
+            cudaEventElapsedTime(&t[m], a, b);
+            t[m] /= 3;
+        }
+        std::printf("  | scalar %.2f ms  tc %.2f ms  flash %.2f ms", t[0], t[1], t[2]);
+    }
+    std::printf("\n");
+    cudaFree(o2);
+    cudaFree(kc); cudaFree(vc); cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(o0); cudaFree(o1);
+    return rel;
+}
+
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "bench";
+    if (argc > 1 && std::string(argv[1]) == "prefill") {
+        double worst = 0;
+        for (int f = 0; f < 9; ++f)
+            for (int g : {2, 4}) {
+                worst = std::max(worst, run_prefill(24, g, 0, 37, f / 3, f % 3, false));
+                worst = std::max(worst, run_prefill(24, g, 1000, 300, f / 3, f % 3, false));
+            }
+        for (int pos0 : {0, 32768, 100000})
+            for (int T : {512, 2048}) worst = std::max(worst, run_prefill(24, 2, pos0, T, 1, 2, true));
+        worst = std::max(worst, run_prefill(24, 4, 32768, 2048, 1, 2, true));
+        for (int pos0 : {0, 32768, 100000}) worst = std::max(worst, run_prefill(24, 4, pos0, 512, 1, 2, true));
+        std::printf("flash worst rel_l2 %.2e\n", worst_flash);
+        worst = std::max(worst, worst_flash);
+        std::printf("worst rel_l2 %.2e -> %s\n", worst, worst < 5e-3 ? "PASS" : "FAIL");
+        return worst < 5e-3 ? 0 : 1;
+    }
     std::vector<Case> cases;
     if (bench) {
         for (int ctx : {1024, 4096, 8192, 32768, 115000})

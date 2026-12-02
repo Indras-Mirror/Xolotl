@@ -771,11 +771,11 @@ __global__ void attn_chunk_g_kernel(const float* __restrict__ q, const uint8_t* 
         __syncthreads();                                  // sacc is rewritten by the next head
     }
 }
-// ---- tensor-core chunk attention: block = (KV head, tile of 8 tokens) x the 6 query heads that share the KV head =
-// 48 rows.  K/V cells are dequantized to half in shared memory once per block and multiplied with WMMA.
+// ---- tensor-core chunk attention: block = (KV head, tile of BQ = 48 / G tokens) x the G query heads that share the KV
+// head = 48 rows (G 6: 8 tokens, Qwen3.8-27B; G 12: 4 tokens, Swift / 24 heads over 2 KV heads).  K/V cells are dequantized to half in shared memory once per block and multiplied with WMMA.
 // Two passes over the cells: pass 1 finds each row's max, pass 2 recomputes S, forms P = exp(S - max) and accumulates
 // P V in registers with no rescaling (WMMA does not expose which row an accumulator element belongs to).
-// head_dim == 256, 256 threads, G == 6.  Dynamic shared memory: 54144 bytes.
+// head_dim == 256, 256 threads, 48 % G == 0.  Dynamic shared memory: 54144 bytes.
 constexpr int kTcSmem = 54144;
 
 template <int F>
@@ -788,12 +788,13 @@ __device__ __forceinline__ void tc_load_tile(__half* dst, const uint8_t* Base, s
     }
 }
 
-template <int KF, int VF>
+template <int KF, int VF, int G>
 __global__ void __launch_bounds__(256) attn_chunk_tc_kernel(const float* __restrict__ q, const uint8_t* __restrict__ K,
                                                             const uint8_t* __restrict__ V, float* __restrict__ out,
                                                             int T, int n_head, int pos0, int max_ctx, float scale) {
     using namespace nvcuda;
-    constexpr int D = 256, G = 6, BQ = 8, R = 48, BK = 32, LD = 264, SL = 40;
+    constexpr int D = 256, BQ = 48 / G, R = 48, BK = 32, LD = 264, SL = 40;
+    static_assert(48 % G == 0, "48 rows = BQ tokens x G heads");
     extern __shared__ __align__(128) uint8_t smem_raw[];
     __half* Qs = (__half*) smem_raw;                       // [48][264]
     __half* KVs = (__half*) (smem_raw + 25344);            // [32][264]  (reused as Os float [16][264] at the end)
@@ -810,7 +811,7 @@ __global__ void __launch_bounds__(256) attn_chunk_tc_kernel(const float* __restr
     const uint8_t* Kb = K + (size_t) kvh * max_ctx * kcell;
     const uint8_t* Vb = V + (size_t) kvh * max_ctx * vcell;
 
-    // ---- Q (scaled, rotated for Q4 keys) -> half, row r = token * 6 + head-in-group
+    // ---- Q (scaled, rotated for Q4 keys) -> half, row r = token * G + head-in-group
     for (int r = 0; r < R; ++r) {
         const int tl = r / G, g = r % G;
         float v = 0.0f;
@@ -920,7 +921,7 @@ __global__ void __launch_bounds__(256) attn_chunk_tc_kernel(const float* __restr
     }
 }
 
-template <int KF, int VF>
+template <int KF, int VF, int G>
 void launch_attn_chunk_tc(const float* q, const uint8_t* K, const uint8_t* V, float* out, int T, int n_head, int n_kv,
                           int pos0, int max_ctx, float scale, cudaStream_t st) {
     static bool armed[64] = {};                            // one flag per GPU and instantiation
@@ -928,10 +929,11 @@ void launch_attn_chunk_tc(const float* q, const uint8_t* K, const uint8_t* V, fl
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return;
     if (!armed[dev]) {
-        cudaFuncSetAttribute(attn_chunk_tc_kernel<KF, VF>, cudaFuncAttributeMaxDynamicSharedMemorySize, kTcSmem);
+        cudaFuncSetAttribute(attn_chunk_tc_kernel<KF, VF, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, kTcSmem);
         armed[dev] = true;
     }
-    attn_chunk_tc_kernel<KF, VF><<<dim3(n_kv, (T + 7) / 8), 256, kTcSmem, st>>>(q, K, V, out, T, n_head, pos0, max_ctx, scale);
+    constexpr int BQ = 48 / G;
+    attn_chunk_tc_kernel<KF, VF, G><<<dim3(n_kv, (T + BQ - 1) / BQ), 256, kTcSmem, st>>>(q, K, V, out, T, n_head, pos0, max_ctx, scale);
 }
 
 // ---- xolotl (3 Dec 2026): tensor-core flash decode (STRATA_DENSE_TC_ATTN=1).  attn_partial_multi_kernel runs one
@@ -997,11 +999,34 @@ __device__ __forceinline__ void dtc_dequant(__half* dst, const uint8_t* src, int
     }
 }
 
+// The orthonormal Walsh-Hadamard transform of one 256-vector held by a warp, lane l holding dims l + 32 i in v[i]: the
+// butterflies of fwht256_shared (len < 32 across lanes, len >= 32 across i), then 1 / 16.
+__device__ __forceinline__ void warp_fwht256(float (&v)[8], int lane) {
+#pragma unroll
+    for (int len = 1; len < 32; len <<= 1)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], len);
+            v[i] = (lane & len) ? (o - v[i]) : (v[i] + o);
+        }
+#pragma unroll
+    for (int len = 1; len < 8; len <<= 1)
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (!(i & len)) {
+                const float a = v[i], b = v[i | len];
+                v[i] = a + b;
+                v[i | len] = a - b;
+            }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
+}
+
 template <int KF, int VF, int MT, int NST>
 __global__ void __launch_bounds__(256) attn_decode_tc_kernel(
         const float* __restrict__ q, const uint8_t* __restrict__ K, const uint8_t* __restrict__ V,
         float* __restrict__ scratch, size_t col_stride, int max_splits, int n_head, int n_kv, int n_ctx0, int ncols,
-        int max_ctx, float scale, int spl) {
+        int max_ctx, float scale, int spl, float* __restrict__ out) {
     using namespace nvcuda;
     constexpr int D = 256, R = MT * 16, RPW = R / 8;     // RPW: rows per warp in the softmax step
     constexpr int kcell = cell_bytes(KF, D), vcell = cell_bytes(VF, D), STG = dtc_stage_bytes(KF, VF);
@@ -1052,26 +1077,7 @@ __global__ void __launch_bounds__(256) attn_decode_tc_kernel(
         float v[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) v[i] = c < ncols ? q[((size_t) c * n_head + kvh * G + j) * D + lane + 32 * i] : 0.0f;
-        if (KF == kQ4) {
-#pragma unroll
-            for (int len = 1; len < 32; len <<= 1)
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const float o = __shfl_xor_sync(0xffffffffu, v[i], len);
-                    v[i] = (lane & len) ? (o - v[i]) : (v[i] + o);
-                }
-#pragma unroll
-            for (int len = 1; len < 8; len <<= 1)
-#pragma unroll
-                for (int i = 0; i < 8; ++i)
-                    if (!(i & len)) {
-                        const float a = v[i], b = v[i | len];
-                        v[i] = a + b;
-                        v[i | len] = a - b;
-                    }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
-        }
+        if (KF == kQ4) warp_fwht256(v, lane);
 #pragma unroll
         for (int i = 0; i < 8; ++i) Qs[r * kDtLd + lane + 32 * i] = __float2half(v[i] * scale);
     }
@@ -1187,6 +1193,30 @@ __global__ void __launch_bounds__(256) attn_decode_tc_kernel(
     cp_async_wait<0>();
     __syncthreads();
 
+    // ---- direct output (one split: the prompt path): O / l, Q4 values rotated back, a warp per row
+    if (out != nullptr) {
+#pragma unroll
+        for (int rt = 0; rt < MT; ++rt) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+                wmma::store_matrix_sync(Os + (warp * 2 + i) * 16, oacc[rt][i], kDtLd, wmma::mem_row_major);
+            __syncthreads();
+#pragma unroll
+            for (int i = warp; i < 16; i += 8) {
+                const int r = rt * 16 + i, gr = row0 + r, c = gr / G, j = gr - c * G;
+                const float inv = ls[r] > 0.0f ? 1.0f / ls[r] : 0.0f;
+                float v[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) v[k] = Os[i * kDtLd + lane + 32 * k] * inv;
+                if (VF == kQ4) warp_fwht256(v, lane);
+                if (c < ncols)
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) out[((size_t) c * n_head + kvh * G + j) * D + lane + 32 * k] = v[k];
+            }
+            __syncthreads();
+        }
+        return;
+    }
     // ---- partials: 16 rows at a time through shared memory
 #pragma unroll
     for (int rt = 0; rt < MT; ++rt) {
@@ -1212,11 +1242,12 @@ __global__ void __launch_bounds__(256) attn_decode_tc_kernel(
     }
 }
 
-// Launches the partial kernel; returns the split length the merge must use.
+// Launches the partial kernel; returns the split length the merge must use.  out != nullptr: one split, the kernel
+// writes the attention output itself (no scratch, no merge) - the prompt path.
 template <int KF, int VF, int MT>
 int launch_attn_decode_tc(const float* q, const uint8_t* K, const uint8_t* V, float* scratch, size_t col_stride,
                           int max_splits, int n_head, int n_kv, int n_ctx0, int ncols, int max_ctx, float scale,
-                          cudaStream_t st) {
+                          cudaStream_t st, float* out = nullptr) {
     constexpr int NST = dtc_smem_bytes(KF, VF, MT, 3) <= kDtSmemMax ? 3 : 2;
     constexpr int smem = dtc_smem_bytes(KF, VF, MT, NST);
     static_assert(smem <= kDtSmemMax, "attn_decode_tc shared memory");
@@ -1239,22 +1270,23 @@ int launch_attn_decode_tc(const float* q, const uint8_t* K, const uint8_t* V, fl
     const int want = std::max(1, slots[dev] / (n_kv * groups));
     int spl = (L + want - 1) / want;
     spl = std::max(kChunk, (spl + kDtTile - 1) / kDtTile * kDtTile);
-    if ((L + spl - 1) / spl > max_splits) throw std::runtime_error("dense_attn_decode_tc: splits exceed the scratch");
+    if (out) spl = (L + kDtTile - 1) / kDtTile * kDtTile;
+    if (!out && (L + spl - 1) / spl > max_splits) throw std::runtime_error("dense_attn_decode_tc: splits exceed the scratch");
     const dim3 grid(n_kv, (L + spl - 1) / spl, groups);
     attn_decode_tc_kernel<KF, VF, MT, NST><<<grid, 256, smem, st>>>(q, K, V, scratch, col_stride, max_splits, n_head,
-                                                                     n_kv, n_ctx0, ncols, max_ctx, scale, spl);
+                                                                     n_kv, n_ctx0, ncols, max_ctx, scale, spl, out);
     return spl;
 }
 
 template <int KF, int VF>
 int launch_attn_decode_tc_mt(const float* q, const uint8_t* K, const uint8_t* V, float* scratch, size_t col_stride,
                              int max_splits, int n_head, int n_kv, int n_ctx0, int ncols, int max_ctx, float scale,
-                             cudaStream_t st) {
+                             cudaStream_t st, float* out = nullptr) {
     constexpr int mtmax = dtc_smem_bytes(KF, VF, 3, 2) <= kDtSmemMax ? 3 : 2;
     const int tiles = (ncols * (n_head / n_kv) + 15) / 16;
-    if (tiles == 1) return launch_attn_decode_tc<KF, VF, 1>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st);
-    if (tiles == 2 || mtmax == 2) return launch_attn_decode_tc<KF, VF, 2>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st);
-    return launch_attn_decode_tc<KF, VF, (mtmax == 3 ? 3 : 2)>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st);
+    if (tiles == 1) return launch_attn_decode_tc<KF, VF, 1>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st, out);
+    if (tiles == 2 || mtmax == 2) return launch_attn_decode_tc<KF, VF, 2>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st, out);
+    return launch_attn_decode_tc<KF, VF, (mtmax == 3 ? 3 : 2)>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st, out);
 }
 
 int g_dense_tc_attn = -1;                                 // -1: read STRATA_DENSE_TC_ATTN on first use
@@ -1703,12 +1735,39 @@ void dense_attn_chunk_fmt(const float* q, const void* k_cache, const void* v_cac
                           int T, int pos0, int n_head, int n_kv, int head_dim, int max_ctx, float scale, void* stream) {
     if (T < 1 || pos0 < 0 || pos0 + T > max_ctx)
         throw std::runtime_error("dense_attn_chunk: positions outside the cache");
-        static const bool use_tc = !(std::getenv("STRATA_DENSE_ATTN_TC") && std::getenv("STRATA_DENSE_ATTN_TC")[0] == '0');
-    if (use_tc && n_head / n_kv == 6 && head_dim == 256) {
+    // xolotl (3 Dec 2026): STRATA_DENSE_TC_ATTN=1 also runs the prompt through the flash decode kernel (the T tokens as
+    // its columns, token t sees cells [0, pos0 + t]; one split, direct output): single pass with cp.async tiles where
+    // attn_chunk_tc_kernel makes two passes over the prefix.  4090, Swift 27B geometry, T 512: prefix 100K 71 -> 29 ms,
+    // 32K 15.3 -> 9.8 ms per layer.
+    if (head_dim == 256 && n_head % n_kv == 0 && dense_tc_attn_on()) {
+        check_kv_formats("dense_attn_chunk", k_fmt, v_fmt, head_dim);
         const cudaStream_t st = (cudaStream_t) stream;
         const uint8_t* K = (const uint8_t*) k_cache;
         const uint8_t* V = (const uint8_t*) v_cache;
-#define STRATA_ATTTC(KF, VF) launch_attn_chunk_tc<KF, VF>(q, K, V, out, T, n_head, n_kv, pos0, max_ctx, scale, st)
+#define STRATA_ATTFL(KF, VF) launch_attn_decode_tc_mt<KF, VF>(q, K, V, nullptr, 0, 1, n_head, n_kv, pos0 + 1, T, max_ctx, scale, st, out)
+        switch (k_fmt * 3 + v_fmt) {
+            case 0: STRATA_ATTFL(kF16, kF16); break;
+            case 1: STRATA_ATTFL(kF16, kQ8); break;
+            case 2: STRATA_ATTFL(kF16, kQ4); break;
+            case 3: STRATA_ATTFL(kQ8, kF16); break;
+            case 4: STRATA_ATTFL(kQ8, kQ8); break;
+            case 5: STRATA_ATTFL(kQ8, kQ4); break;
+            case 6: STRATA_ATTFL(kQ4, kF16); break;
+            case 7: STRATA_ATTFL(kQ4, kQ8); break;
+            default: STRATA_ATTFL(kQ4, kQ4); break;
+        }
+#undef STRATA_ATTFL
+        check("dense_attn_chunk_flash");
+        return;
+    }
+    static const bool use_tc = !(std::getenv("STRATA_DENSE_ATTN_TC") && std::getenv("STRATA_DENSE_ATTN_TC")[0] == '0');
+    if (use_tc && (n_head / n_kv == 6 || n_head / n_kv == 12) && n_head % n_kv == 0 && head_dim == 256) {
+        const bool g12 = n_head / n_kv == 12;
+        const cudaStream_t st = (cudaStream_t) stream;
+        const uint8_t* K = (const uint8_t*) k_cache;
+        const uint8_t* V = (const uint8_t*) v_cache;
+#define STRATA_ATTTC(KF, VF) (g12 ? launch_attn_chunk_tc<KF, VF, 12>(q, K, V, out, T, n_head, n_kv, pos0, max_ctx, scale, st) \
+                               : launch_attn_chunk_tc<KF, VF, 6>(q, K, V, out, T, n_head, n_kv, pos0, max_ctx, scale, st))
         switch (k_fmt * 3 + v_fmt) {
             case 0: STRATA_ATTTC(kF16, kF16); break;
             case 1: STRATA_ATTTC(kF16, kQ8); break;
