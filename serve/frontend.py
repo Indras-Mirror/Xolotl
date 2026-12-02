@@ -205,7 +205,7 @@ def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER)."""
     global _NUMERIC_EFFORT, _FRACTION_EFFORT
     EFFORT.clear()
-    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
+    EFFORT.update(EFFORT_DEEPSEEK if family in ("deepseek41", "hy4") else _EFFORT_QWEN)   # hy4: low / medium / high / max words
     _NUMERIC_EFFORT = family == "deepseek41"
     _FRACTION_EFFORT = family in ("inkling2", "inkling2_loop")
 

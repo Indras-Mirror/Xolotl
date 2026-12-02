@@ -5155,6 +5155,28 @@ class Service:
             self.reasoning_close_text = ernie.REASONING_CLOSE
             self.reasoning_wrap_up_text = ernie.REASONING_WRAP_UP
             self.answer_open_text = ernie.ANSWER_OPEN
+        elif family == "hy4":
+            # Tencent Hy4-flash: <think:opensource>...</think:opensource> then the answer, calls as GLM's form with the
+            # template's ":opensource" suffix, the turn ended by <｜hy_end:opensource｜>.  serve/hy4.py reads them as the
+            # Qwen form; the pack's own chat template renders (render_prompt maps the efforts onto its three levels)
+            from serve import hy4
+            stops = set()
+            for marker in (hy4.END, hy4.START):
+                try:
+                    got = self.tok.encode(marker, parse_special=True)
+                except Exception:                           # a tokenizer without the marker: the generic end id below
+                    continue
+                if len(got) == 1:
+                    stops.add(int(got[0]))
+            eos = (getattr(self.tok, "special_ids", None) or {}).get("eos")
+            if eos is not None:
+                stops.add(int(eos))
+            self.stop_ids = stops or self.stop_ids
+            self.parser_cls = hy4.Hy4OutputParser
+            self._force_text = hy4.to_hy4_force
+            self.reasoning_close_text = hy4.REASONING_CLOSE
+            self.reasoning_wrap_up_text = hy4.REASONING_WRAP_UP
+            self.answer_open_text = hy4.ANSWER_OPEN
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -6245,6 +6267,11 @@ class Service:
             # ERNIE-5.5-Flash: Baidu's renderer (serve/ernie_encoding.py), its reasoning_effort low / medium / high
             from serve import ernie
             return ernie.render(messages, tools, kwargs)
+        if self.family == "hy4":
+            # Hy4-flash: the pack's own template; its efforts are no_think / high / max (serve/hy4.py), and its effort is
+            # the template's own line, so #458's effort_end does not apply
+            from serve import hy4
+            return hy4.render(self.template, messages, tools, kwargs)
         if self.family in ("inkling2", "inkling2_loop"):
             # Inkling-2-Mini's template has no generation prompt (the model writes <|message_model|> itself) and takes
             # its thinking effort as a template variable; serve/inkling.py renders it (parity-tested against the
@@ -11122,6 +11149,14 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         except (OSError, ValueError):
             pass
         tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
+    if a.engine == "strata" and not cfg.get("arch") and (tpath / "vocab.json").exists():
+        from serve import hy4 as _hy4
+        if _hy4.is_hy4_template(tpath / "chat_template.jinja"):
+            # Hy4-flash's tokenizer is DeepSeek-shaped (pre "deepseek3") but its turn format is its own: served as deepseek41
+            # it got DeepSeek's template and wrote mangled calls (serve/hy4.py)
+            cfg["arch"] = "hy4"
+            print("[strata] the config names no \"arch\" and this pack's chat template is Hy4's: serving it as hy4 (its end token, "
+                  "tool calls and effort levels); add \"arch\": \"hy4\" to the config to say it outright", flush=True)
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
         print(f"[strata] the config names no \"arch\" and this tokenizer is DeepSeek's: serving it as {cfg['arch']} (its end token, DSML tool "
@@ -11290,7 +11325,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family(svc.model_arch if svc.model_arch in ("deepseek41", "muse-glimmer", "inkling2", "inkling2_loop", "ernie5_5")
+        svc.set_family(svc.model_arch if svc.model_arch in ("deepseek41", "muse-glimmer", "inkling2", "inkling2_loop", "ernie5_5", "hy4")
                        else None)
         requested = cfg.get("parallel")
         if requested is None:
