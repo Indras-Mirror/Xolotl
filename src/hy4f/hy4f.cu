@@ -1347,6 +1347,7 @@ struct Model::Impl {
             std::swap(ol.home[sw.hi], ol.home[sw.lo]);
             const int v = ol.home[sw.lo] + ol.ah;
             HY_CK(cudaMemcpy(ol.vmap + sw.lo, &v, sizeof(int), cudaMemcpyHostToDevice));
+            tier_refresh(sw.il, sw.lo);   // (HY4F_TIER_DEVICE: lo may be one of the tier card's locals)
         }
         for (const char* name : {"ffn_gate_inp.weight", "exp_probs_b.bias"}) {
             const bool bias = name[0] == 'e';
@@ -2056,6 +2057,7 @@ struct Model::Impl {
     ~Impl() {
         dump_route_stats();
         lane_stop();
+        tier_stop();
         for (auto& s : sh) {
             cudaSetDevice(s.dev);
             for (auto& [il, layer] : s.off)
@@ -2121,6 +2123,7 @@ struct Model::Impl {
 #include "hy4f_partial.inc"
 #include "hy4f_dec.inc"
 #include "hy4f_lane.inc"
+#include "hy4f_tier.inc"
 #include "hy4f_dfly.inc"
 
     void capture() {
@@ -2230,6 +2233,7 @@ bool Model::load(const Options& o, std::string& err) {
             HY_CK(cudaDeviceSynchronize());
         }
         d.lane_start();
+        d.tier_start();   // HY4F_TIER_DEVICE: after the lane (its mail) and the offload (its residents)
         d.abl_setup();
         d.split_start();   // HY4F_SPLIT_FIT: before the decode graphs are captured, so a loaded fit is baked in
         if (d.graphs && std::getenv("HY4F_OLD_DECODE")) d.capture();
