@@ -75,6 +75,9 @@ void tier_start() {
     if (dev < 0 || dev >= ndev) return off("no such CUDA device");
     auto t = std::make_unique<Tier>();
     t->dev = dev;
+    // the tier card's grouped kernels: moe_blocks by default.  Block count was measured a non-factor once the expert
+    // budget is pinned (328 vs 656: 22.50 vs 22.29 tok/s on an identical stream; the tier's work is fully overlapped,
+    // lane wait ~0.1 ms/step).  HY4F_TIER_BLOCKS overrides.
     t->blocks = std::getenv("HY4F_TIER_BLOCKS") ? std::max(1, std::atoi(std::getenv("HY4F_TIER_BLOCKS"))) : moe_blocks;
     HY_CK(cudaSetDevice(dev));
     HY_CK(cudaStreamCreateWithFlags(&t->st, cudaStreamNonBlocking));
