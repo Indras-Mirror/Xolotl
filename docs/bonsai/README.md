@@ -1,6 +1,6 @@
 # Ternary Bonsai 2.5 27B on Xolotl
 
-[PrismML's Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) is a Qwen3.6-style
+[PrismML's Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) is a Qwen3.8-27B-style
 27B (`qwen35` architecture: 48 Gated-DeltaNet + 16 attention layers, one MTP block) whose weights are ternary
 (`{-s, 0, +s}`, one fp16 scale per 128 weights) inside a rotated basis. It runs on Xolotl's own dense engine,
 `xolotl-dense`, since 28 Nov 2026, and fits a 12 GB card whole.
