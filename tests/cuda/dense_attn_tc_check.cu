@@ -163,6 +163,30 @@ static double run_prefill(int H, int HK, int pos0, int T, int kf, int vf, bool t
             case 6: FL(kQ4, kF16); break; case 7: FL(kQ4, kQ8); break; default: FL(kQ4, kQ4); }
 #undef FL
     };
+    float* o3;
+    CK(cudaMalloc(&o3, hq.size() * 4));
+    auto fa = [&] {
+#define FA(A, B) launch_attn_prompt_fa<A, B>(dq, K, V, o3, T, H, HK, pos0, max_ctx, scale, nullptr)
+        switch (kf * 3 + vf) { case 0: FA(kF16, kF16); break; case 1: FA(kF16, kQ8); break; case 2: FA(kF16, kQ4); break;
+            case 3: FA(kQ8, kF16); break; case 4: FA(kQ8, kQ8); break; case 5: FA(kQ8, kQ4); break;
+            case 6: FA(kQ4, kF16); break; case 7: FA(kQ4, kQ8); break; default: FA(kQ4, kQ4); }
+#undef FA
+    };
+    fa();
+    CK(cudaDeviceSynchronize());
+    {
+        std::vector<float> r3(hq.size());
+        CK(cudaMemcpy(r3.data(), o3, r3.size() * 4, cudaMemcpyDeviceToHost));
+        double nm = 0;
+        bool bad = false;
+        for (size_t i = 0; i < r0.size(); ++i) {
+            if (!std::isfinite(r3[i])) bad = true;
+            nm += (double) (r3[i] - r0[i]) * (r3[i] - r0[i]);
+        }
+        const double rel3 = bad ? 1e9 : std::sqrt(nm / std::max(den, 1e-30));
+        std::printf(" fa rel_l2 %.2e", rel3);
+        worst_flash = std::max(worst_flash, rel3);
+    }
     flash();
     CK(cudaDeviceSynchronize());
     {
@@ -177,19 +201,19 @@ static double run_prefill(int H, int HK, int pos0, int T, int kf, int vf, bool t
     if (timeit) {
         cudaEvent_t a, b;
         cudaEventCreate(&a); cudaEventCreate(&b);
-        float t[3];
-        for (int m = 0; m < 3; ++m) {
+        float t[4];
+        for (int m = 0; m < 4; ++m) {
             cudaEventRecord(a);
-            for (int w = 0; w < 3; ++w) m == 2 ? flash() : m ? tc() : scalar();
+            for (int w = 0; w < 3; ++w) m == 3 ? fa() : m == 2 ? flash() : m ? tc() : scalar();
             cudaEventRecord(b);
             cudaEventSynchronize(b);
             cudaEventElapsedTime(&t[m], a, b);
             t[m] /= 3;
         }
-        std::printf("  | scalar %.2f ms  tc %.2f ms  flash %.2f ms", t[0], t[1], t[2]);
+        std::printf("  | scalar %.2f ms  tc %.2f ms  flash %.2f ms  fa %.2f ms", t[0], t[1], t[2], t[3]);
     }
     std::printf("\n");
-    cudaFree(o2);
+    cudaFree(o2); cudaFree(o3);
     cudaFree(kc); cudaFree(vc); cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(o0); cudaFree(o1);
     return rel;
 }

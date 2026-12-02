@@ -1300,6 +1300,269 @@ int launch_attn_decode_tc_mt(const float* q, const uint8_t* K, const uint8_t* V,
     return launch_attn_decode_tc<KF, VF, (mtmax == 3 ? 3 : 2)>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st, out);
 }
 
+// ---- xolotl (3 Dec 2026): FlashAttention-2 style prompt attention (STRATA_DENSE_FA_PROMPT, see the dispatch).  A warp
+// owns 16 rows ((token, head-of-group) pairs, row = token * G + head) and keeps everything in registers: Q as mma A
+// fragments, S = Q K^T as m16n8k16 accumulators, the online softmax on those (a thread holds rows g and g + 8 of its
+// warp, g = lane / 4), P re-packed straight into A fragments (the accumulator layout of two n8 tiles is the A layout of
+// one k16 step) and O (16 x 256, 32 n8 tiles).  NW warps share each 32-cell K / V tile, dequantized once per block
+// into shared memory (K, then V, in the same buffer) from cp.async raw stages.  head_dim 256, one split, direct output.
+// Fragment layouts are those of the PTX ISA for mma.m16n8k16 (.f16 inputs, .f32 accumulate) and ldmatrix.
+template <int NW>
+constexpr int fa_smem_bytes(int kf, int vf) {
+    // KVs [32][264] half | 2 raw stages; Q staging (NW*16 rows x 264 half) and O staging (NW warps x 8 rows x 260
+    // float) alias the front
+    return kDtTile * kDtLd * 2 + 2 * dtc_stage_bytes(kf, vf) > NW * 8 * 260 * 4
+               ? (kDtTile * kDtLd * 2 + 2 * dtc_stage_bytes(kf, vf) > NW * 16 * kDtLd * 2
+                      ? kDtTile * kDtLd * 2 + 2 * dtc_stage_bytes(kf, vf) : NW * 16 * kDtLd * 2)
+               : (NW * 8 * 260 * 4 > NW * 16 * kDtLd * 2 ? NW * 8 * 260 * 4 : NW * 16 * kDtLd * 2);
+}
+
+__device__ __forceinline__ void ldsm_x4(unsigned (&r)[4], const void* p) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void ldsm_x4_t(unsigned (&r)[4], const void* p) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void mma16816(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *(const unsigned*) &h;
+}
+
+// Dequantizes (or copies, F16) the first nv cells of a raw tile into dst [32][264] half, cells nv.. -> 0; NT threads.
+template <int F, int NT>
+__device__ __forceinline__ void fa_tile(__half* dst, const uint8_t* src, int nv) {
+    constexpr int cb = cell_bytes(F, 256);
+#pragma unroll 4
+    for (int k = 0; k < 4096 / NT; ++k) {
+        const int pi = threadIdx.x + NT * k;               // pair: cell pi / 128, dims 2 (pi % 128) + {0, 1}
+        const int c = pi >> 7, dp = pi & 127, blk = dp >> 4, w = (dp & 15) * 2;
+        __half2 h = __float2half2_rn(0.0f);
+        if (c < nv) {
+            if (F == kF16) {
+                h = *(const __half2*) (src + c * cb + 4 * dp);
+            } else if (F == kQ8) {
+                const Q8Blk* b = (const Q8Blk*) (src + c * cb) + blk;
+                const unsigned u = *(const uint16_t*) (b->q + w);
+                h = __hmul2(__halves2half2(__int2half_rn((int) (int8_t) (u & 0xffu)), __int2half_rn((int) (int8_t) (u >> 8))),
+                            __half2half2(b->d));
+            } else {
+                const Q4Blk* b = (const Q4Blk*) (src + c * cb) + blk;
+                const unsigned u = *(const uint16_t*) (b->q + (w & 15));
+                const int sh = w < 16 ? 0 : 4;
+                h = __hmul2(__halves2half2(__int2half_rn((int) ((u >> sh) & 15u) - 8),
+                                           __int2half_rn((int) ((u >> (8 + sh)) & 15u) - 8)),
+                            __half2half2(b->d));
+            }
+        }
+        *(__half2*) (dst + c * kDtLd + 2 * dp) = h;
+    }
+}
+
+template <int KF, int VF, int NW>
+__global__ void __launch_bounds__(NW * 32, 2) attn_prompt_fa_kernel(
+        const float* __restrict__ q, const uint8_t* __restrict__ K, const uint8_t* __restrict__ V,
+        float* __restrict__ out, int T, int n_head, int n_kv, int pos0, int max_ctx, float scale) {
+    constexpr int D = 256, NT = NW * 32, RB = NW * 16;
+    constexpr int kcell = cell_bytes(KF, D), vcell = cell_bytes(VF, D), STG = dtc_stage_bytes(KF, VF);
+    extern __shared__ __align__(128) uint8_t smem_raw[];
+    __half* KVs = (__half*) smem_raw;
+    uint8_t* stages = smem_raw + kDtTile * kDtLd * 2;
+    __half* Qst = (__half*) smem_raw;                      // Q staging, before the first copy is issued
+    float* Ost = (float*) smem_raw;                        // O staging, after the last tile
+
+    const int G = n_head / n_kv;
+    const int kvh = blockIdx.x, row0 = blockIdx.y * RB;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
+    const uint8_t* Kb = K + (size_t) kvh * max_ctx * kcell;
+    const uint8_t* Vb = V + (size_t) kvh * max_ctx * vcell;
+    // the block's cells: [0, pos0 + last token + 1)
+    const int last_tok = min(T - 1, (row0 + RB - 1) / G);
+    const int end = pos0 + last_tok + 1;
+    const int ntiles = (end + kDtTile - 1) / kDtTile;
+
+    // ---- Q: rows -> half in shared memory (scaled; Q4 keys rotated), then A fragments in registers
+    for (int r = warp; r < RB; r += NW) {
+        const int gr = row0 + r, t = gr / G, j = gr - t * G;
+        float v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = t < T ? q[((size_t) t * n_head + kvh * G + j) * D + lane + 32 * i] : 0.0f;
+        if (KF == kQ4) warp_fwht256(v, lane);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) Qst[r * kDtLd + lane + 32 * i] = __float2half(v[i] * scale);
+    }
+    __syncthreads();
+    unsigned qa[16][4];                                    // k-chunk kk: dims [16 kk, 16 kk + 16)
+    {
+        // ldmatrix x4 for A: matrices (rows 0-7, k 0-7), (rows 8-15, k 0-7), (rows 0-7, k 8-15), (rows 8-15, k 8-15)
+        const int mrow = (lane & 7) + ((lane >> 3) & 1) * 8, mcol = (lane >> 4) * 8;
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) ldsm_x4(qa[kk], Qst + (warp * 16 + mrow) * kDtLd + kk * 16 + mcol);
+    }
+    __syncthreads();                                       // Q staging is about to be overwritten
+
+    auto issue = [&](int t) {
+        if (t < ntiles) {
+            const int c0 = t * kDtTile, nv = min(kDtTile, end - c0);
+            uint8_t* dst = stages + (t & 1) * STG;
+            const uint8_t* ks = Kb + (size_t) c0 * kcell;
+            const uint8_t* vs = Vb + (size_t) c0 * vcell;
+            const int nk = nv * kcell / 16, nvv = nv * vcell / 16;
+            for (int i = tid; i < nk + nvv; i += NT) {
+                if (i < nk) cp_async16(dst + i * 16, ks + i * 16);
+                else cp_async16(dst + kDtTile * kcell + (i - nk) * 16, vs + (i - nk) * 16);
+            }
+        }
+        cp_async_commit();
+    };
+    issue(0);
+
+    // this thread's two rows: their tokens and the last cell each sees
+    const int ra = row0 + warp * 16 + g, rb = ra + 8;
+    const int ta = ra / G, tb = rb / G;
+    const int lima = ta < T ? pos0 + ta + 1 : 0, limb = tb < T ? pos0 + tb + 1 : 0;
+    float ma = -FLT_MAX, mb = -FLT_MAX, la = 0.0f, lb = 0.0f;
+    float o[32][4];
+#pragma unroll
+    for (int n = 0; n < 32; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+
+    // ldmatrix lane addressing for B tiles
+    const int brow = (lane & 7), bsel = lane >> 3;       // matrix index 0..3
+
+    for (int t = 0; t < ntiles; ++t) {
+        cp_async_wait<0>();
+        __syncthreads();                                   // tile t landed; the previous PV is done with KVs
+        issue(t + 1);
+        const uint8_t* st = stages + (t & 1) * STG;
+        const int c0 = t * kDtTile, nv = min(kDtTile, end - c0);
+        fa_tile<KF, NT>(KVs, st, nv);
+        __syncthreads();
+        // S = Q K^T: 4 n8 tiles of cells.  x4 matrices: (cells 0-7 | 8-15 of the pair, dims k 0-7 | 8-15)
+        float s[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk)
+#pragma unroll
+            for (int jp = 0; jp < 2; ++jp) {               // cells [16 jp, 16 jp + 16)
+                unsigned b[4];
+                // m0: cells +0..7, dims +0..7; m1: cells +0..7, dims +8..15; m2: cells +8..15, dims +0..7; m3: +8, +8
+                ldsm_x4(b, KVs + (jp * 16 + (bsel >> 1) * 8 + brow) * kDtLd + kk * 16 + (bsel & 1) * 8);
+                mma16816(s[2 * jp], qa[kk], b[0], b[1]);
+                mma16816(s[2 * jp + 1], qa[kk], b[2], b[3]);
+            }
+        // online softmax: this thread's cells j * 8 + 2 tq + {0, 1}
+        float mxa = -FLT_MAX, mxb = -FLT_MAX;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int cell = c0 + j * 8 + 2 * tq + e;
+                if (cell >= lima) s[j][e] = -FLT_MAX;
+                if (cell >= limb) s[j][2 + e] = -FLT_MAX;
+                mxa = fmaxf(mxa, s[j][e]);
+                mxb = fmaxf(mxb, s[j][2 + e]);
+            }
+#pragma unroll
+        for (int o2 = 1; o2 < 4; o2 <<= 1) {
+            mxa = fmaxf(mxa, __shfl_xor_sync(0xffffffffu, mxa, o2));
+            mxb = fmaxf(mxb, __shfl_xor_sync(0xffffffffu, mxb, o2));
+        }
+        const float na = fmaxf(ma, mxa), nb = fmaxf(mb, mxb);
+        const float ca = __expf(ma - na), cb = __expf(mb - nb);
+        ma = na; mb = nb;
+        unsigned pa[2][4];                                 // P as A fragments, k16 steps over the 32 cells
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float p[4];
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                p[e] = s[j][e] > -FLT_MAX ? __expf(s[j][e] - na) : 0.0f;
+                p[2 + e] = s[j][2 + e] > -FLT_MAX ? __expf(s[j][2 + e] - nb) : 0.0f;
+            }
+            la = la * (j == 0 ? ca : 1.0f) + p[0] + p[1];
+            lb = lb * (j == 0 ? cb : 1.0f) + p[2] + p[3];
+            // A regs: {row g, k 2tq..}, {row g+8, k 2tq..}, {row g, k 2tq+8..}, {row g+8, k 2tq+8..}
+            pa[j >> 1][(j & 1) * 2 + 0] = pack_h2(p[0], p[1]);
+            pa[j >> 1][(j & 1) * 2 + 1] = pack_h2(p[2], p[3]);
+        }
+#pragma unroll
+        for (int n = 0; n < 32; ++n) { o[n][0] *= ca; o[n][1] *= ca; o[n][2] *= cb; o[n][3] *= cb; }
+        __syncthreads();                                   // every warp is done with K
+        fa_tile<VF, NT>(KVs, st + kDtTile * kcell, nv);
+        __syncthreads();
+        // O += P V: B = V [cell][dim] through ldmatrix.trans.  x4: (cells 0-7, dims n0), (cells 8-15, dims n0),
+        // (cells 0-7, dims n0 + 8), (cells 8-15, dims n0 + 8)
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks)
+#pragma unroll
+            for (int np = 0; np < 16; ++np) {              // dims [16 np, 16 np + 16)
+                unsigned b[4];
+                ldsm_x4_t(b, KVs + (ks * 16 + (bsel & 1) * 8 + brow) * kDtLd + np * 16 + (bsel >> 1) * 8);
+                mma16816(o[2 * np], pa[ks], b[0], b[1]);
+                mma16816(o[2 * np + 1], pa[ks], b[2], b[3]);
+            }
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+
+    // ---- output: l over the quad, O / l, through shared memory 8 rows at a time per warp (Q4 values rotated back)
+#pragma unroll
+    for (int o2 = 1; o2 < 4; o2 <<= 1) {
+        la += __shfl_xor_sync(0xffffffffu, la, o2);
+        lb += __shfl_xor_sync(0xffffffffu, lb, o2);
+    }
+    float* ow = Ost + warp * 8 * 260;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const float inv = half == 0 ? (la > 0.0f ? 1.0f / la : 0.0f) : (lb > 0.0f ? 1.0f / lb : 0.0f);
+#pragma unroll
+        for (int n = 0; n < 32; ++n) {
+            ow[g * 260 + n * 8 + 2 * tq] = o[n][2 * half] * inv;
+            ow[g * 260 + n * 8 + 2 * tq + 1] = o[n][2 * half + 1] * inv;
+        }
+        __syncwarp();
+        for (int i = 0; i < 8; ++i) {
+            const int gr = row0 + warp * 16 + half * 8 + i, t = gr / G, j = gr - t * G;
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = ow[i * 260 + lane + 32 * k];
+            if (VF == kQ4) warp_fwht256(v, lane);
+            if (t < T)
+#pragma unroll
+                for (int k = 0; k < 8; ++k) out[((size_t) t * n_head + kvh * G + j) * D + lane + 32 * k] = v[k];
+        }
+        __syncwarp();
+    }
+}
+
+template <int KF, int VF>
+void launch_attn_prompt_fa(const float* q, const uint8_t* K, const uint8_t* V, float* out, int T, int n_head, int n_kv,
+                           int pos0, int max_ctx, float scale, cudaStream_t st) {
+    constexpr int NW = 4, smem = fa_smem_bytes<NW>(KF, VF);
+    static_assert(smem <= kDtSmemMax, "attn_prompt_fa shared memory");
+    static bool armed[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) throw std::runtime_error("dense_attn_prompt_fa: device index");
+    if (!armed[dev]) {
+        cudaFuncSetAttribute(attn_prompt_fa_kernel<KF, VF, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        armed[dev] = true;
+    }
+    const int rows = T * (n_head / n_kv);
+    attn_prompt_fa_kernel<KF, VF, NW><<<dim3(n_kv, (rows + NW * 16 - 1) / (NW * 16)), NW * 32, smem, st>>>(
+            q, K, V, out, T, n_head, n_kv, pos0, max_ctx, scale);
+}
+
 int g_dense_tc_attn = -1;                                 // -1: read STRATA_DENSE_TC_ATTN on first use (default on)
 
 bool dense_tc_attn_on() {
@@ -1755,7 +2018,12 @@ void dense_attn_chunk_fmt(const float* q, const void* k_cache, const void* v_cac
         const cudaStream_t st = (cudaStream_t) stream;
         const uint8_t* K = (const uint8_t*) k_cache;
         const uint8_t* V = (const uint8_t*) v_cache;
-#define STRATA_ATTFL(KF, VF) launch_attn_decode_tc_mt<KF, VF>(q, K, V, nullptr, 0, 1, n_head, n_kv, pos0 + 1, T, max_ctx, scale, st, out)
+        // FlashAttention-2 style kernel (attn_prompt_fa_kernel); STRATA_DENSE_FA_PROMPT=0 = the flash decode kernel with
+        // the tokens as columns.  4090, 24 heads over 4 KV heads, k8v4, T 512: prefix 100K 29.1 -> 18.0 ms, 32K 10.0 ->
+        // 6.2 ms per layer; T 2048 at 100K 118 -> 54 ms.
+        static const bool fa = !(std::getenv("STRATA_DENSE_FA_PROMPT") && std::getenv("STRATA_DENSE_FA_PROMPT")[0] == '0');
+#define STRATA_ATTFL(KF, VF) (fa ? launch_attn_prompt_fa<KF, VF>(q, K, V, out, T, n_head, n_kv, pos0, max_ctx, scale, st) \
+                             : (void) launch_attn_decode_tc_mt<KF, VF>(q, K, V, nullptr, 0, 1, n_head, n_kv, pos0 + 1, T, max_ctx, scale, st, out))
         switch (k_fmt * 3 + v_fmt) {
             case 0: STRATA_ATTFL(kF16, kF16); break;
             case 1: STRATA_ATTFL(kF16, kQ8); break;
