@@ -110,6 +110,14 @@ class Structured(unittest.TestCase):
         # #762: the JSON object is taken out of a code fence or the prose around it (the object itself stays strict)
         for script in ('```json\n{}\n```', 'Here it is: {"answer":4} - done'):
             self.assertEqual(self.chat(script, response_format=fmt)[0], 200, script)
+        # Triple backticks inside a JSON string value must not truncate a fenced JSON response
+        fenced_code = '```json\n{"code": "```python\\nx = {1: 2}\\n```", "lang": "python"}\n```'
+        code, reply = self.chat(fenced_code, response_format=fmt)
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]),
+                         {"code": "```python\nx = {1: 2}\n```", "lang": "python"})
+        self.assertEqual(structured.extract_json('```\nno json here\n```\n{"after": 1}'), "no json here")
+        self.assertEqual(self.chat('```\nno json here\n```\n{"after": 1}', response_format=fmt)[0], 502)
         self.assertEqual(self.chat('{"answer":4}', response_format=fmt, max_tokens=5)[0], 502)
         # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)

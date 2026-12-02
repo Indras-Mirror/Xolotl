@@ -288,9 +288,15 @@ def extract_json(text: str) -> str:
     if s.startswith("```"):
         first = s.find("\n")
         if first != -1:
-            end = s.find("```", first + 1)
-            if end != -1:
-                s = s[first + 1:end].strip()
+            body = s[first + 1:]
+            end = body.find("```")
+            brace = body.find("{")
+            if brace != -1 and (end == -1 or brace < end):
+                # Let the string-aware brace scan below find the object end so
+                # triple backticks inside JSON string values do not truncate it.
+                s = body
+            elif end != -1:
+                s = body[:end].strip()
     start = s.find("{")
     if start == -1:
         return s
