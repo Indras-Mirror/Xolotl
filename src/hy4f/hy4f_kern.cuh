@@ -667,6 +667,15 @@ __global__ void k_wait_lane(const LaneMail* mail, const unsigned* seq, const int
         dn[(size_t) info[2 + j] * LANE_DIM + r] = __ldcv(&mail->y[j][r]);
     }
 }
+// HY4F_TIER_DEVICE (hy4f_tier.inc): the expert tier card's slot rows dn[slot] -> the mail's y[ymap[i]] (host-mapped),
+// for the tier's i < *ns entries (slot = gslot[i])
+__global__ void k_tier_out(const float* dn, const int* ns, const int* gslot, const int* ymap, float* y) {
+    const int i = blockIdx.x;
+    if (i >= *ns) return;
+    const float* src = dn + (size_t) gslot[i] * LANE_DIM;
+    float* dst = y + (size_t) ymap[i] * LANE_DIM;
+    for (int r = threadIdx.x; r < LANE_DIM; r += blockDim.x) dst[r] = src[r];
+}
 // hybrid experts: the step's groups split into the hot ones (local expert < n_hot: the base quantization, VRAM slot =
 // local index) and the cold ones (their record addresses); each list gets its own compact slot list
 __global__ void k_split_tiers(const int* ng, const int* experts, const int* off, const int* slots, int n_hot,

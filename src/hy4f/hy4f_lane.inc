@@ -123,8 +123,18 @@ struct Lane {
         const uint8_t* host = ol.hybrid ? ol.chost : ol.host;
         const std::vector<int>& home = ol.hybrid ? ol.chome : ol.home;
         const auto c0 = clk::now();
+        // HY4F_TIER_DEVICE (hy4f_tier.inc): the groups whose expert the tier card holds go there first (async); the crew
+        // computes the rest meanwhile
+        bool tiered[LANE_SLOTS] = {};
+        int n_tier = 0;
+        if (m->tier && g == 0)
+            for (int gi = 0; gi < ng; ++gi)
+                if (m->tier_holds(il, mail->gexp[gi])) tiered[gi] = true, ++n_tier;
+        if (n_tier) m->tier_launch(il, mail, tiered);
+        if (n_tier && m->tier->check) std::fill(tiered, tiered + LANE_SLOTS, false);   // (HY4F_TIER_CHECK: the crew does all)
         bool used[LANE_T] = {};
         for (int gi = 0; gi < ng; ++gi) {
+            if (tiered[gi]) continue;
             rec[gi] = host + (size_t) home[mail->gexp[gi]] * st;
             nt[gi] = mail->goff[gi + 1] - mail->goff[gi];
             for (int j = 0; j < nt[gi]; ++j) {
@@ -141,24 +151,33 @@ struct Lane {
         int n = 0;
         phase = 0;
         for (int gi = 0; gi < ng; ++gi)
+            if (!tiered[gi])
             for (int r = 0; r < n_ff; r += 128) tasks[n++] = {gi, r, std::min(r + 128, n_ff)};
         const auto c1 = clk::now();
         run_phase(n);
         const auto c2 = clk::now();
-        if (parallel_quant && ng > 1) {
+        if (parallel_quant && ng - n_tier > 1) {
             phase = 2;
-            for (int gi = 0; gi < ng; ++gi) tasks[gi] = {gi, 0, 0};
-            run_phase(ng);
+            int nq = 0;
+            for (int gi = 0; gi < ng; ++gi)
+                if (!tiered[gi]) tasks[nq++] = {gi, 0, 0};
+            run_phase(nq);
         } else {
             for (int gi = 0; gi < ng; ++gi)
+                if (!tiered[gi])
                 for (int j = 0; j < nt[gi]; ++j) kc::native_quant_h(*fmt, ff_p[gi][j], const_cast<void*>(hq_p[gi][j]));
         }
         const auto c3 = clk::now();
         n = 0;
         phase = 1;
         for (int gi = 0; gi < ng; ++gi)
+            if (!tiered[gi])
             for (int r = 0; r < n_out; r += 256) tasks[n++] = {gi, r, std::min(r + 256, n_out)};
         run_phase(n);
+        if (n_tier) {
+            m->tier_wait();
+            if (m->tier->check) m->tier_compare(mail);
+        }
         const auto c4 = clk::now();
         const auto sec = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double>(b - a).count(); };
         t_prep += sec(c0, c1), t_gu += sec(c1, c2), t_qh += sec(c2, c3), t_dn += sec(c3, c4);
