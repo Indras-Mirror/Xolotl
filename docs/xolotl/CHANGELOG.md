@@ -24,6 +24,10 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
   (`HY4F_EXCHANGE=host`, prefill `--chunk 8192` so the 3060's arena fits). It runs, but at 9.6 tok/s against 25.3 on
   the 4090 alone: an all-reduce per layer through host RAM. It adds VRAM, not speed.
 - Details: [docs/WSP.md](../WSP.md). Credits: Concept Country, sliderforthewin / Jason Titus (see [CREDITS](../../CREDITS.md)).
+- **Several LoRA adapters at once in `xolotl-dense`:** repeat `--lora` (each `--lora-scale` applies to the `--lora`
+  before it; `--lora-scaled F S`), e.g. Bonsai's uncensoring adapter plus Concept. One adapter is bit-identical to
+  before. `tools/lora/merge_loras.py` writes the same stack as one file. Checked on Qwen3.8-27B with both adapters
+  at x10: stacked vs merged mean KL 8e-5 against a 0.145 effect of the second adapter (rounding floor ~7e-4 at x1).
 
 ## November 2026
 
