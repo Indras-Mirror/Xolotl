@@ -496,13 +496,13 @@ __global__ void __launch_bounds__(kWarps * 32) attn_partial_multi_kernel(
     }
 }
 
-// Grid (n_head, n), head_dim threads: merges the splits of column blockIdx.y.
+// Grid (n_head, n), head_dim threads: merges the splits (of `chunk` cells) of column blockIdx.y.
 template <int VF>
 __global__ void attn_merge_multi_kernel(const float* __restrict__ scratch, size_t col_stride, int max_splits,
-                                        float* __restrict__ out, int n_head, int head_dim, int n_ctx0) {
+                                        float* __restrict__ out, int n_head, int head_dim, int n_ctx0, int chunk) {
     __shared__ float so[kMaxHeadDim];
     const int h = blockIdx.x, c = blockIdx.y;
-    const int n_splits = (n_ctx0 + c + kChunk - 1) / kChunk;
+    const int n_splits = (n_ctx0 + c + chunk - 1) / chunk;      // chunk: kChunk, or the TC decode's split length
     const float* part_acc = scratch + (size_t) c * col_stride;
     const float* part_ml = part_acc + (size_t) n_head * max_splits * head_dim;
     float gm = -FLT_MAX;
@@ -933,6 +933,339 @@ void launch_attn_chunk_tc(const float* q, const uint8_t* K, const uint8_t* V, fl
     }
     attn_chunk_tc_kernel<KF, VF><<<dim3(n_kv, (T + 7) / 8), 256, kTcSmem, st>>>(q, K, V, out, T, n_head, pos0, max_ctx, scale);
 }
+
+// ---- xolotl (3 Dec 2026): tensor-core flash decode (STRATA_DENSE_TC_ATTN=1).  attn_partial_multi_kernel runs one
+// block per QUERY head and per 256-cell split and pays a serial warp reduction per (head, cell): at 115K context its
+// loop took 21 of a 40 ms token (46 of 68 ms with an MTP window of 4 columns).  Here a block owns one KV head, one
+// split of `spl` cells (sized so the grid is about one wave) and up to MT * 16 rows, a row being a (column c, query
+// head j of the group) pair, row = c * G + j (grid z walks groups of rows).  The split is walked in tiles of 32 cells:
+// a tile's raw K and V cells (contiguous runs per KV head) arrive by cp.async, NST - 1 tiles ahead; Q8 / Q4 tiles are
+// dequantized to half in shared memory (two values per thread step, exact: an int times a half scale rounds the same
+// in half as through float), F16 tiles are used as they land.  S = Q K^T and O += P V run on WMMA with an online
+// softmax: the row's running max moves per tile and the O accumulators are rescaled in registers - the row of each
+// accumulator element is read off a probe fragment (an accumulator loaded from a matrix whose entries are their own
+// row index), so no fragment layout is assumed.  The partials (part_acc unnormalised, part_ml = (max, l)) have the
+// layout attn_partial_multi_kernel writes with `spl` in place of kChunk; attn_merge_multi_kernel takes the chunk.
+// head_dim == 256, 256 threads.  Not bit-identical to the scalar kernel (half Q / K / P / V; rel ~6e-4 on random
+// data, tests/cuda/dense_attn_tc_check.cu).
+constexpr int kDtLd = 264, kDtSl = 40, kDtTile = 32, kDtSmemMax = 101376;
+
+__host__ __device__ constexpr bool dtc_needs_kvs(int kf, int vf) { return kf != kF16 || vf != kF16; }
+__host__ __device__ constexpr int dtc_stage_bytes(int kf, int vf) {
+    return kDtTile * (cell_bytes(kf, 256) + cell_bytes(vf, 256));
+}
+// Qs R x 264 half | KVs 32 x 264 half (Q8 / Q4 only) | Ss R x 40 float | Ps R x 40 half | ms, ls, cs R float |
+// probe 16 x 16 float | NST stages (K tile bytes, then V tile bytes).  Every piece is a multiple of 128 bytes.
+__host__ __device__ constexpr int dtc_smem_bytes(int kf, int vf, int mt, int nst) {
+    return mt * 16 * kDtLd * 2 + (dtc_needs_kvs(kf, vf) ? kDtTile * kDtLd * 2 : 0) + mt * 16 * kDtSl * 4 +
+           mt * 16 * kDtSl * 2 + ((mt * 16 * 3 * 4 + 127) / 128) * 128 + 16 * 16 * 4 + nst * dtc_stage_bytes(kf, vf);
+}
+
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
+    const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+// Dequantizes the first nv cells of a raw tile into dst [32][264] half (cells nv.. -> 0).  A thread step is two
+// adjacent dims of one cell: one 16-bit load, two exact int -> half conversions and a half2 multiply by the scale.
+template <int F>
+__device__ __forceinline__ void dtc_dequant(__half* dst, const uint8_t* src, int nv) {
+    constexpr int cb = cell_bytes(F, 256);
+#pragma unroll 4
+    for (int k = 0; k < 16; ++k) {
+        const int pi = threadIdx.x + 256 * k;              // pair: cell pi / 128, dims 2 (pi % 128) + {0, 1}
+        const int c = pi >> 7, dp = pi & 127, blk = dp >> 4, w = (dp & 15) * 2;   // w: value index in its block
+        __half2 h = __float2half2_rn(0.0f);
+        if (c < nv) {
+            if (F == kQ8) {
+                const Q8Blk* b = (const Q8Blk*) (src + c * cb) + blk;
+                const unsigned u = *(const uint16_t*) (b->q + w);
+                const int lo = (int) (int8_t) (u & 0xffu), hi = (int) (int8_t) (u >> 8);
+                h = __hmul2(__halves2half2(__int2half_rn(lo), __int2half_rn(hi)), __half2half2(b->d));
+            } else {
+                const Q4Blk* b = (const Q4Blk*) (src + c * cb) + blk;
+                const unsigned u = *(const uint16_t*) (b->q + (w & 15));
+                const int sh = w < 16 ? 0 : 4;
+                const int lo = (int) ((u >> sh) & 15u) - 8, hi = (int) ((u >> (8 + sh)) & 15u) - 8;
+                h = __hmul2(__halves2half2(__int2half_rn(lo), __int2half_rn(hi)), __half2half2(b->d));
+            }
+        }
+        *(__half2*) (dst + c * kDtLd + 2 * dp) = h;
+    }
+}
+
+template <int KF, int VF, int MT, int NST>
+__global__ void __launch_bounds__(256) attn_decode_tc_kernel(
+        const float* __restrict__ q, const uint8_t* __restrict__ K, const uint8_t* __restrict__ V,
+        float* __restrict__ scratch, size_t col_stride, int max_splits, int n_head, int n_kv, int n_ctx0, int ncols,
+        int max_ctx, float scale, int spl) {
+    using namespace nvcuda;
+    constexpr int D = 256, R = MT * 16, RPW = R / 8;     // RPW: rows per warp in the softmax step
+    constexpr int kcell = cell_bytes(KF, D), vcell = cell_bytes(VF, D), STG = dtc_stage_bytes(KF, VF);
+    extern __shared__ __align__(128) uint8_t smem_raw[];
+    uint8_t* p = smem_raw;
+    __half* Qs = (__half*) p;            p += R * kDtLd * 2;
+    __half* KVs = (__half*) p;           if (dtc_needs_kvs(KF, VF)) p += kDtTile * kDtLd * 2;
+    float* Ss = (float*) p;              p += R * kDtSl * 4;
+    __half* Ps = (__half*) p;            p += R * kDtSl * 2;
+    float* ms = (float*) p;
+    float* ls = ms + R;
+    float* cs = ls + R;                  p += ((R * 3 * 4 + 127) / 128) * 128;
+    float* probe = (float*) p;           p += 16 * 16 * 4;
+    uint8_t* stages = p;
+    // the output staging (16 rows x 264 floats) reuses KVs, or for F16 / F16 the stages (>= 2 x 32 KB)
+    float* Os = dtc_needs_kvs(KF, VF) ? (float*) KVs : (float*) stages;
+
+    const int G = n_head / n_kv;
+    const int kvh = blockIdx.x, split = blockIdx.y, row0 = blockIdx.z * R;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int begin = split * spl;
+    const int end_all = min(n_ctx0 + ncols - 1, begin + spl);
+    const int ntiles = (end_all - begin + kDtTile - 1) / kDtTile;   // >= 1: the grid covers the widest column only
+    const uint8_t* Kb = K + (size_t) kvh * max_ctx * kcell;
+    const uint8_t* Vb = V + (size_t) kvh * max_ctx * vcell;
+
+    // tile t's K and V bytes -> stage t % NST.  Only cells < end_all are copied (the last KV head ends at max_ctx).
+    auto issue = [&](int t) {
+        if (t < ntiles) {
+            const int c0 = begin + t * kDtTile, nv = min(kDtTile, end_all - c0);
+            uint8_t* dst = stages + (t % NST) * STG;
+            const uint8_t* ks = Kb + (size_t) c0 * kcell;
+            const uint8_t* vs = Vb + (size_t) c0 * vcell;
+            const int nk = nv * kcell / 16, nvv = nv * vcell / 16;
+            for (int i = tid; i < nk + nvv; i += 256) {
+                if (i < nk) cp_async16(dst + i * 16, ks + i * 16);
+                else cp_async16(dst + kDtTile * kcell + (i - nk) * 16, vs + (i - nk) * 16);
+            }
+        }
+        cp_async_commit();
+    };
+    for (int t = 0; t < NST - 1; ++t) issue(t);
+
+    // ---- Q rows -> half, scaled; a warp takes rows warp, warp + 8, ...; lane holds dims lane + 32 i.  Q4 keys: the
+    // butterflies of fwht256_shared in registers (len < 32 across lanes, len >= 32 across i), then the scale.
+    for (int r = warp; r < R; r += 8) {
+        const int gr = row0 + r, c = gr / G, j = gr - c * G;
+        float v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = c < ncols ? q[((size_t) c * n_head + kvh * G + j) * D + lane + 32 * i] : 0.0f;
+        if (KF == kQ4) {
+#pragma unroll
+            for (int len = 1; len < 32; len <<= 1)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float o = __shfl_xor_sync(0xffffffffu, v[i], len);
+                    v[i] = (lane & len) ? (o - v[i]) : (v[i] + o);
+                }
+#pragma unroll
+            for (int len = 1; len < 8; len <<= 1)
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    if (!(i & len)) {
+                        const float a = v[i], b = v[i | len];
+                        v[i] = a + b;
+                        v[i | len] = a - b;
+                    }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) Qs[r * kDtLd + lane + 32 * i] = __float2half(v[i] * scale);
+    }
+    probe[tid] = (float) (tid >> 4);                      // probe[r][c] = r
+    if (tid < R) { ms[tid] = -FLT_MAX; ls[tid] = 0.0f; }
+    __syncthreads();
+    int rowid[8];                                          // the row (0..15) of each accumulator element
+    {
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> pf;
+        wmma::load_matrix_sync(pf, probe, 16, wmma::mem_row_major);
+        static_assert(sizeof(pf.x) / sizeof(pf.x[0]) == 8, "16x16 f32 accumulator: 8 elements per thread");
+#pragma unroll
+        for (int e = 0; e < 8; ++e) rowid[e] = (int) pf.x[e];
+    }
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> oacc[MT][2];
+#pragma unroll
+    for (int rt = 0; rt < MT; ++rt)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) wmma::fill_fragment(oacc[rt][i], 0.0f);
+
+    for (int t = 0; t < ntiles; ++t) {
+        cp_async_wait<NST - 2>();                          // this thread's copies of tile t are done
+        __syncthreads();                                   // every thread's are; tile t - 1 is fully consumed
+        issue(t + NST - 1);                                // into tile t - 1's stage
+        const uint8_t* st = stages + (t % NST) * STG;
+        const int c0 = begin + t * kDtTile, nv = min(kDtTile, end_all - c0);
+        const __half* Kt;
+        if (KF == kF16) {
+            __half* h = (__half*) st;
+            for (int i = nv * D + tid; i < kDtTile * D; i += 256) h[i] = __float2half(0.0f);
+            Kt = h;
+        } else {
+            dtc_dequant<KF>(KVs, st, nv);
+            Kt = KVs;
+        }
+        constexpr int kld = KF == kF16 ? D : kDtLd;
+        __syncthreads();
+        if (warp < 2 * MT) {                               // S = Q K^T: warp (rt, ct) owns a 16 x 16 tile
+            const int rt = warp >> 1, ct = warp & 1;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+#pragma unroll 4
+            for (int k = 0; k < 16; ++k) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+                wmma::load_matrix_sync(a, Qs + rt * 16 * kDtLd + k * 16, kDtLd);
+                wmma::load_matrix_sync(b, Kt + ct * 16 * kld + k * 16, kld);
+                wmma::mma_sync(acc, a, b, acc);
+            }
+            wmma::store_matrix_sync(Ss + rt * 16 * kDtSl + ct * 16, acc, kDtSl, wmma::mem_row_major);
+        }
+        __syncthreads();
+        // softmax step (warp per row) and, beside it, V -> half
+#pragma unroll
+        for (int k = 0; k < RPW; ++k) {
+            const int r = warp + 8 * k, c = (row0 + r) / G;
+            const int lim = c < ncols ? n_ctx0 + c : 0;   // column c sees cells [0, n_ctx0 + c)
+            const bool ok = c0 + lane < lim;
+            const float s = ok ? Ss[r * kDtSl + lane] : -FLT_MAX;
+            float tm = s;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, o));
+            const float mo = ms[r];
+            const float mn = fmaxf(mo, tm);
+            const __half ph = __float2half(ok ? __expf(s - mn) : 0.0f);
+            Ps[r * kDtSl + lane] = ph;
+            const float ps = warp_sum(__half2float(ph));
+            __syncwarp();
+            if (lane == 0) {
+                const float corr = __expf(mo - mn);        // mo == -FLT_MAX: 0 (and l, O are still 0)
+                ms[r] = mn;
+                ls[r] = ls[r] * corr + ps;
+                cs[r] = corr;
+            }
+        }
+        const __half* Vt;
+        if (VF == kF16) {
+            __half* h = (__half*) (st + kDtTile * kcell);
+            for (int i = nv * D + tid; i < kDtTile * D; i += 256) h[i] = __float2half(0.0f);
+            Vt = h;
+        } else {
+            dtc_dequant<VF>(KVs, st + kDtTile * kcell, nv);   // K's half tile is done (S is in Ss)
+            Vt = KVs;
+        }
+        constexpr int vld = VF == kF16 ? D : kDtLd;
+        __syncthreads();
+        // O = O * corr (per row) + P V; warp owns output dims [32 warp, 32 warp + 32) of every row tile
+#pragma unroll
+        for (int rt = 0; rt < MT; ++rt) {
+            float f[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) f[e] = cs[rt * 16 + rowid[e]];
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) oacc[rt][i].x[e] *= f[e];
+        }
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[MT];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b[2];
+#pragma unroll
+            for (int rt = 0; rt < MT; ++rt) wmma::load_matrix_sync(a[rt], Ps + rt * 16 * kDtSl + ks * 16, kDtSl);
+#pragma unroll
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(b[i], Vt + ks * 16 * vld + (warp * 2 + i) * 16, vld);
+#pragma unroll
+            for (int rt = 0; rt < MT; ++rt)
+#pragma unroll
+                for (int i = 0; i < 2; ++i) wmma::mma_sync(oacc[rt][i], a[rt], b[i], oacc[rt][i]);
+        }
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+
+    // ---- partials: 16 rows at a time through shared memory
+#pragma unroll
+    for (int rt = 0; rt < MT; ++rt) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            wmma::store_matrix_sync(Os + (warp * 2 + i) * 16, oacc[rt][i], kDtLd, wmma::mem_row_major);
+        __syncthreads();
+        for (int i = 0; i < 16; ++i) {
+            const int r = rt * 16 + i, gr = row0 + r, c = gr / G, j = gr - c * G;
+            if (c >= ncols) break;                         // uniform over the block
+            const int n_splits = (n_ctx0 + c + spl - 1) / spl;
+            if (split >= n_splits) continue;
+            float* part_acc = scratch + (size_t) c * col_stride;
+            float* part_ml = part_acc + (size_t) n_head * max_splits * D;
+            const size_t pi = (size_t) (kvh * G + j) * n_splits + split;
+            part_acc[pi * D + tid] = Os[i * kDtLd + tid];
+            if (tid == 0) {
+                part_ml[pi * 2] = ls[r] > 0.0f ? ms[r] : -FLT_MAX;
+                part_ml[pi * 2 + 1] = ls[r];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Launches the partial kernel; returns the split length the merge must use.
+template <int KF, int VF, int MT>
+int launch_attn_decode_tc(const float* q, const uint8_t* K, const uint8_t* V, float* scratch, size_t col_stride,
+                          int max_splits, int n_head, int n_kv, int n_ctx0, int ncols, int max_ctx, float scale,
+                          cudaStream_t st) {
+    constexpr int NST = dtc_smem_bytes(KF, VF, MT, 3) <= kDtSmemMax ? 3 : 2;
+    constexpr int smem = dtc_smem_bytes(KF, VF, MT, NST);
+    static_assert(smem <= kDtSmemMax, "attn_decode_tc shared memory");
+    static int slots[64] = {};                             // resident blocks per GPU (per instantiation)
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) throw std::runtime_error("dense_attn_decode_tc: device index");
+    if (!slots[dev]) {
+        cudaFuncSetAttribute(attn_decode_tc_kernel<KF, VF, MT, NST>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        int sms = 0, per = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, attn_decode_tc_kernel<KF, VF, MT, NST>, 256, smem);
+        slots[dev] = std::max(1, sms * std::max(1, per));
+    }
+    const int rows = ncols * (n_head / n_kv);
+    const int groups = (rows + MT * 16 - 1) / (MT * 16);
+    const int L = n_ctx0 + ncols - 1;
+    // one wave: the split count that fills the resident slots, the length a multiple of 32 and at least kChunk (the
+    // scratch was sized for kChunk splits)
+    const int want = std::max(1, slots[dev] / (n_kv * groups));
+    int spl = (L + want - 1) / want;
+    spl = std::max(kChunk, (spl + kDtTile - 1) / kDtTile * kDtTile);
+    if ((L + spl - 1) / spl > max_splits) throw std::runtime_error("dense_attn_decode_tc: splits exceed the scratch");
+    const dim3 grid(n_kv, (L + spl - 1) / spl, groups);
+    attn_decode_tc_kernel<KF, VF, MT, NST><<<grid, 256, smem, st>>>(q, K, V, scratch, col_stride, max_splits, n_head,
+                                                                     n_kv, n_ctx0, ncols, max_ctx, scale, spl);
+    return spl;
+}
+
+template <int KF, int VF>
+int launch_attn_decode_tc_mt(const float* q, const uint8_t* K, const uint8_t* V, float* scratch, size_t col_stride,
+                             int max_splits, int n_head, int n_kv, int n_ctx0, int ncols, int max_ctx, float scale,
+                             cudaStream_t st) {
+    constexpr int mtmax = dtc_smem_bytes(KF, VF, 3, 2) <= kDtSmemMax ? 3 : 2;
+    const int tiles = (ncols * (n_head / n_kv) + 15) / 16;
+    if (tiles == 1) return launch_attn_decode_tc<KF, VF, 1>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st);
+    if (tiles == 2 || mtmax == 2) return launch_attn_decode_tc<KF, VF, 2>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st);
+    return launch_attn_decode_tc<KF, VF, (mtmax == 3 ? 3 : 2)>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, ncols, max_ctx, scale, st);
+}
+
+int g_dense_tc_attn = -1;                                 // -1: read STRATA_DENSE_TC_ATTN on first use
+
+bool dense_tc_attn_on() {
+    if (g_dense_tc_attn < 0) {
+        const char* e = std::getenv("STRATA_DENSE_TC_ATTN");
+        g_dense_tc_attn = (e && e[0] == '1') ? 1 : 0;
+    }
+    return g_dense_tc_attn == 1;
+}
 // grid (ceil(n_out / 4), rows): one warp per output row of W for one input row.
 __global__ void gemv_f32_rows_kernel(const float* __restrict__ W, const float* __restrict__ X, float* __restrict__ y,
                                      int n_in, int n_out) {
@@ -1264,8 +1597,25 @@ void dense_attn_decode_multi_fmt(const float* q, const void* k_cache, const void
     const cudaStream_t st = (cudaStream_t) stream;
     const uint8_t* K = (const uint8_t*) k_cache;
     const uint8_t* V = (const uint8_t*) v_cache;
+    int chunk = kChunk;                                    // the merge's split length
+    if (head_dim == 256 && dense_tc_attn_on()) {
+#define STRATA_ATTTCD(KF, VF) chunk = launch_attn_decode_tc_mt<KF, VF>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, n, max_ctx, scale, st)
+        switch (k_fmt * 3 + v_fmt) {
+            case 0: STRATA_ATTTCD(kF16, kF16); break;
+            case 1: STRATA_ATTTCD(kF16, kQ8); break;
+            case 2: STRATA_ATTTCD(kF16, kQ4); break;
+            case 3: STRATA_ATTTCD(kQ8, kF16); break;
+            case 4: STRATA_ATTTCD(kQ8, kQ8); break;
+            case 5: STRATA_ATTTCD(kQ8, kQ4); break;
+            case 6: STRATA_ATTTCD(kQ4, kF16); break;
+            case 7: STRATA_ATTTCD(kQ4, kQ8); break;
+            default: STRATA_ATTTCD(kQ4, kQ4); break;
+        }
+#undef STRATA_ATTTCD
+        check("dense_attn_decode_tc");
+    } else {
     const dim3 grid(n_head, splits_for(n_ctx0 + n - 1));
-#define STRATA_ATTM(KF, VF)                                                                                         \
+#define STRATA_ATTM(KF, VF)                                                                                       \
     do {                                                                                                            \
         if (n == 1) attn_partial_multi_kernel<KF, VF, 1><<<grid, kWarps * 32, 0, st>>>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, head_dim, n_ctx0, n, max_ctx, scale); \
         else if (n <= 2) attn_partial_multi_kernel<KF, VF, 2><<<grid, kWarps * 32, 0, st>>>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, head_dim, n_ctx0, n, max_ctx, scale); \
@@ -1285,9 +1635,10 @@ void dense_attn_decode_multi_fmt(const float* q, const void* k_cache, const void
     }
 #undef STRATA_ATTM
     check("dense_attn_partial_multi");
+    }
     const dim3 mgrid(n_head, n);
-    if (v_fmt == kQ4) attn_merge_multi_kernel<kQ4><<<mgrid, head_dim, 0, st>>>(scratch, col_stride, max_splits, out, n_head, head_dim, n_ctx0);
-    else attn_merge_multi_kernel<kF16><<<mgrid, head_dim, 0, st>>>(scratch, col_stride, max_splits, out, n_head, head_dim, n_ctx0);
+    if (v_fmt == kQ4) attn_merge_multi_kernel<kQ4><<<mgrid, head_dim, 0, st>>>(scratch, col_stride, max_splits, out, n_head, head_dim, n_ctx0, chunk);
+    else attn_merge_multi_kernel<kF16><<<mgrid, head_dim, 0, st>>>(scratch, col_stride, max_splits, out, n_head, head_dim, n_ctx0, chunk);
     check("dense_attn_merge_multi");
 }
 
