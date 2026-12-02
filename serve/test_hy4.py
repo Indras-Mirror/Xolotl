@@ -9,6 +9,7 @@ The output cases follow Project Maya's serve/test_hy4_frontend.py (alesha-pro/pr
 """
 from __future__ import annotations
 
+import json
 import os
 import random
 import unittest
@@ -78,9 +79,82 @@ class Hy4Output(unittest.TestCase):
     def test_efforts(self):
         tk = hy4.template_kwargs
         self.assertEqual(tk({"enable_thinking": False}), {"reasoning_effort": "no_think"})
+        for off in ("none", "no_think", "off", "disabled", "false", "minimal", False):
+            with self.subTest(off=off):
+                self.assertEqual(tk({"reasoning_effort": off}), {"reasoning_effort": "no_think"})
         self.assertEqual([tk({"reasoning_effort": e})["reasoning_effort"] for e in ("low", "medium", "high", "max", "xhigh")],
                          ["high", "high", "high", "max", "max"])
         self.assertEqual(tk({}), {})
+
+    def test_call_values_preserve_qwen_and_hy4_tags_and_work_after_backtick(self):
+        tools = TOOLS + [{"name": "write_file", "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}}}}]
+        qwen_code = 's = "</parameter>\n</function>\n</tool_call>"\nprint(s)'
+        hy4_doc = f"Use <think{S}>reasoning</think{S}> and <｜hy_end{S}｜>."
+        out = (f"plan</think{S}>See `note\n"
+               f"<tool_calls{S}><tool_call{S}>write_file<arg_key{S}>path</arg_key{S}><arg_value{S}>demo.py</arg_value{S}>"
+               f"<arg_key{S}>content</arg_key{S}><arg_value{S}>{qwen_code}</arg_value{S}></tool_call{S}>"
+               f"<tool_call{S}>write_file<arg_key{S}>path</arg_key{S}><arg_value{S}>hy4.md</arg_value{S}>"
+               f"<arg_key{S}>content</arg_key{S}><arg_value{S}>{hy4_doc}</arg_value{S}></tool_call{S}></tool_calls{S}>")
+        want_calls = [("write_file", {"path": "demo.py", "content": qwen_code}),
+                      ("write_file", {"path": "hy4.md", "content": hy4_doc})]
+        for step in (1, 7, len(out)):
+            with self.subTest(step=step):
+                p = hy4.Hy4OutputParser(thinking=True, tools=tools, stream_tools=True)
+                evs = []
+                for i in range(0, len(out), step):
+                    evs += p.feed(out[i:i + step])
+                evs += p.finish("stop")
+                r = "".join(e.text for e in evs if e.kind == "reasoning").strip()
+                c = "".join(e.text for e in evs if e.kind == "content").strip()
+                calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
+                self.assertEqual((r, c, calls), ("plan", "See `note", want_calls))
+                for tc in [e.call for e in evs if e.kind == "tool_call"]:
+                    streamed = "".join(e.text for e in evs if e.kind == "tool_args" and e.call.id == tc.id)
+                    self.assertEqual(json.loads(streamed), tc.arguments)
+
+    def test_cut_unclosed_calls_are_dropped_while_closed_calls_stay(self):
+        tools = TOOLS + [{"name": "write_file", "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}}}}]
+        # Cut mid-name, cut mid-first-arg, and cut mid-second-arg on length/cancel must not emit partial calls.
+        for reason in ("length", "cancel", "disconnect"):
+            for cut in (
+                f"plan</think{S}><tool_calls{S}><tool_call{S}>write_fi",
+                f"plan</think{S}><tool_calls{S}><tool_call{S}>write_file<arg_key{S}>path</arg_key{S}><arg_value{S}>/tmp/a",
+                (f"plan</think{S}><tool_calls{S}><tool_call{S}>write_file<arg_key{S}>path</arg_key{S}><arg_value{S}>a.py"
+                 f"</arg_value{S}><arg_key{S}>content</arg_key{S}><arg_value{S}>def f():"),
+            ):
+                with self.subTest(reason=reason, cut=cut):
+                    r, c, calls = parse([cut], tools=tools, reason=reason)
+                    self.assertEqual((r, c, calls), ("plan", "", []))
+        # A closed call followed by a cut second call keeps only the closed first call.
+        mixed = (f"plan</think{S}><tool_calls{S}><tool_call{S}>get_weather<arg_key{S}>city</arg_key{S}>"
+                 f"<arg_value{S}>Paris</arg_value{S}></tool_call{S}><tool_call{S}>write_file"
+                 f"<arg_key{S}>path</arg_key{S}><arg_value{S}>/tmp/a")
+        self.assertEqual(parse([mixed], tools=tools, reason="length"),
+                         ("plan", "", [("get_weather", {"city": "Paris"})]))
+        # On a natural stop, an omitted </tool_call:S> is recovered only if its arguments closed, not with empty {}.
+        omitted_ok = f"plan</think{S}><tool_calls{S}><tool_call{S}>get_weather<arg_key{S}>city</arg_key{S}><arg_value{S}>Rome</arg_value{S}>"
+        self.assertEqual(parse([omitted_ok], tools=tools, reason="stop"),
+                         ("plan", "", [("get_weather", {"city": "Rome"})]))
+        omitted_bad = f"plan</think{S}><tool_calls{S}><tool_call{S}>write_file<arg_key{S}>path</arg_key{S}><arg_value{S}>/tmp/a"
+        self.assertEqual(parse([omitted_bad], tools=tools, reason="stop"), ("plan", "", []))
+
+    def test_forced_call_alias_and_non_streaming_parser(self):
+        tools = [{"name": "mcp.get_weather", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "days": {"type": "integer"}}}}]
+        force = hy4.to_hy4_force("<tool_call>\n<function=get_weather>\n")
+        rest = f"<arg_key{S}>city</arg_key{S}><arg_value{S}>Paris</arg_value{S}><arg_key{S}>days</arg_key{S}><arg_value{S}>2</arg_value{S}></tool_call{S}></tool_calls{S}>"
+        p = hy4.Hy4OutputParser(thinking=False, tools=tools, stream_tools=False)
+        evs = p.feed(force) + p.feed(rest) + p.finish("stop")
+        self.assertEqual([e.kind for e in evs], ["tool_call"])
+        self.assertEqual((evs[0].call.name, evs[0].call.arguments), ("mcp.get_weather", {"city": "Paris", "days": 2}))
+        # Literal '<' held before a Hy4 call is flushed as content ahead of the call.
+        p2 = hy4.Hy4OutputParser(thinking=False, tools=TOOLS, stream_tools=True)
+        evs2 = p2.feed("a <") + p2.feed(f"<tool_calls{S}><tool_call{S}>get_weather<arg_key{S}>city</arg_key{S}><arg_value{S}>Oslo</arg_value{S}></tool_call{S}></tool_calls{S}>") + p2.finish("stop")
+        self.assertEqual("".join(e.text for e in evs2 if e.kind == "content"), "a <")
+        self.assertEqual([(e.call.name, e.call.arguments) for e in evs2 if e.kind == "tool_call"],
+                         [("get_weather", {"city": "Oslo"})])
 
 
 @unittest.skipUnless(TEMPLATE.exists(), f"the Hy4 chat template is not at {TEMPLATE}")
