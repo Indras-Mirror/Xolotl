@@ -1754,8 +1754,10 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                 (uint64_t) (NC + DenseModel::kTapRing) * opt.taps.size() * (uint64_t) cfg_.n_embd * 4;
             // the decode attention's partials: one region per column of a window (the extra NC - 1, ~19 MB each at 200K)
             const uint64_t scratch_extra = (uint64_t) (NC - 1) * dense_attn_scratch_bytes(cfg_.n_head, cfg_.head_dim, (int) max_context);
-            // the prompt prefill's scratch for a 512-token chunk (allocated lazily at the first prompt, so it has to be
-            // kept out of the weights' budget or a full card fails on its first request; see size_scratch below)
+            // the prompt prefill's scratch for the chunk the caller will ask for (allocated lazily at the first prompt,
+            // so it has to be kept out of the weights' budget or a full card fails on its first request; see
+            // size_scratch below).  Sized from opt.prompt_chunk, clamped exactly as prefill_setup() clamps it, so a
+            // bigger --prompt-chunk reserves more up front instead of over-committing the weights.
             for (const auto& kv : I.index) {   // PTQ1_0: the prompt path expands one matrix at a time to Q2_0
                 const strata::TensorInfo& t = *kv.second.tensor;
                 if (t.type == 143 && t.shape.size() == 2 && kv.first.compare(0, 4, "blk.") == 0)   // layers only: the head never goes through pf_gemv
@@ -1767,7 +1769,9 @@ bool DenseModel::load(const std::string& path, int64_t max_context, std::string&
                                          2ull * std::max({E, V, cfg_.n_ff, H * D});   // + the q8_1 copy of the widest input
                 const uint64_t MSu = (uint64_t) std::max(0, cfg_.mhc_streams);
                 const uint64_t mhc_tok = cfg_.has_mhc() ? 4ull * (MSu * E + E + 2 * MSu + MSu * MSu) : 0;   // P.mhc_*
-                return 512ull * (per_tok + mhc_tok) + (16ull << 20) + I.ptq1_q2_bytes;
+                const int64_t req = opt.prompt_chunk > 0 ? opt.prompt_chunk : kPrefillDefaultCols;
+                const int64_t chunk = std::max<int64_t>(NC, std::min<int64_t>(req, kPrefillMaxCols));
+                return (uint64_t) chunk * (per_tok + mhc_tok) + (16ull << 20) + I.ptq1_q2_bytes;
             }();
             auto reserved_for = [&](bool mtp) {
                 return pf_reserve + (uint64_t) n_attn * kv_per_layer + (mtp ? kv_full_layer : 0) +

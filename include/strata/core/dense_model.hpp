@@ -106,6 +106,9 @@ namespace strata::core
         std::vector<int32_t> draft_vocab;
         int draft_vocab_extra = 16384;  ///< rows kept free after the shortlist for draft_vocab_extend()
         int64_t kv_resident = 0;        ///< cells per KV head kept in VRAM, the rest in host RAM (0 = all in VRAM, -1 = auto: what fits)
+        /// The prompt chunk prefill_setup() will use, so load() reserves its scratch out of the weights' VRAM budget.
+        /// 0 = kPrefillDefaultCols.  Clamped to [kMaxCols, kPrefillMaxCols] like prefill_setup().
+        int64_t prompt_chunk = 0;
         int vram_reserve_mib = 0;       ///< VRAM left free for another program (the vision encoder) when budgeting
         /// xolotl: --layer-schedule "0-3,4-27,4-27,28-31": the physical layers to run, in order, overriding the file's
         /// own loop.  Repeated layers share weights (no extra VRAM for them) and get their own KV / GDN state.  Lets
@@ -129,10 +132,11 @@ namespace strata::core
         static constexpr int kMaxCols = 8;
         /// Largest chunk prefill_setup() will size its scratch for.  The GEMVs of a chunk are read once for all of its
         /// tokens, so a bigger chunk is nearly free until the chunk's activations stop fitting comfortably in VRAM.
-        static constexpr int64_t kPrefillMaxCols = 512;
+        static constexpr int64_t kPrefillMaxCols = 2048;
         /// The chunk prefill_setup() uses when asked for 0.  The scratch for one chunk is a couple of hundred MiB,
         /// which is nothing next to the weights, and every extra token in a chunk is one more weight read avoided.
-        static constexpr int64_t kPrefillDefaultCols = kPrefillMaxCols;
+        /// Kept below kPrefillMaxCols so the default does not reserve the bigger scratch the max would.
+        static constexpr int64_t kPrefillDefaultCols = 512;
 
         DenseModel();
         ~DenseModel();

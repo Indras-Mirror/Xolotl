@@ -1158,6 +1158,7 @@ int main(int argc, char** argv) {
     opt.kv = kv_type;
     opt.kv_resident = kv_resident;
     opt.vram_reserve_mib = vram_reserve_mib;
+    opt.prompt_chunk = prompt_chunk > 0 ? prompt_chunk : 0;   // -1 (--no-prefill) and 0 both reserve the default
     opt.layer_schedule = layer_schedule;
     if (!lora_specs.empty()) {
         opt.lora = lora_specs[0].path;
