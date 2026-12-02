@@ -112,5 +112,51 @@ class Hy4Template(unittest.TestCase):
         self.assertIn("sunny", text)
 
 
+@unittest.skipUnless((TEMPLATE.parent / "vocab.json").exists(), "the Hy4 tokenizer is not at hand")
+class Hy4SampledIds(unittest.TestCase):
+    """The next prompt takes the ids the model sampled (PromptEncoder.extend), not BPE's split of the same text: Hy4
+    writes '.' then '\\n\\n' where BPE gives '.\\n\\n' (2026-12-03), and the re-encoded reply left the engine's cache."""
+
+    def setUp(self):
+        import json, sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        import strata_tokenizer as ST
+        tp = TEMPLATE.parent
+        vocab = json.loads((tp / "vocab.json").read_text(encoding="utf-8"))
+        tokens = [None] * len(vocab)
+        for t, i in vocab.items():
+            tokens[i] = t
+        cfg = json.loads((tp / "tokenizer.json").read_text(encoding="utf-8"))
+        self.tok = ST.Tokenizer(tokens, (tp / "merges.txt").read_text(encoding="utf-8").split("\n"),
+                                json.loads((tp / "token_type.json").read_text()), cfg.get("pre"), cfg.get("special_ids"))
+        self.pe = ST.PromptEncoder(self.tok)
+
+    def test_the_sampled_split_is_kept_up_to_the_reply_end(self):
+        tok, pe = self.tok, self.pe
+        prompt = f"<｜hy_start{S}｜>user<｜hy_middle{S}｜>Hi.<｜hy_end{S}｜><｜hy_start{S}｜>assistant<｜hy_middle{S}｜><think{S}>"
+        p_ids = pe.encode(prompt)
+        enc = lambda s: tok.encode(s, parse_special=True)   # noqa: E731
+        # the model's own split: "Sure" "." "\n\n" (BPE: "Sure" ".\n\n")
+        gen = enc("Sure") + enc(".") + enc("\n\n") + enc(f"</think{S}>Done.<｜hy_end{S}｜>")
+        reply = tok.decode(gen)
+        self.assertNotEqual(enc(reply), gen)              # (the premise: re-encoding gives other ids)
+        self.assertTrue(pe.extend(p_ids, gen))
+        nxt = prompt + reply + f"<｜hy_start{S}｜>user<｜hy_middle{S}｜>More?<｜hy_end{S}｜>"
+        ids = pe.encode(nxt)
+        self.assertEqual(ids[:len(p_ids) + len(gen)], p_ids + gen)
+        self.assertEqual(tok.decode(ids), nxt)
+
+    def test_a_reply_sent_back_otherwise_keeps_the_prompt_only(self):
+        tok, pe = self.tok, self.pe
+        prompt = f"<｜hy_start{S}｜>user<｜hy_middle{S}｜>Hi.<｜hy_end{S}｜><｜hy_start{S}｜>assistant<｜hy_middle{S}｜><think{S}>"
+        p_ids = pe.encode(prompt)
+        gen = tok.encode(f"x.\n\ny</think{S}>Done.<｜hy_end{S}｜>", parse_special=True)
+        pe.extend(p_ids, gen)
+        nxt = prompt + f"x.\n\nz</think{S}>Done.<｜hy_end{S}｜>"   # the reply edited by the client
+        ids = pe.encode(nxt)
+        self.assertEqual(ids, tok.encode(nxt, parse_special=True))
+        self.assertFalse(pe.extend([1, 2, 3], gen))     # no kept prompt it continues: nothing changes
+
+
 if __name__ == "__main__":
     unittest.main()

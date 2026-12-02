@@ -7566,6 +7566,13 @@ class Service:
                                 done_log.append("[strata] the reply reached max tokens while still thinking, so it has no "
                                                 "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                                 "strata-<model>.json for every request) leaves room to answer")
+                            if self.prompts is not None and raw_ids and hasattr(self.prompts, "extend"):
+                                # the ids the model sampled, for the next turn's prompt (PromptEncoder.extend: a model
+                                # need not sample BPE's split of its own text; re-encoded, the reply left the cache)
+                                try:
+                                    self.prompts.extend(list(ids), list(raw_ids))
+                                except Exception as e:      # noqa: BLE001 - reuse only: never fail a finished reply
+                                    print(f"[strata] keeping the reply's ids for the next prompt failed: {e!r}", flush=True)
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 done_log.append(f"[strata] raw: {self.tok.decode(raw_ids)!r}")
                                 done_log.append(f"[strata] raw ids: {list(raw_ids)}")
