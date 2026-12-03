@@ -26,7 +26,8 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 
-from serve.frontend import CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, OutputParser
+from serve.frontend import (CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, Event, OutputParser, ToolCall,
+                            _declared, _tool_properties, coerce_value)
 
 HEADER = "<|message_model|>"
 THINK = "<|content_thinking|>"
@@ -217,8 +218,36 @@ def _value_text(value) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _format_call(name: str, args: dict, lead: str) -> str:
+    text = lead + CALL_START + "\n" + FUNC_START + name + ">\n"
+    for key, value in args.items():
+        text += PARAM_START + str(key) + ">\n" + _value_text(value) + "\n" + PARAM_END + "\n"
+    return text + FUNC_END + "\n</tool_call>\n"
+
+
+def _parse_call(raw: str, header_name: str | None) -> tuple[str, dict] | None:
+    """An Inkling JSON tool-call block -> (name, args dict), or None when malformed."""
+    if not raw.strip():
+        return None
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return None                          # malformed or cut: no call the model meant
+    if not isinstance(body, dict):
+        return None
+    name = header_name or (body.get("name") if isinstance(body.get("name"), str) else "")
+    args = body.get("args")
+    if args is None and ("args" in body or set(body).issubset({"name"})):
+        args = {}
+    if hasattr(args, "keys"):
+        args = dict(args)
+    if not isinstance(name, str) or not name.strip() or not isinstance(args, dict):
+        return None
+    return name.strip(), args
+
+
 class InklingTranslator:
-    """Inkling's blocks -> the Qwen form, a delta at a time.
+    """Inkling's blocks -> the Qwen form (or structured text/call items for InklingOutputParser), a delta at a time.
 
     thinking: the prompt let the model think (effort above 0), so the reply's first block is the reasoning; otherwise
     (the prompt ended at ANSWER_OPEN) the reply is the answer from the first token."""
@@ -232,6 +261,8 @@ class InklingTranslator:
         self.held_name = ""                    # text after a <|message_model|> header (a tool's name)
         self.tool_name = None
         self.tool_json: list[str] = []
+        self._json_in_str = False              # inside a JSON string literal in mode == "tool"
+        self._json_esc = False
         self.opened: set[str] = set()          # tool names an invoke block opened
         self.emitted = False                   # the client has seen translated text
 
@@ -250,21 +281,34 @@ class InklingTranslator:
             return False
         return not self.in_block or not self.closed
 
-    def feed(self, delta: str) -> str:
+    def feed_items(self, delta: str) -> list[tuple[str, object]]:
         self.buf += delta
         return self._run(final=False)
 
-    def flush(self) -> str:
+    def flush_items(self) -> list[tuple[str, object]]:
         """The end of the output: a complete call block is still a call; an unfinished one is dropped."""
         out = self._run(final=True)
         if self.mode == "tool":
-            out += self._emit_call()
+            self._emit(out)
+            self.mode = "text" if self.closed else "think"
         self.tool_name, self.tool_json, self.held_name = None, [], ""
+        self._json_in_str = self._json_esc = False
         return out
 
+    @staticmethod
+    def _render_items(items: list[tuple[str, object]]) -> str:
+        return "".join(payload if kind == "text" else _format_call(*payload) for kind, payload in items)
+
+    def feed(self, delta: str) -> str:
+        return self._render_items(self.feed_items(delta))
+
+    def flush(self) -> str:
+        """The end of the output: a complete call block is still a call; an unfinished one is dropped."""
+        return self._render_items(self.flush_items())
+
     # ------------------------------------------------------------------------------------
-    def _run(self, final: bool) -> str:
-        out: list[str] = []
+    def _run(self, final: bool) -> list[tuple[str, object]]:
+        out: list[tuple[str, object]] = []
         while self.buf:
             lt = self.buf.find("<")
             if lt < 0:
@@ -274,26 +318,51 @@ class InklingTranslator:
             if lt:
                 self._text(self.buf[:lt], out)
                 self.buf = self.buf[lt:]
-            marker = next((m for m in _MARKERS if self.buf.startswith(m)), None)
+            # Inside a JSON string value, only <|end_message|> ends the block; other Inkling markers stay verbatim
+            markers = (END,) if (self.mode == "tool" and self._json_in_str) else _MARKERS
+            marker = next((m for m in markers if self.buf.startswith(m)), None)
             if marker is not None:
                 self.buf = self.buf[len(marker):]
                 self._marker(marker, out)
                 continue
-            if any(m.startswith(self.buf) for m in _MARKERS):
+            if any(m.startswith(self.buf) for m in markers):
                 if final:
                     self._text(self.buf, out)
                     self.buf = ""
                 break                          # it may still become a marker
             self._text("<", out)               # an ordinary '<'
             self.buf = self.buf[1:]
-        return "".join(out)
+        return out
 
-    def _close(self, out: list[str]) -> None:
+    @staticmethod
+    def _append_text(out: list[tuple[str, object]], text: str) -> None:
+        if not text:
+            return
+        if out and out[-1][0] == "text":
+            out[-1] = ("text", out[-1][1] + text)
+        else:
+            out.append(("text", text))
+
+    def _scan_json(self, text: str) -> None:
+        in_str, esc = self._json_in_str, self._json_esc
+        for ch in text:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+        self._json_in_str, self._json_esc = in_str, esc
+
+    def _close(self, out: list[tuple[str, object]]) -> None:
         if not self.closed:
-            out.append(THINK_CLOSE)
+            self._append_text(out, THINK_CLOSE)
             self.closed = True
 
-    def _text(self, text: str, out: list[str]) -> None:
+    def _text(self, text: str, out: list[tuple[str, object]]) -> None:
         if not text:
             return
         if self.mode == "name":
@@ -305,16 +374,17 @@ class InklingTranslator:
             return
         if self.mode == "tool":
             self.tool_json.append(text)
+            self._scan_json(text)
             return
         if self.mode == "think" and not self.closed:
-            out.append(text)
+            self._append_text(out, text)
             self.emitted = True
             return
         self._close(out)
-        out.append(text)
+        self._append_text(out, text)
         self.emitted = True
 
-    def _marker(self, marker: str, out: list[str]) -> None:
+    def _marker(self, marker: str, out: list[tuple[str, object]]) -> None:
         if marker in _DROP:
             return
         if marker == HEADER:
@@ -337,6 +407,7 @@ class InklingTranslator:
             self._finish_block(out)
             self._close(out)
             self.tool_name, self.tool_json = self.held_name.strip(), []
+            self._json_in_str = self._json_esc = False
             self.held_name = ""
             self.mode, self.in_block = "tool", True
             return
@@ -346,39 +417,24 @@ class InklingTranslator:
                 self._close(out)               # the reasoning block ended: the thinking is over
             self.mode, self.in_block = ("text" if self.closed else "think"), False
 
-    def _finish_block(self, out: list[str]) -> None:
+    def _finish_block(self, out: list[tuple[str, object]]) -> None:
         if self.mode == "tool":
-            out.append(self._emit_call())
+            self._emit(out)
             self.mode = "text" if self.closed else "think"
         self.in_block = False
 
-    def _emit_call(self) -> str:
-        """The buffered JSON arguments -> the Qwen call text (the header name names the call)."""
+    def _emit(self, out: list[tuple[str, object]]) -> None:
         raw, name = "".join(self.tool_json), self.tool_name
         self.tool_json, self.tool_name = [], None
-        if not raw.strip():
-            return ""
-        try:
-            body = json.loads(raw)
-        except ValueError:
-            return ""                          # malformed or cut: no call the model meant
-        if not isinstance(body, dict):
-            return ""
-        if not name:
-            name = body.get("name") if isinstance(body.get("name"), str) else ""
-        args = body.get("args")
-        if hasattr(args, "keys"):
-            args = dict(args)
-        if not isinstance(name, str) or not name.strip() or not isinstance(args, dict):
-            return ""
-        name = name.strip()
-        text = ("\n\n" if self.emitted else "") + CALL_START + "\n" + FUNC_START + name + ">\n"
-        for key, value in args.items():
-            text += PARAM_START + str(key) + ">\n" + _value_text(value) + "\n" + PARAM_END + "\n"
-        text += FUNC_END + "\n</tool_call>\n"
+        self._json_in_str = self._json_esc = False
+        parsed = _parse_call(raw, name)
+        if parsed is None:
+            return
+        name, args = parsed
+        lead = "\n\n" if self.emitted else ""
         self.opened.add(name)
         self.emitted = True
-        return text
+        out.append(("call", (name, args, lead)))
 
 
 class InklingOutputParser(OutputParser):
@@ -393,14 +449,50 @@ class InklingOutputParser(OutputParser):
         answer it with an error; as text it would read as the answer) - as serve/dsml.py does for DSML calls."""
         return super()._callable(name) or name in self.ink.opened
 
+    def _emit_call(self, name: str, args: dict) -> list[Event]:
+        """Emit a parsed Inkling JSON call directly without round-tripping values through Qwen's tag scanner."""
+        out: list[Event] = []
+        if self.buf and (self.state == "content" or (self.state in ("call", "json") and self.scall is None)):
+            before = self.buf.rstrip("\n")
+            if before.strip():
+                out.append(Event("content", self._track(before)))
+            self.buf = ""
+            if self.state != "content":
+                self._reset_scan()
+        resolved = self.aliases.get(name, name)
+        props = _tool_properties(self.schemas.get(resolved))
+        coerced = {}
+        for key, value in args.items():
+            declared = _declared(props.get(key))
+            if isinstance(value, str) and declared in ("array", "object") and value.lstrip().startswith(("[", "{")):
+                coerced[key] = coerce_value(value, declared, self.notes)
+            else:
+                coerced[key] = value
+        call = ToolCall(name=resolved, arguments=coerced)
+        if self.stream_tools:
+            out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", json.dumps(coerced, ensure_ascii=False), call=call))
+        out.append(Event("tool_call", call=call))
+        self.state, self.lead = "content", True
+        return out
+
+    def _apply(self, items: list[tuple[str, object]]) -> list[Event]:
+        out: list[Event] = []
+        for kind, payload in items:
+            if kind == "text":
+                out += super().feed(payload)
+            else:
+                name, args, _ = payload
+                out += self._emit_call(name, args)
+        return out
+
     def feed(self, delta: str):
-        return super().feed(self.ink.feed(delta))
+        return self._apply(self.ink.feed_items(delta))
 
     def finish(self, reason: str | None = None):
         if reason not in (None, "stop") and self.ink.held:
             self.ink.buf = ""                  # cut inside a marker: not text the model meant
-        rest = self.ink.flush()
-        out = super().feed(rest) if rest else []
+        out = self._apply(self.ink.flush_items())
         out += super().finish(reason)
         return out
 
