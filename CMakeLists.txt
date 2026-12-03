@@ -24,6 +24,21 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
+# Qwen4 day 0: the compiled model geometry as a build profile (include/strata/core/geometry.hpp).  The file sets
+# STRATA_GEOM_<FIELD> cache values (tools/qwen4/geometry_profile.py writes one from config.json); empty = Flash-Next.
+set(STRATA_GEOMETRY_PROFILE "" CACHE FILEPATH "a cmake/geometry/*.cmake profile: the model shape the kernels are compiled for (empty = Qwen3.8-Flash-Next)")
+if(STRATA_GEOMETRY_PROFILE)
+  include(${STRATA_GEOMETRY_PROFILE})
+  get_filename_component(_strata_geom_name ${STRATA_GEOMETRY_PROFILE} NAME_WE)
+  add_compile_definitions(STRATA_GEOMETRY_PROFILE_NAME="${_strata_geom_name}")
+  foreach(_f N_EMBD N_LAYERS QSA_INTERVAL SSM_STATE SSM_K_HEADS SSM_V_HEADS N_HEAD N_HEAD_KV HEAD_DIM N_ROT
+             IDX_Q_HEADS IDX_KEY_DIM IDX_BLOCK HC HC_LR N_EXPERT N_EXPERT_USED N_FF N_FF_SHEXP)
+    if(DEFINED STRATA_GEOM_${_f})
+      add_compile_definitions(STRATA_GEOM_${_f}=${STRATA_GEOM_${_f}})
+    endif()
+  endforeach()
+  message(STATUS "strata: geometry profile ${_strata_geom_name} (${STRATA_GEOMETRY_PROFILE})")
+endif()
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")

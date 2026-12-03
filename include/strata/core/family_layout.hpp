@@ -111,7 +111,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
 /// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const ModelGeometry c;
+    const ModelGeometry& c = kCompiledGeometry;   // the build's profile (geometry.hpp), Flash-Next by default
     if (g.family != c.family)
         return std::string("the model is ") + strata::model_family_title(g.family) + ", this engine's kernels are built "
                "for " + strata::model_family_title(c.family);
@@ -144,6 +144,8 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"attention.key_length", cmp.head_dim, c.head_dim},
         {"attention.indexer.head_count", cmp.idx_q_heads, c.idx_q_heads},
         {"attention.indexer.key_length", cmp.idx_key_dim, c.idx_key_dim},
+        {"the indexer pooling (compress_ratios)", cmp.idx_block, c.idx_block},   // static_assert-compiled in the QSA kernels
+        {"rope.dimension_count", cmp.n_rot, c.n_rot},                            // the fused norm+rope / indexer ROT
         {"hyper_connection.count", cmp.hc, c.hc},
         {"hyper_connection.low_rank", cmp.hc_lr, c.hc_lr},
         {"expert_feed_forward_length", cmp.n_ff, c.n_ff},

@@ -70,8 +70,103 @@ struct ModelGeometry {
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
+// The compiled shape is a BUILD PROFILE (Qwen4 day 0): every field below can be set at configure time with
+// -DSTRATA_GEOMETRY_PROFILE=<file.cmake> (cmake/geometry/*.cmake; tools/qwen4/geometry_profile.py writes one from a
+// checkpoint's config.json), which defines STRATA_GEOM_<FIELD>.  Unset fields keep Flash-Next's value, so a default
+// build is the build it always was.  A kernel that cannot take a profile's value fails its static_assert at build time.
+#ifndef STRATA_GEOM_N_EMBD
+#define STRATA_GEOM_N_EMBD 2560
+#endif
+#ifndef STRATA_GEOM_N_LAYERS
+#define STRATA_GEOM_N_LAYERS 48
+#endif
+#ifndef STRATA_GEOM_QSA_INTERVAL
+#define STRATA_GEOM_QSA_INTERVAL 4
+#endif
+#ifndef STRATA_GEOM_SSM_STATE
+#define STRATA_GEOM_SSM_STATE 128
+#endif
+#ifndef STRATA_GEOM_SSM_K_HEADS
+#define STRATA_GEOM_SSM_K_HEADS 16
+#endif
+#ifndef STRATA_GEOM_SSM_V_HEADS
+#define STRATA_GEOM_SSM_V_HEADS 48
+#endif
+#ifndef STRATA_GEOM_N_HEAD
+#define STRATA_GEOM_N_HEAD 24
+#endif
+#ifndef STRATA_GEOM_N_HEAD_KV
+#define STRATA_GEOM_N_HEAD_KV 2
+#endif
+#ifndef STRATA_GEOM_HEAD_DIM
+#define STRATA_GEOM_HEAD_DIM 256
+#endif
+#ifndef STRATA_GEOM_N_ROT
+#define STRATA_GEOM_N_ROT 64
+#endif
+#ifndef STRATA_GEOM_IDX_Q_HEADS
+#define STRATA_GEOM_IDX_Q_HEADS 4
+#endif
+#ifndef STRATA_GEOM_IDX_KEY_DIM
+#define STRATA_GEOM_IDX_KEY_DIM 128
+#endif
+#ifndef STRATA_GEOM_IDX_BLOCK
+#define STRATA_GEOM_IDX_BLOCK 4
+#endif
+#ifndef STRATA_GEOM_HC
+#define STRATA_GEOM_HC 4
+#endif
+#ifndef STRATA_GEOM_HC_LR
+#define STRATA_GEOM_HC_LR 320
+#endif
+#ifndef STRATA_GEOM_N_EXPERT
+#define STRATA_GEOM_N_EXPERT 512
+#endif
+#ifndef STRATA_GEOM_N_EXPERT_USED
+#define STRATA_GEOM_N_EXPERT_USED 10
+#endif
+#ifndef STRATA_GEOM_N_FF
+#define STRATA_GEOM_N_FF 640
+#endif
+#ifndef STRATA_GEOM_N_FF_SHEXP
+#define STRATA_GEOM_N_FF_SHEXP STRATA_GEOM_N_FF
+#endif
+
+constexpr ModelGeometry compiled_geometry() {
+    ModelGeometry g;
+    g.n_embd = STRATA_GEOM_N_EMBD;
+    g.n_layers = STRATA_GEOM_N_LAYERS;
+    g.qsa_interval = STRATA_GEOM_QSA_INTERVAL;
+    g.ssm_state_size = STRATA_GEOM_SSM_STATE;
+    g.ssm_k_heads = STRATA_GEOM_SSM_K_HEADS;
+    g.ssm_v_heads = STRATA_GEOM_SSM_V_HEADS;
+    g.ssm_value_dim = g.ssm_state_size * g.ssm_v_heads;
+    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
+    g.n_head = STRATA_GEOM_N_HEAD;
+    g.n_head_kv = STRATA_GEOM_N_HEAD_KV;
+    g.head_dim = STRATA_GEOM_HEAD_DIM;
+    g.n_rot = STRATA_GEOM_N_ROT;
+    g.idx_q_heads = STRATA_GEOM_IDX_Q_HEADS;
+    g.idx_key_dim = STRATA_GEOM_IDX_KEY_DIM;
+    g.idx_block = STRATA_GEOM_IDX_BLOCK;
+    g.hc = STRATA_GEOM_HC;
+    g.hc_lr = STRATA_GEOM_HC_LR;
+    g.n_expert = STRATA_GEOM_N_EXPERT;
+    g.n_expert_used = STRATA_GEOM_N_EXPERT_USED;
+    g.n_ff = STRATA_GEOM_N_FF;
+    g.n_ff_shexp = STRATA_GEOM_N_FF_SHEXP;
+    return g;
+}
+
 /// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
-inline constexpr ModelGeometry kCompiledGeometry{};
+inline constexpr ModelGeometry kCompiledGeometry = compiled_geometry();
+/// True for a non-default profile build (the startup banner says which shape the binary is for).
+inline constexpr bool kGeometryProfileBuild =
+#ifdef STRATA_GEOMETRY_PROFILE_NAME
+    true;
+#else
+    false;
+#endif
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.
