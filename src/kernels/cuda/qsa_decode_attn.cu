@@ -20,12 +20,18 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head (24 / 2)
-static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kQsaFastQueryPerKv, "qsa_decode_attn is compiled for core/geometry.hpp");
+constexpr int HD = 256;          // head_dim: 32 lanes x 8 dimensions in the score phase, one thread a dimension in the values
+// query heads per KV head: the build profile's (Flash-Next 24 / 2 = 12; Qwen4-27B as reported 24 / 4 = 6, the qwen4_moe
+// class default 16 / 2 = 8).  Every loop below runs to G; the reduce12 butterflies pad to 16 lanes' worth of heads.
+constexpr int G = (int) strata::core::kQsaFastQueryPerKv;
+static_assert(HD == strata::core::kCompiledGeometry.head_dim, "qsa_decode_attn is compiled for core/geometry.hpp (head_dim 256)");
+static_assert(G >= 1 && G <= 16, "qsa_decode_attn: the reduce12 butterflies hold at most 16 query heads per KV head");
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
+// S25 lane-cell scoring splits a chunk's G x CHUNK scores evenly over the block's threads (12 x 64 / 256 = 3 a thread);
+// a profile whose G does not divide that way keeps the warp scoring (the launcher never selects it).
+constexpr bool kLaneCellOk = (G * CHUNK) % THREADS == 0;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -169,7 +175,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         srow[t] = r;
     }
     __syncthreads();
-    if constexpr (LANE_CELL) {
+    if constexpr (LANE_CELL && kLaneCellOk) {
         // S25 (STRATA_ATTN_LANECELL=1): thread t scores cell t % 64 for heads 3 (t / 64) .. +2 by itself - the same
         // 8-dimension partial per former lane (the identical expression), then the former warp_sum's butterfly as
         // lane 0 ran it (a[l] += a[l + o] for o = 16 .. 1), so every score is bit-identical without 12 shuffle
@@ -425,10 +431,17 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         if (srow[c] < 0) continue;   // masked above, weight 0
         const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
         const float v = (float) p.v_q[srow[c] * HD + t] * sc;
-        const float4 p0 = *reinterpret_cast<const float4*>(&spt[c][0]);
-        const float4 p1 = *reinterpret_cast<const float4*>(&spt[c][4]);
-        const float4 p2 = *reinterpret_cast<const float4*>(&spt[c][8]);
-        const float pr[G] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w, p2.x, p2.y, p2.z, p2.w};
+        float pr[G];
+        if constexpr (G % 4 == 0) {   // the cell's G probabilities as G / 4 broadcast float4 (a row is 16-byte aligned)
+#pragma unroll
+            for (int i = 0; i < G / 4; ++i) {
+                const float4 p4 = *reinterpret_cast<const float4*>(&spt[c][4 * i]);
+                pr[4 * i] = p4.x; pr[4 * i + 1] = p4.y; pr[4 * i + 2] = p4.z; pr[4 * i + 3] = p4.w;
+            }
+        } else {
+#pragma unroll
+            for (int h = 0; h < G; ++h) pr[h] = spt[c][h];
+        }
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] = fmaf(pr[h], v, acc[h]);
     }
@@ -665,14 +678,18 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     // One cell's 12 weights (three broadcast float4 loads) into the 12 accumulators; the cells are folded in
     // ascending order, so the sums are the plain loop's, bit for bit.
     const auto fold = [&](int c, float v) {
-        const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
-        const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-        acc[0] = fmaf(w0.x, v, acc[0]);  acc[1] = fmaf(w0.y, v, acc[1]);
-        acc[2] = fmaf(w0.z, v, acc[2]);  acc[3] = fmaf(w0.w, v, acc[3]);
-        acc[4] = fmaf(w1.x, v, acc[4]);  acc[5] = fmaf(w1.y, v, acc[5]);
-        acc[6] = fmaf(w1.z, v, acc[6]);  acc[7] = fmaf(w1.w, v, acc[7]);
-        acc[8] = fmaf(w2.x, v, acc[8]);  acc[9] = fmaf(w2.y, v, acc[9]);
-        acc[10] = fmaf(w2.z, v, acc[10]); acc[11] = fmaf(w2.w, v, acc[11]);
+        if constexpr (G % 4 == 0) {   // G / 4 broadcast float4 (Flash-Next: three)
+            const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
+#pragma unroll
+            for (int i = 0; i < G / 4; ++i) {
+                const float4 w = w4[i];
+                acc[4 * i] = fmaf(w.x, v, acc[4 * i]);         acc[4 * i + 1] = fmaf(w.y, v, acc[4 * i + 1]);
+                acc[4 * i + 2] = fmaf(w.z, v, acc[4 * i + 2]); acc[4 * i + 3] = fmaf(w.w, v, acc[4 * i + 3]);
+            }
+        } else {   // a row of G floats is not 16-byte aligned: scalar broadcasts
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] = fmaf(spt[c][h], v, acc[h]);
+        }
     };
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
@@ -961,7 +978,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
 #endif
     // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
-    const bool lane_cell = kernel < 0 && lane_cell_attn();
+    const bool lane_cell = kLaneCellOk && kernel < 0 && lane_cell_attn();
 #if defined(STRATA_HIP_GFX906)
     static const bool query_swizzle = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
@@ -1085,7 +1102,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         }
         if (attn_kv_mode(pools.p[z]) != kv_mode) return false;
     }
-    const bool lane_cell = lane_cell_attn();
+    const bool lane_cell = kLaneCellOk && lane_cell_attn();
     // only where qsa_decode_attn_batch runs attn_chunk_kernel; its other variants keep the per-query calls
 #if defined(STRATA_ATTN_PRE75_BUILT)
     if (!lane_cell && pre75_attn()) return false;

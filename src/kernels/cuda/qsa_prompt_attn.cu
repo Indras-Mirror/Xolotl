@@ -27,8 +27,10 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head
-static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kQsaFastQueryPerKv, "qsa_prompt_attn is compiled for core/geometry.hpp");
+constexpr int G = (int) strata::core::kQsaFastQueryPerKv;   // query heads per KV head: the build profile's (Flash-Next 12)
+// the MMA kernels hold a KV head's query heads as two 8-row blocks (rows gid and gid + 8; rows G..15 are zero pad)
+static_assert(HD == strata::core::kCompiledGeometry.head_dim && G >= 1 && G <= 16,
+              "qsa_prompt_attn is compiled for core/geometry.hpp (head_dim 256, at most 16 query heads per KV head)");
 #ifndef D1_CH
 #define D1_CH 32
 #endif
