@@ -8,6 +8,40 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
 
 ## December 2026
 
+### Looped (recurrent-depth) adapters: Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash run natively (`--loop-adapter`) (4 Dec)
+
+Two Dec-2026 looped adapters load in our own engines, no vLLM, no fork binary, base weights untouched:
+alesha-pro's **Looped-Qwen3.8-Flash-Next** (`strata --loop-adapter ckpt_final.safetensors`, core L16-31, T=2) and
+jasontitus's **Looped-DeepSeek-V4.1-Flash R5-A** (`ds41_generate --loop-adapter dsv41-loop-r5a300.gguf`, core
+L24-35, T=2). Same flags on both: `--loop-adapter FILE`, `--loop-passes N` (T), `--loop-cd-omega W` (LoopCD-Hidden,
+default off). Without the flag nothing changes.
+
+- **Gate 0 on both ports.** A zeroed adapter at T=2 must reproduce the stock model. QFN: logit drift <= 0.59, inside
+  stock's own spec4-vs-spec2 drift of 0.75, every token flip on a near tie. DS4.1: prompt logits bit for bit
+  (md5 identical, all 40 layers' fn/routed dumps identical), 89/96 identical decode tokens. The DS4.1 gate found a
+  real bug: the expert tier's next-layer prestage assumed `l+1`, so a pass boundary prestaged the wrong layer.
+- **QFN45 (our Swift-1.5 XQ), AIME25 30 problems, greedy 32K:** stock 27/30, 12,342 tokens -> loop T2 23/30, 10,534
+  tokens at +17 % wall (decode 76 vs 94-107 tok/s). **LiveCodeBench v6 all33, greedy 32K:** stock 23/33 (69.7 %),
+  hard-13 7/13 -> loop T2 22/33 (66.7 %), hard-13 8/13, 16 % fewer
+  tokens, +29 % wall. Opt-in only on our file.
+- **DS4.1 (our XQ V4, served on 4090 + 3060):** LiveCodeBench v6 hard-13, greedy 32K, first 9 run: stock 4/9 -> loop
+  T2 **6/9**, no losses, mean tokens 25,709 -> 21,430 (on shared passes 25K -> 10-18K). Partial: the last 4 and
+  fast-mode arms are queued. Decode 24.6 -> 18.2 tok/s on a short answer; the loop turns DSpark off, so long
+  thinking runs ~19.5 vs ~40 tok/s and wall time per problem roughly doubles. Opt-in.
+- `tools/v41/loop/dsv41_loop_to_gguf.py` converts the authors' checkpoint (R5-A@300, or @250 for their LoopCD pairing).
+- Docs: [docs/LOOPED_ADAPTERS.md](docs/LOOPED_ADAPTERS.md). Credits: Alexey Fateev (@superalesha / alesha-pro),
+  Jason Titus (jasontitus/loopedqwen, dsv41-loop-eval), Niko1221 (Strata), Apple (LoopCD, arXiv:2610.02185).
+
+
+### Qwen 4: the converter is ready (4 Dec)
+
+transformers merged Qwen 4 (#51678, 3 Dec). Both Qwen 4 (dense) and Qwen4-MoE are built on Qwen4Exp, the
+Qwen3.8-Flash-Next architecture. `tools/qwen4/convert_qwen4.py` converts them as `qwen4exp` and fixes what the
+vendored converter gets wrong on a transformers-saved config (QSA layers saved as `indexed_attention` came out as an
+all-zero compress-ratio array, silently; missing `ple_layer_ids`; the dense FFN map; no-MTP checkpoints; the DeltaNet
+output gate). Tested on tiny random-init Qwen 4 checkpoints from transformers main, with and without PLE and MTP. What
+the engines still need: [docs/QWEN4.md](docs/QWEN4.md).
+
 ### Qwen3.8-27B long context on the tensor cores: decode at 115K 29.6 -> 61 tok/s, prompt 192 -> 76 s; Hy4-flash expert tier on a second card (+19 %) (3 Dec)
 
 - **Decode attention on the tensor cores (`xolotl-dense`, on by default).** The old decode kernel ran a block per query

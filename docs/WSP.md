@@ -61,6 +61,10 @@ On the 27B, Concept alone gave the best trade (same accuracy as T=3, 3x less wal
 16 extra layers per pass. Whether T=3 makes the model smarter on harder problems is an open question (the first 12
 AIME problems are near the ceiling for the base model).
 
+On harder problems (AIME25 #13-18, n = 6): base 5/6, 69.5K tokens, 12.4 min; Concept alone 5/6, 36.3K, 5.9 min (it
+fixed the base's miss and lost another); looped x3 + Concept 6/6, 46.1K, 19.2 min. The looping's edge is one problem
+for 3x the wall time of Concept alone. Each looped token runs 32 extra layers at T=3, so wall time is the cost.
+
 ## Inkling-2-Mini and Qwen3.8-Flash-Next ports
 
 Both are MoE (the routed experts change per token), so the edit goes where every token passes:

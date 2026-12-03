@@ -55,6 +55,10 @@
 
 ## Contributors, with thanks
 
+- **Alexey Fateev ([alesha-pro](https://huggingface.co/alesha-pro))**: the Looped-Qwen3.8-Flash-Next adapter (MIT) and
+  its Strata fork, which our port started from; **Jason Titus ([jasontitus](https://github.com/jasontitus) /
+  sliderforthewin)**: `loopedqwen`, `dsv41-loop-eval` and the Looped-DeepSeek-V4.1-Flash adapter (and
+  Looped-Qwen3.8-27B); **Apple** for LoopCD-Hidden ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185))
 - **[Pybsama](https://github.com/Pybsama)**: serving edge cases, each with regression tests: fenced JSON with embedded
   triple backticks in structured output (#167), Hy4-flash tool calls (#168), and the MCP client's SSE end-of-stream,
   `"error": null` replies, tool-name collisions, image-attached markers and config validation (#169)

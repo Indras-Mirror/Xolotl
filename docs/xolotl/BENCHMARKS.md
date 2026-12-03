@@ -214,6 +214,29 @@ Context size and prestaging barely move it. What moves it is the work: when the 
 already in the conversation (refactors, adding comments, patching a file), the prompt-lookup drafts get accepted far
 more often and decode goes up by about half. Writing new code from scratch stays around 24 tok/s. One probe per cell.
 
+## Gauntlet v3-small notes (the README table)
+
+Moved from the README on 4 Dec 2026, as written:
+
+Inkling-2-Mini: one run on 22 Nov (solved 3/6, 09-dst-scheduler at 0.92), k8v4 K/V, plain decode, decode averaged over
+193K generated tokens; on the full 7-task Gauntlet v3 it solved 4/7. It is not on OpenRouter.
+ERNIE-5.5-Flash XQT: one run on 29 Nov, solved 5/6 (03-raytracer at 0.50) in 61.6K generated tokens and 51 min, on two cards (RTX 4090 dense half + RTX 3060 expert tier, `--pcie 0.8`; one 4090 decodes ~15 tok/s); its prefill is the in-run Gauntlet figure, not `tools/throughput.py`. Ternary Bonsai 2.5 27B: one run on 29 Nov, Q2_0 with the MTP head (3 drafts), k8v4 K/V at 262K, solved 4/6 (03 at 0.50, 04 at 0) in 148.8K tokens and 24 min; prefill from its [speed table](docs/bonsai/README.md#speed-and-the-gauntlet).
+Score (of 6) = each task's progress summed (1 per solve, partial credit from the hidden tests), averaged over the runs.
+API score = each model's own full-precision API through OpenRouter (DeepSeek-V4.1-Flash-1017, GLM-5.3-Flash, Qwen3.8-Flash,
+Qwen3.8-27B), the same tasks and turns, reasoning on (8 Nov).
+Qwen3.8-27B: one run on 8 Nov after that day's decode fixes (MTP with thinking off, one-pass verify attention,
+`--ngram-chain`); before them it scored 4.47 twice at 89 tok/s. Qwen3.8-27B Swift-1.5 XQ 14 GB: our XQ quant (3.8 bpw) of UkisAI's Swift 1.5 after our own ARA abliteration, MTP 3 + n-gram, 15 Nov: 6/6 solved in 73K tokens and 10.4 min, the first 27B run to solve task 04; our 13.4 GB XQ of the same model scored 4.44 (3/6, 127K tokens), so 3.8 is the served default. The Gauntlet decodes greedily (temperature 0), so a rerun repeats the same tokens (three runs: 73,190 tokens each, 118-123 tok/s): every Gauntlet row here is one greedy run per model. `TASKEVAL_TEMPERATURE=served TASKEVAL_SEED=N` gives sampled runs to average. It fits 200K context, MTP and the vision encoder on the 24 GB card at once (peak 23.7 GB). Muse Glimmer 30B: one run on 14 Nov with `--ngram 8 --dflash`, as served. GLM-5.3-Flash: no Gauntlet run yet (score to come); its decode is from an agent replay on 8 Nov (a 25K-token
+conversation with tool-output turns, Maya 512K as served; since the RAM upgrade every expert sits in RAM, 23 tok/s before it),
+prefill 454 tok/s on a fresh 25K prompt.
+Prefill = a fresh 6K-17K-token prompt (`tools/throughput.py`), DeepSeek-V4.1's with its dense half at Q8_0. In the
+Gauntlet DeepSeek-V4.1 runs with its dense half at Q6_K, as it is served. More numbers, the Q8_0 references, the speed log and the older HumanEval table (every model 19-21/21
+there, so it no longer separates them): [docs/xolotl/BENCHMARKS.md](docs/xolotl/BENCHMARKS.md).
+Qwen4-Max on OpenRouter (16 Nov, the same 6 tasks / 10 turns as below): **5.50/6** greedy and **5.50/6** at
+temperature 1.0, 47K completion tokens, 56.8 tok/s e2e, ~$0.34 a run — the baseline the local Qwen4 quant will be
+scored against. Reaching for `reasoning_effort=max` made it *worse* (4.50/6, 145K tokens, 3.4x the wall time: it
+reasoned over `04-log-needle` for all ten turns and never wrote the answer file):
+[arms, raw JSON and throughput](docs/benchmarks/2026-11-16-qwen4-max-openrouter-gauntlet-v3-small.md).
+
 ## Measuring it yourself
 
 ```bash
