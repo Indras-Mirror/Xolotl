@@ -229,6 +229,109 @@ class ParserTest(unittest.TestCase):
         t.feed(HEADER + 'get_weather<|content_invoke_tool_json|>{"name":')
         self.assertFalse(t.clean)                          # inside a call's JSON
 
+    def test_call_arguments_keep_qwen_tags_json_string_types_and_special_keys(self):
+        args = {
+            "path": "serve/frontend.py",
+            "content": "close = '</parameter>\\n</function>\\n</tool_call>'\n",
+            "flag_str": "true",
+            "num_str": "42",
+            "null_str": "null",
+            "list_str": "[1, 2]",
+            "obj_str": '{"a": 1}',
+            "empty": "",
+            "newlines": "\nhello\n",
+            "a>b": "val",
+            "flag": True,
+            "count": 42,
+            "none": None,
+            "items": [1, 2],
+        }
+        raw = (HEADER + "<|content_thinking|>Edit the parser.<|end_message|>"
+               + HEADER + "write_file<|content_invoke_tool_json|>"
+               + json.dumps({"name": "write_file", "args": args}, ensure_ascii=False)
+               + "<|end_message|>")
+        for step in (None, 1, 3, 7):
+            with self.subTest(step=step):
+                self.assertEqual(parse(raw, tools=[], step=step), ("Edit the parser.", "", [("write_file", args)]))
+
+        # stream_tools=True emits tool_start, tool_args, tool_call with matching id; stream_tools=False emits tool_call only
+        for stream_tools in (True, False):
+            p = InklingOutputParser(thinking=False, tools=[], stream_tools=stream_tools, recover=True)
+            evs = p.feed(raw) + p.finish("stop")
+            kinds = [e.kind for e in evs if e.kind in ("tool_start", "tool_args", "tool_call")]
+            if stream_tools:
+                self.assertEqual(kinds, ["tool_start", "tool_args", "tool_call"])
+                start_ev, args_ev, call_ev = [e for e in evs if e.kind in ("tool_start", "tool_args", "tool_call")]
+                self.assertEqual(start_ev.call.id, call_ev.call.id)
+                self.assertEqual(args_ev.call.id, call_ev.call.id)
+                self.assertEqual(json.loads(args_ev.text), args)
+            else:
+                self.assertEqual(kinds, ["tool_call"])
+
+        # Alias resolution and double-encoded array/object schema recovery still work without touching string fields
+        ns_tools = [{"name": "mcp_fs.write", "parameters": {"type": "object", "properties": {
+            "tags": {"type": "array"}, "flag": {"anyOf": [{"type": "string"}, {"type": "boolean"}]}}}}]
+        aliased = (HEADER + 'mcp_fs__write<|content_invoke_tool_json|>'
+                   '{"name":"mcp_fs__write","args":{"tags":"[\\"a\\", \\"b\\"]","flag":"true"}}<|end_message|>')
+        self.assertEqual(parse(aliased, thinking=False, tools=ns_tools),
+                         ("", "", [("mcp_fs.write", {"tags": ["a", "b"], "flag": "true"})]))
+
+    def test_inkling_markers_inside_tool_json_strings_stay_verbatim(self):
+        args = {
+            "content": (
+                'HEADER = "<|message_model|>"\n'
+                'TEXT = "<|content_text|>"\n'
+                'THINK = "<|content_thinking|>"\n'
+                'TOOL = "<|content_invoke_tool_json|>"\n'
+                'EOS = "<|content_model_end_sampling|>"\n'
+                'EXTRA = "<|endoftext|><|content_image|><|unused_200054|>"\n'
+                'SLASH = "\\\\"'
+            ),
+            "<|content_text|>": "quoted-key",
+        }
+        raw = (HEADER + "write_file<|content_invoke_tool_json|>"
+               + json.dumps({"name": "write_file", "args": args}, ensure_ascii=False)
+               + "<|end_message|>")
+        for step in (None, 1, 2, 5):
+            with self.subTest(step=step):
+                self.assertEqual(parse(raw, thinking=False, tools=[], step=step), ("", "", [("write_file", args)]))
+
+        # Unclosed JSON string still recovers at <|end_message|> so later text is not swallowed
+        broken = (HEADER + 'write_file<|content_invoke_tool_json|>{"name":"write_file","args":{"x":"unterminated'
+                  + "<|end_message|>" + HEADER + "<|content_text|>Sorry.<|end_message|>")
+        self.assertEqual(parse(broken, thinking=False, tools=[]), ("", "Sorry.", []))
+
+        # Complete JSON call without <|end_message|> still closes before the next <|message_model|>
+        missing_end = (HEADER + 'search<|content_invoke_tool_json|>{"name":"search","args":{"q":"ok"}}'
+                       + HEADER + "<|content_text|>Done.<|end_message|>")
+        self.assertEqual(parse(missing_end, thinking=False, tools=SCHEMAS, step=2),
+                         ("", "Done.", [("search", {"q": "ok"})]))
+
+    def test_zero_arg_tool_call_with_omitted_or_null_args_and_invalid_args_rejected(self):
+        for payload in ('{"name":"ping"}', '{"name":"ping","args":null}', '{}'):
+            with self.subTest(payload=payload):
+                raw = HEADER + "ping<|content_invoke_tool_json|>" + payload + "<|end_message|>"
+                self.assertEqual(parse(raw, thinking=False, tools=[]), ("", "", [("ping", {})]))
+
+        for bad in ('{"name":"ping","args":[1,2]}', '{"name":"ping","args":"bad"}',
+                    '{"unexpected":1}', '{"name":"ping","args":{"a":'):
+            with self.subTest(bad=bad):
+                raw = HEADER + "ping<|content_invoke_tool_json|>" + bad + "<|end_message|>"
+                self.assertEqual(parse(raw, thinking=False, tools=[]), ("", "", []))
+
+    def test_text_ending_in_angle_bracket_before_call_is_flushed_in_order(self):
+        raw = (HEADER + "<|content_text|>a <<|end_message|>"
+               + HEADER + 'get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Hobart"}}'
+               + "<|end_message|>")
+        p = InklingOutputParser(thinking=False, tools=SCHEMAS, stream_tools=True, recover=True)
+        evs = p.feed(raw) + p.finish("stop")
+        kinds = [e.kind for e in evs if e.kind in ("content", "tool_start", "tool_call")]
+        self.assertEqual(kinds[0], "content")
+        self.assertLess(kinds.index("content"), kinds.index("tool_start"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "a <")
+        self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                         [("get_weather", {"city": "Hobart"})])
+
 
 class ForceTest(unittest.TestCase):
     def test_named_tool(self):
