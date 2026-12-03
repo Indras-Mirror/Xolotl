@@ -21,10 +21,12 @@ call until it closes); Hy4OutputParser is the OutputParser behind it, as serve/e
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
-from serve.frontend import CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, OutputParser
+from serve.frontend import (CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, Event, OutputParser, ToolCall,
+                            _declared, _tool_properties, coerce_value)
 
 S = ":opensource"                               # the template's HYTK (one spelling in every Hy4 pack so far)
 THINK = f"<think{S}>"
@@ -61,17 +63,23 @@ def is_hy4_template(path) -> bool:
 
 
 # ------------------------------------------------------------------------------------------------ render
+_OFF = ("none", "no_think", "off", "disabled", "false", "minimal")
+
+
 def template_kwargs(kwargs: dict) -> dict:
     """The server's template kwargs -> the template's: no_think (thinking off), max, or high (its default, also for
     low / medium - it has no lower level).  None named: the template's own default."""
     kwargs = dict(kwargs or {})
     off = kwargs.pop("enable_thinking", None) is False
     level = kwargs.pop("reasoning_effort", None)
-    if off:
+    if off or level is False:
         kwargs["reasoning_effort"] = "no_think"
     elif level is not None and level != "":
         key = str(level).strip().lower()
-        kwargs["reasoning_effort"] = "max" if key in ("max", "xhigh", "maximum") else "high"
+        if key in _OFF:
+            kwargs["reasoning_effort"] = "no_think"
+        else:
+            kwargs["reasoning_effort"] = "max" if key in ("max", "xhigh", "maximum") else "high"
     return kwargs
 
 
@@ -81,35 +89,53 @@ def render(template, messages, tools=None, kwargs=None) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ output
-def _call_text(body: str, lead: str) -> tuple[str, str]:
-    """A call's body (`NAME<arg_key:S>K</arg_key:S><arg_value:S>V</arg_value:S>...`) -> (name, the Qwen call text).
-    A key with no value, or a value with no close (a cut reply), ends the arguments there."""
+def _parse_call(body: str) -> tuple[str, list[tuple[str, str]], bool]:
+    """A call's body (`NAME<arg_key:S>K</arg_key:S><arg_value:S>V</arg_value:S>...`) -> (name, params, incomplete).
+    `incomplete` is True when an argument key or value opened and did not close before the call ended."""
     k = body.find(KEY)
     name = (body if k < 0 else body[:k]).strip()
     if not name:
-        return "", ""
-    out = lead + CALL_START + "\n" + FUNC_START + name + ">\n"
+        return "", [], False
+    params: list[tuple[str, str]] = []
+    incomplete = False
     i = k
     while i >= 0:
         ke = body.find(KEY_END, i + len(KEY))
         if ke < 0:
+            incomplete = True
             break
         key = body[i + len(KEY):ke].strip()
         v = body.find(VAL, ke + len(KEY_END))
         if v < 0:
+            incomplete = True
             break
         ve = body.find(VAL_END, v + len(VAL))
         if ve < 0:
+            incomplete = True
             break
         if key:
-            out += PARAM_START + key + ">\n" + body[v + len(VAL):ve] + "\n" + PARAM_END + "\n"
+            params.append((key, body[v + len(VAL):ve]))
         i = body.find(KEY, ve + len(VAL_END))
+    return name, params, incomplete
+
+
+def _format_call(name: str, params: list[tuple[str, str]], lead: str) -> str:
+    out = lead + CALL_START + "\n" + FUNC_START + name + ">\n"
+    for key, value in params:
+        out += PARAM_START + key + ">\n" + value + "\n" + PARAM_END + "\n"
     out += FUNC_END + "\n</tool_call>\n"
-    return name, out
+    return out
+
+
+def _call_text(body: str, lead: str) -> tuple[str, str]:
+    """A call's body (`NAME<arg_key:S>K</arg_key:S><arg_value:S>V</arg_value:S>...`) -> (name, the Qwen call text).
+    A key with no value, or a value with no close (a cut reply), ends the arguments there."""
+    name, params, _ = _parse_call(body)
+    return (name, _format_call(name, params, lead)) if name else ("", "")
 
 
 class Hy4Translator:
-    """Hy4's tags -> the Qwen form, a delta at a time.
+    """Hy4's tags -> the Qwen form (or structured text/call items for Hy4OutputParser), a delta at a time.
 
     thinking: the prompt ended inside <think:S>, so the reply starts with the reasoning; otherwise the reply is the
     answer from the first token."""
@@ -132,21 +158,36 @@ class Hy4Translator:
         """No tag and no call is held: a point the server may write into."""
         return not self.buf and self.mode not in ("block", "call")
 
-    def feed(self, delta: str) -> str:
+    def feed_items(self, delta: str) -> list[tuple[str, object]]:
         self.buf += delta
         return self._run(final=False)
 
-    def flush(self) -> str:
-        """The end of the output: a call cut before its close is kept when its name and some argument closed."""
+    def flush_items(self, *, keep_unclosed: bool = True) -> list[tuple[str, object]]:
+        """The end of the output: a call cut before its close is dropped on an abnormal stop (length/cancel), and on a
+        natural stop kept only when its arguments closed (or at least one argument closed)."""
         out = self._run(final=True)
         if self.mode == "call":
-            out += self._emit()
+            if keep_unclosed:
+                self._emit(out, unclosed=True)
+            else:
+                self.call = []
         if self.mode in ("block", "call"):
-            self.mode = "text"
+            self.mode, self.in_block = "text", False
         return out
 
-    def _run(self, final: bool) -> str:
-        out: list[str] = []
+    @staticmethod
+    def _render_items(items: list[tuple[str, object]]) -> str:
+        return "".join(payload if kind == "text" else _format_call(*payload) for kind, payload in items)
+
+    def feed(self, delta: str) -> str:
+        return self._render_items(self.feed_items(delta))
+
+    def flush(self, *, keep_unclosed: bool = True) -> str:
+        """The end of the output: a call cut before its close is kept when its name and some argument closed."""
+        return self._render_items(self.flush_items(keep_unclosed=keep_unclosed))
+
+    def _run(self, final: bool) -> list[tuple[str, object]]:
+        out: list[tuple[str, object]] = []
         while self.buf:
             lt = self.buf.find("<")
             if lt < 0:
@@ -165,14 +206,23 @@ class Hy4Translator:
                 break                          # it may still become a tag
             self._text("<", out)               # an ordinary '<'
             self.buf = self.buf[1:]
-        return "".join(out)
+        return out
 
-    def _close(self, out: list[str]) -> None:
+    @staticmethod
+    def _append_text(out: list[tuple[str, object]], text: str) -> None:
+        if not text:
+            return
+        if out and out[-1][0] == "text":
+            out[-1] = ("text", out[-1][1] + text)
+        else:
+            out.append(("text", text))
+
+    def _close(self, out: list[tuple[str, object]]) -> None:
         if not self.closed:
-            out.append(THINK_CLOSE)
+            self._append_text(out, THINK_CLOSE)
             self.closed = True
 
-    def _text(self, text: str, out: list[str]) -> None:
+    def _text(self, text: str, out: list[tuple[str, object]]) -> None:
         if not text:
             return
         if self.mode == "call":
@@ -180,22 +230,24 @@ class Hy4Translator:
             return
         if self.mode == "block":
             if text.strip():                   # stray text between calls: shown, the block goes on
-                out.append(text)
+                self._append_text(out, text)
+                self.emitted = True
             return
         if self.mode == "think" and not self.closed:
-            out.append(text)
+            self._append_text(out, text)
             self.emitted = True
             return
         self._close(out)
-        out.append(text)
+        self._append_text(out, text)
         self.emitted = True
 
-    def _marker(self, marker: str, out: list[str]) -> None:
+    def _marker(self, marker: str, out: list[tuple[str, object]]) -> None:
+        if self.mode == "call" and marker not in (CALL, CALLS, CALL_END, CALLS_END):
+            self.call.append(marker)           # argument tags and quoted Hy4 markers stay verbatim inside a call
+            return
         if marker in _ARGS:
-            if self.mode == "call":
-                self.call.append(marker)
-            # outside a call an argument tag means nothing: dropped
-        elif marker == THINK_END:
+            return                             # outside a call an argument tag means nothing: dropped
+        if marker == THINK_END:
             if self.mode == "think":
                 self._close(out)
                 self.mode = "text"
@@ -203,36 +255,37 @@ class Hy4Translator:
                 self._close(out)
         elif marker == CALLS:
             if self.mode == "call":            # the previous call's close was left out
-                out.append(self._emit())
+                self._emit(out)
             if self.mode in ("think", "text"):
                 self._close(out)
             self.mode, self.in_block = "block", True
         elif marker == CALL:
             if self.mode == "call":
-                out.append(self._emit())
+                self._emit(out)
             elif self.mode in ("think", "text"):
                 self._close(out)
                 self.in_block = False
             self.mode, self.call = "call", []
         elif marker == CALL_END:
             if self.mode == "call":
-                out.append(self._emit())
+                self._emit(out)
                 self.mode = "block" if self.in_block else "text"
         elif marker == CALLS_END:
             if self.mode == "call":
-                out.append(self._emit())
+                self._emit(out)
             if self.mode in ("block", "call"):
                 self.mode, self.in_block = "text", False
         # END / START / MIDDLE end the turn (stop tokens: normally never in the text); a stray THINK is dropped
 
-    def _emit(self) -> str:
+    def _emit(self, out: list[tuple[str, object]], *, unclosed: bool = False) -> None:
         body, self.call = "".join(self.call), []
-        name, text = _call_text(body, "\n\n" if self.emitted else "")
-        if not name:
-            return ""
+        name, params, incomplete = _parse_call(body)
+        if not name or (unclosed and incomplete and not params):
+            return
+        lead = "\n\n" if self.emitted else ""
         self.opened.add(name)
         self.emitted = True
-        return text
+        out.append(("call", (name, params, lead)))
 
 
 class Hy4OutputParser(OutputParser):
@@ -246,14 +299,43 @@ class Hy4OutputParser(OutputParser):
         """A call the model opened with <tool_call:S> is a call, declared or not (as serve/ernie.py does)."""
         return super()._callable(name) or name in self.hy4.opened
 
+    def _emit_call(self, name: str, params: list[tuple[str, str]]) -> list[Event]:
+        """Emit a parsed Hy4 call directly without round-tripping values through Qwen's tag scanner."""
+        out: list[Event] = []
+        if self.state == "content" and self.buf:
+            before = self.buf.rstrip("\n")
+            if before.strip():
+                out.append(Event("content", self._track(before)))
+            self.buf = ""
+        resolved = self.aliases.get(name, name)
+        props = _tool_properties(self.schemas.get(resolved))
+        args = {key: coerce_value(value, _declared(props.get(key)), self.notes) for key, value in params}
+        call = ToolCall(name=resolved, arguments=args)
+        if self.stream_tools:
+            out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=call))
+        out.append(Event("tool_call", call=call))
+        self.state, self.lead = "content", True
+        return out
+
+    def _apply(self, items: list[tuple[str, object]]) -> list[Event]:
+        out: list[Event] = []
+        for kind, payload in items:
+            if kind == "text":
+                out += super().feed(payload)
+            else:
+                name, params, _ = payload
+                out += self._emit_call(name, params)
+        return out
+
     def feed(self, delta: str):
-        return super().feed(self.hy4.feed(delta))
+        return self._apply(self.hy4.feed_items(delta))
 
     def finish(self, reason: str | None = None):
-        if reason not in (None, "stop") and self.hy4.held:
+        normal = reason in (None, "stop")
+        if not normal and self.hy4.held:
             self.hy4.buf = ""                  # cut inside a tag: not text the model meant
-        rest = self.hy4.flush()
-        out = super().feed(rest) if rest else []
+        out = self._apply(self.hy4.flush_items(keep_unclosed=normal))
         out += super().finish(reason)
         return out
 
