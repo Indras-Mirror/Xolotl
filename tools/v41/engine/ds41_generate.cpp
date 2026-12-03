@@ -1320,17 +1320,17 @@ int main(int argc, char ** argv) {
             t0 = now_ms();
             return true;
         };
+        // --loop-adapter: the looped walk, as step and the chunk path (a short serve turn's tokens get every core pass)
         int cur_st = 0;
-        for (int l = 0; l < n_layer; ++l) {
+        return ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
             const int st = ds41_stage_for_layer(pipe, l);
             if (pipe.enabled() && st != cur_st) {
                 if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
                 if (!ds41_begin_stage_continued(pipe, st, toks, m, pos, false, ferr)) return false;
                 cur_st = st;
             }
-            if (!run_pm(l)) return false;
-        }
-        return true;
+            return run_pm(l);
+        }, ferr);
     };
     // pass_m + DSpark's main_hidden: vh[t * 3D + j * D ..] = the HC-mean of the state leaving layer dm_layers[j] (=
     // entering the DSpark target layer 37 + j) for pass token t (the STRATA_DUMP_MAIN math, token-major read_state);
@@ -1594,7 +1594,8 @@ int main(int argc, char ** argv) {
                 }
             }
             lap(1);
-            if (passv_fpred && pf_now && l + 1 < stage_end) {
+            const bool pv_loop_edge = d.loop_on() && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // next != l + 1
+            if (passv_fpred && pf_now && l + 1 < stage_end && !pv_loop_edge) {
                 pv_pred.resize((size_t) m * 16);
                 if (!d.finish_predict_multi(l, rdev ? nullptr : crouted_m.data(), l + 1, pv_pred.data())) { ferr = d.last_error(); return false; }
                 pv_pred_ready = true;
@@ -1618,17 +1619,20 @@ int main(int argc, char ** argv) {
             }
             return true;
         };
+        // --loop-adapter: the looped walk (the core runs T times; the taps at 36-38 are past it, so they read the
+        // coda's state as in stock).  Rejected drafts leave nothing behind in the loop's extra rings: core layers
+        // write only window rings, slotted by position with RAW = SWA + 16 spare rows, as the stock ones.
         int cur_st = 0;
-        for (int l = 0; l < n_layer; ++l) {
-            const int st = ds41_stage_for_layer(pipe, l);
-            if (pipe.enabled() && st != cur_st) {
-                pv_pred_ready = false;
-                if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
-                if (!ds41_begin_stage_continued(pipe, st, toks, m, pos, false, ferr)) return false;
-                cur_st = st;
-            }
-            if (!pv_layer(l)) return false;
-        }
+        if (!ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
+                const int st = ds41_stage_for_layer(pipe, l);
+                if (pipe.enabled() && st != cur_st) {
+                    pv_pred_ready = false;
+                    if (!ds41_sync_stages(pipe, cur_st, st, 0, m, ferr)) return false;
+                    if (!ds41_begin_stage_continued(pipe, st, toks, m, pos, false, ferr)) return false;
+                    cur_st = st;
+                }
+                return pv_layer(l);
+            }, ferr)) return false;
         vlog.resize((size_t) m * nv);
         if (!head_logits(0, m, vlog.data())) return false;
         lap(3);
@@ -1700,11 +1704,13 @@ int main(int argc, char ** argv) {
 #else
     const char * dfly_path = nullptr;
 #endif
-    if (!a.loop_adapter.empty() && (dsp_path || dfly_path)) {   // the drafters' verify passes are not looped
-        std::fprintf(stderr, "loop: --loop-adapter - DSpark / DFly2 speculative decoding off\n");
-        dsp_path = nullptr;
+    // --loop-adapter: DSpark verifies through the looped walk (pass_v), so it stays on (its drafter was trained on stock
+    // hiddens: lower acceptance, same output).  DFly2 reads core-layer rings (28 / 32) that the loop keeps per pass: off.
+    if (!a.loop_adapter.empty() && dfly_path) {
+        std::fprintf(stderr, "loop: --loop-adapter - DFly2 speculative decoding off\n");
         dfly_path = nullptr;
     }
+    if (!a.loop_adapter.empty() && dsp_path) std::fprintf(stderr, "loop: --loop-adapter with DSpark (looped verify passes)\n");
     auto open_cache = [&]() -> bool {
         const double toc = now_ms();
         for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
