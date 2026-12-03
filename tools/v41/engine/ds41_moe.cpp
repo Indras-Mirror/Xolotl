@@ -1411,6 +1411,7 @@ struct Ds41MoeImpl {
     std::vector<std::pair<int32_t, int32_t>> warm;
 #if defined(DS4_MOE_CUDA)
     std::unique_ptr<ChunkStage> cstage;   ///< chunk_prefetch: the two pinned slabs
+    int64_t nxt_from = -1, nxt_to = -1;   ///< set_next_layer (--loop-adapter): the layer after nxt_from is nxt_to
 #endif
     std::unique_ptr<Rebal> rebal;         ///< STRATA_ARENA_REBAL (null = off)
     std::vector<std::array<int32_t, 3>> shrunk;   ///< shrink_cache_for: (slot, layer, expert) evicted, for regrow_cache
@@ -2327,6 +2328,7 @@ int dec_readers() {
 
 /// The next routed layer after `layer` (chunk_prestage's own rule), or -1 when `layer` is the last one.
 int64_t chunk_next_routed(const Ds41MoeImpl& im, int64_t layer) {
+    if (layer == im.nxt_from && im.nxt_to >= 0) return im.nxt_to;   // set_next_layer (--loop-adapter)
     for (int64_t k = 1; k < im.g.n_layers; ++k) {
         const int64_t nl = (layer + k) % im.g.n_layers;
         if (im.g.routed(nl)) return nl;
@@ -8801,10 +8803,12 @@ void chunk_pstage_next(Ds41MoeImpl& im, int64_t layer, int n) {
     // its dense half queued behind those copies (s14 turnbench, +189 tokens: 9.83 -> 8.39 s with no prestage).  The
     // region is invalidated, never left holding an older layer the arena may have swapped since.
     int64_t nl = layer;
-    for (int64_t k = 0; k < im.g.n_layers; ++k) {
-        nl = (nl + 1) % im.g.n_layers;
-        if (im.g.routed(nl)) break;
-    }
+    if (layer == im.nxt_from && im.nxt_to >= 0) nl = im.nxt_to;   // set_next_layer (--loop-adapter)
+    else
+        for (int64_t k = 0; k < im.g.n_layers; ++k) {
+            nl = (nl + 1) % im.g.n_layers;
+            if (im.g.routed(nl)) break;
+        }
     if (n < chunk_pstage_min()) {
         if (im.gpu) {
             im.gpu->p_layer = -1;
@@ -9488,6 +9492,8 @@ int64_t Ds41MoeTier::cache_bytes() const {
 }
 
 void Ds41MoeTier::forget_shrunk() { im_->shrunk.clear(); }
+
+void Ds41MoeTier::set_next_layer(int from, int to) { im_->nxt_from = from; im_->nxt_to = to; }
 
 bool Ds41MoeTier::release_prestage() {
 #if defined(DS4_MOE_CUDA)

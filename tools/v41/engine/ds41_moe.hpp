@@ -630,6 +630,10 @@ public:
     /// Gives the layer-prestage region back (VRAM for the dense half when its pass buffer would not fit); prestage
     /// stays off until release_chunk.  False when there was none.
     bool release_prestage();
+    /// --loop-adapter: the layer that runs after `from` when it is not from + 1 (the looped core's last layer on a pass
+    /// that loops back).  The next-layer prestages (lazy prestage, chunk stage) then arm that layer, so every pass of
+    /// a core layer runs its experts on the same kernels as the first.  from < 0 = the default order.
+    void set_next_layer(int from, int to);
     /// Closes the VRAM expert cache and gives its device memory back (--serve: a multi-token prompt needs that VRAM
     /// for its pass / chunk buffers, as the one-shot deferred seed).  Every expert is then an arena / file-tier
     /// expert until the next seed_from_ranked, which reopens the cache (sized by set_slot_gib) and refills it; the

@@ -116,6 +116,7 @@
 #include "strata/program/batch_groups.hpp"
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
@@ -907,6 +908,10 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
+    std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
+    int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
+    float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
 };
 
 void usage() {
@@ -1067,6 +1072,9 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
+                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8)\n"
+                 "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -3310,6 +3318,9 @@ int main(int argc, char** argv) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
@@ -4888,6 +4899,28 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // ---- --loop-adapter (Looped Qwen3.8-Flash-Next, alesha-pro; strata/kernels/loop_adapter.hpp): loaded before the first
+    // session_bytes() so the VRAM plan counts the extra passes' GDN / QSA state slots.  One compute stage only.
+    if (!o.loop_adapter.empty()) {
+        if (multi_gpu) {
+            std::fprintf(stderr, "strata generate: --loop-adapter currently requires a single compute stage "
+                                 "(use --gpu 0, optionally with --peer-device; --layer-split is not supported yet)\n");
+            return 2;
+        }
+        if (o.batch > 0) {
+            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
+            return 2;
+        }
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        std::string loop_sum, loop_err;
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+                                                loop_sum, loop_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", loop_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                     o.loop_adapter.c_str());
+    }
     // ---- --split-skip-if-fits: before any later stage loads, does CUDA0 alone hold every profiled pair?  What it
     // still has to allocate on one GPU is the whole session (the KV of every layer), the drafter and the head
     // (kDrafterMib below), the verify windows and the reserve; the prompt path borrows from the cache.  If the
@@ -19268,6 +19301,23 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata generate: STRATA_DUMP_FIRST_LOGITS: cannot write %s\n", fl);
                     if (f) std::fclose(f);
                 }
+            }
+            // Diagnostics (STRATA_SPEC_TOPK=PATH): the top 8 logits of every accepted row, one text line per generated
+            // position ("pos id:logit ..."), so two runs' logit drift and a flip's margin can be compared where
+            // --dump-logits cannot reach (a native pack never runs the per-token loop).  Off: no cost.
+            if (static std::FILE* topk_f = [] { const char* e = std::getenv("STRATA_SPEC_TOPK"); return e ? std::fopen(e, "w") : nullptr; }();
+                topk_f != nullptr) {
+                std::vector<float> row((size_t) ver.vocab());
+                for (int i = 0; i <= a && (int64_t) produced.size() + i < max_new; ++i) {
+                    if (!ver.copy_logits(i, row.data())) break;
+                    std::vector<int> idx(row.size());
+                    for (size_t k = 0; k < idx.size(); ++k) idx[k] = (int) k;
+                    std::partial_sort(idx.begin(), idx.begin() + 8, idx.end(), [&](int x, int y) { return row[(size_t) x] > row[(size_t) y]; });
+                    std::fprintf(topk_f, "%lld", (long long) (produced.size() + (size_t) i));
+                    for (int k = 0; k < 8; ++k) std::fprintf(topk_f, " %d:%.6f", idx[(size_t) k], row[(size_t) idx[(size_t) k]]);
+                    std::fputc('\n', topk_f);
+                }
+                std::fflush(topk_f);
             }
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
