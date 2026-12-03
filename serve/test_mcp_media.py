@@ -113,6 +113,36 @@ class Cache(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(len(cache_images({'content': [image()] * 8}, tmp)), 4)
 
+    def test_attached_marker_only_rewrites_actually_attached_images(self):
+        from serve.mcp import McpHub
+        hub = McpHub({'fake': {'command': 'unused'}}, {'image_results': True})
+        server = hub.servers['fake']
+        server.status = 'ready'
+        server.tools = [{'name': 'mixed', 'inputSchema': {}}]
+        blocks = [
+            {'type': 'text', 'text': 'literal : not shown to the model]'},
+            image(),
+            {'type': 'audio', 'mimeType': 'audio/wav', 'data': 'AAAA'},
+            image(b'<svg/>', 'image/svg+xml'),
+            image(),
+            image(),
+            image(),
+            image(),  # 5th valid PNG: dropped by the 4-image cap
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            hub.media_dir = Path(tmp)
+            with patch.object(server, 'call', return_value={'content': blocks}):
+                result = hub.call('fake__mixed', {})
+        self.assertEqual(len(result['images']), 4)
+        lines = result['model_content'][0]['text'].splitlines()
+        self.assertEqual(lines[0], 'literal : not shown to the model]')
+        self.assertIn(': image attached]', lines[1])
+        self.assertEqual(lines[2], '[audio (audio/wav, 3 bytes): not shown to the model]')
+        self.assertEqual(lines[3], '[image (image/svg+xml, 6 bytes): not shown to the model]')
+        for idx in (4, 5, 6):
+            self.assertIn(': image attached]', lines[idx])
+        self.assertIn(': not shown to the model]', lines[7])
+
     def test_authenticated_download_and_traversal(self):
         with tempfile.TemporaryDirectory() as tmp:
             media = cache_images({'content': [image()]}, tmp)[0]

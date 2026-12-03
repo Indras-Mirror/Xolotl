@@ -23,6 +23,7 @@ import base64
 import hashlib
 from pathlib import Path
 import json
+import math
 import os
 import re
 import shutil
@@ -72,7 +73,7 @@ def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str
     if slot.error:
         raise slot.error
     msg = slot.msg
-    if "error" in msg:
+    if msg.get("error") is not None:
         err = msg["error"] if isinstance(msg["error"], dict) else {"message": str(msg["error"])}
         raise McpError(f"{err.get('message') or 'error'} (code {err.get('code')})")
     return msg.get("result") or {}
@@ -207,6 +208,10 @@ class StdioTransport:
             except McpError:
                 pass
             raise
+        except BaseException:
+            with self.lock:
+                self.pending.pop(rid, None)
+            raise
 
     def notify(self, method: str, params: dict | None = None):
         self._send({"jsonrpc": "2.0", "method": method, **({"params": params} if params is not None else {})})
@@ -289,7 +294,7 @@ class HttpTransport:
                 if slot is None:                         # a notification: 202, nothing to read
                     return
                 ctype = r.headers.get("Content-Type", "")
-                if "text/event-stream" in ctype:
+                if "text/event-stream" in ctype.lower():
                     found = self._from_events(r, rid)
                 else:
                     body = r.read()
@@ -325,21 +330,29 @@ class HttpTransport:
     @staticmethod
     def _from_events(r, rid):
         """Read the event stream until the event that answers `rid` (it may carry notifications first)."""
+        def match(lines):
+            if not lines:
+                return None
+            try:
+                m = json.loads("\n".join(lines))
+            except ValueError:
+                return None
+            for x in m if isinstance(m, list) else [m]:
+                if isinstance(x, dict) and x.get("id") == rid and "method" not in x:
+                    return x
+            return None
+
         data = []
         for raw in r:
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line.startswith("data:"):
-                data.append(line[5:].lstrip(" "))
+                data.append(line[6:] if line.startswith("data: ") else line[5:])
             elif not line and data:
-                try:
-                    m = json.loads("\n".join(data))
-                except ValueError:
-                    m = None
+                found = match(data)
                 data = []
-                for x in m if isinstance(m, list) else [m]:
-                    if isinstance(x, dict) and x.get("id") == rid and "method" not in x:
-                        return x
-        return None
+                if found is not None:
+                    return found
+        return match(data)
 
     def request(self, method: str, params: dict, timeout: float, cancel=None):
         if self.broken:
@@ -464,10 +477,52 @@ class McpServer:
 
 
 # ------------------------------------------------------------------------------------------------ the hub
-def result_text(result: dict) -> str:
+_IMAGE_TYPES = {
+    "image/png": ("png", b"\x89PNG\r\n\x1a\n"),
+    "image/jpeg": ("jpg", b"\xff\xd8\xff"),
+    "image/webp": ("webp", b"RIFF"),
+}
+_MAX_CACHED_IMAGES = 4
+
+
+def _decode_image_block(block):
+    """Validate and decode one raster MCP image block -> (mime, ext, bytes) or None."""
+    if not isinstance(block, dict):
+        return None
+    mime = block.get("mimeType")
+    if block.get("type") != "image" or mime not in _IMAGE_TYPES:
+        return None
+    encoded = block.get("data")
+    if not isinstance(encoded, str) or len(encoded) > 24_000_000:
+        return None
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        return None
+    ext, magic = _IMAGE_TYPES[mime]
+    if not data.startswith(magic) or (ext == "webp" and data[8:12] != b"WEBP"):
+        return None
+    return mime, ext, data
+
+
+def _attached_image_indices(result: dict, count: int) -> set[int]:
+    """Content indices of the raster image blocks `cache_images` accepted (at most `count`)."""
+    indices: set[int] = set()
+    if count <= 0:
+        return indices
+    limit = min(count, _MAX_CACHED_IMAGES)
+    for idx, block in enumerate(result.get("content") or []):
+        if _decode_image_block(block) is not None:
+            indices.add(idx)
+            if len(indices) >= limit:
+                break
+    return indices
+
+
+def result_text(result: dict, *, attached_images: set[int] | None = None) -> str:
     """An MCP tool result as the text the model reads: the text blocks as they are, other blocks named."""
     parts = []
-    for block in result.get("content") or []:
+    for idx, block in enumerate(result.get("content") or []):
         if not isinstance(block, dict):
             continue
         kind = block.get("type")
@@ -481,7 +536,8 @@ def result_text(result: dict) -> str:
             parts.append(f"[resource link: {block.get('name') or ''} {block.get('uri', '')}]".replace("  ", " "))
         elif kind in ("image", "audio"):
             size = len(block.get("data") or "") * 3 // 4
-            parts.append(f"[{kind} ({block.get('mimeType', '?')}, {size:,} bytes): not shown to the model]")
+            note = "image attached" if kind == "image" and attached_images and idx in attached_images else "not shown to the model"
+            parts.append(f"[{kind} ({block.get('mimeType', '?')}, {size:,} bytes): {note}]")
         else:
             parts.append(json.dumps(block, ensure_ascii=False))
     if not parts and result.get("structuredContent") is not None:
@@ -493,24 +549,13 @@ def cache_images(result, directory):
     """Keep raster tool outputs outside chat history; never expose arbitrary tool paths."""
     images = []
     directory = Path(directory)
-    types = {"image/png": ("png", b"\x89PNG\r\n\x1a\n"), "image/jpeg": ("jpg", b"\xff\xd8\xff"),
-             "image/webp": ("webp", b"RIFF")}
     for block in result.get("content") or []:
-        if not isinstance(block, dict):
+        if len(images) >= _MAX_CACHED_IMAGES:
+            break
+        decoded = _decode_image_block(block)
+        if decoded is None:
             continue
-        mime = block.get("mimeType")
-        if block.get("type") != "image" or mime not in types or len(images) >= 4:
-            continue
-        encoded = block.get("data")
-        if not isinstance(encoded, str) or len(encoded) > 24_000_000:
-            continue
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except (ValueError, TypeError):
-            continue
-        ext, magic = types[mime]
-        if not data.startswith(magic) or (ext == "webp" and data[8:12] != b"WEBP"):
-            continue
+        mime, ext, data = decoded
         directory.mkdir(parents=True, exist_ok=True)
         name = hashlib.sha256(data).hexdigest() + "." + ext
         target = directory / name
@@ -562,10 +607,12 @@ class McpHub:
             if s.status not in ("ready", "stopped"):
                 continue
             for t in s.tools:
-                name = f"{_clean(s.name)}__{_clean(t['name'])}"[:64]
+                base = f"{_clean(s.name)}__{_clean(t['name'])}"[:64]
+                name = base
                 n = 2
                 while name in out:                       # two names that differ only in cleaned characters
-                    name = f"{name[:60]}_{n}"
+                    suffix = f"_{n}"
+                    name = f"{base[:64 - len(suffix)]}{suffix}"
                     n += 1
                 out[name] = (s, t["name"])
         self._routes = out
@@ -620,7 +667,14 @@ class McpHub:
             text = text[:cap] + (f"\n\n[... truncated: the tool returned {full:,} characters; only the first "
                                  f"{cap:,} are shown]")
         if ok and out.get("images"):
-            out["model_content"] = [{"type": "text", "text": text.replace(": not shown to the model]", ": image attached]")}] + [
+            attached = _attached_image_indices(res, len(out["images"]))
+            model_text = result_text(res, attached_images=attached)
+            model_full = len(model_text)
+            if cap > 0 and model_full > cap:
+                model_text = model_text[:cap] + (
+                    f"\n\n[... truncated: the tool returned {model_full:,} characters; only the first "
+                    f"{cap:,} are shown]")
+            out["model_content"] = [{"type": "text", "text": model_text}] + [
                 {"type": "image", "source": str(Path(self.media_dir) / im["url"].split("/")[-1])}
                 for im in out["images"]]
         out.update(ok=ok, text=text, chars=full, truncated=cap > 0 and full > cap,
@@ -680,9 +734,14 @@ def servers_from(block, where: str) -> dict[str, dict]:
 
 def settings_from(cfg: dict) -> dict:
     """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s, image_results."""
+    raw = cfg.get("mcp")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise SystemExit(f"[strata] config mcp: expected an object, not {raw!r}")
     out = {}
-    for key, value in (cfg.get("mcp") or {}).items():
-        number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    for key, value in raw.items():
+        number = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
         if key == "image_results":
             if not isinstance(value, bool):
                 raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a boolean")

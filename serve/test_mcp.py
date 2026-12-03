@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
+from serve.mcp import HttpTransport, McpCancelled, McpError, McpHub, _Slot, _wait, hub_from_config  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -200,6 +200,64 @@ class HttpClient(unittest.TestCase):
         self.assertEqual(self.hub.servers["down"].status, "failed")
         self.assertIn("could not reach", self.hub.servers["down"].error)
 
+    def test_sse_eof_without_trailing_blank_line_and_mixed_case_content_type(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        raw = [b"event: message\n", b'data: {"jsonrpc":"2.0","id":7,"result":{"ok":true}}\n']
+        self.assertEqual(HttpTransport._from_events(raw, 7), {"jsonrpc": "2.0", "id": 7, "result": {"ok": True}})
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                payload = {"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}, "error": None}
+                self.send_response(200)
+                self.send_header("Content-Type", "Text/Event-Stream; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"event: message\ndata: " + json.dumps(payload).encode() + b"\n")
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            t = HttpTransport("sse", {"url": f"http://127.0.0.1:{httpd.server_address[1]}/mcp"})
+            self.assertEqual(t.request("tools/call", {"name": "ping", "arguments": {}}, 2.0), {"ok": True})
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_wait_accepts_explicit_null_error_and_rejects_real_errors(self):
+        ok_slot = _Slot()
+        ok_slot.msg = {"jsonrpc": "2.0", "id": 1, "result": {"value": 1}, "error": None}
+        ok_slot.done.set()
+        self.assertEqual(_wait(ok_slot, 1.0, None, "tools/call"), {"value": 1})
+
+        err_slot = _Slot()
+        err_slot.msg = {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "boom"}}
+        err_slot.done.set()
+        with self.assertRaisesRegex(McpError, "boom"):
+            _wait(err_slot, 1.0, None, "tools/call")
+
+    def test_colliding_tool_names_keep_clean_suffixes_within_64_chars(self):
+        hub = McpHub({"srv": {"command": "unused"}})
+        srv = hub.servers["srv"]
+        srv.status = "ready"
+        srv.tools = [{"name": n} for n in ("a.b", "a/b", "a:b", "a b")]
+        routes = hub.routes()
+        self.assertEqual(list(routes), ["srv__a_b", "srv__a_b_2", "srv__a_b_3", "srv__a_b_4"])
+        self.assertEqual([tool for _, tool in routes.values()], ["a.b", "a/b", "a:b", "a b"])
+
+        # Long names colliding past 64 characters stay unique and within the 64-char limit.
+        prefix = "x" * 60
+        srv.tools = [{"name": f"{prefix}.{i}"} for i in range(12)]
+        long_routes = hub.routes()
+        self.assertEqual(len(long_routes), 12)
+        self.assertTrue(all(len(name) <= 64 for name in long_routes))
+        self.assertIn(f"srv__{prefix[:56]}_12", long_routes)
+
 
 class Config(unittest.TestCase):
     def test_both_spellings_and_the_file(self):
@@ -221,8 +279,14 @@ class Config(unittest.TestCase):
     def test_bad_entries_stop_the_start(self):
         for cfg in ({"mcp_servers": {"x": {}}}, {"mcp_servers": {"x": {"command": "a", "args": "b"}}},
                     {"mcp_servers": ["x"]}, {"mcpServers": {"x": {"url": "http://a", "type": "sse"}}},
+                    {"mcp_servers": {"x": {"command": "a"}}, "mcp": True},
+                    {"mcp_servers": {"x": {"command": "a"}}, "mcp": []},
                     {"mcp_servers": {"x": {"command": "a"}}, "mcp": {"timeout_s": 0}},
-                    {"mcp_servers": {"x": {"command": "a"}}, "mcp": {"max_rounds": 1.5}}):
+                    {"mcp_servers": {"x": {"command": "a"}}, "mcp": {"timeout_s": float("nan")}},
+                    {"mcp_servers": {"x": {"command": "a"}}, "mcp": {"timeout_s": float("inf")}},
+                    {"mcp_servers": {"x": {"command": "a"}}, "mcp": {"max_rounds": 1.5}},
+                    {"mcp_servers": {"x": {"command": "a"}}, "mcp": {"max_rounds": float("inf")}},
+                    {"mcp_servers": {"x": {"command": "a"}}, "mcp": {"max_result_chars": float("nan")}}):
             with self.subTest(cfg=cfg), self.assertRaises(SystemExit):
                 hub_from_config(cfg)
         with self.assertRaises(SystemExit):
