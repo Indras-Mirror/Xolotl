@@ -97,8 +97,8 @@ pass: each pass gets its own 128-token sliding-window ring for layers 24-35, and
 their top-k. After the last pass: optional LoopCD, then coda 36-39 (LoRA iff T > 1) and the frozen head.
 
 **Port.** `tools/v41/engine/ds41_generate.cpp` + the tier code: the loop flag is off by default; with it on, prompts
-go to the chunk path (`--prompt-batch 0`, `--prefill-chunk 512`), DSpark/DFly2 stay off (their verify passes are not
-looped), and batch slots / layer split are refused. Selection of the weights, the entry, the rings and the indexer
+go to the chunk path (`--prompt-batch 0`, `--prefill-chunk 512`), DFly2 stays off (it reads core-layer rings the loop
+keeps per pass), and batch slots / layer split are refused. DSpark works with the loop since 4 Dec (below). Selection of the weights, the entry, the rings and the indexer
 state were already in the engine's per-layer schedule; the port wires the order in `ds41_layer_walk` and teaches the
 expert tier where the core loops back (`Ds41MoeTier::set_next_layer`). That last one was the Gate 0 bug: the tier's
 next-layer prestage assumed `l+1`, so a pass boundary prestaged the wrong layer's experts.
@@ -131,7 +131,22 @@ the first 9 of the 13; the last 4 and the fast-mode arms are queued.
 Head to head on the first 9: the loop gains 3770 and arc192_e (a stock cap hit) and loses none. On the problems both
 solve it thinks far less: 3701 25.4K -> 12.2K tokens, abc397_f 26.1K -> 10.2K, arc194_b 24.9K -> 18.2K. Read against
 the authors' table (stock 1.75-bit 4/13 -> loop 7/13; FP 8/13 -> 11/13), our 2.6-bit pack sits between their two
-stocks and gains the same way. Wall time per problem roughly doubles, because the loop loses DSpark.
+stocks and gains the same way. Wall time per problem roughly doubled in this run, because the loop had DSpark off.
+Problem 10 (arc194_e) went the other way: the loop hit the 32K cap where stock solved it, so the first 10 are 6/10 vs
+5/10. The rest of the set reruns with DSpark on (next section).
+
+**DSpark with the loop (4 Dec).** DSpark's verify pass and the serve short-turn pass (2-16 new tokens) walked the
+layers with a plain loop, so with an adapter their tokens skipped the extra core pass. Both now go through
+`ds41_layer_walk`. Rejected drafts need no extra rewind: the core layers (24-35) write only window rings, slotted by
+position with 16 spare rows (RAW = SWA + 16), and the loop's per-pass rings have the same shape.
+
+- Exactness (256-token prompt, greedy, exact routing, 512 tokens): loop + DSpark matches loop without it to token 59;
+  stock DSpark against stock greedy flips at token 6. Both are batched-verify near-ties, so the loop is no worse.
+- Acceptance: 3.56 tokens per verify pass looped vs 3.60 stock (depth 4, greedy). The drafter, trained on stock
+  hiddens, drafts the looped model just as well.
+- Short turns: the shipped loop serve fed 2-16-token turns without the second pass. The same 251-token prompt through
+  the batch path vs the short-turn passes: KL 0.048 (max logit gap 8.2) before the fix, 0.0013 after (batch vs pass
+  rounding). Long one-shot prompts (the LCB runs above) were never affected.
 
 ## Verdict
 

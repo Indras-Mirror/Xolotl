@@ -26,8 +26,12 @@ default off). Without the flag nothing changes.
   tokens, +29 % wall. Opt-in only on our file.
 - **DS4.1 (our XQ V4, served on 4090 + 3060):** LiveCodeBench v6 hard-13, greedy 32K, first 9 run: stock 4/9 -> loop
   T2 **6/9**, no losses, mean tokens 25,709 -> 21,430 (on shared passes 25K -> 10-18K). Partial: the last 4 and
-  fast-mode arms are queued. Decode 24.6 -> 18.2 tok/s on a short answer; the loop turns DSpark off, so long
-  thinking runs ~19.5 vs ~40 tok/s and wall time per problem roughly doubles. Opt-in.
+  fast-mode arms are queued (problem 10 went to stock: 6/10 vs 5/10). Decode 24.6 -> 18.2 tok/s on a short answer;
+  this run had DSpark off with the loop (~19.5 vs ~40 tok/s at long thinking). Opt-in.
+- **DSpark now works with the loop** (later 4 Dec): the verify pass and the serve short-turn pass go through the looped
+  layer walk. Same near-tie flips as stock DSpark (token 59 vs stock's token 6 on a 512-token greedy check), 3.56
+  tokens per verify pass vs 3.60 stock. This also fixes short serve turns (2-16 new tokens) that skipped the second
+  core pass (batch vs short-turn KL 0.048 -> 0.0013).
 - `tools/v41/loop/dsv41_loop_to_gguf.py` converts the authors' checkpoint (R5-A@300, or @250 for their LoopCD pairing).
 - Docs: [docs/LOOPED_ADAPTERS.md](docs/LOOPED_ADAPTERS.md). Credits: Alexey Fateev (@superalesha / alesha-pro),
   Jason Titus (jasontitus/loopedqwen, dsv41-loop-eval), Niko1221 (Strata), Apple (LoopCD, arXiv:2610.02185).
