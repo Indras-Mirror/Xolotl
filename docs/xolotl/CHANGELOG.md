@@ -8,6 +8,26 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
 
 ## December 2026
 
+### Qwen 4 day-0 engine work: output gate, PLE-optional native, compiled geometry profiles, QSA Q/KV ratio from the profile (4 Dec)
+
+The transformers Qwen 4 code (merged 3 Dec) differs from Flash-Next in ways the engine pinned at compile time. The
+first pieces are in, compile-tested at two profiles and green through the full default build; GPU reference tests are
+pending. See `docs/QWEN4.md`.
+
+- **DeltaNet output gate from the model file.** `qwen4exp.ssm.output_gate` (`sigmoid` | `silu`; written by
+  `tools/qwen4/convert_qwen4.py` from `output_gate_type` / `hidden_act`, default SiLU) selects the GDN output
+  nonlinearity once at load. Decode, verify and prefill share one switch (`include/strata/kernels/gdn_gate.hpp`); the
+  sigmoid branch is the old expression bit for bit, and an absent key means sigmoid, so Flash-Next is unchanged.
+- **PLE optional in `--native`.** A model with no `per_layer_token_embd` / PLE keys runs as the exact model in native
+  mode instead of needing `--no-ple`. Dense Qwen 4 has no PLE.
+- **Compiled geometry as a build profile.** `-DSTRATA_GEOMETRY_PROFILE=<file.cmake>` compiles the engine for another
+  shape (`STRATA_GEOM_*`); `tools/qwen4/geometry_profile.py config.json` generates that file from a Qwen 4 config
+  using the transformers class defaults and prints the diff against Flash-Next. The load-time geometry gate compares
+  against the profile (not Flash-Next's defaults) and now also checks the indexer block size and rotary dims.
+- **QSA attention Q-per-KV-head from the profile.** The decode / prompt / padded-prompt attention kernels read G from
+  the compiled geometry (12 for Flash-Next, 8 for the MoE class default, 6 for the reported 27B), asserted `<= 16`,
+  with the old 12-lane unpacks generalised.
+
 ### Looped (recurrent-depth) adapters: Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash run natively (`--loop-adapter`) (4 Dec)
 
 Two Dec-2026 looped adapters load in our own engines, no vLLM, no fork binary, base weights untouched:
