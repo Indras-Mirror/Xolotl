@@ -46,6 +46,9 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
   v3-small 4.50. Serving: Hy4-flash has its own family (`serve/hy4.py`: template, end token, tool calls), and every
   model now keeps the ids it sampled for the next turn's prompt (a reply re-encoded differently had made agent turns
   reuse 0 cached tokens; now 1026 of 1039).
+- **Hy4-flash tool calls, edge cases** (#168, Pybsama): parsed calls go to the client directly (a value holding
+  `</parameter>` or Hy4 tags no longer truncates or leaks into the answer), a call cut by length / cancel is dropped
+  instead of sent half-made, and `reasoning_effort` none / off / minimal / false now turns thinking off.
 
 ### Think-less edits: Concept's weight-space programming, Looped-Qwen3.8-27B, Inkling and QFN ports; Hy4 on two cards without P2P (2 Dec)
 
