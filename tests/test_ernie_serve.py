@@ -6,6 +6,7 @@ ERNIE_REF_DIR=<the model's HF folder> also checks the vendored renderer against 
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -14,8 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from serve.ernie import (CALL, END, THINK, THINK_END, ErnieOutputParser, ErnieTranslator, effort_of,  # noqa: E402
-                         render, to_ernie_force)
+from serve.ernie import (CALL, CALL_END, END, MASK, START, THINK, THINK_END, ErnieOutputParser,  # noqa: E402
+                         ErnieTranslator, effort_of, render, to_ernie_force)
 
 TOOLS = [{"type": "function", "function": {
     "name": "get_weather", "description": "the weather",
@@ -123,6 +124,90 @@ class ParseTest(unittest.TestCase):
     def test_force_spelling(self):
         self.assertEqual(to_ernie_force("<tool_call>\n<function=get_weather>\n"),
                          CALL + '\n<invoke name="get_weather">')
+
+    def test_quoted_ernie_markers_stay_verbatim_in_one_shot_and_streaming(self):
+        code = f"a {THINK} b {THINK_END} c {CALL} d {START} e {END} f {MASK} g"
+        raw = (THINK_END + CALL + f'\n<invoke name="write_file"><parameter name="content">{code}</parameter>'
+               + '</invoke>\n' + CALL_END + END)
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {
+            "content": {"type": "string"}}}}]
+        for step in (None, 1, 2, 5, 11):
+            with self.subTest(step=step):
+                r, c, calls = parse(raw, tools=tools, step=step)
+                self.assertEqual((r, c.strip(), calls), ("", "", [("write_file", {"content": code})]))
+
+    def test_invoke_tags_inside_parameter_values_do_not_truncate_call(self):
+        snippet = 'end = text.find("</invoke>", m.end())\nexample = \'<invoke name="nested">x</invoke>\''
+        raw = (THINK_END + CALL
+               + f'\n<invoke name="write_file"><parameter name="content">{snippet}</parameter>'
+               + '<parameter name="path">serve/ernie.py</parameter></invoke>\n' + CALL_END)
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {
+            "content": {"type": "string"}, "path": {"type": "string"}}}}]
+        for step in (None, 1, 3, 7):
+            with self.subTest(step=step):
+                _, c, calls = parse(raw, tools=tools, step=step)
+                self.assertEqual(c.strip(), "")
+                self.assertEqual(calls, [("write_file", {"content": snippet, "path": "serve/ernie.py"})])
+
+        # A truncated invoke whose parameter value contained </invoke> is still unclosed and dropped
+        truncated = (THINK_END + CALL
+                     + '\n<invoke name="write_file"><parameter name="content">see </invoke></parameter>')
+        self.assertEqual(parse(truncated, tools=tools, reason="length")[2], [])
+
+        # An invoke with an unclosed parameter before </invoke> is malformed and dropped rather than emitted partial
+        unclosed_param = (THINK_END + CALL
+                          + '\n<invoke name="write_file"><parameter name="path">a.py</parameter>'
+                          + '<parameter name="content">cut</invoke>\n' + CALL_END)
+        self.assertEqual(parse(unclosed_param, tools=tools)[2], [])
+
+        # An unclosed earlier invoke is discarded while a complete following invoke still parses
+        recovered = (THINK_END + CALL
+                     + '\n<invoke name="broken"><parameter name="a">1</parameter>\n'
+                     + '<invoke name="get_weather"><parameter name="city">Perth</parameter></invoke>\n' + CALL_END)
+        self.assertEqual(parse(recovered, tools=FLAT)[2], [("get_weather", {"city": "Perth"})])
+
+    def test_direct_call_emission_keeps_special_keys_qwen_tags_aliases_and_stream_events(self):
+        qwen_text = "x = '</function>\\n</tool_call>'\n<parameter=raw>\n"
+        raw = (THINK_END + CALL
+               + f'\n<invoke name="mcp_fs__write"><parameter name="a>b">val</parameter>'
+               + f'<parameter name="content">{qwen_text}</parameter>'
+               + '<parameter name="flag">true</parameter>'
+               + '<parameter name="empty"></parameter>'
+               + '<parameter name="newlines">\nline1\n</parameter>'
+               + '<parameter name="count">3</parameter></invoke>\n' + CALL_END)
+        tools = [{"name": "mcp_fs.write", "parameters": {"type": "object", "properties": {
+            "a>b": {"type": "string"}, "content": {"type": "string"}, "flag": {"type": "string"},
+            "empty": {"type": "string"}, "newlines": {"type": "string"}, "count": {"type": "integer"}}}}]
+        want = {"a>b": "val", "content": qwen_text, "flag": "true", "empty": "", "newlines": "\nline1\n", "count": 3}
+        for step in (None, 1, 4):
+            with self.subTest(step=step):
+                _, c, calls = parse(raw, tools=tools, step=step)
+                self.assertEqual((c.strip(), calls), ("", [("mcp_fs.write", want)]))
+
+        for stream_tools in (True, False):
+            p = ErnieOutputParser(thinking=True, tools=tools, stream_tools=stream_tools, recover=True)
+            evs = p.feed(raw) + p.finish("stop")
+            kinds = [e.kind for e in evs if e.kind in ("tool_start", "tool_args", "tool_call")]
+            if stream_tools:
+                self.assertEqual(kinds, ["tool_start", "tool_args", "tool_call"])
+                start_ev, args_ev, call_ev = [e for e in evs if e.kind in ("tool_start", "tool_args", "tool_call")]
+                self.assertEqual(start_ev.call.id, call_ev.call.id)
+                self.assertEqual(args_ev.call.id, call_ev.call.id)
+                self.assertEqual(json.loads(args_ev.text), want)
+            else:
+                self.assertEqual(kinds, ["tool_call"])
+
+    def test_text_ending_in_angle_bracket_before_call_is_flushed_in_order(self):
+        raw = (THINK_END + "a <" + CALL
+               + '\n<invoke name="get_weather"><parameter name="city">Hobart</parameter></invoke>\n' + CALL_END)
+        p = ErnieOutputParser(thinking=True, tools=FLAT, stream_tools=True, recover=True)
+        evs = p.feed(raw) + p.finish("stop")
+        kinds = [e.kind for e in evs if e.kind in ("content", "tool_start", "tool_call")]
+        self.assertEqual(kinds[0], "content")
+        self.assertLess(kinds.index("content"), kinds.index("tool_start"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "a <")
+        self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                         [("get_weather", {"city": "Hobart"})])
 
 
 if __name__ == "__main__":
