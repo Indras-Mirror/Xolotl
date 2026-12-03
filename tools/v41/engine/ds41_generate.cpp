@@ -182,8 +182,10 @@ std::vector<int> parse_csv(const std::string & s) {
 
 // --loop-adapter: the layer order of one pass.  Without a loop adapter, 0 .. n_layer-1.  With one: the prelude,
 // loop_anchor, the core T times (loop_next before every pass after the first), loop_coda, then the coda and the rest.
+// The tier is told where the core loops back (set_next_layer), so its next-layer prestage arms the layer that really
+// runs next and every pass of a core layer gets the same expert kernels (the bits of the first pass).
 template <class F>
-static bool ds41_layer_walk(Ds41Dense & d, int n_layer, F layer, std::string & ferr) {
+static bool ds41_layer_walk(Ds41Dense & d, Ds41MoeTier & t, int n_layer, F layer, std::string & ferr) {
     if (!d.loop_on()) {
         for (int l = 0; l < n_layer; ++l) if (!layer(l)) return false;
         return true;
@@ -193,7 +195,9 @@ static bool ds41_layer_walk(Ds41Dense & d, int n_layer, F layer, std::string & f
     if (!d.loop_anchor()) { ferr = d.last_error(); return false; }
     for (int p = 0; p < T; ++p) {
         if (p > 0 && !d.loop_next(p)) { ferr = d.last_error(); return false; }
-        for (int l = lo; l < hi; ++l) if (!layer(l)) return false;
+        if (p + 1 < T) t.set_next_layer(hi - 1, lo);
+        else t.set_next_layer(-1, -1);
+        for (int l = lo; l < hi; ++l) if (!layer(l)) { t.set_next_layer(-1, -1); return false; }
     }
     if (!d.loop_coda()) { ferr = d.last_error(); return false; }
     for (int l = hi; l < n_layer; ++l) if (!layer(l)) return false;
@@ -1266,7 +1270,7 @@ int main(int argc, char ** argv) {
             return true;
         };
         int cur_st = 0;
-        if (!ds41_layer_walk(pipe.dense(0), n_layer, [&](int l) -> bool {
+        if (!ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
                 const int st = ds41_stage_for_layer(pipe, l);
                 if (pipe.enabled() && st != cur_st) {
                     if (!ds41_sync_stages(pipe, cur_st, st, 0, 1, ferr)) return false;
@@ -2130,7 +2134,7 @@ int main(int argc, char ** argv) {
                 Ds41Dense * cur_dense = &pipe.dense(0);
                 Ds41MoeTier * cur_tier = &pipe.tier(0);
                 int cur_st = 0;
-                if (!ds41_layer_walk(pipe.dense(0), n_layer, [&](int l) -> bool {
+                if (!ds41_layer_walk(pipe.dense(0), pipe.tier(0), n_layer, [&](int l) -> bool {
                     if (stop_prefill()) return false;
                     const int st = ds41_stage_for_layer(pipe, l);
                     if (pipe.enabled() && st != cur_st) {
