@@ -19302,6 +19302,23 @@ int main(int argc, char** argv) {
                     if (f) std::fclose(f);
                 }
             }
+            // Diagnostics (STRATA_SPEC_TOPK=PATH): the top 8 logits of every accepted row, one text line per generated
+            // position ("pos id:logit ..."), so two runs' logit drift and a flip's margin can be compared where
+            // --dump-logits cannot reach (a native pack never runs the per-token loop).  Off: no cost.
+            if (static std::FILE* topk_f = [] { const char* e = std::getenv("STRATA_SPEC_TOPK"); return e ? std::fopen(e, "w") : nullptr; }();
+                topk_f != nullptr) {
+                std::vector<float> row((size_t) ver.vocab());
+                for (int i = 0; i <= a && (int64_t) produced.size() + i < max_new; ++i) {
+                    if (!ver.copy_logits(i, row.data())) break;
+                    std::vector<int> idx(row.size());
+                    for (size_t k = 0; k < idx.size(); ++k) idx[k] = (int) k;
+                    std::partial_sort(idx.begin(), idx.begin() + 8, idx.end(), [&](int x, int y) { return row[(size_t) x] > row[(size_t) y]; });
+                    std::fprintf(topk_f, "%lld", (long long) (produced.size() + (size_t) i));
+                    for (int k = 0; k < 8; ++k) std::fprintf(topk_f, " %d:%.6f", idx[(size_t) k], row[(size_t) idx[(size_t) k]]);
+                    std::fputc('\n', topk_f);
+                }
+                std::fflush(topk_f);
+            }
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             std::thread adapt_thr;
