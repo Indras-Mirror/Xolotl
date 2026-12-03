@@ -1,51 +1,83 @@
 # Qwen 4: getting ready for day one
 
-Qwen 4 isn't out yet (no weights, no model cards, no official config as of 30 Oct 2026). This page is what we know
-from public code and how Xolotl plans to run it, so support can land as close to release day as possible. Everything
-below the engine plan is unconfirmed until the real `config.json` and weights appear, and it will be corrected then.
+No Qwen 4 weights yet (4 Dec 2026). What changed on 3 Dec: transformers merged the Qwen 4 model code
+([huggingface/transformers#51678](https://github.com/huggingface/transformers/pull/51678)), so the architecture is no
+longer a leak. This page is what that code says, what earlier public code reported about the sizes, and where Xolotl
+stands. Sizes stay unconfirmed until the real `config.json` appears.
 
-## What's been seen in public code
+## What transformers says (3 Dec)
 
-| source | what it shows |
-|---|---|
-| Intel XPU kernels PR for vLLM (analytics-zoo `vllm-xpu-kernels` #22, 19-22 Oct; the repo has since gone private, a Wayback copy exists) | kernels for **Qwen4-27B dense** next to Qwen3.8-Flash-Next: "H5120 / dense HC", QSA with 24 Q / 4 KV heads. It also says the Qwen4 QSA weights weren't provided, so those kernels were tested on the config and the math only |
-| NInfer design notes (`Neroued/ninfer`, `docs/designs/qwen4-27b-*.md`, 27 Oct) | a full Qwen4-27B config table derived from that PR (below) |
-| Qwen Code (28 Oct) | every `qwen4*` model id gets a 1M-token context default (a placeholder until the real catalog) |
-| model names in various PRs | qwen4-max, qwen4-plus, qwen4-coder-plus, qwen4-omni-120b-think, Qwen4.0-Max |
+Two models, both built on **Qwen4Exp**, the Qwen3.8-Flash-Next architecture Xolotl already runs:
 
-## Qwen4-27B (dense), as reported
+| | `qwen4_moe` (Qwen4MoeFor…) | `qwen4` (Qwen4For…, dense) |
+|---|---|---|
+| decoder layer | Qwen4Exp's, unchanged | Qwen4Exp's without PLE |
+| attention | Gated DeltaNet on 3 of every 4 layers, QSA sparse "indexed attention" on every 4th | the same |
+| residual | 4-stream hyper-connections (low-rank mixer), a final mixer | the same |
+| FFN | routed experts + shared expert | dense SwiGLU (`mlp.gate_proj / up_proj / down_proj`) |
+| PLE n-gram embeddings | only if `ple_layer_ids` is set | none |
+| DeltaNet output gate | `output_gate_type`, else `hidden_act` (Flash-Next: sigmoid; class default: SiLU) | the same |
+| vision | Qwen4Exp's tower | the same |
+
+The class defaults (2048 wide, 40 layers, indexer 4 x 256 for the MoE, 16 x 256 for dense) are placeholders, not the
+release sizes.
+
+## Qwen4-27B (dense), as reported before the transformers code
+
+From an Intel XPU kernels PR for vLLM (analytics-zoo `vllm-xpu-kernels` #22, 19-22 Oct, since made private) and the
+NInfer design notes built on it (`Neroued/ninfer`, `docs/designs/qwen4-27b-*.md`, 27 Oct). Unconfirmed:
 
 | | |
 |---|---|
 | layers | 64, repeating GDN, GDN, GDN, QSA; plus one MTP layer |
-| hidden / FFN | 5120 / 14336 SwiGLU, **dense (no MoE)** |
-| hyper-connections | 4 residual streams (width 20480), low rank 640, two per layer plus a final mixer |
+| hidden / FFN | 5120 / 14336 SwiGLU, dense |
+| hyper-connections | 4 residual streams (width 20480), low rank 640 |
 | GDN | 16 QK heads, 48 V heads, head dim 128, conv kernel 4 |
 | QSA | 24 Q / 4 KV heads, head dim 256, sigmoid output gate; indexer 4 heads x 128, 4-token blocks, 2048-token budget |
 | RoPE | theta 1e7, 64 rotary dims, interleaved MRoPE |
 | vocab / context | 248320 / 262144 |
-| PLE (n-gram table) | none |
 
-It's the same family as Qwen3.8-Flash-Next (`qwen4exp`: hyper-connections, GDN, QSA), just dense and wider, without
-the MoE and the PLE table.
+This matches the transformers `qwen4` class in structure. Other names seen in public code: qwen4-max, qwen4-plus,
+qwen4-coder-plus, qwen4-omni-120b-think. A "Qwen4-35B-A3B" GGUF circulating under the Qwen4 name has no source in any
+canonical repository; do not download Qwen4 files from outside the `Qwen` organisation.
 
-## How Xolotl will run it
+## Ready: conversion
 
-**Qwen 4 Flash / Next-style MoE.** If it keeps the `qwen4exp` architecture (which is what Qwen3.8-Flash-Next is, and
-it's a fair bet), the `strata` engine runs it today: hyper-connections, GDN, QSA, the routed experts and PLE are all
-there. Day one should mostly be checking the converter output and the metadata, then quants.
+`tools/qwen4/convert_qwen4.py` is llama.cpp's `convert_hf_to_gguf.py` plus the Qwen 4 classes, same arguments. It
+writes `general.architecture = qwen4exp` (dense is told apart by the absent `expert_count`, no-PLE by the absent PLE
+keys) and fixes what the vendored Qwen4Exp converter gets wrong on a transformers-saved Qwen 4 config:
 
-**Qwen4-27B dense** goes into `xolotl-dense` (formerly `strata-dense`, the engine behind the Qwen3.8-27B dense port). What it needs:
+- `layer_types` saved as `indexed_attention`: the old converter only counted `full_attention` and wrote an all-zero
+  compress-ratio array, a model with no QSA layer, without an error;
+- `ple_layer_ids` missing or null (the dense config deletes it) is "no PLE", not a crash;
+- the dense FFN tensors map (`ffn_gate / ffn_up / ffn_down`);
+- a checkpoint without `mtp.*` tensors converts without an MTP block instead of failing an assert; with them, the MTP
+  block converts as Flash-Next's does;
+- `qwen4exp.ssm.output_gate` (`sigmoid` | `silu`) is written for the engine.
 
-1. **The hyper-connection residual** around every GDN / QSA / FFN block and the final mixer. The generic HC kernels
-   (`gr_read` / `gr_write`) already take the geometry at runtime, so hidden 5120 / rank 640 works on them as is. The
-   tuned fused HC kernel (`src/kernels/cuda/fused_gr.cu`) is compiled for 2560 / 320 only; templating it on the
-   geometry is a speed-up that can follow.
-2. **QSA attention** in place of full attention, reusing the `strata` QSA kernels (their shapes are runtime too; the
-   27B changes only the KV head count, 2 to 4).
-3. **MTP** with the HC stem, plus the loader / metadata keys once the real GGUF naming is known.
-4. A test at the exact geometry on random weights before the real weights land, then the real thing.
+Tested on tiny random-init checkpoints made with transformers main (b725e7712): Qwen4-MoE with and without PLE, dense
+Qwen 4, and both with an MTP block grafted in Flash-Next's real 31-tensor layout. All five convert, and the GGUFs carry
+the QSA ratios `[0,0,0,4,…]`, the PLE layer where there is one, the dense or expert FFN and the MTP layer.
 
-Quants for both will go up on Hugging Face as soon as they pass our quality gates.
+## Not ready yet: the engines
 
-*Last updated 30 Oct 2026.*
+**MoE (`strata`).** The qwen4exp engine runs hyper-connections, GDN, QSA, routed experts, PLE and MTP, but it is
+compiled for Flash-Next's exact shape (2560 wide, 48 layers, 24 / 2 heads, indexer 4 x 128, 512 experts, rank 320) and
+`--native` requires the PLE table. A Qwen 4 MoE at Flash-Next's shape needs only the metadata checks; at any other
+shape it needs PLE-optional loading, the SiLU output gate when the config asks for it, and the geometry (a retargeted
+build or runtime shapes for the prompt path, the fused hyper-connection read and the QSA selector / indexer kernels).
+
+**Dense (`xolotl-dense`).** It reads its geometry at run time and already runs the hyper-connection residual and the
+final mixer (the generic `gr_read` / `gr_write` kernels take any width; the tuned fused kernel is 2560 / 320 only).
+Still to add:
+
+1. **QSA attention** in place of full attention. The reported 27B indexer is 4 x 128, the shape `strata`'s QSA
+   selector and indexer are compiled for, so those kernels port as they are; the QSA decode attention is tuned for
+   24 Q / 2 KV and needs its generic path for 24 / 4.
+2. **MTP** with the hyper-connection stem, once the real tensor layout is known (the transformers code has no MTP
+   module).
+3. A test at the exact geometry on random weights (the tiny checkpoints above, scaled up), then the real thing.
+
+Quants for both go up on Hugging Face as soon as they pass our quality gates.
+
+*Last updated 4 Dec 2026.*
