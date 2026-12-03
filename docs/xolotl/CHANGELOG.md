@@ -37,6 +37,13 @@ default off). Without the flag nothing changes.
   Jason Titus (jasontitus/loopedqwen, dsv41-loop-eval), Niko1221 (Strata), Apple (LoopCD, arXiv:2610.02185).
 
 
+### Inkling serve: tool calls emitted straight from the parsed JSON (4 Dec, PR #170)
+
+Pybsama's fix: Inkling-2-Mini's JSON tool calls no longer round-trip through Qwen XML, so a string argument holding
+`</parameter>` or an Inkling marker stays intact, JSON strings like `"true"` / `"42"` keep their type, keys with `>`
+parse, and zero-argument calls with omitted or null `args` are kept. 15 new regression subtests; the serve suites pass
+(249 passed here with the model packs). Thanks @Pybsama.
+
 ### Qwen 4: the converter is ready (4 Dec)
 
 transformers merged Qwen 4 (#51678, 3 Dec). Both Qwen 4 (dense) and Qwen4-MoE are built on Qwen4Exp, the
