@@ -86,6 +86,14 @@ struct Ds41DenseConfig {
     int cuda_device = -1;   ///< CUDA ordinal (for peer copies); -1 = unknown
     /// Layers below layer_lo whose KV / indexer state is copied from the previous pipeline stage at handoff.
     std::vector<int64_t> shadow_layers;
+    /// --loop-adapter FILE (opt-in): a looped DeepSeek-V4.1 adapter (tools/v41/loop/dsv41_loop_to_gguf.py; jasontitus's
+    /// dsv41-loop-eval release).  Layers [core_lo, core_hi) run loop_passes times per token; pass p >= 1 starts from
+    /// WorkspaceEntry(anchor, pass p-1's output), uses the anchor's attention pre-mix, carries the core LoRA and its own
+    /// 128-row window rings (the core layers only read the compressed KV of layers below them); the coda layers carry
+    /// their LoRA.  Empty = off: no tensor, graph node or key changes.
+    std::string loop_adapter;
+    int   loop_passes = 2;
+    float loop_cd_omega = 0.0f;   ///< LoopCD-Hidden (arXiv 2610.02185) before the coda, against the previous pass
 };
 
 class Ds41Dense {
@@ -353,6 +361,16 @@ public:
     bool dfly2_tap(int il, int col, ggml_tensor ** raw, ggml_tensor ** comp, std::vector<int32_t> & sel,
                    std::vector<float> & mask, int * K);
     bool read_pre_col(int col, std::vector<float> & pre);
+    /// ---- --loop-adapter (cfg.loop_adapter).  The driver runs layers 0..core_lo-1, loop_anchor(), then for p = 0..T-1
+    /// the core layers (loop_next(p) before every pass p >= 1), then loop_coda() and the coda + the rest.  Every call is
+    /// over the current pass's columns [0, n).  Fused finish+next-layer graphs must not cross these calls.
+    bool loop_on() const;
+    int  loop_passes() const;
+    int  loop_core_lo() const;
+    int  loop_core_hi() const;
+    bool loop_anchor();          ///< after finish(core_lo - 1): keep the hc state and its pre-mix as the anchor
+    bool loop_next(int p);       ///< after pass p-1's finish(core_hi - 1): entry -> hc state, anchor pre-mix, pass p
+    bool loop_coda();            ///< after the last pass: LoopCD (omega != 0), back to pass 0's rings
     /// The x state after begin (+ the Engram add of the layer `il`, when il is an Engram layer) - gate tap.
     const std::string & last_error() const;
     /// A loaded weight on the backend (nullptr if absent) - for sharing the trunk head with the DSpark draft stack.

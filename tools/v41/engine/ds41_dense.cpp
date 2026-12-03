@@ -10,6 +10,7 @@
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
+#include "gguf.h"
 #ifdef STRATA_ENABLE_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -470,8 +471,42 @@ struct Ds41Dense::Impl {
     std::vector<uint8_t> pf_meta;         // node structs of a pass graph with n > 1 (built per pass)
     Allo allo_dec, allo_pass;
     // slot: the batch slot whose state tensors the graph reads (the attention graphs; 0 for the others)
-    struct GKey { int il, kind; int64_t cap, n; int slot = 0; bool operator<(const GKey & o) const {
-        return std::tie(il, kind, cap, n, slot) < std::tie(o.il, o.kind, o.cap, o.n, o.slot); } };
+    // lp: the loop pass a core layer's graph runs (its rings + LoRA; --loop-adapter), 0 for every other graph
+    struct GKey { int il, kind; int64_t cap, n; int slot = 0; int lp = 0; bool operator<(const GKey & o) const {
+        return std::tie(il, kind, cap, n, slot, lp) < std::tie(o.il, o.kind, o.cap, o.n, o.slot, o.lp); } };
+    // ---- --loop-adapter (Ds41DenseConfig::loop_adapter): the looped core's weights, rings and boundary states
+    struct Loop {
+        bool on = false;
+        int T = 1, trained = 2, pass = 0;
+        int core_lo = 0, core_hi = 0, coda_lo = 0, coda_hi = 0;
+        float omega = 0.0f;
+        ggml_context * ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        std::map<std::string, ggml_tensor *> w;                 // loop.blk.{L}.{site}.{at,bt}, loop.entry.p{q}.*
+        std::vector<std::vector<ggml_tensor *>> raw, snap;      // [pass][layer - core_lo]; pass 0 = the layer's own
+        ggml_tensor * anc_x = nullptr, * anc_pre = nullptr, * s_prev = nullptr;   // [D, HC, AC], [HC, AC], [D, HC, AC]
+        int64_t cols = 0;
+    } lp;
+    bool lora_on(int64_t il) const {
+        return lp.on && ((il >= lp.core_lo && il < lp.core_hi && lp.pass > 0) || (il >= lp.coda_lo && il < lp.coda_hi));
+    }
+    int lp_key(int64_t il) const { return lp.on && il >= lp.core_lo && il < lp.core_hi ? lp.pass : 0; }
+    ggml_tensor * LW(int64_t il, const char * site, const char * ab) const {
+        const auto it = lp.w.find("loop.blk." + std::to_string(il) + "." + site + "." + ab);
+        return it == lp.w.end() ? nullptr : it->second;
+    }
+    void set_loop_pass(int p) {   // the core layers' rings of pass p (pointers only: the graphs are keyed by lp)
+        if (!lp.on || p == lp.pass) return;
+        for (int j = 0; j < lp.core_hi - lp.core_lo; ++j) {
+            ly[(size_t) (lp.core_lo + j)].raw = lp.raw[(size_t) p][(size_t) j];
+            ly[(size_t) (lp.core_lo + j)].raw_snap = lp.snap[(size_t) p][(size_t) j];
+        }
+        lp.pass = p;
+    }
+    template <class F> void for_loop_rings(F f) const {   // the extra passes' rings (pass 0's are the layers' own)
+        for (size_t p = 1; p < lp.raw.size(); ++p)
+            for (size_t j = 0; j < lp.raw[p].size(); ++j) f(lp.raw[p][j], lp.snap[p][j]);
+    }
     std::map<GKey, ggml_cgraph *> graphs;
     // pass graphs with 1 < n <= kPassGraphN (the DSpark verify widths: t + depth-4 drafts + a re-fed row), cached
     // like the n = 1 ones instead of built + allocated per layer per pass (DS41_PASS_GRAPHS=0: per pass, as before).
@@ -488,6 +523,8 @@ struct Ds41Dense::Impl {
     std::map<std::pair<int, int>, std::vector<ggml_tensor *>> fpredict_ahead; // finish_predict_ahead extra outputs
 
     ~Impl() {
+        if (lp.buf) ggml_backend_buffer_free(lp.buf);
+        if (lp.ctx) ggml_free(lp.ctx);
         if (ev_pred) ggml_backend_event_free(ev_pred);
         if (ev_route) ggml_backend_event_free(ev_route);
         if (rb_buf) ggml_backend_buffer_free(rb_buf);
@@ -1299,6 +1336,9 @@ static ggml_tensor * attn_core_slab(Ds41Dense::Impl & im, ggml_context * gc, con
 }
 
 // the shared expert (model.py Expert, clamped SwiGLU) of layer il on fn [D, n]
+static ggml_tensor * loop_lora(const Ds41Dense::Impl & im, ggml_context * gc, int il, const char * site, ggml_tensor * y,
+                               ggml_tensor * x);
+
 static ggml_tensor * shexp_ffn(Ds41Dense::Impl & im, ggml_context * gc, int il, ggml_tensor * fn) {
     const float lim = (float) im.g.swiglu_limit;
     // STRATA_SHEXP_GLU=1 (opt-in, one token): the same clamped SwiGLU (gate <= lim, up in [-lim, lim], silu(gate) * up)
@@ -1306,6 +1346,16 @@ static ggml_tensor * shexp_ffn(Ds41Dense::Impl & im, ggml_context * gc, int il, 
     // MMVQ launch for gate and up (the two clamps below keep it from matching).  Batches keep the old graph.
     static const bool shexp_glu = env_on("STRATA_SHEXP_GLU", false);
     static const bool passv_fuse = env_on("STRATA_PASSV_FUSE", false);
+    if (im.lora_on(il)) {   // --loop-adapter: w1 (gate) / w3 (up) LoRA before the clamps, w2 (down) on the activation
+        ggml_tensor * up = loop_lora(im, gc, il, "shexp_w3", ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn), fn);
+        ggml_tensor * gt = loop_lora(im, gc, il, "shexp_w1", ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn), fn);
+        if (lim > 0) {
+            up = ggml_clamp(gc, up, -lim, lim);
+            gt = ggml_clamp(gc, gt, NEG_INF, lim);
+        }
+        ggml_tensor * act = ggml_swiglu_split(gc, gt, up);
+        return loop_lora(im, gc, il, "shexp_w2", ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), act), act);
+    }
     if (shexp_glu && lim > 0 && (fn->ne[1] == 1 || (passv_fuse && fn->ne[1] <= 8))) {
         ggml_tensor * gt1 = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
         ggml_tensor * up1 = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
@@ -1413,6 +1463,71 @@ static ggml_tensor * ffn_write(const Ds41Dense::Impl & im, ggml_context * gc, gg
 
 // tail: build_attn without the FFN hc mixes, the shared expert and their writes (post_f / comb_f / shexp / pre_state)
 // - STRATA_ATTN_TAIL's single-token graphs, completed by build_attn_tail (=3: by the same ops at this graph's end)
+// ---- --loop-adapter: y + scale * ((x @ A) @ B) in F32 (dsv41_loop math_ops.lora_delta; scale folded into bt), when
+// layer il's graph carries its LoRA (a core layer on a pass >= 1, a coda layer) and the site has one; else y.
+static ggml_tensor * loop_lora(const Ds41Dense::Impl & im, ggml_context * gc, int il, const char * site, ggml_tensor * y,
+                               ggml_tensor * x) {
+    if (!im.lora_on(il)) return y;
+    ggml_tensor * at = im.LW(il, site, "at"), * bt = im.LW(il, site, "bt");
+    if (!at || !bt) return y;
+    ggml_tensor * xf = x->type == GGML_TYPE_F32 ? x : ggml_cast(gc, x, GGML_TYPE_F32);
+    if (!ggml_is_contiguous(xf)) xf = ggml_cont(gc, xf);
+    ggml_tensor * d = ggml_mul_mat(gc, bt, ggml_mul_mat(gc, at, xf));
+    if (!ggml_are_same_shape(d, y)) d = ggml_reshape(gc, d, y);
+    return ggml_add(gc, y, d);
+}
+
+// ---- --loop-adapter boundary graphs, over the pass's columns [0, n)
+// anchor <- hc state + its attention pre-mix (after layer core_lo - 1)
+static ggml_cgraph * build_loop_anchor(Ds41Dense::Impl & im, ggml_context * gc, int64_t n) {
+    B b { &im, gc, &im.g };
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, 64, false);
+    ggml_build_forward_expand(gf, ggml_cpy(gc, b.cols3(im.x_state, im.D, im.HC, n), b.cols3(im.lp.anc_x, im.D, im.HC, n)));
+    ggml_build_forward_expand(gf, ggml_cpy(gc, b.cols2(im.pre_state, im.HC, n), b.cols2(im.lp.anc_pre, im.HC, n)));
+    return gf;
+}
+
+// sqrt(mean(x^2) + 1e-6) per (stream, token): [1, HC, n]   (math_ops._rms)
+static ggml_tensor * loop_rms(ggml_context * gc, ggml_tensor * x, int64_t D) {
+    return ggml_sqrt(gc, ggml_scale_bias(gc, ggml_sum_rows(gc, ggml_sqr(gc, x)), 1.0f / (float) D, 1e-6f));
+}
+
+// pass p >= 1: s_prev <- hc state (pass p-1's output); hc state <- WorkspaceEntry(anchor, s_prev) of entry slot q;
+// pre-mix <- the anchor's (pre_lag).  math_ops.entry_apply, per hc stream, F32:
+//   ns = s / rms(s), na = a / rms(a), s_hat = ns * rms(a) / rms(ns), out = a + tanh(gs) (s_hat - a) + gm ([ns, na] A B)
+static ggml_cgraph * build_loop_entry(Ds41Dense::Impl & im, ggml_context * gc, int64_t n, int q) {
+    B b { &im, gc, &im.g };
+    const int64_t D = im.D, HC = im.HC;
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, 256, false);
+    const std::string e = "loop.entry.p" + std::to_string(q) + ".";
+    ggml_tensor * at = im.lp.w.at(e + "at"), * bt = im.lp.w.at(e + "bt"), * tgs = im.lp.w.at(e + "tgs"), * gm = im.lp.w.at(e + "gm");
+    // s_prev first, and every read below goes through the copy's node (a dependency, not just graph order)
+    ggml_tensor * sp = ggml_cpy(gc, b.cols3(im.x_state, D, HC, n), b.cols3(im.lp.s_prev, D, HC, n));
+    ggml_build_forward_expand(gf, sp);
+    ggml_tensor * a = b.cols3(im.lp.anc_x, D, HC, n);
+    ggml_tensor * ns = ggml_rms_norm(gc, sp, 1e-6f);
+    ggml_tensor * na = ggml_rms_norm(gc, a, 1e-6f);
+    ggml_tensor * s_hat = ggml_mul(gc, ns, ggml_div(gc, loop_rms(gc, a, D), loop_rms(gc, ns, D)));
+    ggml_tensor * pair = ggml_reshape_2d(gc, ggml_concat(gc, ns, na, 0), 2 * D, HC * n);
+    ggml_tensor * delta = ggml_reshape_3d(gc, ggml_mul_mat(gc, bt, ggml_mul_mat(gc, at, pair)), D, HC, n);
+    ggml_tensor * out = ggml_add(gc, ggml_add(gc, a, ggml_mul(gc, ggml_sub(gc, s_hat, a), tgs)), ggml_mul(gc, delta, gm));
+    ggml_build_forward_expand(gf, ggml_cpy(gc, out, b.cols3(im.x_state, D, HC, n)));
+    ggml_build_forward_expand(gf, ggml_cpy(gc, b.cols2(im.lp.anc_pre, HC, n), b.cols2(im.pre_state, HC, n)));
+    return gf;
+}
+
+// LoopCD-Hidden (math_ops.loop_cd): m + w (m - ref), rescaled to rms(m) per (stream, token); ref = the previous pass
+static ggml_cgraph * build_loop_cd(Ds41Dense::Impl & im, ggml_context * gc, int64_t n) {
+    B b { &im, gc, &im.g };
+    const int64_t D = im.D, HC = im.HC;
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, 64, false);
+    ggml_tensor * m = b.cols3(im.x_state, D, HC, n);
+    ggml_tensor * pushed = ggml_add(gc, m, ggml_scale(gc, ggml_sub(gc, m, b.cols3(im.lp.s_prev, D, HC, n)), im.lp.omega));
+    ggml_tensor * out = ggml_mul(gc, pushed, ggml_div(gc, loop_rms(gc, m, D), loop_rms(gc, pushed, D)));
+    ggml_build_forward_expand(gf, ggml_cpy(gc, out, b.cols3(im.x_state, D, HC, n)));
+    return gf;
+}
+
 static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il, int64_t n, int64_t col0 = 0,
                                 bool late_shexp = false, bool tail = false) {
     // tail (STRATA_ATTN_TAIL): build_attn without the FFN hc mixes, the shared expert and their writes (post_f /
@@ -1488,8 +1603,10 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
             kv_m = ggml_view_2d(gc, m, rkv, n, m->nb[1], (size_t) rqa * m->nb[0]);
         }
     }
-    ggml_tensor * qr = b.rms_w(qa_m ? qa_m : ggml_mul_mat(gc, im.BL(il, "attn_q_a.weight"), xn), im.BL(il, "attn_q_a_norm.weight"));
-    ggml_tensor * q = ggml_reshape_3d(gc, ggml_mul_mat(gc, im.BL(il, "attn_q_b.weight"), qr), DH, NH, n);
+    // --loop-adapter LoRA: wq_a / wkv on the norm's input (xn), before their norms; wq_b on qr (dsv41_loop plugin hooks)
+    ggml_tensor * qr = b.rms_w(loop_lora(im, gc, il, "wq_a", qa_m ? qa_m : ggml_mul_mat(gc, im.BL(il, "attn_q_a.weight"), xn), xn),
+                               im.BL(il, "attn_q_a_norm.weight"));
+    ggml_tensor * q = ggml_reshape_3d(gc, loop_lora(im, gc, il, "wq_b", ggml_mul_mat(gc, im.BL(il, "attn_q_b.weight"), qr), qr), DH, NH, n);
     q = b.rope(q, pos, r);
 
     // ---- the attention core runs per GROUP: the pass's columns of one conversation (one batch slot) on that slot's own
@@ -1506,7 +1623,8 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     }
 
     // ---- window K (= V) projection (every row); per group: [ring | the group's rows] -> each query's SWA rows
-    ggml_tensor * kv = b.rms_w(kv_m ? kv_m : ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), im.BL(il, "attn_kv_a_norm.weight"));
+    ggml_tensor * kv = b.rms_w(loop_lora(im, gc, il, "wkv", kv_m ? kv_m : ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), xn),
+                               im.BL(il, "attn_kv_a_norm.weight"));
     kv = b.rope(ggml_reshape_3d(gc, kv, DH, 1, n), pos, r);
     ggml_tensor * kv2 = ggml_reshape_2d(gc, kv, DH, n);
     if (im.cfg.act_quant) kv2 = fake_quant(gc, ggml_cont(gc, kv2), Ds41Quant::FP8_POW2_32);   // model.py _window_kv
@@ -1769,8 +1887,14 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     // grouped output LoRA (model.py: einsum over groups) then wo_b
     o = ggml_permute(gc, ggml_reshape_3d(gc, o, im.OGD, im.OG, n), 0, 2, 1, 3);               // [OGD, n, OG]
     ggml_tensor * wo_a = ggml_reshape_3d(gc, im.BL(il, "attn_output_a.weight"), im.OGD, im.OL, im.OG);
-    ggml_tensor * oa = ggml_permute(gc, ggml_mul_mat(gc, wo_a, o), 0, 2, 1, 3);              // [OL, OG, n]
-    ggml_tensor * attn = ggml_mul_mat(gc, im.BL(il, "attn_output_b.weight"), b.flat2(oa, im.OL * im.OG, n));   // [D, n]
+    ggml_tensor * oa_g = ggml_mul_mat(gc, wo_a, o);                                            // [OL, n, OG]
+    if (im.lora_on(il) && im.LW(il, "wo_a", "at")) {   // --loop-adapter: per head group (grouped_wo_a_lora_delta)
+        ggml_tensor * og = ggml_cont(gc, o);                                                   // [OGD, n, OG]
+        oa_g = ggml_add(gc, oa_g, ggml_mul_mat(gc, im.LW(il, "wo_a", "bt"), ggml_mul_mat(gc, im.LW(il, "wo_a", "at"), og)));
+    }
+    ggml_tensor * oa = ggml_permute(gc, oa_g, 0, 2, 1, 3);                                     // [OL, OG, n]
+    ggml_tensor * oa_flat = b.flat2(oa, im.OL * im.OG, n);
+    ggml_tensor * attn = loop_lora(im, gc, il, "wo_b", ggml_mul_mat(gc, im.BL(il, "attn_output_b.weight"), oa_flat), oa_flat);   // [D, n]
     attn = ablate(im, gc, attn, Ds41DenseConfig::kAblAttn);
 
     // ---- hc_post(attention) -> FFN hc: its mixes give the next layer's pre-mix; its input uses the attention's
@@ -2269,6 +2393,137 @@ const Ds41Geometry & Ds41Dense::geom() const { return p_->g; }
 ggml_tensor * Ds41Dense::weight(const std::string & name) const { return p_->w.get(name); }
 int64_t Ds41Dense::n_layer() const { return p_->nl; }
 ggml_backend_t Ds41Dense::backend() const { return p_->backend; }
+// ================================================================== --loop-adapter (Ds41DenseConfig::loop_adapter)
+
+static bool tail_flush(Ds41Dense::Impl & im);
+
+static bool init_loop(Ds41Dense::Impl & im, const Ds41DenseConfig & cfg, int n_slots, std::string & err) {
+    auto & L = im.lp;
+    if (n_slots > 1 || cfg.head_only || im.layer_lo != 0 || im.layer_hi != im.nl || !cfg.shadow_layers.empty()) {
+        err = "--loop-adapter: needs one batch slot and the whole model in one instance (no layer split / pipeline)";
+        return false;
+    }
+    ggml_context * meta = nullptr;
+    gguf_init_params gip = { true, &meta };
+    gguf_context * gg = gguf_init_from_file(cfg.loop_adapter.c_str(), gip);
+    if (!gg) { err = "--loop-adapter: cannot read " + cfg.loop_adapter; return false; }
+    auto u32 = [&](const char * k, int def) { const int64_t id = gguf_find_key(gg, k); return id < 0 ? def : (int) gguf_get_val_u32(gg, id); };
+    L.core_lo = u32("loop.core_lo", 24); L.core_hi = u32("loop.core_hi", 36);
+    L.coda_lo = u32("loop.coda_lo", L.core_hi); L.coda_hi = u32("loop.coda_hi", L.core_hi);
+    L.trained = std::max(2, u32("loop.trained_passes", 2));
+    L.T = std::max(2, std::min(8, cfg.loop_passes));
+    L.omega = cfg.loop_cd_omega;
+    const int ncore = L.core_hi - L.core_lo;
+    bool ok = L.core_lo > 0 && ncore > 0 && L.core_hi <= L.coda_lo && L.coda_hi <= im.nl;
+    for (int j = 0; ok && j < ncore; ++j) {
+        const auto & Y = im.ly[(size_t) (L.core_lo + j)];
+        ok = Y.raw && Y.raw_snap && !Y.kv_src && !Y.st_kv;   // a core layer writes only its window ring
+    }
+    if (!ok) { err = "--loop-adapter: the core / coda layers do not fit this model"; gguf_free(gg); ggml_free(meta); return false; }
+    const int64_t nt = gguf_get_n_tensors(gg);
+    ggml_init_params p = { ggml_tensor_overhead() * (size_t) (nt + 8 + 2 * ncore * L.T), nullptr, true };
+    L.ctx = ggml_init(p);
+    for (int64_t i = 0; i < nt; ++i) {
+        const char * name = gguf_get_tensor_name(gg, i);
+        ggml_tensor * t = ggml_dup_tensor(L.ctx, ggml_get_tensor(meta, name));
+        ggml_set_name(t, name);
+        L.w[name] = t;
+    }
+    L.raw.assign((size_t) L.T, std::vector<ggml_tensor *>((size_t) ncore));
+    L.snap = L.raw;
+    for (int j = 0; j < ncore; ++j) {
+        const auto & Y = im.ly[(size_t) (L.core_lo + j)];
+        L.raw[0][(size_t) j] = Y.raw;
+        L.snap[0][(size_t) j] = Y.raw_snap;
+        for (int q = 1; q < L.T; ++q) {
+            L.raw[(size_t) q][(size_t) j] = ggml_new_tensor_2d(L.ctx, Y.raw->type, Y.raw->ne[0], Y.raw->ne[1]);
+            L.snap[(size_t) q][(size_t) j] = ggml_new_tensor_2d(L.ctx, Y.raw->type, Y.raw->ne[0], Y.raw->ne[1]);
+        }
+    }
+    L.cols = std::max<int64_t>(1, im.S);
+    L.anc_x = ggml_new_tensor_3d(L.ctx, GGML_TYPE_F32, im.D, im.HC, L.cols);
+    L.anc_pre = ggml_new_tensor_2d(L.ctx, GGML_TYPE_F32, im.HC, L.cols);
+    L.s_prev = ggml_new_tensor_3d(L.ctx, GGML_TYPE_F32, im.D, im.HC, L.cols);
+    L.buf = ggml_backend_alloc_ctx_tensors(L.ctx, im.backend);
+    if (!L.buf) { err = "--loop-adapter: cannot allocate its weights / rings"; gguf_free(gg); ggml_free(meta); return false; }
+    ggml_backend_buffer_clear(L.buf, 0);
+    std::FILE * f = std::fopen(cfg.loop_adapter.c_str(), "rb");
+    std::vector<uint8_t> buf;
+    for (int64_t i = 0; f && i < nt; ++i) {
+        ggml_tensor * t = L.w[gguf_get_tensor_name(gg, i)];
+        buf.resize(ggml_nbytes(t));
+        ok = fseeko(f, (off_t) (gguf_get_data_offset(gg) + gguf_get_tensor_offset(gg, i)), SEEK_SET) == 0 &&
+             std::fread(buf.data(), 1, buf.size(), f) == buf.size();
+        if (!ok) break;
+        ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+    }
+    if (f) std::fclose(f);
+    gguf_free(gg);
+    ggml_free(meta);
+    if (!f || !ok) { err = "--loop-adapter: short read of " + cfg.loop_adapter; return false; }
+    // the shapes this model needs (the converter's layout: tools/v41/loop/dsv41_loop_to_gguf.py)
+    for (int q = 1; q < L.trained; ++q) {
+        const auto it = L.w.find("loop.entry.p" + std::to_string(q) + ".at");
+        if (it == L.w.end() || it->second->ne[0] != 2 * im.D) { err = "--loop-adapter: entry p" + std::to_string(q) + " missing / wrong size"; return false; }
+    }
+    ggml_tensor * qa = im.LW(L.core_lo, "wq_a", "at");
+    if (!qa || qa->ne[0] != im.D) { err = "--loop-adapter: core LoRA missing / not for this model"; return false; }
+    L.on = true;
+    std::fprintf(stderr, "ds41_dense: loop adapter %s: T=%d core [%d,%d) coda [%d,%d) trained passes %d, LoopCD omega %.2f, "
+                 "%zu tensors, %.1f MiB\n", cfg.loop_adapter.c_str(), L.T, L.core_lo, L.core_hi, L.coda_lo, L.coda_hi, L.trained,
+                 L.omega, L.w.size(), ggml_backend_buffer_get_size(L.buf) / 1048576.0);
+    return true;
+}
+
+// a boundary graph over the pass's columns: cached for one-token passes, built per call for prompt chunks
+template <class F>
+static bool loop_run(Ds41Dense::Impl & im, int kind, F build) {
+    const int64_t n = im.n;
+    if (n < 1 || n > im.lp.cols) { im.err = "loop: pass of " + std::to_string(n) + " columns (max " + std::to_string(im.lp.cols) + ")"; return false; }
+    if (!tail_flush(im)) return false;
+    if (n == 1) {
+        const Ds41Dense::Impl::GKey key { -1, kind, 0, 1 };
+        auto it = im.graphs.find(key);
+        if (it == im.graphs.end()) it = im.graphs.emplace(key, build(im.gctx, n)).first;
+        return im.compute(it->second, true);
+    }
+    std::vector<uint8_t> meta(ggml_tensor_overhead() * 512 + ggml_graph_overhead_custom(256, false));
+    ggml_init_params p = { meta.size(), meta.data(), true };
+    ggml_context * gc = ggml_init(p);
+    const bool ok = im.compute(build(gc, n), false);
+    ggml_free(gc);
+    return ok;
+}
+
+bool Ds41Dense::loop_on() const { return p_->lp.on; }
+int Ds41Dense::loop_passes() const { return p_->lp.on ? p_->lp.T : 1; }
+int Ds41Dense::loop_core_lo() const { return p_->lp.core_lo; }
+int Ds41Dense::loop_core_hi() const { return p_->lp.core_hi; }
+
+bool Ds41Dense::loop_anchor() {
+    Impl & im = *p_;
+    if (!im.lp.on) return true;
+    im.set_loop_pass(0);
+    return loop_run(im, 40, [&](ggml_context * c, int64_t n) { return build_loop_anchor(im, c, n); });
+}
+
+bool Ds41Dense::loop_next(int p) {
+    Impl & im = *p_;
+    if (!im.lp.on || p < 1 || p >= im.lp.T) { im.err = "loop_next: pass " + std::to_string(p); return false; }
+    const int q = std::min(p, im.lp.trained - 1);   // math_ops.entry_for_pass: a deeper pass reuses the last trained slot
+    if (!loop_run(im, 50 + q, [&](ggml_context * c, int64_t n) { return build_loop_entry(im, c, n, q); })) return false;
+    im.set_loop_pass(p);
+    return true;
+}
+
+bool Ds41Dense::loop_coda() {
+    Impl & im = *p_;
+    if (!im.lp.on) return true;
+    if (im.lp.omega != 0.0f && !loop_run(im, 41, [&](ggml_context * c, int64_t n) { return build_loop_cd(im, c, n); })) return false;
+    im.set_loop_pass(0);
+    return true;
+}
+
 const std::string & Ds41Dense::last_error() const { return p_->err; }
 bool Ds41Dense::vision() const { return p_->vision; }
 
@@ -2741,6 +2996,7 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
         for (auto & X : im.slots[(size_t) sl].ly)
             if (X.st_sc) { std::vector<float> v((size_t) (im.DH * 2), -1.0e30f); ggml_backend_tensor_set(X.st_sc, v.data(), 0, v.size() * 4); }
     im.stash_slot();   // slots[0] = slot 0's tensors too (slot_layer / slot_bytes read every slot the same way)
+    if (!cfg.loop_adapter.empty() && !init_loop(im, cfg, NS, err)) return false;
     if (im.rknob) set_route_select(env_rank("STRATA_RB_PROTECT"), env_rank("STRATA_RB_POOL"));   // all-zero knobs would protect everything
     // inputs (skipped on head_only: only the pass columns hold x / pre for the logits)
     if (!cfg.head_only) {
@@ -3230,6 +3486,7 @@ void Ds41Dense::engram_next(const int * tids, int n, int pos0) {
 bool Ds41Dense::begin(const int * tids, int n, int pos0) {
     Impl & im = *p_;
     im.drop_ahead();
+    im.set_loop_pass(0);   // --loop-adapter: a pass starts on the core layers' own rings
     if (n < 1 || n > im.NC || pos0 < 0 || pos0 + n > im.cfg.ctx_max) { im.err = "bad pass"; return false; }
     im.pos0 = pos0;
     im.n = n;
@@ -3371,6 +3628,7 @@ bool Ds41Dense::Impl::upload_rows(const Ds41Dense::Row * rows, int n) {
 bool Ds41Dense::begin_rows(const Row * rows, int n) {
     Impl & im = *p_;
     im.drop_ahead();
+    if (im.lp.on) { im.err = "begin_rows: not with --loop-adapter"; return false; }
     if (n < 1 || n > kMaxRows || n > im.NC) { im.err = "begin_rows: 1.." + std::to_string(std::min<int64_t>(kMaxRows, im.NC)) + " rows"; return false; }
     if (im.eng_batch) { im.err = "begin_rows: a pass's Engram reads are pending"; return false; }
     im.rgroups.clear();
@@ -3429,6 +3687,7 @@ bool Ds41Dense::begin_rows(const Row * rows, int n) {
 bool Ds41Dense::begin_batch(const int * tids, int B, int pos0) {
     Impl & im = *p_;
     im.drop_ahead();
+    if (im.lp.on) { im.err = "begin_batch: --loop-adapter runs prompts on the chunk path"; return false; }
     if (B < 1 || B > im.cfg.prompt_batch || B > im.NC || pos0 < 0 || pos0 + B > im.cfg.ctx_max) { im.err = "bad batch"; return false; }
     if (!im.upload_inputs(tids, B, pos0)) return false;
     im.pos0 = pos0; im.batch_pos0 = pos0; im.batch = B; im.n = B; im.col0 = 0;
@@ -3670,7 +3929,7 @@ static bool route_event(Ds41Dense::Impl & im) {
 
 // STRATA_ATTN_TAIL: queue layer il's tail graph (cached with its attention graph) behind what the stream holds
 static bool attn_tail_queue(Ds41Dense::Impl & im, int il) {
-    const auto it = im.graphs.find(Ds41Dense::Impl::GKey { il, 11, 0, 1 });
+    const auto it = im.graphs.find(Ds41Dense::Impl::GKey { il, 11, 0, 1, 0, im.lp_key(il) });
     if (it == im.graphs.end()) { im.err = "attn_router: no tail graph for layer " + std::to_string(il); return false; }
     if (!im.compute(it->second, true, true)) return false;
     im.tail_pending = true;
@@ -3732,19 +3991,19 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     const bool mcached = !im.rows_mode && pass_graphs_on(n);
     const bool tail = im.tail_on && n == 1 && !im.rows_mode;   // STRATA_ATTN_TAIL (the cached single-token graphs)
     if (cached) {
-        const Impl::GKey key = im.rows_mode ? Impl::GKey { il, 8, im.rows_sig, n, -1 } : Impl::GKey { il, 1, cap, 1, im.cur_slot };
+        const Impl::GKey key = im.rows_mode ? Impl::GKey { il, 8, im.rows_sig, n, -1 } : Impl::GKey { il, 1, cap, 1, im.cur_slot, im.lp_key(il) };
         auto it = im.graphs.find(key);
-        if (it == im.graphs.end() || (tail && !im.tail_in && !im.graphs.count(Impl::GKey { il, 11, 0, 1 }))) {
+        if (it == im.graphs.end() || (tail && !im.tail_in && !im.graphs.count(Impl::GKey { il, 11, 0, 1, 0, im.lp_key(il) }))) {
             if (!im.gctx_room()) im.reset_graphs();   // many slots' decode graphs: start the cache over (rebuilt lazily)
             it = im.graphs.find(key);
             if (it == im.graphs.end()) it = im.graphs.emplace(key, build_attn(im, im.gctx, il, n, 0, late && !tail, tail)).first;
             // the tail is built with its attention graph (before anything is queued: a reset here frees the buffers)
-            if (tail && !im.tail_in && !im.graphs.count(Impl::GKey { il, 11, 0, 1 }))
-                im.graphs.emplace(Impl::GKey { il, 11, 0, 1 }, build_attn_tail(im, im.gctx, il));
+            if (tail && !im.tail_in && !im.graphs.count(Impl::GKey { il, 11, 0, 1, 0, im.lp_key(il) }))
+                im.graphs.emplace(Impl::GKey { il, 11, 0, 1, 0, im.lp_key(il) }, build_attn_tail(im, im.gctx, il));
         }
         gf = it->second;
     } else if (mcached) {
-        gf = pass_graph(im, Impl::GKey { il, 1, cap, n, im.cur_slot }, [&](ggml_context * c) { return build_attn(im, c, il, n, 0, late); });
+        gf = pass_graph(im, Impl::GKey { il, 1, cap, n, im.cur_slot, im.lp_key(il) }, [&](ggml_context * c) { return build_attn(im, c, il, n, 0, late); });
     } else {
         im.pf_meta.resize(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
         ggml_init_params p = { im.pf_meta.size(), im.pf_meta.data(), true };
@@ -3786,7 +4045,7 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
         ggml_backend_synchronize(im.backend);
     }
     if (late && !tail) {   // queued behind the readback; the caller's tier work runs beside it, the finish graph behind it
-        ggml_cgraph * gs = pass_graph(im, Impl::GKey { il, 21, 0, n, -1 }, [&](ggml_context * c) { return build_shexp_late(im, c, il, n); });
+        ggml_cgraph * gs = pass_graph(im, Impl::GKey { il, 21, 0, n, -1, im.lp_key(il) }, [&](ggml_context * c) { return build_shexp_late(im, c, il, n); });
         if (!im.compute(gs, true, true)) return false;
     }
     if (im.o_xids) meter_add(im, 0, n);
@@ -3983,9 +4242,9 @@ bool Ds41Dense::finish_predict_attn(int il, const float * routed_sum, int next_i
     // next_il's attention graph as its attn_router would take it from the cache (built there on its first call: a
     // graph missing here goes the plain way)
     const int64_t r = im.ly[(size_t) next_il].ratio;
-    const auto ga = im.graphs.find(Impl::GKey { next_il, 1, r ? im.pass_cap[r] : 0, 1, im.cur_slot });
+    const auto ga = im.graphs.find(Impl::GKey { next_il, 1, r ? im.pass_cap[r] : 0, 1, im.cur_slot, im.lp_key(next_il) });
     const auto gp = im.graphs.find(Impl::GKey { next_il, 5, 0, 1 });
-    if (ga == im.graphs.end() || gp == im.graphs.end() || (im.tail_on && !im.tail_in && !im.graphs.count(Impl::GKey { next_il, 11, 0, 1 })))
+    if (ga == im.graphs.end() || gp == im.graphs.end() || (im.tail_on && !im.tail_in && !im.graphs.count(Impl::GKey { next_il, 11, 0, 1, 0, im.lp_key(next_il) })))
         return finish_predict(il, routed_sum, next_il, top_ids, n_top);
     if (routed_sum) ggml_backend_tensor_set(im.routed, routed_sum, 0, (size_t) im.D * 4);
     const bool hooked = im.rb_hook;   // STRATA_RB_HOOK: both graphs write their readbacks and flags
@@ -4111,6 +4370,7 @@ bool Ds41Dense::snapshot(int pos) {
         ggml_backend_tensor_copy(L.raw, L.raw_snap);
         if (L.st_kv) { ggml_backend_tensor_copy(L.st_kv, L.st_kv_snap); ggml_backend_tensor_copy(L.st_sc, L.st_sc_snap); }
     }
+    im.for_loop_rings([](ggml_tensor * r, ggml_tensor * sn) { ggml_backend_tensor_copy(r, sn); });
     ggml_backend_synchronize(im.backend);
     im.snap_pos = pos;
     return true;
@@ -4125,6 +4385,7 @@ bool Ds41Dense::restore() {
         ggml_backend_tensor_copy(L.raw_snap, L.raw);
         if (L.st_kv) { ggml_backend_tensor_copy(L.st_kv_snap, L.st_kv); ggml_backend_tensor_copy(L.st_sc_snap, L.st_sc); }
     }
+    im.for_loop_rings([](ggml_tensor * r, ggml_tensor * sn) { ggml_backend_tensor_copy(sn, r); });
     ggml_backend_synchronize(im.backend);
     return true;
 }
@@ -4146,6 +4407,7 @@ std::vector<Ds41Dense::StateRegion> Ds41Dense::state_regions(int64_t positions) 
             out.push_back({ t, (size_t) (rows - 1) * t->nb[1], t->nb[1] });   // the spare row (open compressor groups write it)
         }
     }
+    im.for_loop_rings([&](ggml_tensor *, ggml_tensor * sn) { out.push_back({ sn, 0, ggml_nbytes(sn) }); });   // --loop-adapter
     return out;
 }
 
@@ -4225,6 +4487,14 @@ void Ds41Dense::pool_regions(bool snap, std::vector<PoolRegion> & streams, std::
             regions.push_back(r);
         }
     }
+    int lr = 0;   // --loop-adapter: the extra passes' window rings
+    im.for_loop_rings([&](ggml_tensor * rw, ggml_tensor * sn) {
+        PoolRegion r;
+        r.name = "loop_raw" + std::to_string(lr++);
+        r.data = (snap ? sn : rw)->data;
+        r.bytes = ggml_nbytes(sn);
+        regions.push_back(r);
+    });
 }
 
 bool Ds41Dense::read_sel(int il, std::vector<int> & sel, std::vector<float> & mask, int * K) {
@@ -4604,6 +4874,7 @@ bool Ds41Dense::capture_conversation(int64_t positions, std::vector<uint8_t> & o
             put_tensor(t, (size_t) (rows - 1) * t->nb[1], t->nb[1]);
         }
     }
+    im.for_loop_rings([&](ggml_tensor *, ggml_tensor * sn) { put_tensor(sn, 0, ggml_nbytes(sn)); });   // --loop-adapter
     return true;
 }
 
@@ -4642,6 +4913,11 @@ bool Ds41Dense::restore_conversation(const std::vector<uint8_t> & in) {
             ggml_backend_tensor_copy(L.st_sc_snap, L.st_sc);
         }
     }
+    bool lok = true;   // --loop-adapter: the extra passes' rings (capture_conversation wrote them last)
+    im.for_loop_rings([&](ggml_tensor * rw, ggml_tensor * sn) {
+        if (lok && (lok = get_tensor(sn, ggml_nbytes(sn)))) ggml_backend_tensor_copy(sn, rw);
+    });
+    if (!lok) return false;
     im.snap_pos = (int) snap;
     ggml_backend_synchronize(im.backend);
     return true;

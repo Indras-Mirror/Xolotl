@@ -135,6 +135,9 @@ struct Args {
     std::vector<int> stop;
     bool ppl = false, serve = false, quiet = false, vram_lru = true, arena_adapt = false, chunk_mmq = true;
     bool act_quant = true, chunk_prefetch = true, kv_fp4 = false;
+    std::string loop_adapter;     // --loop-adapter FILE (tools/v41/loop/dsv41_loop_to_gguf.py): the looped core (opt-in)
+    int   loop_passes = 2;        // --loop-passes T
+    float loop_cd_omega = 0.0f;   // --loop-cd-omega W: LoopCD-Hidden before the coda (0 = off)
     int  kv_type = -1;            // --kv-q8 / --kv-type N: the compressed KV + indexer keys' ggml type (-1 = BF16 with act_quant, else F32)
     int  enc_skip = -1;           // -1 = default (on for one-shot layer-major runs), 1 = --enc-skip, 0 = --no-enc-skip; only run the tokens before the replay window through layers 21-39
     int  enc_replay = 2560;       // --enc-replay N: the replay window (window_size * (n_layer - cand_layer) = 128*20)
@@ -176,6 +179,27 @@ std::vector<int> parse_csv(const std::string & s) {
 
 // The image-embedding file of a GENI line: one or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then
 // n * n_embd float32) in prompt order (serve/server.py combined_embeddings_path; generate.cpp reads the same).
+
+// --loop-adapter: the layer order of one pass.  Without a loop adapter, 0 .. n_layer-1.  With one: the prelude,
+// loop_anchor, the core T times (loop_next before every pass after the first), loop_coda, then the coda and the rest.
+template <class F>
+static bool ds41_layer_walk(Ds41Dense & d, int n_layer, F layer, std::string & ferr) {
+    if (!d.loop_on()) {
+        for (int l = 0; l < n_layer; ++l) if (!layer(l)) return false;
+        return true;
+    }
+    const int lo = d.loop_core_lo(), hi = d.loop_core_hi(), T = d.loop_passes();
+    for (int l = 0; l < lo; ++l) if (!layer(l)) return false;
+    if (!d.loop_anchor()) { ferr = d.last_error(); return false; }
+    for (int p = 0; p < T; ++p) {
+        if (p > 0 && !d.loop_next(p)) { ferr = d.last_error(); return false; }
+        for (int l = lo; l < hi; ++l) if (!layer(l)) return false;
+    }
+    if (!d.loop_coda()) { ferr = d.last_error(); return false; }
+    for (int l = hi; l < n_layer; ++l) if (!layer(l)) return false;
+    return true;
+}
+
 static bool read_sve1(const std::string & path, std::vector<std::vector<float>> & rows, std::vector<int64_t> & counts,
                       int64_t n_embd, int64_t max_rows, std::string & err) {
     std::ifstream f(path, std::ios::binary);
@@ -267,6 +291,9 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--pf-b") a.pf_b = std::atof(next().c_str());
         else if (k == "--prefill-chunk") a.prefill_chunk = std::atoi(next().c_str());
         else if (k == "--prompt-batch") a.prompt_batch = std::atoi(next().c_str());
+        else if (k == "--loop-adapter") a.loop_adapter = next();
+        else if (k == "--loop-passes") a.loop_passes = std::atoi(next().c_str());
+        else if (k == "--loop-cd-omega") a.loop_cd_omega = (float) std::atof(next().c_str());
         // prompt experts on MMQ (int8 tensor cores; PTQ1_0 through its lossless Q2_0 transcode) - DEFAULT since
         // 2026-10-12: 8K prompt 219-220 -> 244-248 tok/s, 4096 code ppl 2.3799 -> 2.3790, KL 7.6e-3, deterministic
         // (8K --dump-last md5 ee31507a0e88; the MMVQ path's was 4d229102872a).  --no-chunk-mmq = the MMVQ kernels.
@@ -593,6 +620,13 @@ int main(int argc, char ** argv) {
     dc.ctx_max = ctx;
     // the layer-major batch B: --prompt-batch, capped to the prompt length for a one-shot run (the state tensors hold
     // B columns, so a short prompt must not pay for the flag's full size; --serve sizes for the largest request)
+    if (!a.loop_adapter.empty()) {   // --loop-adapter: prompts on the chunk path (the layer-major walk is not looped)
+        if (a.prompt_batch > 0 || a.prefill_chunk <= 0)
+            std::fprintf(stderr, "loop: --loop-adapter runs prompts on the chunk path (--prompt-batch 0, --prefill-chunk %d)\n",
+                         a.prefill_chunk > 0 ? a.prefill_chunk : 512);
+        a.prompt_batch = 0;
+        if (a.prefill_chunk <= 0) a.prefill_chunk = 512;
+    }
     const int PB = a.prompt_batch > 0 ? (a.serve ? a.prompt_batch : (int) std::min<int64_t>(a.prompt_batch, (int64_t) prompt.size())) : 0;
     // the dense sub-batch size S: --prefill-chunk, or 512 with a layer-major prompt batch and no chunk size given
     const int S = a.prefill_chunk > 0 ? a.prefill_chunk : (a.prompt_batch > 0 ? 512 : 1);
@@ -686,6 +720,9 @@ int main(int argc, char ** argv) {
     dc.kv_fp4 = a.kv_fp4 || kv_fp4_env;
     if (dc.kv_fp4) std::fprintf(stderr, "kv: compressed KV NVFP4 + indexer keys MXFP4 (--kv-fp4, exact)\n");
     dc.kv_type = a.kv_type;
+    dc.loop_adapter = a.loop_adapter;
+    dc.loop_passes = a.loop_passes;
+    dc.loop_cd_omega = a.loop_cd_omega;
     if (a.kv_type >= 0) std::fprintf(stderr, "kv: compressed KV + indexer keys as %s (--kv-q8/--kv-type)\n",
                                      ggml_type_name((ggml_type) a.kv_type));
     // --batch-slots N | auto: decided before the dense half loads (its per-slot states are allocated with it).  Off,
@@ -1172,7 +1209,8 @@ int main(int argc, char ** argv) {
             if (!tok_ok) { ferr = "tier.run failed"; return false; }
             if (dprof) { const double t1 = dp_now(); dp[3] += t1 - ta; ta = t1; }
             const float * rsum = rdev ? nullptr : routed1.data();
-            if (fuse_predict && mc.pf_b > 0 && !mc.cpu_only && l + 1 < stage_end) {
+            const bool loop_edge = d.loop_on() && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // the next layer is not l + 1
+            if (fuse_predict && mc.pf_b > 0 && !mc.cpu_only && l + 1 < stage_end && !loop_edge) {
                 int t16[16];
                 if (spec_top > 0 && spec_ahead > 0) {
                     int ahead[16 * 8];
@@ -1228,15 +1266,15 @@ int main(int argc, char ** argv) {
             return true;
         };
         int cur_st = 0;
-        for (int l = 0; l < n_layer; ++l) {
-            const int st = ds41_stage_for_layer(pipe, l);
-            if (pipe.enabled() && st != cur_st) {
-                if (!ds41_sync_stages(pipe, cur_st, st, 0, 1, ferr)) return false;
-                if (!ds41_begin_stage_continued(pipe, st, &tok, 1, pos, false, ferr)) return false;
-                cur_st = st;
-            }
-            if (!one_layer(l)) return false;
-        }
+        if (!ds41_layer_walk(pipe.dense(0), n_layer, [&](int l) -> bool {
+                const int st = ds41_stage_for_layer(pipe, l);
+                if (pipe.enabled() && st != cur_st) {
+                    if (!ds41_sync_stages(pipe, cur_st, st, 0, 1, ferr)) return false;
+                    if (!ds41_begin_stage_continued(pipe, st, &tok, 1, pos, false, ferr)) return false;
+                    cur_st = st;
+                }
+                return one_layer(l);
+            }, ferr)) return false;
         if (dprof && ++dp_n % 64 == 0)
             std::fprintf(stderr, "decode step ms/token: begin %.2f predict %.2f attn_router %.2f tier %.2f finish %.2f spec %.2f (%ld steps)\n",
                          dp[0] / dp_n, dp[1] / dp_n, dp[2] / dp_n, dp[3] / dp_n, dp[4] / dp_n, dp[5] / dp_n, dp_n);
@@ -1658,6 +1696,11 @@ int main(int argc, char ** argv) {
 #else
     const char * dfly_path = nullptr;
 #endif
+    if (!a.loop_adapter.empty() && (dsp_path || dfly_path)) {   // the drafters' verify passes are not looped
+        std::fprintf(stderr, "loop: --loop-adapter - DSpark / DFly2 speculative decoding off\n");
+        dsp_path = nullptr;
+        dfly_path = nullptr;
+    }
     auto open_cache = [&]() -> bool {
         const double toc = now_ms();
         for (int st = 0; st < pipe.n_stages(); ++st) pipe.dense(st).release_pass();
@@ -2087,7 +2130,7 @@ int main(int argc, char ** argv) {
                 Ds41Dense * cur_dense = &pipe.dense(0);
                 Ds41MoeTier * cur_tier = &pipe.tier(0);
                 int cur_st = 0;
-                for (int l = 0; l < n_layer; ++l) {
+                if (!ds41_layer_walk(pipe.dense(0), n_layer, [&](int l) -> bool {
                     if (stop_prefill()) return false;
                     const int st = ds41_stage_for_layer(pipe, l);
                     if (pipe.enabled() && st != cur_st) {
@@ -2122,7 +2165,8 @@ int main(int argc, char ** argv) {
                     t0 = now_ms();
                     fd_tier += t0 - t1;
                     if (!cur_dense->finish(l, crouted.data())) { ferr = cur_dense->last_error(); return false; }
-                }
+                    return true;
+                }, ferr)) return false;
                 fd_dense += now_ms() - t0;
                 const double tl = now_ms();
                 if (all_logits) {
