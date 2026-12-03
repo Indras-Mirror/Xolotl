@@ -3192,7 +3192,9 @@ bool q2_0_warp_rows_on() {
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
+        // Turing (with STRATA_SM75_PERF=1), and Ampere sm_86: RTX 3060, Ternary Bonsai 2.5 27B Q2_0 + MTP 3, decode
+        // 37.4 -> 59.0 tok/s (30 Nov 2026), xolotl-dense --check all bit-identical. sm_89 pending its own measurement.
+        on[dev] = ok && (strata::sm75_default(maj, mnr) || (maj == 8 && mnr == 6)) ? 1 : -1;
     }
     return on[dev] > 0;
 }
