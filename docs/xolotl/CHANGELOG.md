@@ -49,6 +49,10 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
 - **Hy4-flash tool calls, edge cases** (#168, Pybsama): parsed calls go to the client directly (a value holding
   `</parameter>` or Hy4 tags no longer truncates or leaks into the answer), a call cut by length / cancel is dropped
   instead of sent half-made, and `reasoning_effort` none / off / minimal / false now turns thinking off.
+- **MCP client, edge cases** (#169, Pybsama): a Streamable HTTP answer that ends at EOF without a blank line is
+  read, `Content-Type` matches in any case, `"error": null` beside a result is not an error, colliding tool names get
+  clean `_2`, `_3` suffixes within 64 characters, only images actually attached are marked so, and a non-object or
+  non-finite `mcp` config value stops the start with a clear message.
 
 ### Think-less edits: Concept's weight-space programming, Looped-Qwen3.8-27B, Inkling and QFN ports; Hy4 on two cards without P2P (2 Dec)
 
