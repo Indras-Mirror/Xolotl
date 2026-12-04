@@ -1,6 +1,6 @@
 # Qwen 4
 
-## Qwen4-35B-A3B is out: status (4 Dec 2026, 20:00 AEDT)
+## Qwen4-35B-A3B is out: status (4 Dec 2026, 20:30 AEDT)
 
 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) was released on 3 Dec (BF16, plus an FP8 repo). It is the
 `qwen4_moe` class below at real sizes: the Qwen3.8-Flash-Next architecture (Qwen4Exp) at narrower widths.
@@ -19,12 +19,10 @@
 **Our quant: an abliterated, high-quality XQ quant is in the works** at
 [IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored). The plan:
 
-1. **Ablation**: directional ablation on the residual writers (GDN `ssm_out`, attention output, shared and routed
-   expert down projections, the PLE value). Found on day 0: the single rank-1 direction that worked for
-   Qwen3.8-Flash-Next barely moves Qwen4-35B (71-80 of 100 harmful prompts still refused), because its 4
-   hyper-connection streams carry different refusal directions (cos 0.14-0.4 between streams). Removing the span of the
-   per-stream directions (rank 4, a LoRA on 121 tensors) takes refusals from 91/100 to 0-3/100 with harmless refusals
-   unchanged (0/100) and wiki perplexity +1.8 %.
+1. **Ablation**: done 4 Dec. The single-direction refusal ablation behind our Qwen3.8-Flash-Next file barely moves
+   Qwen4-35B (71-80 of 100 harmful prompts still refused): the hyper-connection streams hide refusal from it. Our
+   **XQ-Abl** edit, built for this architecture, takes refusals from 91/100 to 0/100 with harmless refusals unchanged
+   (0/100) and wiki perplexity +1.8 %; it is applied on the full-precision weights inside the XQ pipeline.
 2. **XQ** on the ablated parent, with a **size sweep** (several file sizes, each with KL, the gates and decode tok/s) to
    pick the best size for quality and speed rather than guessing one.
 3. **PLE ("Engram")** quantised separately to IQ4_NL (~11 GB) and streamed from the SSD, so it sits outside the VRAM
