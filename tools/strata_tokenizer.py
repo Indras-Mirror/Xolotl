@@ -131,13 +131,14 @@ ERNIE5_PATTERNS = (
 )
 PRE_PATTERNS = {
     "qwen35": [QWEN35_PATTERN],
+    "qwen4": [QWEN35_PATTERN],   # Qwen4-35B-A3B (llama.cpp #33626): the qwen35 split, tiktoken-encoded -> ignore_merges
     "ernie5": ERNIE5_PATTERNS,
     "joyai-llm": JOYAI_LLM_PATTERNS,
     "lfm2": [LLAMA3_PATTERN],
     "llama4": [GPT4O_PATTERN],
     "inkling2": [GPT4O_PATTERN],
 }
-IGNORE_MERGES = {"lfm2"}   # llama.cpp's ignore_merges: a whole piece found in the vocabulary is taken as it is
+IGNORE_MERGES = {"lfm2", "qwen4"}   # llama.cpp's ignore_merges: a whole piece found in the vocabulary is taken as it is
 
 
 # The `deepseek-v3` pre-tokenizer (DeepSeek-V3 / V4.1; llama.cpp LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM, the same regex list as

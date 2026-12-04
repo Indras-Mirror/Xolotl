@@ -9,6 +9,7 @@
 // Per CTA: one (v head, 32-column slice) of the state, all chunks in order (the state slice lives in
 // registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
 // computed once per (chunk, head) by the kkt kernel and read by the four column slices.
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 
 #include <cuda_runtime.h>
@@ -25,7 +26,8 @@
 namespace strata::prefill {
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;  // the geometry of src/prefill/kernels.cu
+constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size, HK = (int) strata::core::kCompiledGeometry.ssm_k_heads, HV = (int) strata::core::kCompiledGeometry.ssm_v_heads,
+              C = (int) strata::core::kCompiledGeometry.ssm_conv_channels;  // the geometry of src/prefill/kernels.cu (the compiled profile)
 constexpr int CH = 64;                               // tokens per chunk (the reference's chunk)
 constexpr int NS = 32;                               // value columns per fwd CTA
 constexpr int NSE = S / NS;                          // 4 slices per head

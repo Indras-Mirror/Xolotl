@@ -4898,6 +4898,36 @@ int main(int argc, char** argv) {
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = strata::kernels::ple_artifact_consts();
+        {   // the hash constants of the model the table belongs to (qwen4exp.ple.*: llama.cpp's converter writes them; a
+            // Qwen4-35B-A3B file has its own 10M-base vocab sizes and multipliers). Flash-Next's transcribed set is the
+            // fallback for a table file without the arrays.
+            try {
+                strata::GgufFile pf(o.ple_gguf);
+                strata::MetaValue mv, ov, vv;
+                const bool have = pf.get_full("qwen4exp.ple.layer_multipliers", mv) &&
+                                  pf.get_full("qwen4exp.ple.head_offsets", ov) &&
+                                  pf.get_full("qwen4exp.ple.head_vocab_sizes", vv);
+                if (have) {
+                    if (mv.items.size() != (size_t) strata::kernels::NGRAM_SIZE ||
+                        ov.items.size() != (size_t) strata::kernels::PLE_N_HEADS ||
+                        vv.items.size() != (size_t) strata::kernels::PLE_N_HEADS) {
+                        std::fprintf(stderr, "strata generate: %s: qwen4exp.ple.* arrays have %zu / %zu / %zu items, the "
+                                             "engine hashes %d multipliers and %d heads\n", o.ple_gguf.c_str(),
+                                     mv.items.size(), ov.items.size(), vv.items.size(), strata::kernels::NGRAM_SIZE,
+                                     strata::kernels::PLE_N_HEADS);
+                        return 1;
+                    }
+                    for (int i = 0; i < strata::kernels::NGRAM_SIZE; ++i) ss.ple.consts.mult[i] = mv.items[(size_t) i].u;
+                    for (int i = 0; i < strata::kernels::PLE_N_HEADS; ++i) {
+                        ss.ple.consts.offset[i] = ov.items[(size_t) i].u;
+                        ss.ple.consts.vocab[i] = vv.items[(size_t) i].u;
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata generate: reading the PLE hash constants from %s: %s\n", o.ple_gguf.c_str(), e.what());
+                return 1;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
