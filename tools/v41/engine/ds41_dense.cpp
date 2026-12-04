@@ -42,6 +42,7 @@
 
 #ifdef _WIN32
 #include <string.h>
+#include "strata/platform/win_compat.hpp"   // MSVC: the 64-bit off_t and fseeko the loop adapter's seek below is cast through
 #define strcasecmp _stricmp
 #else
 #include <strings.h>
@@ -2604,8 +2605,8 @@ static bool alloc_cols(Ds41Dense::Impl & im, int64_t NC, std::string & err) {
     if (std::getenv("STRATA_VRAM_TRACE")) {
         double tot = 0;
         for (ggml_tensor * t = ggml_get_first_tensor(c); t; t = ggml_get_next_tensor(c, t)) tot += t->view_src ? 0.0 : (double) ggml_nbytes(t);
-        std::fprintf(stderr, "vram trace: state NC=%d wants %.2f GiB (i_eng %lld x %d = %.2f GiB each, i_wmask %.1f MiB, "
-                             "i_widx %.1f MiB)\n", NC, tot / 1073741824.0, (long long) im.EC, (int) im.ED,
+        std::fprintf(stderr, "vram trace: state NC=%lld wants %.2f GiB (i_eng %lld x %d = %.2f GiB each, i_wmask %.1f MiB, "
+                             "i_widx %.1f MiB)\n", (long long) NC, tot / 1073741824.0, (long long) im.EC, (int) im.ED,
                      (double) ggml_nbytes(im.i_eng[0]) / 1073741824.0, (double) ggml_nbytes(im.i_wmask) / 1048576.0,
                      (double) ggml_nbytes(im.i_widx) / 1048576.0);
     }
