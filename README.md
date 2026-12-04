@@ -10,9 +10,11 @@
 > Perrone's port), plus the quantisation, expert tiering and serving behind every model here.
 
 > **Notices (4 Dec)**
-> - **Qwen 4, day one.** transformers merged the Qwen 4 code on 3 Dec: both Qwen 4 and Qwen4-MoE are built on the
->   Qwen3.8-Flash-Next architecture Xolotl already runs. The converter is ready and tested; the engine work left
->   depends on the release sizes. [docs/QWEN4.md](docs/QWEN4.md).
+> - **Qwen4-35B-A3B is out (3 Dec) and Xolotl support is in progress.** It is the Qwen3.8-Flash-Next architecture at
+>   narrower widths; `strata` already builds at its shape, parity on the real weights is next, and the aim is that any
+>   llama.cpp-converted Qwen4-35B-A3B GGUF runs, not only ours. Our abliterated XQ quant is in the works at
+>   [IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored).
+>   Status and plan: [docs/QWEN4.md](docs/QWEN4.md).
 > - **A second card is an expert tier, not a layer split** (`--remote-device 1`, DeepSeek-V4.1 and ERNIE): keep it free
 >   while serving; a 12 GB card already running another model aborts the start.
 > - **XQT files are trellis-coded** (TQP5/6/7): they need Xolotl's engines, not upstream llama.cpp. Plain XQ files use
@@ -22,6 +24,7 @@
 
 Every item with its numbers, PR links and credits: [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
+- **4 Dec** - **Qwen4-35B-A3B** day 0: weights in, `strata` builds at its shape (kernels retargeted from Flash-Next's widths), our [abliterated XQ quant](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) in the works with a size sweep; [docs/QWEN4.md](docs/QWEN4.md).
 - **4 Dec** - [Looped adapters](docs/LOOPED_ADAPTERS.md) run natively: Looped-DeepSeek-V4.1-Flash on our XQ V4 solves **6 of the first 9** of LiveCodeBench's 13 hardest vs stock's 4, with far fewer thinking tokens (full set running); Looped-Qwen3.8-Flash-Next ported too, but not a win on our Swift file. [Qwen 4](docs/QWEN4.md): the converter is ready.
 - **3 Dec** - Qwen3.8-27B long context on the tensor cores: decode at 115K **29.6 -> 61 tok/s**, a 115K prompt **192 -> 76 s**; Hy4-flash takes a second card as an expert tier (+19 % decode); MCP client and Hy4 tool-call fixes (#167-#169, Pybsama).
 - **2 Dec** - [Think-less edits](docs/WSP.md) loaded at run time: Concept Country's Qwen3.8-27B edit as a 0.8 MB LoRA (AIME 12/12 at 35 % fewer tokens), Looped-Qwen3.8-27B, and our own fits for Inkling-2-Mini (24 -> 26 of 30 AIME, -28 % tokens) and Qwen3.8-Flash-Next (-18 % tokens). Hy4-flash builds in-tree.
@@ -144,7 +147,7 @@ pruning; the Qwen models get MTP speculative decoding. **[Read the full write-up
 | [How Xolotl works](docs/xolotl/HOW_IT_WORKS.md)    | the three memory tiers, per-model engines, the server, the agent-loop work        |
 | [Will it run on my machine?](docs/WILL_IT_RUN.md)  | GPU, RAM and disk needs for DeepSeek-V4.1                                         |
 | [Benchmarks](docs/xolotl/BENCHMARKS.md)            | every measured number, exactness checks, how to measure your own PC               |
-| [Qwen 4 day one](docs/QWEN4.md)                    | what the transformers code says, the converter, what the engines still need       |
+| [Qwen 4](docs/QWEN4.md)                            | Qwen4-35B-A3B: status, our quant in the works, running it in Xolotl                |
 | [Think-less edits](docs/WSP.md)                    | Concept's weight-space programming, our MoE fits, Looped-Qwen3.8-27B              |
 | [Looped adapters](docs/LOOPED_ADAPTERS.md)         | recurrent-depth adapters for DeepSeek-V4.1 and Qwen3.8-Flash-Next: port, gates, results |
 | [Changelog](docs/xolotl/CHANGELOG.md)              | everything that landed, newest first, with the PR numbers and who did it          |

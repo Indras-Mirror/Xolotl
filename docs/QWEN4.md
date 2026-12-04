@@ -1,9 +1,50 @@
-# Qwen 4: getting ready for day one
+# Qwen 4
 
-No Qwen 4 weights yet (4 Dec 2026). What changed on 3 Dec: transformers merged the Qwen 4 model code
-([huggingface/transformers#51678](https://github.com/huggingface/transformers/pull/51678)), so the architecture is no
-longer a leak. This page is what that code says, what earlier public code reported about the sizes, and where Xolotl
-stands. Sizes stay unconfirmed until the real `config.json` appears.
+## Qwen4-35B-A3B is out: status (4 Dec 2026, 16:00 AEDT)
+
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) was released on 3 Dec (BF16, plus an FP8 repo). It is the
+`qwen4_moe` class below at real sizes: the Qwen3.8-Flash-Next architecture (Qwen4Exp) at narrower widths.
+
+| | Qwen4-35B-A3B | Qwen3.8-Flash-Next (for comparison) |
+|---|---|---|
+| params | 56B total, of which ~21B is the PLE n-gram table; ~3B active | |
+| hidden / layers | 2048 / 40 (GDN, GDN, GDN, QSA) | 2560 / 48 |
+| QSA attention | 16 Q / 2 KV heads, head dim 256; indexer 4 x 128 | 24 Q / 2 KV |
+| GDN | 16 K / 32 V heads, head dim 128 | 16 K / 48 V |
+| hyper-connections | 4 streams, low rank 256 | 4 streams, low rank 320 |
+| experts | 256, top-8, width 512, plus a shared expert | 512, top-10, width 640 |
+| PLE | 16 heads x 128 (rows = n_embd), 10M n-gram base | 16 x 160 |
+| MTP / vision | 1 MTP layer; Qwen3-VL style tower | the same |
+
+**Our quant: an abliterated, high-quality XQ quant is in the works** at
+[IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored). The plan:
+
+1. **Ablation**: rank-1 directional ablation on the residual writers (GDN `ssm_out`, attention output, shared and routed
+   expert down projections, the PLE value), the recipe behind our Qwen3.8-Flash-Next 45 GB file. Each trial is a rank-1
+   LoRA on one Q8_0 base, gated on held-out refusals, KL against stock and an agentic gate before anything is baked.
+2. **XQ** on the ablated parent, with a **size sweep** (several file sizes, each with KL, the gates and decode tok/s) to
+   pick the best size for quality and speed rather than guessing one.
+3. **PLE ("Engram")** quantised separately to IQ4_NL (~11 GB) and streamed from the SSD, so it sits outside the VRAM
+   budget, as with Flash-Next.
+
+**Running it in Xolotl** (in progress, not released yet):
+
+- upstream llama.cpp has day-0 support ([ggml-org/llama.cpp#33626](https://github.com/ggml-org/llama.cpp/pull/33626));
+  its converter writes the GGUF we start from.
+- `strata` (the Flash-Next engine) builds at this shape with a geometry profile
+  (`-DSTRATA_GEOMETRY_PROFILE=cmake/geometry/qwen4-35b-a3b.cmake`): the kernels that were pinned to Flash-Next's widths
+  (CPU experts, grouped decode experts, PLE, the prompt path's expert / attention widths and top-k) now take the
+  profile's; the fused hyper-connection read stays Flash-Next only and Qwen4 takes the generic path. Next: parity
+  against llama.cpp on the real weights, then the push.
+- The goal is that **other people's Qwen4-35B-A3B GGUFs** (any llama.cpp-converted quant) load through `--native` too,
+  not only ours. This page will say when that is verified.
+
+basalt ([jesdga95/basalt](https://github.com/jesdga95/basalt), `qwen4-prep`) ported the same architecture at these
+widths first; it is our reference for the remaining pieces and is credited as we port them.
+
+---
+
+The rest of this page is the day-one notes from before the weights appeared.
 
 ## What transformers says (3 Dec)
 
