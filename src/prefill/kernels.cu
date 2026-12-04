@@ -2,6 +2,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/gdn_gate.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/prefill/qsa_query_rows.hpp"   // c1b6a2cb8 (upstream, seankoji): the compiled model's query heads
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -2220,18 +2221,19 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
 }
-__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
+// Upstream c1b6a2cb8 (seankoji): these two were written for Flash-Next's 24 query heads; Qwen4-35B-A3B has 16, so the
+// 24-head stride read the wrong rows of every prompt token after the first and wrote past the 16-head output rows.
+__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    q[i] = qf[t * 24 * 512 + h * 512 + d];
+    if (i >= n) return;
+    q[i] = qf[CompiledQsaQueryRows::query_offset(i)];
 }
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
-                                 int64_t T, int64_t ld16) {
+                                 int64_t n, int64_t ld16) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    o16[t * ld16 + h * 256 + d] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+    if (i >= n) return;
+    const float gate = qf[CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim];
+    o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
@@ -3041,12 +3043,14 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+    const int64_t n = CompiledQsaQueryRows::elements(T);
+    split_q_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);
     check("split_q");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T,
-                                                                                ld16 > 0 ? ld16 : 24 * 256);
+    const int64_t n = CompiledQsaQueryRows::elements(T);
+    gate_attn_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, n,
+                                                                      CompiledQsaQueryRows::output_stride(ld16));
     check("gate_attn");
 }
 
