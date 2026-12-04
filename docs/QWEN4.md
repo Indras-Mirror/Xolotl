@@ -12,17 +12,22 @@ It uses `Q2_0`, so it needs `strata`, not upstream llama.cpp.
 | harmful prompts refused, held-out, thinking off | 3 / 100 (91 / 100 before the edit) |
 | harmful prompts, thinking on | 4 / 40 refused |
 | harmless prompts refused | 1 / 30 (a can't-do answer) |
-| 4090 alone, 8K / 16K / 64K prompt | prefill 220 / 324 / 385 tok/s, decode 32 / 67 / 39 tok/s |
-| 4090 + 3060 expert cache | prefill 178 / 433 / 508 tok/s, decode 48 / 60 / 45 tok/s |
+| 4090 alone, GGUF on NVMe, 7K prompt + 512 decode (5 Dec) | prefill **4,810 - 5,920 tok/s**, decode **214 - 224 tok/s** (MTP spec 4, ~2.8 tokens/window) |
 
 The size was picked from a sweep (11-28 GB, predicted error per size): 24 GB is the knee; a core that fits the 4090
 alone (~19 GB) carries ~5x the error. On the 4090, 9131 of 10240 experts are resident and 99.4-99.9 % of lookups hit.
 
-**Speed is the open job.** A plain single-token step is ~8 ms, but the speculative verify windows and the prompt path
-are slow: the tuned IQ expert kernels (sub-16 gate/up rows, down rows), the split / staged hyper-connection reads and
-the Q8 hyper-connection read are tiled for Flash-Next's 2560 / 640, so this model (2048 / 512) runs the generic
-kernels. Re-tiling them for 2048 / 512 is next (target 150-200+ tok/s decode, several K tok/s prefill). The agentic
-benchmark is in progress.
+**Speed (5 Dec): the drive was the bottleneck.** Qwen4 reads PLE rows every token. With the GGUF on a SATA SSD
+(ntfs3) and `--ple-io direct`, the same file and engine could not finish a 7K prompt (16 threads waiting on the drive);
+on NVMe it reads 7K tokens at 4.8-5.9K tok/s and decodes at 214-224 tok/s on the 4090 alone. The earlier numbers
+(prefill 220-508, decode 32-67) were that bottleneck. Keep the GGUF on NVMe and leave `--ple-io` unset: an explicit
+`--ple-io direct` turns off the policy that keeps the PLE table in RAM when there is room. Decode profile on NVMe:
+13.2 ms per window = GPU 9.2 + draft 2.1 + host 1.9 (the next targets). Long-context and 4090 + 3060 numbers are being
+re-measured on the fixed engine.
+
+**Prompt-attention fix (4d05ad799).** The unfused prompt-attention query split / output gate hardcoded Flash-Next's 24
+query heads (Qwen4-35B has 16): every prompt token past the first read wrong rows, so recall collapsed past ~2K tokens
+(exact-value recall, unablated Q8: 8K 0/6 before, 6/6 after). Quality numbers taken before the fix are being re-measured.
 
 ## Qwen4-35B-A3B is out: status (4 Dec 2026, 20:30 AEDT)
 
