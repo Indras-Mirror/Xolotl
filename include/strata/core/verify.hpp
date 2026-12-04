@@ -358,6 +358,15 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    /// --abl-capture (before init; null = off): the file the serve loop opens "ab".  init allocates a
+    /// [max_t][n_layers][2][n_embd] device staging and every captured window copies each layer's two mixed reads into
+    /// it (slot 0 = the attention read, slot 1 = the FFN read).  A record is written only by an armed run.
+    void set_abl_capture(std::FILE* f) { abl_file_ = f; }
+    /// Arm the NEXT run(): after it, append one f32 [n_layers][2][n_embd] record of row `row` (the served request's
+    /// last prompt token) to the capture file, in llama.cpp tools/abl-capture's layout (missing reads stay 0).
+    /// Cleared by that run; abl_disarm cancels it.
+    void abl_arm(int row) { abl_armed_ = true; abl_row_ = row; }
+    void abl_disarm() { abl_armed_ = false; }
     /// DFlash2 (before init): keep the completed outputs of these layers (zero-based; the mean of the hc streams) for every row of
     /// each window in a device buffer, tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  Single-stage
     /// verifiers only; STRATA_TAP_FILE (research dump) turns the same buffer on without this call.
@@ -642,6 +651,14 @@ private:
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
     std::FILE* tap_file_ = nullptr;
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
+    // --abl-capture: the two hyper-connection reads of every row, staged by the window graph into abl_dev_ and appended
+    // as one [n_layers][2][n_embd] f32 record when armed (set_abl_capture / abl_arm)
+    bool abl_armed_ = false;              ///< the next run() appends a record
+    int abl_row_ = 0;                     ///< the staged row it appends (T - 1 of a merged first window)
+    std::FILE* abl_file_ = nullptr;       ///< owned by the serve loop, not closed here
+    int abl_layers_ = 0;                  ///< g.n_layers: the record's layer count
+    float* abl_dev_ = nullptr;            ///< [max_t][n_layers][2][n_embd]
+    void abl_write(int T);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()

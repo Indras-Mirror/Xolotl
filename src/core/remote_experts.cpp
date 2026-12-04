@@ -1,5 +1,6 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
+#include "strata/core/geometry.hpp" // kCompiledGeometry (the build's top-k)
 #include "strata/core/remote_expert_opt.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -269,7 +270,10 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
-    if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != 10 || layer < 0 ||
+    // The routing width is the build profile's top-k (10 Flash-Next, 8 Qwen4-35B-A3B), not a literal: the grouped
+    // kernels take k at run time through `tok`.  `CAP` stays a window's rows x 10, an upper bound for either.
+    const int64_t top_k = strata::core::kCompiledGeometry.n_expert_used;
+    if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != top_k || layer < 0 ||
         (size_t) layer >= layers_present_.size() || device_ < 0) {
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;

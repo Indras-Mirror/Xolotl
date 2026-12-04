@@ -11,5 +11,9 @@ namespace strata::kernels {
 /// (softmax over the 512 unbiased logits) renormalised over the 10 picked, as the native router does.
 void route_prior_top10(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
                        int n_tok, void* stream);
+/// The same for (n_expert, k) = 512 x 10 or 256 x 8 (route_prior_supported); other shapes are a no-op.
+void route_prior_topk(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
+                      int n_expert, int k, int n_tok, void* stream);
+bool route_prior_supported(int n_expert, int k);
 
 }  // namespace strata::kernels

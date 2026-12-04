@@ -592,6 +592,10 @@ struct Options {
     /// and the two injection vectors.  It separates `linear_attn_out-<l>` from `ffn_out-<l>`, which the residual
     /// ladder cannot.  **CAPTURED INTO THE LAYER GRAPHS**, so it must be armed before `session_capture`.
     std::string dump_halves;
+    /// --abl-capture PATH (or STRATA_ABL_CAPTURE): --serve, opt-in.  Append one float32 record per served request -
+    /// [n_layers][2][n_embd], the first decode window's attention read then FFN read of its last prompt token - the
+    /// layout llama.cpp tools/abl-capture/abl-capture.cpp writes (missing reads 0).  Off: nothing is staged.
+    std::string abl_capture;
     /// P0.S8's routing trace, and a prerequisite the Phase 3 plan names explicitly.  One record per layer per
     /// position: `int32 layer, int32 k, k int32 ids, k float weights`.  It is what a hit-rate curve for a
     /// candidate VRAM expert cache is computed from, and it needs no new kernels - the doorbell already
@@ -1001,6 +1005,10 @@ void usage() {
                  "  --shared-late        A/B: shared expert after the CPU pool (default: overlapped with it)\n"
                  "  --keep-canonical     A/B: also load canonical copies of natively served tensors (more VRAM)\n"
                  "  --vision             --serve takes images too (GENI requests; embeddings from strata-vision)\n"
+                 "  --abl-capture PATH   --serve (opt-in): append one float32 record per request - [n_layers][2][n_embd],\n"
+                 "                       the first decode window's attention read then FFN read of the last prompt token,\n"
+                 "                       llama.cpp tools/abl-capture's layout.  STRATA_ABL_CAPTURE=PATH too; off: nothing\n"
+                 "                       is staged.  Not with --layer-split (v1)\n"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
                  "                       of RAM each; 0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default: sized from the free RAM, up to 8192; 0 = off)\n"
@@ -3216,6 +3224,7 @@ int main(int argc, char** argv) {
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--spec-split") o.spec_split = true;
         else if (a == "--layer-split") o.layer_split = next("--layer-split");
+        else if (a == "--abl-capture") o.abl_capture = next("--abl-capture");
         else if (a == "--split-device") o.split_device = next("--split-device");
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
@@ -3616,6 +3625,25 @@ int main(int argc, char** argv) {
                                  "distinct GPU per K in --split-device (1..%d; or 0 with one K: the same GPU). K is the "
                                  "FIRST LAYER of each later GPU, not a count of layers per card: \"24,36,42\" for 4 "
                                  "GPUs, not \"24,12,6,6\" (got \"%s\")\n", n_dev - 1, o.layer_split.c_str());
+            return 2;
+        }
+    }
+    // --abl-capture (or STRATA_ABL_CAPTURE): the served requests' first decode windows, one [n_layers][2][n_embd]
+    // record each.  v1 runs one stage only: a record's layer order is the whole model's, so a split is refused rather
+    // than writing per-stage records that would need concatenating.
+    if (o.abl_capture.empty()) {
+        const char* env = std::getenv("STRATA_ABL_CAPTURE");
+        if (env != nullptr && env[0] != '\0') o.abl_capture = env;
+    }
+    if (!o.abl_capture.empty()) {
+        if (!o.serve) {
+            std::fprintf(stderr, "strata generate: --abl-capture needs --serve (it captures a served request's first "
+                                 "decode window)\n");
+            return 2;
+        }
+        if (!o.layer_split.empty()) {
+            std::fprintf(stderr, "strata generate: --abl-capture does not support --layer-split (v1: one stage, so a "
+                                 "record holds every layer in order)\n");
             return 2;
         }
     }
@@ -10265,6 +10293,19 @@ int main(int argc, char** argv) {
             }
             // the setters reach the later stages; the pipeline never chains run/commit
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
+        }
+        // --abl-capture: the record stream, "ab" so runs accumulate.  Opened before ver.init, which allocates the
+        // staging the captured window graphs copy into; closed when the serve loop ends.
+        std::FILE* abl_file = nullptr;
+        if (!o.abl_capture.empty()) {
+            abl_file = std::fopen(o.abl_capture.c_str(), "ab");
+            if (abl_file == nullptr) {
+                std::fprintf(stderr, "strata serve: cannot write --abl-capture %s\n", o.abl_capture.c_str());
+                return 1;
+            }
+            ver.set_abl_capture(abl_file);
+            std::fprintf(stderr, "strata serve: --abl-capture %s: one f32 [n_layers][2][n_embd] record per request\n",
+                         o.abl_capture.c_str());
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
@@ -17523,6 +17564,9 @@ int main(int argc, char** argv) {
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                 else if (!req_grammar.active() && use_mtp && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+                // --abl-capture: this request's first window only (the last prompt token alone; a merged first window
+                // captures its last row).  Cleared by the run that writes the record.
+                if (first_window && abl_file != nullptr) ver.abl_arm(T - 1);
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
@@ -18270,6 +18314,7 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
+        if (abl_file != nullptr) { std::fclose(abl_file); abl_file = nullptr; }   // --abl-capture
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(STRATA_GPU_METAL)
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS

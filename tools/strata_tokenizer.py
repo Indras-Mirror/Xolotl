@@ -850,6 +850,8 @@ def main() -> int:
     ap.add_argument("--encode", metavar="TEXT", help="print the token ids of TEXT (comma separated)")
     ap.add_argument("--encode-file", metavar="F", help="the same, for a file's whole contents")
     ap.add_argument("--bos", action="store_true", help="with --encode*: prepend the BOS id")
+    ap.add_argument("--special", action="store_true",
+                    help="with --encode*: match control literals such as <|im_start|> as their special ids")
     args = ap.parse_args()
     if args.encode is not None or args.encode_file is not None:
         tk = Tokenizer.from_gguf(args.gguf)
@@ -857,7 +859,7 @@ def main() -> int:
             text = pathlib.Path(args.encode_file).read_text(encoding="utf-8")
         else:
             text = args.encode
-        ids = tk.encode(text)
+        ids = tk.encode(text, parse_special=args.special)
         if args.bos:
             ids = [int(tk.special_ids.get("tokenizer.ggml.bos_token_id", 2))] + ids
         print(",".join(str(i) for i in ids))

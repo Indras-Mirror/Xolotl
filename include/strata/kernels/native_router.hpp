@@ -24,4 +24,8 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
                            int rank_lo, int rank_hi, unsigned long long* stats, void* stream);
+/// The same for any (n_expert, k) native_router_topk_supported() accepts (512 x 10 is native_route_resident's kernel).
+void native_route_resident_topk(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok,
+                                int n_expert, int k, float margin, int rank_lo, int rank_hi, unsigned long long* stats,
+                                void* stream);
 }

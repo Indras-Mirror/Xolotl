@@ -24,8 +24,15 @@ from _paths import add_gguf_py  # noqa: E402
 add_gguf_py()
 import gguf  # noqa: E402
 
+# the widths come from the GGUF's expert tensors (Flash-Next 2560 / 640 / 512, Qwen4-35B-A3B 2048 / 512 / 256); the
+# engine's blob (`cpu::BLOB`) is compiled for its build profile, so pack for the binary you run
 H, FF, NE = 2560, 640, 512
-BLOB = 3 * (H * FF * 18 // 64)
+
+
+def blob_bytes() -> int:
+    return 3 * (H * FF * 18 // 64)
+
+
 Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
       "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
       "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"}
@@ -54,7 +61,7 @@ def blob_of(gu: np.ndarray, dn: np.ndarray) -> bytes:
     dnb = dn.reshape(H, FF // 64, 18)
     parts = [inter[:, :, 2:].tobytes(), dnb[:, :, 2:].tobytes(), inter[:, :, :2].tobytes(), dnb[:, :, :2].tobytes()]
     out = b"".join(parts)
-    assert len(out) == BLOB, len(out)
+    assert len(out) == blob_bytes(), len(out)
     return out
 
 
@@ -69,7 +76,10 @@ def main() -> int:
     tens = {t.name: t for t in r.tensors}
     gu = np.asarray(tens["mtp.layers.0.mlp.experts.gate_up_proj"].data)
     dn = np.asarray(tens["mtp.layers.0.mlp.experts.down_proj"].data)
-    assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+    global H, FF, NE
+    NE, FF, H = int(gu.shape[0]), int(gu.shape[1]) // 2, int(dn.shape[1])
+    assert gu.shape == (NE, 2 * FF, H // 64 * 18) and dn.shape == (NE, H, FF // 64 * 18), (gu.shape, dn.shape)
+    print(f"experts: {NE} x (H {H}, FF {FF}), blob {blob_bytes()} B")
     with open(out / "experts.bin", "wb") as f:
         for e in range(NE):
             f.write(blob_of(gu[e], dn[e]))
@@ -101,7 +111,7 @@ def main() -> int:
             lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw)}")
             off += len(raw)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"experts.bin {NE * BLOB} B, dense.bin {off} B, {len(lines)} tensors -> {out}")
+    print(f"experts.bin {NE * blob_bytes()} B, dense.bin {off} B, {len(lines)} tensors -> {out}")
     for l in lines:
         print("  " + l)
     return 0
