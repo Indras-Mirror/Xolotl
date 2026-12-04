@@ -21,9 +21,8 @@ alone (~19 GB) carries ~5x the error. On the 4090, 9131 of 10240 experts are res
 **Speed is the open job.** A plain single-token step is ~8 ms, but the speculative verify windows and the prompt path
 are slow: the tuned IQ expert kernels (sub-16 gate/up rows, down rows), the split / staged hyper-connection reads and
 the Q8 hyper-connection read are tiled for Flash-Next's 2560 / 640, so this model (2048 / 512) runs the generic
-kernels. Re-tiling them for 2048 / 512 is next (target 150-200+ tok/s decode, several K tok/s prefill). The first
-agentic-benchmark run also showed tool-call problems (calls to tools that were not offered) that are being checked
-against the unquantised reference.
+kernels. Re-tiling them for 2048 / 512 is next (target 150-200+ tok/s decode, several K tok/s prefill). The agentic
+benchmark is in progress.
 
 ## Qwen4-35B-A3B is out: status (4 Dec 2026, 20:30 AEDT)
 
