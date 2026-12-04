@@ -1,3 +1,4 @@
+#include "strata/kernels/gdn_gate.hpp"
 #include "strata/kernels/expert_keep.hpp"
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -526,6 +527,7 @@ struct Options {
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
+    bool model_no_ple = false;        // the model has no PLE at all (Qwen4 without ple_layer_ids): no_ple is then exact
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
     bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract
@@ -3847,12 +3849,23 @@ int main(int argc, char** argv) {
                 const strata::GgufModel model(o.native_shards);
                 size_t at = 0;
                 if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
+                // Qwen4 (transformers #51678): PLE is opt-in (ple_layer_ids), so a model may have none.  No table AND no
+                // PLE projections (blk.1.ple_*) AND no <arch>.ple.layers key = a model without PLE, which runs exactly
+                // with the PLE off - not the --no-ple ablation of a model that has one.
+                else if (model.find("blk.1.ple_key.weight") == nullptr && model.find("blk.1.ple_value.weight") == nullptr) {
+                    const strata::GgufFile meta(o.native_shards.front());
+                    const strata::MetaValue* pl = meta.get(std::string(strata::model_family_arch(strata::model_family(meta))) + ".ple.layers");
+                    if (pl == nullptr || pl->count == 0) { o.model_no_ple = true; o.no_ple = true; }
+                }
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
             return 2;
         }
-        if (o.no_ple || o.ple_gguf.empty()) {
+        if (o.model_no_ple) {
+            std::fprintf(stderr, "strata generate: the model has no PLE (no per_layer_token_embd / blk.1.ple_* / ple.layers): "
+                                 "running without it\n");
+        } else if (o.no_ple || o.ple_gguf.empty()) {
             std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too), and no "
                                  "shard of the model holds per_layer_token_embd.weight\n");
             return 2;
@@ -3862,6 +3875,7 @@ int main(int argc, char** argv) {
         o.native_bf16 = o.native_bf16_extra = true;
         o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
         o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        if (o.model_no_ple) o.native_ple_key = o.native_ple_postops = false;
         if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
@@ -4323,6 +4337,18 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // the DeltaNet output gate (tools/qwen4/convert_qwen4.py writes <arch>.ssm.output_gate; absent = sigmoid,
+                // every Flash-Next file).  Qwen4 checkpoints default to SiLU (transformers: output_gate_type or hidden_act).
+                if (const strata::MetaValue* v = model_gguf.get(p + "ssm.output_gate")) {
+                    if (v->s == "silu" || v->s == "swish") strata::kernels::set_gdn_gate_silu(true);
+                    else if (v->s != "sigmoid") {
+                        std::fprintf(stderr, "strata generate: %s carries ssm.output_gate '%s' - sigmoid or silu only\n",
+                                     o.native_preset.c_str(), v->s.c_str());
+                        return 2;
+                    }
+                    std::fprintf(stderr, "strata generate: DeltaNet output gate %s (from the model file)\n",
+                                 strata::kernels::gdn_gate_silu() ? "SiLU" : "sigmoid");
+                }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
                              o.native_preset.c_str(), e.what());

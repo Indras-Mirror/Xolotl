@@ -35,6 +35,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
+#include "strata/kernels/gdn_gate.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -365,8 +366,14 @@ st_begin(layer, 12, stream);
 if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
                     w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
 try {
-    if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
+    // the output gate: sigmoid (Flash-Next) or SiLU (`<arch>.ssm.output_gate`, gdn_gate.hpp) - the SiLU forms are the
+    // qwen35 kernels (fused step+norm, and the plain norm), already parity-tested
+    const bool gate_silu = strata::kernels::gdn_gate_silu();
+    if (fused_gdn && gate_silu) fused_gdn_step_norm_silu(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm,
+                                                         RMS_EPS, b.y, (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
+    else if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
                                        (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
+    else if (gate_silu) qwen35_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
     else if (native_gdn_enabled()) native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
     else if (g_qwen35_gdn) qwen35_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
     else gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);

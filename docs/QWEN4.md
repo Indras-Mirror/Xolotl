@@ -59,13 +59,45 @@ Tested on tiny random-init checkpoints made with transformers main (b725e7712): 
 Qwen 4, and both with an MTP block grafted in Flash-Next's real 31-tensor layout. All five convert, and the GGUFs carry
 the QSA ratios `[0,0,0,4,…]`, the PLE layer where there is one, the dense or expert FFN and the MTP layer.
 
-## Not ready yet: the engines
+## Engine work landed 4 Dec
+
+The `qwen4-engines` branch carries the first engine changes for the Qwen 4 config. They are compile-tested at the MoE
+class-default profile and the reported 27B profile as well as at Flash-Next, with the full default build green; GPU
+reference tests are next.
+
+- **DeltaNet output gate from the model file.** Flash-Next's GDN output gate is a sigmoid; the Qwen 4 class defaults
+  to SiLU (`output_gate_type`, else `hidden_act`). The converter writes `<arch>.ssm.output_gate`, the loader reads it
+  once, and the decode, verify and prefill kernels share one switch (`include/strata/kernels/gdn_gate.hpp`). An absent
+  key is sigmoid, the old expression bit for bit, so every Flash-Next file is unchanged.
+- **PLE optional in `--native`.** A model with no `per_layer_token_embd` and no PLE keys loads as itself in native
+  mode, the exact model rather than the `--no-ple` ablation. Dense Qwen 4 has no PLE.
+- **Compiled geometry as a build profile.** `-DSTRATA_GEOMETRY_PROFILE=cmake/geometry/<name>.cmake` sets the compiled
+  shape (`STRATA_GEOM_*` macros) and `tools/qwen4/geometry_profile.py config.json [--name] [--out]` writes that file
+  from a Qwen 4 `config.json`, using the transformers class defaults per `model_type` (`qwen4`, `qwen4_moe`,
+  `qwen4_exp`) and printing the diff against Flash-Next. The geometry gate at load compares the model to the profile
+  instead of Flash-Next's defaults and now also checks the indexer block size and the rotary dims, so a profile
+  mismatch refuses instead of mis-running.
+- **QSA attention takes Q-per-KV-head from the profile.** The decode, prompt and padded-prompt attention kernels read
+  G = query heads per KV head from the compiled geometry (Flash-Next 12, the MoE class default 8, the reported 27B 6),
+  asserted `<= 16`. The special 12-value unpacks generalise to any G, and the lane-cell scoring is selected only
+  where its tiling divides.
+
+### Still to do, in order
+
+1. The indexer at 256 wide: `qsa_select.cu`'s warp scorers read one float4 per lane (D 128), then the native indexer
+   and score kernels.
+2. GDN V/K head counts and conv width in the decode, verify and prefill kernels; the fused hyper-connection read at
+   other ranks; the router's expert count and top-k.
+3. The prefill path's hand-written shapes, which the profile must match (native packs have no per-token fallback), and
+   static asserts next to every unasserted literal so a wrong profile fails loudly instead of silently.
+4. Mini Qwen 4 checkpoints at realistic shapes (4 layers, real widths) against transformers: greedy tokens and top-10
+   logits.
+5. Dense `xolotl-dense`: QSA attention in place of full attention, the MTP stem, then the same tests.
 
 **MoE (`strata`).** The qwen4exp engine runs hyper-connections, GDN, QSA, routed experts, PLE and MTP, but it is
-compiled for Flash-Next's exact shape (2560 wide, 48 layers, 24 / 2 heads, indexer 4 x 128, 512 experts, rank 320) and
-`--native` requires the PLE table. A Qwen 4 MoE at Flash-Next's shape needs only the metadata checks; at any other
-shape it needs PLE-optional loading, the SiLU output gate when the config asks for it, and the geometry (a retargeted
-build or runtime shapes for the prompt path, the fused hyper-connection read and the QSA selector / indexer kernels).
+compiled for one exact shape (Flash-Next: 2560 wide, 48 layers, 24 / 2 heads, indexer 4 x 128, 512 experts, rank 320)
+and `--native` used to require the PLE table. A Qwen 4 MoE at Flash-Next's shape needs only the metadata checks; at
+any other shape it needs the profile plus the kernel templating above.
 
 **Dense (`xolotl-dense`).** It reads its geometry at run time and already runs the hyper-connection residual and the
 final mixer (the generic `gr_read` / `gr_write` kernels take any width; the tuned fused kernel is 2560 / 320 only).
