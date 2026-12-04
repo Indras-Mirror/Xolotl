@@ -6,6 +6,7 @@
 
 - **[Strata](https://github.com/Niko1221/Strata)** by Niko1221: its engine, server and kernels, merged at 0.1.44.1.
 - **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**.
+  Qwen4 day-0 support ([#33626](https://github.com/ggml-org/llama.cpp/pull/33626)): the converter whose GGUFs strata reads for Qwen4-35B-A3B.
 - **[Project Maya](https://github.com/alesha-pro/project-maya)** (MIT) by Peasant Smith (mw00), alesha-pro, Anbeeld and
   Niko1221/the Strata contributors: the **Hy4 flash engine** vendored at `src/hy4f` (dense CUDA-graph decode, NVMe
   Engram, DFly2 drafter, vision tower, the StrataEngine serve protocol), as the DeepSeek-V4.1 engine came from the
@@ -119,6 +120,7 @@
 - **[jesdga95](https://github.com/jesdga95/basalt)** (Basalt, Jesus Gulfo): the Inkling-2-Mini prompt attention kernel (`attn_prompt.cu`, ported as `inkling_attn_prompt`) and the fused-decode and DSpark designs our Inkling kernels follow; the priced stream-all prefill chunk, quoted tool calls in
   string values, union/nullable tool parameters, IQ code bytes by shift, IQ1_M on MMQ, and the ideas behind the
   DeepSeek-V4.1 Engram read-ahead and late shared expert
+  Qwen4-35B-A3B (4 Dec 2026): splitting llama.cpp's merged Qwen4 tensors at read time (11ea13b01) and the `qwen4exp-40x256` expert profile the 35B verify window uses.
 - **[mehzhure](https://github.com/mehzhure)**: the Windows 11 / CUDA 12.8 port report with patches (#148): the tokenizer
   pack's special-id names (Glimmer's finish_reason), the MSVC + CUDA 12.x shared runtime, the 12.8 `cudaMemcpyBatchAsync` form
 

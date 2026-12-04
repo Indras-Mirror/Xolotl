@@ -1,6 +1,6 @@
 # Qwen 4
 
-## Qwen4-35B-A3B is out: status (4 Dec 2026, 16:00 AEDT)
+## Qwen4-35B-A3B is out: status (4 Dec 2026, 20:00 AEDT)
 
 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) was released on 3 Dec (BF16, plus an FP8 repo). It is the
 `qwen4_moe` class below at real sizes: the Qwen3.8-Flash-Next architecture (Qwen4Exp) at narrower widths.
@@ -19,25 +19,40 @@
 **Our quant: an abliterated, high-quality XQ quant is in the works** at
 [IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored). The plan:
 
-1. **Ablation**: rank-1 directional ablation on the residual writers (GDN `ssm_out`, attention output, shared and routed
-   expert down projections, the PLE value), the recipe behind our Qwen3.8-Flash-Next 45 GB file. Each trial is a rank-1
-   LoRA on one Q8_0 base, gated on held-out refusals, KL against stock and an agentic gate before anything is baked.
+1. **Ablation**: directional ablation on the residual writers (GDN `ssm_out`, attention output, shared and routed
+   expert down projections, the PLE value). Found on day 0: the single rank-1 direction that worked for
+   Qwen3.8-Flash-Next barely moves Qwen4-35B (71-80 of 100 harmful prompts still refused), because its 4
+   hyper-connection streams carry different refusal directions (cos 0.14-0.4 between streams). Removing the span of the
+   per-stream directions (rank 4, a LoRA on 121 tensors) takes refusals from 91/100 to 0-3/100 with harmless refusals
+   unchanged (0/100) and wiki perplexity +1.8 %.
 2. **XQ** on the ablated parent, with a **size sweep** (several file sizes, each with KL, the gates and decode tok/s) to
    pick the best size for quality and speed rather than guessing one.
 3. **PLE ("Engram")** quantised separately to IQ4_NL (~11 GB) and streamed from the SSD, so it sits outside the VRAM
    budget, as with Flash-Next.
 
-**Running it in Xolotl** (in progress, not released yet):
+**Running it in Xolotl** (verified 4 Dec on a 4090 + 3060, engine on `main`):
 
 - upstream llama.cpp has day-0 support ([ggml-org/llama.cpp#33626](https://github.com/ggml-org/llama.cpp/pull/33626));
-  its converter writes the GGUF we start from.
-- `strata` (the Flash-Next engine) builds at this shape with a geometry profile
-  (`-DSTRATA_GEOMETRY_PROFILE=cmake/geometry/qwen4-35b-a3b.cmake`): the kernels that were pinned to Flash-Next's widths
-  (CPU experts, grouped decode experts, PLE, the prompt path's expert / attention widths and top-k) now take the
-  profile's; the fused hyper-connection read stays Flash-Next only and Qwen4 takes the generic path. Next: parity
-  against llama.cpp on the real weights, then the push.
-- The goal is that **other people's Qwen4-35B-A3B GGUFs** (any llama.cpp-converted quant) load through `--native` too,
-  not only ours. This page will say when that is verified.
+  its converter writes the GGUF we start from, and **any llama.cpp-converted Qwen4-35B-A3B GGUF loads with `--native` as
+  it is**: the tensors that converter fuses (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) are read as their two
+  halves (idea from basalt).
+- build `strata` with the geometry profile (`-DSTRATA_GEOMETRY_PROFILE=cmake/geometry/qwen4-35b-a3b.cmake`); the default
+  build stays Flash-Next. Pieces that were pinned to Flash-Next's widths (router 512 x 10, fused hyper-connection read,
+  verify window, remote experts) now take the profile's (256 x 8, 2048 / 256).
+- pack the GGUF once: `STRATA_GGUF_PY=<llama.cpp>/gguf-py python tools/iq_pack.py --gguf Qwen4-35B-A3B-Q8_0.gguf --out pack
+  --compat-bf16`
+- MTP sidecar (needed for `--spec`): `tools/mtp_local.py` (MTP tensors from the HF safetensors) -> `tools/mtp_pack.py`
+  -> `tools/mtp_rt.py` -> a `--mtp DIR`.
+- expert profile for the verify window: basalt's `data/profiles/qwen4exp-40x256.prof` with the 4-byte `STRP` magic
+  prepended (credit jesdga95).
+- run (4090 = CUDA 0, 3060 = CUDA 1 as expert helper):
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0 strata --pack pack --native Q8_0.gguf --ple-gguf Q8_0.gguf
+  --spec 4 --mtp mtp/rt --expert-profile qwen4exp-40x256.bin --expert-cache auto --expert-cache-device1 auto
+  --prefill 512 --serve` (native packs need `--spec >= 2 --mtp --prefill`).
+- **parity** vs llama.cpp on the same Q8_0: greedy top-1 agrees on 40 of 42 positions; per-layer relative error grows
+  smoothly and ends ~1.3x llama.cpp's own GPU-vs-CPU difference, so no structural bug.
+- **speed so far is not representative**: ~16 tok/s decode on the 60 GB Q8_0, whose experts do not fit 24 + 12 GB of
+  VRAM (~30 % ran on the CPU). Real numbers come with the XQ sizes, which are built to fit.
 
 basalt ([jesdga95/basalt](https://github.com/jesdga95/basalt), `qwen4-prep`) ported the same architecture at these
 widths first; it is our reference for the remaining pieces and is credited as we port them.
