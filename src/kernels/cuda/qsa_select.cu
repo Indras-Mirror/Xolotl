@@ -18,9 +18,17 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
+// the indexer shape of the build profile (Flash-Next 4 heads x 128, pooling 4; the qwen4_moe class default 4 x 256)
+constexpr int IDX_DIM = (int) strata::core::kCompiledGeometry.idx_key_dim, IDX_HEADS = (int) strata::core::kCompiledGeometry.idx_q_heads,
+              R = (int) strata::core::kCompiledGeometry.idx_block;
 static_assert(IDX_DIM == strata::core::kCompiledGeometry.idx_key_dim && IDX_HEADS == strata::core::kCompiledGeometry.idx_q_heads && R == strata::core::kCompiledGeometry.idx_block,
               "qsa_select is compiled for core/geometry.hpp");
+// The warp scorers (block_scores_kernel, its tail, block_scores_multi_body) give a lane KV4 float4 slices of the key,
+// dimensions lane * 4 + 128 j: one at Flash-Next's 128, two at 256.  The specialised scorers (rows, halve, the TF32 /
+// WMMA / SIMT tiles, thread-per-head, dx) are written for 4 heads x 128 and are selected only at that shape.
+static_assert(IDX_DIM >= 128 && IDX_DIM % 128 == 0, "qsa_select: the warp scorers hold the indexer key as 32 lanes x 4 x KV4");
+constexpr int KV4 = IDX_DIM / 128;
+constexpr bool kIdxFast = IDX_DIM == 128 && IDX_HEADS == 4;
 constexpr int SCORE_WARPS = 8;
 constexpr int TOPK_T = 256;
 
@@ -29,6 +37,23 @@ __device__ __forceinline__ uint32_t order_key(float s) {
     if (!(v == v)) return 0u;
     const uint32_t b = __float_as_uint(v);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// The lane's slices of a key row and its partial of q . k over them (q = the head's row + lane * 4).  At KV4 = 1 these are
+// the one float4 load and the one expression the scorers always had.
+__device__ __forceinline__ void idx_lane_key(const float* __restrict__ key, int lane, float4 (&k)[KV4]) {
+#pragma unroll
+    for (int j = 0; j < KV4; ++j) k[j] = *reinterpret_cast<const float4*>(key + lane * 4 + 128 * j);
+}
+__device__ __forceinline__ float idx_lane_dot(const float4 (&k)[KV4], const float* __restrict__ q) {
+    float d = 0.0f;
+#pragma unroll
+    for (int j = 0; j < KV4; ++j) {
+        const float4 q4 = *reinterpret_cast<const float4*>(q + 128 * j);
+        const float p = k[j].x * q4.x + k[j].y * q4.y + k[j].z * q4.z + k[j].w * q4.w;
+        d = j == 0 ? p : d + p;
+    }
+    return d;
 }
 
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const float* __restrict__ pooled,
@@ -43,13 +68,13 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
     if (b > n_bid || b >= max_blocks) return;
     const int lane = threadIdx.x & 31;
     const float* key = (b == n_bid) ? dead : pooled + b * IDX_DIM;
-    const float4 k4 = *reinterpret_cast<const float4*>(key + lane * 4);
+    float4 k4[KV4];
+    idx_lane_key(key, lane, k4);
     const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
     float score = 0.0f;
 #pragma unroll
     for (int h = 0; h < IDX_HEADS; ++h) {
-        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
-        float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+        float d = idx_lane_dot(k4, q + h * IDX_DIM);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
         score += d > 0.0f ? d : 0.0f;
@@ -485,13 +510,13 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
     if (n_bid >= max_blocks) return;
     const int lane = threadIdx.x & 31;
-    const float4 k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
+    float4 k4[KV4];
+    idx_lane_key(dead, lane, k4);
     const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
     float score = 0.0f;
 #pragma unroll
     for (int h = 0; h < IDX_HEADS; ++h) {
-        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
-        float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+        float d = idx_lane_dot(k4, q + h * IDX_DIM);
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
         score += d > 0.0f ? d : 0.0f;
@@ -972,7 +997,9 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
 // grid strides over the blocks; per (block, query) the same arithmetic in the same order as block_scores_kernel.
 // qsa_block_scores takes it for every call without an active-block count and at most MQ queries: the captured decode
 // window, the uncaptured decode, and prefill's pooled16 call.
-constexpr int MQ = 8;
+// at most 8 queries a call, fewer when their indexer rows would not fit the 32 KB query tile (16 heads x 256: 2)
+constexpr int MQ = 8 * IDX_HEADS * IDX_DIM <= 8192 ? 8 : (8192 / (IDX_HEADS * IDX_DIM) > 0 ? 8192 / (IDX_HEADS * IDX_DIM) : 1);
+static_assert(MQ * IDX_HEADS * IDX_DIM * 4 <= 48 * 1024, "block_scores_multi_body: the query tile exceeds static shared memory");
 __device__ __forceinline__ void block_scores_multi_body(const float* __restrict__ pooled,
                                                         const float* __restrict__ dead,
                                                         const float* __restrict__ q_idx,
@@ -1003,20 +1030,25 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
         // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
         const bool own = srow.n > 0;
-        const float4 kp = own ? float4{} : *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
-        const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
+        float4 kp[KV4], kd[KV4];
+#pragma unroll
+        for (int j = 0; j < KV4; ++j) kp[j] = kd[j] = float4{};
+        if (!own) { idx_lane_key(pooled + b * IDX_DIM, lane, kp); idx_lane_key(dead, lane, kd); }
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
             if (b > n_bid) continue;
-            const float4 k4 = !own ? ((b == n_bid) ? kd : kp)
-                            : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
-                                           : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+            float4 k4[KV4];
+            if (!own) {
+#pragma unroll
+                for (int j = 0; j < KV4; ++j) k4[j] = (b == n_bid) ? kd[j] : kp[j];
+            } else {
+                idx_lane_key((b == n_bid) ? srow.dead[qi] : srow.pooled[qi] + b * IDX_DIM, lane, k4);
+            }
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
-                const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
-                float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                float d = idx_lane_dot(k4, q + h * IDX_DIM);
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
                 score += d > 0.0f ? d : 0.0f;
@@ -2097,7 +2129,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
         static const bool rows_env = [] { const char* v = std::getenv("STRATA_QSA_ROWS"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
         if (rows_env && qsa_block_scores_rows(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
-        if (scores_halve_on()) {   // Turing: block_scores_halve_kernel, the same bits
+        if (kIdxFast && scores_halve_on()) {   // Turing: block_scores_halve_kernel, the same bits
             const cudaStream_t st = (cudaStream_t) stream;
             if (nq <= 1) block_scores_halve_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
             else if (nq <= 2) block_scores_halve_kernel<8><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
@@ -2130,7 +2162,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         return value == nullptr ? -1 : (std::atoi(value) == 1 ? 1 : 0);
     }();
     // The bound is the ACTUAL live extent. A reserved 256K context never enables this by itself.
-    if (thread_env != 0 && active_blocks >= 16385 && active_blocks <= max_blocks && nq >= 64 &&
+    if (kIdxFast && thread_env != 0 && active_blocks >= 16385 && active_blocks <= max_blocks && nq >= 64 &&
         (scores_thread_arch() == 2 || (thread_env == 1 && scores_thread_arch() == 1))) {
         static thread_local bool logged = false;
         if (!logged && (thread_env == -1 || std::getenv("STRATA_SCORES_THREAD_TRACE"))) {
@@ -2154,7 +2186,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
 #else
     // prompt calls (an active-block count): the thread-per-head kernel, the same bits (opt-in: scores_thread_on); else the
     // warp kernel below
-    if (active_blocks > 0 && scores_thread_on()) {
+    if (kIdxFast && active_blocks > 0 && scores_thread_on()) {
         const dim3 tgrid((unsigned) ((reach + TS_BR - 1) / TS_BR), (unsigned) ((nq + TS_Q - 1) / TS_Q));
         block_scores_thread_kernel<<<tgrid, 256, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach,
                                                                              scores);
@@ -2174,7 +2206,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
 bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (nq <= 0) return true;
-    if (nq > 4 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    if (!kIdxFast || nq > 4 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
     cudaStream_t st = (cudaStream_t) stream;
     const int n = (int) nq;
     if (n == 1) block_scores_rows_kernel<1><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
@@ -2203,7 +2235,7 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
+    if (!kIdxFast || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
 #if defined(__HIPCC__)
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
     // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
@@ -3009,7 +3041,7 @@ static void scores_dx_launch(const float* pooled, const float* q_idx, const int3
 static bool qsa_block_scores_dx(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                 int64_t nq, int64_t max_blocks, float* scores, void* stream) {
     int sms = 0;
-    if (nq < 1 || nq > MQ || !scores_dx_device(sms)) return false;
+    if (!kIdxFast || nq < 1 || nq > MQ || !scores_dx_device(sms)) return false;
     const cudaStream_t st = (cudaStream_t) stream;
     switch (nq) {
         case 1: scores_dx_launch<1>(pooled, q_idx, steps, max_blocks, scores, sms, st); break;
