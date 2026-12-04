@@ -24,7 +24,8 @@ import json
 import re
 
 from serve import ernie_encoding as enc
-from serve.frontend import CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, OutputParser
+from serve.frontend import (CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START, Event, OutputParser, ToolCall,
+                            _declared, _tool_properties, coerce_value)
 
 MASK = enc.MASK
 START = enc.START
@@ -95,8 +96,54 @@ def thinking_on(kwargs: dict) -> bool:
 
 
 # ------------------------------------------------------------------------------------------------ output
+def _format_call(name: str, params: list[tuple[str, str]], lead: str) -> str:
+    call = lead + CALL_START + "\n" + FUNC_START + name + ">\n"
+    for key, value in params:
+        call += PARAM_START + key + ">\n" + value + "\n" + PARAM_END + "\n"
+    return call + FUNC_END + "\n</tool_call>\n"
+
+
+def _parse_calls(text: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Closed `<invoke name=...>...</invoke>` elements inside an ERNIE call block -> [(name, [(k, v), ...])].
+
+    Parameters are scanned before `</invoke>` so quoted `</invoke>` or `<invoke ...>` inside a parameter value
+    never truncates the call; an unclosed invoke or parameter is dropped."""
+    calls: list[tuple[str, list[tuple[str, str]]]] = []
+    i = 0
+    while True:
+        m = _INVOKE.search(text, i)
+        if not m:
+            break
+        name = m.group(1).strip()
+        pos = m.end()
+        params: list[tuple[str, str]] = []
+        closed = False
+        while True:
+            end = text.find("</invoke>", pos)
+            if end < 0:
+                return calls
+            p = _PARAM.search(text, pos, end)
+            nxt = _INVOKE.search(text, pos, end)
+            if nxt and (not p or nxt.start() < p.start()):
+                i = nxt.start()
+                break
+            if p:
+                pe = text.find("</parameter>", p.end())
+                if pe < 0:
+                    return calls
+                params.append((p.group(1), text[p.end():pe]))
+                pos = pe + len("</parameter>")
+                continue
+            i = end + len("</invoke>")
+            closed = True
+            break
+        if closed and name:
+            calls.append((name, params))
+    return calls
+
+
 class ErnieTranslator:
-    """ERNIE's markers -> the Qwen form, a delta at a time.
+    """ERNIE's markers -> the Qwen form (or structured text/call items for ErnieOutputParser), a delta at a time.
 
     thinking: the prompt ended inside <ernie:think>, so the reply starts with the reasoning; otherwise the reply is
     the answer from the first token."""
@@ -118,20 +165,31 @@ class ErnieTranslator:
         """No marker and no call block is held: a point the server may write into."""
         return not self.buf and self.mode != "tool"
 
-    def feed(self, delta: str) -> str:
+    def feed_items(self, delta: str) -> list[tuple[str, object]]:
         self.buf += delta
         return self._run(final=False)
 
-    def flush(self) -> str:
+    def flush_items(self) -> list[tuple[str, object]]:
         """The end of the output: a call block cut before its close keeps the calls that closed in it."""
         out = self._run(final=True)
         if self.mode == "tool":
-            out += self._emit_calls()
+            self._emit_calls(out)
             self.mode = "text"
         return out
 
-    def _run(self, final: bool) -> str:
-        out: list[str] = []
+    @staticmethod
+    def _render_items(items: list[tuple[str, object]]) -> str:
+        return "".join(payload if kind == "text" else _format_call(*payload) for kind, payload in items)
+
+    def feed(self, delta: str) -> str:
+        return self._render_items(self.feed_items(delta))
+
+    def flush(self) -> str:
+        """The end of the output: a call block cut before its close keeps the calls that closed in it."""
+        return self._render_items(self.flush_items())
+
+    def _run(self, final: bool) -> list[tuple[str, object]]:
+        out: list[tuple[str, object]] = []
         while self.buf:
             lt = self.buf.find("<")
             if lt < 0:
@@ -141,46 +199,52 @@ class ErnieTranslator:
             if lt:
                 self._text(self.buf[:lt], out)
                 self.buf = self.buf[lt:]
-            marker = next((m for m in _MARKERS if self.buf.startswith(m)), None)
+            # Inside a call block only </ernie:tool_call> ends it; other ERNIE markers stay verbatim in parameters
+            markers = (CALL_END,) if self.mode == "tool" else _MARKERS
+            marker = next((m for m in markers if self.buf.startswith(m)), None)
             if marker is not None:
                 self.buf = self.buf[len(marker):]
                 self._marker(marker, out)
                 continue
-            if self.mode != "tool" and any(m.startswith(self.buf) for m in _MARKERS):
+            if any(m.startswith(self.buf) for m in markers):
                 if final:
                     self._text(self.buf, out)
                     self.buf = ""
                 break                          # it may still become a marker
-            if self.mode == "tool" and CALL_END.startswith(self.buf) and not final:
-                break
             self._text("<", out)               # an ordinary '<' (inside a call block: part of its text)
             self.buf = self.buf[1:]
-        return "".join(out)
+        return out
 
-    def _close(self, out: list[str]) -> None:
+    @staticmethod
+    def _append_text(out: list[tuple[str, object]], text: str) -> None:
+        if not text:
+            return
+        if out and out[-1][0] == "text":
+            out[-1] = ("text", out[-1][1] + text)
+        else:
+            out.append(("text", text))
+
+    def _close(self, out: list[tuple[str, object]]) -> None:
         if not self.closed:
-            out.append(THINK_CLOSE)
+            self._append_text(out, THINK_CLOSE)
             self.closed = True
 
-    def _text(self, text: str, out: list[str]) -> None:
+    def _text(self, text: str, out: list[tuple[str, object]]) -> None:
         if not text:
             return
         if self.mode == "tool":
             self.call.append(text)
             return
         if self.mode == "think" and not self.closed:
-            out.append(text)
+            self._append_text(out, text)
             self.emitted = True
             return
         self._close(out)
-        out.append(text)
+        self._append_text(out, text)
         self.emitted = True
 
-    def _marker(self, marker: str, out: list[str]) -> None:
+    def _marker(self, marker: str, out: list[tuple[str, object]]) -> None:
         if marker == THINK_END:
-            if self.mode == "tool":
-                self.call.append(marker)
-                return
             self._close(out)
             self.mode = "text"
         elif marker == CALL:
@@ -189,46 +253,17 @@ class ErnieTranslator:
                 self.mode, self.call = "tool", []
         elif marker == CALL_END:
             if self.mode == "tool":
-                out.append(self._emit_calls())
+                self._emit_calls(out)
                 self.mode = "text"
         # END / MASK end the turn (stop tokens: normally never in the text); a stray THINK / START is dropped
 
-    def _emit_calls(self) -> str:
-        """The call block's <invoke> elements -> the Qwen call text, one <tool_call> each.  An invoke that never
-        closed (a cut reply) is dropped."""
+    def _emit_calls(self, out: list[tuple[str, object]]) -> None:
         text, self.call = "".join(self.call), []
-        out = ""
-        i = 0
-        while True:
-            m = _INVOKE.search(text, i)
-            if not m:
-                break
-            end = text.find("</invoke>", m.end())
-            if end < 0:
-                break
-            name, body = m.group(1).strip(), text[m.end():end]
-            i = end + len("</invoke>")
-            if not name:
-                continue
-            params = []
-            j = 0
-            while True:
-                p = _PARAM.search(body, j)
-                if not p:
-                    break
-                pe = body.find("</parameter>", p.end())
-                if pe < 0:
-                    break
-                params.append((p.group(1), body[p.end():pe]))
-                j = pe + len("</parameter>")
-            call = ("\n\n" if self.emitted else "") + CALL_START + "\n" + FUNC_START + name + ">\n"
-            for key, value in params:
-                call += PARAM_START + key + ">\n" + value + "\n" + PARAM_END + "\n"
-            call += FUNC_END + "\n</tool_call>\n"
-            out += call
+        for name, params in _parse_calls(text):
+            lead = "\n\n" if self.emitted else ""
             self.opened.add(name)
             self.emitted = True
-        return out
+            out.append(("call", (name, params, lead)))
 
 
 class ErnieOutputParser(OutputParser):
@@ -242,14 +277,44 @@ class ErnieOutputParser(OutputParser):
         """A call the model opened with <ernie:tool_call> is a call, declared or not (as serve/inkling.py does)."""
         return super()._callable(name) or name in self.ernie.opened
 
+    def _emit_call(self, name: str, params: list[tuple[str, str]]) -> list[Event]:
+        """Emit a parsed ERNIE call directly without round-tripping values through Qwen's tag scanner."""
+        out: list[Event] = []
+        if self.buf and (self.state == "content" or (self.state in ("call", "json") and self.scall is None)):
+            before = self.buf.rstrip("\n")
+            if before.strip():
+                out.append(Event("content", self._track(before)))
+            self.buf = ""
+            if self.state != "content":
+                self._reset_scan()
+        resolved = self.aliases.get(name, name)
+        props = _tool_properties(self.schemas.get(resolved))
+        args = {key: coerce_value(value, _declared(props.get(key)), self.notes) for key, value in params}
+        call = ToolCall(name=resolved, arguments=args)
+        if self.stream_tools:
+            out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=call))
+        out.append(Event("tool_call", call=call))
+        self.state, self.lead = "content", True
+        return out
+
+    def _apply(self, items: list[tuple[str, object]]) -> list[Event]:
+        out: list[Event] = []
+        for kind, payload in items:
+            if kind == "text":
+                out += super().feed(payload)
+            else:
+                name, params, _ = payload
+                out += self._emit_call(name, params)
+        return out
+
     def feed(self, delta: str):
-        return super().feed(self.ernie.feed(delta))
+        return self._apply(self.ernie.feed_items(delta))
 
     def finish(self, reason: str | None = None):
         if reason not in (None, "stop") and self.ernie.held:
             self.ernie.buf = ""                # cut inside a marker: not text the model meant
-        rest = self.ernie.flush()
-        out = super().feed(rest) if rest else []
+        out = self._apply(self.ernie.flush_items())
         out += super().finish(reason)
         return out
 
