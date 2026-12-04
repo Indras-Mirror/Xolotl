@@ -1,5 +1,30 @@
 # Qwen 4
 
+## Status 5 Dec 2026: first XQ-Abl file is up
+
+**[IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)**:
+`Qwen4-35B-A3B-XQ-Abl-24GB.gguf`, a 24 GB core (dense 3.13 GB + routed experts 21.66 GB, per-layer types from Q8_0 down to
+IQ1_M, 5.17 bpw on the experts) + the PLE table at IQ4_NL (11.52 GB, streamed from disk) + the MTP layer. 36.3 GB on disk.
+It uses `Q2_0`, so it needs `strata`, not upstream llama.cpp.
+
+| measured (strata) | |
+|---|---|
+| harmful prompts refused, held-out, thinking off | 3 / 100 (91 / 100 before the edit) |
+| harmful prompts, thinking on | 4 / 40 refused |
+| harmless prompts refused | 1 / 30 (a can't-do answer) |
+| 4090 alone, 8K / 16K / 64K prompt | prefill 220 / 324 / 385 tok/s, decode 32 / 67 / 39 tok/s |
+| 4090 + 3060 expert cache | prefill 178 / 433 / 508 tok/s, decode 48 / 60 / 45 tok/s |
+
+The size was picked from a sweep (11-28 GB, predicted error per size): 24 GB is the knee; a core that fits the 4090
+alone (~19 GB) carries ~5x the error. On the 4090, 9131 of 10240 experts are resident and 99.4-99.9 % of lookups hit.
+
+**Speed is the open job.** A plain single-token step is ~8 ms, but the speculative verify windows and the prompt path
+are slow: the tuned IQ expert kernels (sub-16 gate/up rows, down rows), the split / staged hyper-connection reads and
+the Q8 hyper-connection read are tiled for Flash-Next's 2560 / 640, so this model (2048 / 512) runs the generic
+kernels. Re-tiling them for 2048 / 512 is next (target 150-200+ tok/s decode, several K tok/s prefill). The first
+agentic-benchmark run also showed tool-call problems (calls to tools that were not offered) that are being checked
+against the unquantised reference.
+
 ## Qwen4-35B-A3B is out: status (4 Dec 2026, 20:30 AEDT)
 
 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) was released on 3 Dec (BF16, plus an FP8 repo). It is the
