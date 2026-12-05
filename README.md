@@ -107,7 +107,8 @@ bash tools/xolotl/fetch-llama.sh   # llama.cpp at the pinned commit + tools/xolo
 cmake -S . -B build-xolotl -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GGML_CUDA=ON \
   -DSTRATA_MMQ_KQUANTS=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DSTRATA_GGML_DIR=$PWD/third_party/llama.cpp -DSTRATA_DSV41_FQ_OP=ON \
   -DSTRATA_DSV41_HC_MIX=ON
-ninja -C build-xolotl      # strata, xolotl-dense, glm_generate, ds41_generate, ds4_generate
+ninja -C build-xolotl      # strata + its xolotl name, xolotl-dense, glm_generate, ds41_generate, ds4_generate
+                           # (the picture reader is strata-vision, also as xolotl-vision beside it)
 ```
 
 Get a model:
