@@ -19,6 +19,7 @@ Measured 6 Dec on these files, RTX 4090, the public build:
 | prefill 8K / 32K | 5.3K / 7.4K tok/s | 5.4K / 7.6K tok/s |
 | 8-needle recall + decode at 128K / 256K / 512K / 1.02M | 8/8 each · 181 / 159 / 147 / 126 tok/s; 1.02M prompt in 231 s | - |
 | Gauntlet (10 turns, one run, both cards): 02,07,14 / v3 7 tasks / v3-small 6 tasks | 2.00 (Q8_0: 2.00) / 5.12, 4 solved / 4.04 (Qwen4-Max API 5.50) | - |
+| Gauntlet with the Loop add-on (`--loop-adapter Qwen4-35B-A3B-Loop.safetensors --loop-passes 2`, 4090 alone, one run) | 7 / 9 solved, 7.50 (v3 7 tasks 6.50), 179K tokens, 156 tok/s; see [LOOPED_ADAPTERS.md](LOOPED_ADAPTERS.md) | - |
 
 The sidecar costs ~10 % decode (fewer accepted drafts, the verify window itself is unchanged). With it, a long
 tool-transcript test (43K / 84K) sometimes re-reads the file it was just given instead of answering; without it 6/6.

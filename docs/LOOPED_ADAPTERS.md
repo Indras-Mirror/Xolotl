@@ -12,6 +12,7 @@ Xolotl loads both released Dec-2026 adapters at run time, no requant, on the eng
 |---|---|---|---|
 | [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (MIT) | Qwen3.8-Flash-Next (our Swift-1.5 XQ 45 GB) | `strata` | `--loop-adapter ckpt_final.safetensors --loop-passes 2` |
 | [sliderforthewin/Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash) (jasontitus `dsv41-loop-eval`) | DeepSeek-V4.1-Flash-1017 (our XQ V4) | `ds41_generate` | `--loop-adapter dsv41-loop-r5a300.gguf --loop-passes 2` |
+| `Qwen4-35B-A3B-Loop.safetensors` from Niko1221's [Strata](https://github.com/Niko1221/Strata) Qwen4-35B-A3B pack (Apache-2.0) | Qwen4-35B-A3B (our clean XQ 24 GB) | `strata` / `xolotl` | `--loop-adapter Qwen4-35B-A3B-Loop.safetensors --loop-passes 2` |
 
 Both engines take the same three flags:
 
@@ -148,6 +149,26 @@ position with 16 spare rows (RAW = SWA + 16), and the loop's per-pass rings have
   the batch path vs the short-turn passes: KL 0.048 (max logit gap 8.2) before the fix, 0.0013 after (batch vs pass
   rounding). Long one-shot prompts (the LCB runs above) were never affected.
 
+## Qwen4-35B-A3B (`xolotl --loop-adapter`, 6 Dec)
+
+The Qwen4 add-on is a different layout from the Flash-Next release (`strata_dual_coda_loop_v1`): a dual-stream mixer
+(rank 56), one LoRA per block on the token-mixer and MoE outputs (56 of them), core layers `[12, 28)` run `T` times, and
+a coda from layer 12 with LoopCD-Hidden (`cd_omega` 0.648) switched on after `</think>`. The engine reads it from the
+same `--loop-adapter` flag (merged 6 Dec). Gate 0: the zeroed file runs the core twice with no deltas; `T=2` with the
+real file is identical to its reference for 260 tokens.
+
+Our Gauntlet on the clean 24 GB XQ + the `--abl-proj` uncensoring sidecar, 9 tasks (v3 + v3-small), 10 turns, one run
+each, RTX 4090:
+
+| | solved | score (9 tasks) | v3, 7 tasks | v3-small, 6 tasks | tokens | decode |
+|---|---|---|---|---|---|---|
+| no adapter (both cards) | 4 / 9 | 6.03 | 5.12 | 4.04 | 276K | 262 tok/s |
+| `--loop-adapter`, `T=2` (4090 alone) | **7 / 9** | **7.50** | **6.50** | 4.50 | **179K** | 156 tok/s |
+
+One run per row, so treat the gap as a lead, not a settled number; the token count drops by a third and tasks 01, 09
+and 14 go from unsolved to solved. Decode is slower (the core runs twice). The upstream pack's own 36-prompt test found
+quality about the same and answers about a third slower on a Mac.
+
 ## Verdict
 
 Both adapters work, are native to their engines and are honest ports: Gate 0 reproduces the stock model on both, and
@@ -174,7 +195,7 @@ rented GPU) is the only path to the claimed gain on our file.
 
 ## Credits
 
-Alexey Fateev ([@superalesha](https://huggingface.co/alesha-pro)) for the Looped-Qwen3.8-Flash-Next adapter, the Xolotl
+Niko1221 for the Qwen4-35B-A3B Loop add-on in the Strata Qwen4 pack; Alexey Fateev ([@superalesha](https://huggingface.co/alesha-pro)) for the Looped-Qwen3.8-Flash-Next adapter, the Xolotl
 fork and the scoreboard; Jason Titus ([jasontitus](https://github.com/jasontitus), sliderforthewin) for
 `loopedqwen`, `dsv41-loop-eval` and the Looped-DeepSeek-V4.1-Flash adapter; Niko1221 for Strata; Apple for
 LoopCD-Hidden ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185)); Qwen (Alibaba) for Qwen3.8-Flash-Next and
