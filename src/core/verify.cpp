@@ -3732,6 +3732,17 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_r
 // releases an earlier layer (or the other token group of a split window) whose uploads are still in flight.
 void Verifier::raise_flag_b_ordered(uint32_t want) {
     FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
+    // Xolotl: one PCIe copy early in a window used to send every later layer's flag B through a host function on the
+    // copy stream (copy_used_ stays set until the window ends), so a layer with an empty plan still waited for CUDA's
+    // callback thread (~5-10 us a layer, 56 layer passes with the loop).  Once the copy stream has drained, nothing is
+    // queued ahead of this layer and the flag can rise at once - the same condition the direct raise already has.
+    // XOLOTL_FLAGB_DRAIN=0 keeps the old path.
+    static const bool drain = [] { const char* v = std::getenv("XOLOTL_FLAGB_DRAIN"); return v == nullptr || std::atoi(v) != 0; }();
+    if (drain && copy_used_ && copy_ != nullptr) {
+        const cudaError_t q = cudaStreamQuery(copy_);
+        if (q == cudaSuccess) copy_used_ = false;
+        else if (q != cudaErrorNotReady) cudaGetLastError();   // leave a real error to the next checked call
+    }
     const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want);
     if (e != cudaSuccess) {
         // The flag was not raised: the consumers must not be released to staging that is still being written.
