@@ -25,6 +25,7 @@
 
 Every item with its numbers, PR links and credits: [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
+- **6 Dec** - **Qwen4-35B-A3B v2**: a clean XQ file + the uncensoring as a run-time sidecar (`--abl-proj`): 0/100 harmful refused, 8/8 recall at 1.02M on one 4090, 198-220 tok/s decode; videos read as timestamped frames; the engine and web UI say Xolotl. [docs/QWEN4.md](docs/QWEN4.md)
 - **5 Dec** - **Qwen4-35B-A3B at 1M context on one 4090**: a 1.02M-token prompt at 4,456 tok/s, 8/8 needles, 124 tok/s decode at that depth (182 at 127K, 213 at 7K); pictures through its mmproj. [docs/QWEN4.md](docs/QWEN4.md#long-context-the-full-1m-on-one-4090-5-dec)
 - **5 Dec** - **Qwen4-35B-A3B** 24 GB XQ-Abl: **214-264 tok/s decode, 5.5-8.2K tok/s prefill** on one 4090; prompt-attention fix for its 16 query heads (recall past 2K tokens). [docs/QWEN4.md](docs/QWEN4.md)
 - **4 Dec** - **Qwen4-35B-A3B** day 0: weights in, `strata` builds at its shape (kernels retargeted from Flash-Next's widths), our [abliterated XQ quant](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) in the works with a size sweep; [docs/QWEN4.md](docs/QWEN4.md).

@@ -8,6 +8,20 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
 
 ## December 2026
 
+### Qwen4-35B-A3B v2: clean XQ + `--abl-proj` sidecar; video as timestamped frames; Xolotl names on screen (5-6 Dec)
+
+- **v2 file:** the 24 GB XQ is now a clean quant of the original model, and the uncensoring ships as a sidecar applied at
+  run time with `--abl-proj FILE[:SCALE]` (pushed 5 Dec, `2f65993ee`). Gates on the shipped files: 0/100 harmful
+  refused, KL 0.204 vs the original Q8_0 (0.194 without the sidecar), 8/8 needle recall at 1.02M tokens on one 4090.
+  Numbers in `docs/QWEN4.md`.
+- **Video for Qwen M-RoPE models** (`serve/frontend.py`, `serve/server.py`): a video part becomes timestamped frames
+  (`<t seconds>` + a picture per frame, 1 fps, 32-frame cap, `vision.video_fps` / `vision.video_max_frames`,
+  `vision.video_mode: native` keeps the old path). The 6-second test clip is now described correctly (three scenes,
+  the square's path, the late blue box); the native 2-frame chunks had invented a fourth scene.
+- **Xolotl on screen:** the web UI and monitor titles, `service_name: "Xolotl"` beside the unchanged `service: "strata"`
+  in `/health` and `/v1/status`, `/props` build_info, the engine's usage line and `--version` name the binary it was
+  started as (`xolotl` or `strata`), and the guides' prose (env vars, commands, configs and the upstream credit kept).
+
 ### Qwen 4 day-0 engine work: output gate, PLE-optional native, compiled geometry profiles, QSA Q/KV ratio from the profile (4 Dec)
 
 The transformers Qwen 4 code (merged 3 Dec) differs from Flash-Next in ways the engine pinned at compile time. The

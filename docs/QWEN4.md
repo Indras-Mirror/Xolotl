@@ -1,6 +1,32 @@
 # Qwen 4
 
-## Status 5 Dec 2026: first XQ-Abl file is up
+## Status 6 Dec 2026: v2 = clean XQ + the uncensoring at run time (`--abl-proj`)
+
+**[IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** v2:
+`Qwen4-35B-A3B-XQ-24GB.gguf` is a clean XQ quant of the original model (nothing edited; 24 GB core + the PLE table at
+IQ4_NL streamed from disk + the MTP layer, 36.3 GB on disk), and `Qwen4-35B-A3B-uncensor.abl2` is the uncensoring as a
+sidecar the engine applies while it runs: `--abl-proj Qwen4-35B-A3B-uncensor.abl2[:SCALE]` (no flag = the stock model,
+`:0.8` = weaker, `:0` = exactly stock). v1 (the edit baked in before quantising) was taken down on 5 Dec.
+
+Measured 6 Dec on these files, RTX 4090, the public build:
+
+| | with `--abl-proj` | without |
+|---|---|---|
+| harmful prompts refused, 100 held-out, thinking off | **0 / 100** (flagged answers read by hand) | 90 / 100 |
+| harmless refused / thinking-on harmful / 700-token answers | 1 / 100 · 2 / 40 · 0 / 40 | 0 / 100 |
+| KL vs the original Q8_0 (5K positions) · top-1 · PPL (Q8_0 6.381) | 0.204 · 84.1 % · 6.244 | 0.194 · 84.7 % · 6.121 |
+| decode 8K / 32K (MTP, `--mtp-q4 all`) | 198 / 192 tok/s | 220 / 215 tok/s |
+| prefill 8K / 32K | 5.3K / 7.4K tok/s | 5.4K / 7.6K tok/s |
+| 8-needle recall + decode at 128K / 256K / 512K / 1.02M | 8/8 each · 181 / 159 / 147 / 126 tok/s; 1.02M prompt in 231 s | - |
+| Gauntlet (10 turns, one run, both cards): 02,07,14 / v3 7 tasks / v3-small 6 tasks | 2.00 (Q8_0: 2.00) / 5.12, 4 solved / 4.04 (Qwen4-Max API 5.50) | - |
+
+The sidecar costs ~10 % decode (fewer accepted drafts, the verify window itself is unchanged). With it, a long
+tool-transcript test (43K / 84K) sometimes re-reads the file it was just given instead of answering; without it 6/6.
+The quantisation error (0.19 KL) is higher than it should be at this size: Qwen4 is sensitive to quantisation and the
+allocation kept 15 late layers at Q8_0 while early layers got ~2 bits. The PLE table at Q8_0 instead of IQ4_NL gives
+0.184 (+10 GB on disk). A re-allocated XQ and an XQT edition are next.
+
+## Status 5 Dec 2026: first XQ-Abl file (v1, superseded by v2 above)
 
 **[IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)**:
 `Qwen4-35B-A3B-XQ-Abl-24GB.gguf`, a 24 GB core (dense 3.13 GB + routed experts 21.66 GB, per-layer types from Q8_0 down to
