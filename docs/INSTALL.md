@@ -1,6 +1,6 @@
-# Install Strata
+# Install Xolotl
 
-This page is for anyone installing or updating Strata (version 0.2.5). Use the **desktop app** for a graphical
+This page is for anyone installing or updating Xolotl (version 0.2.5). Use the **desktop app** for a graphical
 interface, or the **Terminal** for `strata launch` and coding tools. Both use released engine packages. A normal
 install does not need a source checkout or a startup `.bat` file.
 
@@ -41,7 +41,7 @@ hardware drivers. Models and updates need an internet connection to download.
    - **Windows:** run `Strata-0.2.8-windows-x64-setup.exe`. It installs for your user and needs no administrator rights.
    - **Linux:** make `Strata-0.2.8-linux-x86_64.AppImage` executable, then open it. If FUSE is unavailable, run the
      downloaded file with `--appimage-extract-and-run`. [Linux help](TROUBLESHOOTING.md).
-   - **Mac:** open `Strata-0.2.8-macos-arm64.dmg`, drag Strata into Applications, then open it. [Mac help](MAC.md).
+   - **Mac:** open `Strata-0.2.8-macos-arm64.dmg`, drag Xolotl into Applications, then open it. [Mac help](MAC.md).
 3. On Windows and Linux the installer has no engine inside. On first start the app shows the engine for your
    graphics card with its size and one **Download** button, with progress and resume. If you already downloaded the
    engine file, choose **I already have the file** and it installs without internet. The Mac file keeps its small
@@ -84,7 +84,7 @@ strata launch
 ```
 
 Follow the screens to choose a model, context, storage folder and access settings. The monitor opens after startup.
-Use the address printed by Strata; the default local endpoint is `http://127.0.0.1:8080`.
+Use the address printed by Xolotl; the default local endpoint is `http://127.0.0.1:8080`.
 The Terminal opens a browser only when you add `--open`.
 
 For a script or AI agent, inspect a plan before downloading. This example selects ISTA-DASLab Q2_0 explicitly:
