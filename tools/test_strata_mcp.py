@@ -376,7 +376,7 @@ class Validation(FakeRoot):
         self.write_config("q2_0", log=str(Path(self.tmp.name).parent / "elsewhere.log"))
         res, err = self.call("strata_logs", {"source": "engine", "model": "q2_0"})
         self.assertTrue(err)
-        self.assertIn("outside the Strata folder", res["error"])
+        self.assertIn("outside the Xolotl folder", res["error"])
         self.write_config("q2_0")
         res, err = self.call("strata_logs", {"source": "engine"})
         self.assertFalse(err)
@@ -453,7 +453,7 @@ class StartStop(FakeRoot):
         self.write_config("q2_0", port=port, delay=1.5)
         res, err = self.call("strata_start", {"wait_seconds": 30})
         self.assertFalse(err, res)
-        self.assertIn("Strata is running", res["summary"])
+        self.assertIn("Xolotl is running", res["summary"])
         pid = res["server"]["pid"]
 
         st, _ = self.call("strata_status", {"hardware": False})
@@ -480,7 +480,7 @@ class StartStop(FakeRoot):
 
         res, err = self.call("strata_stop", {})
         self.assertFalse(err, res)
-        self.assertIn("Strata stopped", res["summary"])
+        self.assertIn("Xolotl stopped", res["summary"])
         self.assertEqual(res["engine_unloaded"], "unloaded")
         self.assertEqual((self.root / "unloaded.txt").read_text().split(), [str(port)])
         ident = M.proc_identity(pid)
@@ -488,7 +488,7 @@ class StartStop(FakeRoot):
         st, _ = self.call("strata_status", {"hardware": False})
         self.assertEqual(st["running"], [])
         res, _ = self.call("strata_stop", {})
-        self.assertEqual(res["summary"], "Strata is not running")
+        self.assertEqual(res["summary"], "Xolotl is not running")
 
     def test_start_reports_a_crash(self):
         self.write_config("q2_0", port=free_port(), crash=True)
@@ -541,7 +541,7 @@ class StartStop(FakeRoot):
         self.strata.save_state("server", {"pid": other.pid, "ident": "win:1" if M.WIN else "linux:1",
                                           "port": free_port(), "model": "q2_0"})
         res, _ = self.call("strata_stop", {})
-        self.assertEqual(res["summary"], "Strata is not running")
+        self.assertEqual(res["summary"], "Xolotl is not running")
         self.assertFalse(M.proc_terminate(other.pid, "linux:1"))
         time.sleep(0.3)
         self.assertIsNone(other.poll())
