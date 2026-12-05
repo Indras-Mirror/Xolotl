@@ -709,7 +709,7 @@ def _check_server(name, cfg, where) -> dict:
     if cfg.get("url"):
         if cfg.get("type") == "sse":
             raise SystemExit(f"[strata] {where}: MCP server {name!r} uses the old SSE transport (\"type\": \"sse\"); "
-                             "Strata speaks Streamable HTTP - most servers offer it at /mcp")
+                             "Xolotl speaks Streamable HTTP - most servers offer it at /mcp")
         if not isinstance(cfg.get("headers") or {}, dict):
             raise SystemExit(f"[strata] {where}: MCP server {name!r}: \"headers\" must be an object")
         return cfg
