@@ -211,6 +211,24 @@ WATCH_CLIENT_S = 0.002  # how often a request looks for its client's hang-up (an
 SVR1 = 0x31525653      # an embeddings-file record that names a picture the engine holds (header only, no rows)
 
 
+def sve_record_rows(path) -> list:
+    """The rows of each record of a strata-vision embeddings file (a native video: one record per 2-frame chunk)."""
+    if path is None:
+        raise ValueError("a video must be sent with its bytes (it is never held by reference)")
+    rows = []
+    with open(path, "rb") as f:
+        while True:
+            hdr = f.read(20)
+            if len(hdr) < 20:
+                break
+            tag, n, _nx, _ny, width = struct.unpack("<5i", hdr)
+            rows.append(n)
+            f.seek(n * width * 4, 1)
+    if not rows:
+        raise ValueError("the video's encoding has no records")
+    return rows
+
+
 class ImageCacheMiss(ValueError):
     """A picture sent by its id alone ("uuid" with no image data) that this server does not hold: vLLM's 400, word for
     word ("Cache miss for image at index {idx} but data is not provided.") - a client retries with the pictures' data
@@ -3579,6 +3597,8 @@ class Vision:
             args += ["--max-tokens", str(limit)]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
+        if cfg.get("video") == "native":                # local: the frontend re-encoded it at this rate (2-frame chunks)
+            args += ["--video-fps", str(cfg.get("video_fps", 2.0))]
         return args
 
     def persistence_namespace(self) -> str:
@@ -6492,27 +6512,57 @@ class Service:
                 turn_done()
         return encoded, refs
 
+    def _marker_rows(self, ids, encoded):
+        """-> {index of a media marker in `ids`: its rows}.  A picture's <|image_pad|> (right after <|vision_start|>) takes
+        its encoding's rows; a native video's <|video_pad|> markers (one per 2-frame chunk, local) take the records of
+        that video's one encoded file in turn."""
+        pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+        start = self.tok.encode(VISION_START, parse_special=True)[0]
+        vpad = self.video_pad_id()
+        rows, k, pending = {}, 0, []
+        for j, t in enumerate(ids):
+            if j == 0 or ids[j - 1] != start or t not in (pad, vpad):
+                continue
+            if t == vpad and pending:
+                rows[j] = pending.pop(0)
+                continue
+            if pending:
+                raise ValueError("a video's chunks and its encoded records do not match")
+            if k == len(encoded):
+                raise ValueError("the prompt and its images do not match")
+            if t == vpad:
+                pending = sve_record_rows(encoded[k][0])
+                rows[j] = pending.pop(0)
+            else:
+                rows[j] = encoded[k][1]
+            k += 1
+        if k != len(encoded) or pending:
+            raise ValueError("the prompt and its images do not match")
+        return rows
+
+    def video_pad_id(self):
+        """The model's <|video_pad|> id, or None (a vocabulary without it)."""
+        if not hasattr(self, "_video_pad"):
+            got = self.tok.encode("<|video_pad|>", parse_special=True)
+            self._video_pad = got[0] if len(got) == 1 else None
+        return self._video_pad
+
     def expand_image_tokens(self, ids, encoded, ends=None):
         """Expand the template's image markers into one token per encoder row.  `ends` (a list): each picture's end
         position in the expanded prompt is appended to it (the request log)."""
         pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-        start = self.tok.encode(VISION_START, parse_special=True)[0]
         literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-        out, k = [], 0
+        rows = self._marker_rows(ids, encoded)
+        out = []
         for j, t in enumerate(ids):
-            if t == pad and j > 0 and ids[j - 1] == start:
-                if k == len(encoded):
-                    raise ValueError("the prompt and its images do not match")
-                out += [pad] * encoded[k][1]
-                k += 1
+            if j in rows:
+                out += [t] * rows[j]
                 if ends is not None:
                     ends.append(len(out))
             elif t == pad:
                 out += literal
             else:
                 out.append(t)
-        if k != len(encoded):
-            raise ValueError("the prompt and its images do not match")
         return out
 
     def forget_prompt(self, ids):
@@ -6644,15 +6694,13 @@ class Service:
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
             snaps = getattr(self.embeddings, "snaps", None)
             if snaps:   # the marks after the pictures move by their rows
-                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-                start = self.tok.encode(VISION_START, parse_special=True)[0]
-                shifted, k, extra = [], 0, 0
+                marker_rows = self._marker_rows(ids, encoded)
+                shifted, extra = [], 0
                 for j, t in enumerate(ids):
                     while snaps and snaps[0] <= j:
                         shifted.append(snaps.pop(0) + extra)
-                    if t == pad and j > 0 and ids[j - 1] == start and k < len(encoded):
-                        extra += encoded[k][1] - 1
-                        k += 1
+                    if j in marker_rows:
+                        extra += marker_rows[j] - 1
                 self.embeddings.snaps = shifted + [x + extra for x in snaps]
             ids = self.expand_image_tokens(ids, encoded, None if stats is None else stats["image_ends"])
         ctx = self.engine.max_context
@@ -11296,6 +11344,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("av"):   # audio / video parts to the same encoder
         from serve import frontend as _fe
         _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.AV_PARTS
+    elif isinstance(cfg.get("vision"), dict) and cfg["vision"].get("video") == "native":   # local: Qwen native video
+        from serve import frontend as _fe
+        _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.VIDEO_PARTS
+        _fe.VIDEO_NATIVE = {k: cfg["vision"][k] for k in ("video_fps", "video_max_frames") if k in cfg["vision"]}
+        _fe.VIDEO_NATIVE["frame_max_pixels"] = (Vision.token_limit(cfg["vision"]) or 1024) * 32 * 32
+        _fe.VIDEO_LOAD = Vision.load
     # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"
     if (cfg.get("arch") or "") == "deepseek41":

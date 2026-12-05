@@ -55,8 +55,16 @@ The pack, the MTP folder (with `draft_vocab.bin`) and the expert profile are on 
 **Pictures.** The model's mmproj (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, the Qwen3-VL merger) works through
 `strata-vision` (`--vision` and a `"vision"` config section): a 1024x768 test invoice became 768 image tokens, read in
 0.5 s, every line of text and every shape right. Qwen 4 GGUFs name their pre-tokenizer `qwen4`; the reader now maps it to
-the identical `qwen35` one. Video: frames sampled once a second and sent as pictures with their times were described
-correctly; whole-video input is not right yet (the frames lose their time positions).
+the identical `qwen35` one.
+
+**Video (native).** Add `"video": "native"` to the `"vision"` section and send a `video_url` / `input_video` part. The
+server reads it the way Qwen 4's own processor does: 2 frames a second (at most 768), scaled to the processor's pixel
+budget, each pair of frames merged by the encoder into one chunk, and every chunk written
+`<t seconds><|vision_start|><|video_pad|>...<|vision_end|>` with `t` at the pair's midpoint. The engine places each chunk
+like a picture (the reference's split of the video grid into one-frame grids) and the PLE table sees the video token.
+Needs `ffmpeg`. Tests (5 Dec): a 6 s clip (12 frames, 6 chunks of 300 tokens, 1,897 prompt tokens, 3.1 s) was described
+right (text changes, the motion and its direction, the box that appears at the end); a 20 s clip with timed events
+(4,655 tokens) got every time right to the second (red box 3-6 s, blue box 9-12 s, text changes at 7 s and 14 s).
 
 The size was picked from a sweep (11-28 GB, predicted error per size): 24 GB is the knee; a core that fits the 4090
 alone (~19 GB) carries ~5x the error. On the 4090, 9131 of 10240 experts are resident and 99.4-99.9 % of lookups hit.

@@ -88,6 +88,7 @@ int main(int argc, char** argv) {
     std::string mmproj, model;
     bool gpu = false;
     int threads = 0, max_tokens = 0, min_tokens = 0;
+    float video_fps = -1.0f;   // --video-fps: frames per second read from a video (0 = its own rate; unset = mtmd's default)
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
     bool fa_given = false;
     for (int i = 1; i < argc; ++i) {
@@ -114,6 +115,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
         else if (a == "--min-tokens") min_tokens = std::atoi(next().c_str());   // mtmd image_min_tokens (#767)
+        else if (a == "--video-fps") video_fps = (float) std::atof(next().c_str());   // Qwen video: 2 (the processor's rate)
         else if (a == "--flash-attn") {   // FA keeps K and V in FP16; off = the attention in FP32
             const std::string v = next();
             fa = v == "on" ? LLAMA_FLASH_ATTN_TYPE_ENABLED : v == "off" ? LLAMA_FLASH_ATTN_TYPE_DISABLED
@@ -124,7 +126,7 @@ int main(int argc, char** argv) {
     }
     if (mmproj.empty() || model.empty()) {
         std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> --model <model.gguf> [--gpu] [--threads N] "
-                             "[--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto]\n");
+                             "[--max-tokens N] [--min-tokens N] [--video-fps F] [--flash-attn on|off|auto]\n");
         return 2;
     }
     // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,
@@ -293,8 +295,12 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MTMD_HELPER_NO_OPT)   // llama.cpp trees whose helper takes no init options (Muse Glimmer's, tools/glimmer)
         mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false);
 #else
-        mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false,
-                                                                            mtmd_helper_init_opt_default());
+        mtmd_helper_init_opt hopt = mtmd_helper_init_opt_default();
+        if (video_fps >= 0.0f) {                     // Qwen native video: every frame at this rate, no timestamp texts (the
+            hopt.video_params.fps_target = video_fps;  // server writes the model's own "<t seconds>" before each chunk)
+            hopt.video_params.timestamp_interval_ms = 0;
+        }
+        mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false, hopt);
 #endif
         if (!bw.bitmap) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
         mtmd_input_chunks* chunks = mtmd_input_chunks_init();

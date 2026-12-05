@@ -150,6 +150,88 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 # (xolotl-lfm3-vision reads them with mtmd).  OpenAI {"type": "input_audio", "input_audio": {"data", "format"}},
 # llama.cpp {"type": "input_video", "input_video": {"data" | "url"}}, vLLM {"type": "video_url", "video_url": {"url"}}.
 AV_PARTS = ("input_audio", "input_video", "video_url")
+VIDEO_PARTS = ("input_video", "video_url")
+# Native video (local, Indra's Mirror): Qwen3-VL / Qwen4 read a video as 2-frame chunks, each written
+# "<t seconds><|vision_start|><|video_pad|>...<|vision_end|>" (t = the chunk's midpoint; the encoder merges each frame pair
+# into one grid, the 3-D patch).  Set by the server from the run config's vision section, "video": "native"
+# (+ optional "video_fps" 2, "video_max_frames" 768).  The video is re-encoded here at exactly that rate, its frames
+# scaled to the processor's budget (25,165,824 pixels over all frames, and the picture limit per frame), so the
+# number of chunks is known when the template is rendered.  VIDEO_LOAD reads a source (data:, http(s), file).
+VIDEO_NATIVE: dict | None = None
+VIDEO_LOAD = None
+VIDEO_PIXELS = 25165824           # Qwen4 video_preprocessor_config.json size.longest_edge (t x h x w budget)
+_video_cache: "OrderedDict[str, tuple]" = OrderedDict()
+_video_lock = threading.Lock()
+
+
+def _ffprobe(path: str, entries: str, extra=()) -> list[str]:
+    import subprocess
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", *extra, "-select_streams", "v:0", "-show_entries", entries,
+                            "-of", "csv=p=0", path], capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        raise ValueError("reading a video needs ffmpeg (ffprobe) installed") from None
+    return [x for x in r.stdout.replace("\n", ",").split(",") if x.strip()]
+
+
+def _video_items(source: str) -> list:
+    """A video source -> the template items of its chunks: "<t seconds>" text + a {"type": "video"} item per chunk; the
+    first chunk's item carries the re-encoded video (data: URL), the rest {"chunk": k} (the same encoded file's records)."""
+    import base64
+    import hashlib
+    import math
+    import subprocess
+    import tempfile
+    cfg = VIDEO_NATIVE or {}
+    data = VIDEO_LOAD(source) if VIDEO_LOAD else b""
+    if not data:
+        raise ValueError("the video could not be read")
+    key = hashlib.sha256(data).hexdigest()
+    with _video_lock:
+        if key in _video_cache:
+            _video_cache.move_to_end(key)
+            fps, n, mp4 = _video_cache[key]
+        else:
+            fps, cap = float(cfg.get("video_fps", 2.0)), int(cfg.get("video_max_frames", 768))
+            per_frame_max = int(cfg.get("frame_max_pixels", 1024 * 32 * 32))   # the picture limit (1024 tokens of 32x32)
+            with tempfile.TemporaryDirectory(prefix="xolotl-video-") as td:
+                src, out = os.path.join(td, "in"), os.path.join(td, "out.mp4")
+                Path(src).write_bytes(data)
+                try:
+                    w, h = (int(x) for x in _ffprobe(src, "stream=width,height")[:2])
+                    dur = float(_ffprobe(src, "format=duration")[0]) if _ffprobe(src, "format=duration") else \
+                        float(_ffprobe(src, "stream=duration")[0])
+                except (ValueError, IndexError) as e:
+                    if "ffmpeg" in str(e):
+                        raise
+                    raise ValueError("the video could not be read (no size or duration)") from None
+                if dur * fps > cap:                       # the processor's max_frames: a long video is sampled sparser
+                    fps = cap / dur
+                frames = max(2, 2 * math.ceil(dur * fps / 2))
+                budget = min(per_frame_max, VIDEO_PIXELS // frames)
+                sc = min(1.0, math.sqrt(budget / float(w * h)))
+                tw, th = max(32, int(w * sc) // 2 * 2), max(32, int(h * sc) // 2 * 2)
+                r = subprocess.run(["ffmpeg", "-v", "error", "-i", src, "-an", "-vf", f"fps={fps:.6f},scale={tw}:{th}",
+                                    "-frames:v", str(cap), "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", out],
+                                   capture_output=True, text=True, timeout=900)
+                if r.returncode != 0 or not os.path.exists(out):
+                    raise ValueError("the video could not be read: " + (r.stderr.strip()[-200:] or "ffmpeg failed"))
+                cnt = _ffprobe(out, "stream=nb_read_frames", ("-count_frames",))
+                n = int(cnt[0]) if cnt and cnt[0].isdigit() else 0
+                if n < 1:
+                    raise ValueError("the video has no frames")
+                mp4 = Path(out).read_bytes()
+            _video_cache[key] = (fps, n, mp4)
+            while len(_video_cache) > 8:
+                _video_cache.popitem(last=False)
+    items = []
+    for k in range((n + 1) // 2):
+        t = (2 * k / fps + min(2 * k + 1, n - 1) / fps) / 2       # the pair's midpoint (the processor's timestamp_anchor)
+        items.append({"type": "text", "text": f"<{t:.1f} seconds>"})
+        items.append({"type": "video", "chunk": k, "chunks": (n + 1) // 2,
+                      "source": "data:video/mp4;base64," + base64.b64encode(mp4).decode() if k == 0 else None})
+    return items
+
 
 # Snapshot markers are private frontend metadata, never a reserved client-text character.
 # The fresh suffix is checked against all request strings before any marker is inserted.
@@ -280,6 +362,9 @@ def _parts_of(content, cache_marker=None):
     for part in content:
         if not isinstance(part, dict):
             continue
+        if VIDEO_NATIVE is not None and part.get("type") in VIDEO_PARTS:   # local: Qwen native video, chunk by chunk
+            items.extend(_video_items(_image_source(part)))
+            continue
         if part.get("type") in IMAGE_PARTS:
             item = {"type": "image", "source": _image_source(part)}
             # vLLM's multimodal uuid (on an OpenAI content part): the picture's id; with "image_url": null the client
@@ -331,14 +416,19 @@ def _check_parts(content, path: str, kinds):
 def image_ids_of(messages: list[dict]) -> list[str | None]:
     """The pictures' client ids (vLLM's "uuid" on a content part), None where a picture has none - images_of's order."""
     return [item.get("uuid") for m in messages if isinstance(m.get("content"), list)
-            for item in m["content"] if item.get("type") == "image"]
+            for item in m["content"] if _is_media_item(item)]
 
 
 def images_of(messages: list[dict]) -> list[str]:
     """The image sources of the rendered conversation, in prompt order (the template renders one
     <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
-            for item in m["content"] if item.get("type") == "image"]
+            for item in m["content"] if _is_media_item(item)]
+
+
+def _is_media_item(item) -> bool:
+    """A picture, or the first chunk of a native video (its later chunks are records of the same encoded file)."""
+    return isinstance(item, dict) and (item.get("type") == "image" or item.get("type") == "video" and item.get("chunk") == 0)
 
 
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The

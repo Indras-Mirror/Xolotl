@@ -12710,6 +12710,11 @@ int main(int argc, char** argv) {
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+        // a video chunk's run (Qwen3-VL / Qwen4 native video: "<t seconds><|vision_start|><|video_pad|>...<|vision_end|>"
+        // per 2-frame chunk): placed exactly like a picture (the reference splits video_grid_thw into t = 1 grids), and the
+        // PLE hash reads the video id there, as the reference's ple_input_ids = input_ids does
+        constexpr int64_t kVideoPad = 248057;
+        auto is_vis_pad = [&](int64_t t) { return t == kImagePad || t == kVideoPad; };
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
@@ -14583,7 +14588,8 @@ int main(int argc, char** argv) {
                     int64_t p = 0, i = 0;
                     size_t k = 0;
                     while (ve.empty() && i < n) {
-                        if (ids[(size_t) i] != kImagePad && ids[(size_t) i] != kAudioPad) { put(i, p, p, p); ++p; ++i; continue; }
+                        if (!is_vis_pad(ids[(size_t) i]) && ids[(size_t) i] != kAudioPad) { put(i, p, p, p); ++p; ++i; continue; }
+                        const int64_t run_pad = ids[(size_t) i];   // this run's pad: image, video chunk or audio
                         const bool want_audio = ids[(size_t) i] == kAudioPad;   // local: an audio record, linear positions
                         if (k >= imgs.size()) { ve = "the prompt has more media than the embeddings file"; break; }
                         const Img& im = imgs[k++];
@@ -14598,7 +14604,7 @@ int main(int argc, char** argv) {
                             req_imgs.push_back({i, h});
                         }
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
-                            if (i + j >= n || ids[(size_t) (i + j)] != (want_audio ? kAudioPad : kImagePad))
+                            if (i + j >= n || ids[(size_t) (i + j)] != run_pad)
                                 ve = std::string(want_audio ? "an audio clip" : "image ") + std::to_string(k) + " has " +
                                      std::to_string((long long) im.n) + " rows but fewer media-pad tokens";
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
@@ -14610,7 +14616,7 @@ int main(int argc, char** argv) {
                         p += want_audio ? im.n : std::max(im.nx, im.ny);
                     }
                     if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more media than the prompt";
-                    if (ve.empty() && n > 0 && (ids[(size_t) (n - 1)] == kImagePad || ids[(size_t) (n - 1)] == kAudioPad))
+                    if (ve.empty() && n > 0 && (is_vis_pad(ids[(size_t) (n - 1)]) || ids[(size_t) (n - 1)] == kAudioPad))
                         ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
