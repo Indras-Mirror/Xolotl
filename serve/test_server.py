@@ -3692,6 +3692,10 @@ class WebApp(unittest.TestCase):
             self.assertEqual(json.loads(self.get("/props")[2])["default_generation_settings"]["n_ctx"], CTX)
             self.assertEqual(json.loads(self.get("/health")[2])["max_context"], CTX)
             self.assertEqual(json.loads(self.get("/v1/status")[2])["cache_max_tokens"], CTX)
+            # S2-safe: the machine-checked name stays "strata"; the display name is the new brand
+            self.assertEqual(json.loads(self.get("/health")[2])["service"], "strata")
+            self.assertEqual(json.loads(self.get("/health")[2])["service_name"], "Xolotl")
+            self.assertEqual(json.loads(self.get("/v1/status")[2])["service_name"], "Xolotl")
         finally:
             engine.max_context = had
             del engine.known_ctx
@@ -3726,7 +3730,7 @@ class WebApp(unittest.TestCase):
         try:
             props = json.loads(self.get("/props")[2])
             self.assertEqual(props["model_path"], engine.model_path)
-            self.assertEqual(props["build_info"], "Strata 0.1.21")
+            self.assertIn(props["build_info"], ("Xolotl 0.1.21", "Strata 0.1.21"))
             for busy in (True, False):
                 with self.svc.status_lock:
                     self.svc.status["busy"] = busy

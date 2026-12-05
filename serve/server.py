@@ -6246,7 +6246,7 @@ class Service:
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.vision is not None
         return {
-            "service": "strata", "model": self.model,
+            "service": "strata", "service_name": "Xolotl", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"],
                                   "method": "grammar" if str((getattr(self.engine, "info", {}) or {}).get("grammar")) == "1" else "prompt_and_validate",
@@ -9266,7 +9266,8 @@ def make_handler(svc: Service):
                                  "display_name": getattr(svc, "display_name", None),
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "asleep": svc._asleep(), "service": "strata"})
+                                 "loaded": svc.loaded(), "asleep": svc._asleep(), "service": "strata",
+                                 "service_name": "Xolotl"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -9638,7 +9639,7 @@ def make_handler(svc: Service):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
-                props["build_info"] = "Strata " + str(version)
+                props["build_info"] = "Xolotl " + str(version)
             self._json(200, props)
 
         def _control_body(self) -> bool:

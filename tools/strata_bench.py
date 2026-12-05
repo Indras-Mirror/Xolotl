@@ -722,7 +722,7 @@ def collect_machine(base: str, key: str, cfg: dict | None, gpu_arg: str | None =
         "os": f"{platform.system()} {'11' if int(platform.version().split('.')[-1] or 0) >= 22000 else platform.release()} ({platform.version()})" if os.name == "nt" else f"{platform.system()} {platform.release()}",
         "python": platform.python_version(),
         "strata_version": project_version(), "strata_commit": git_commit(),
-        "engine_version": (eng.get("version") or status.get("engine") or str(props.get("build_info", "")).replace("Strata ", "") or None),
+        "engine_version": (eng.get("version") or status.get("engine") or str(props.get("build_info", "")).replace("Xolotl ", "").replace("Strata ", "") or None),
         "model": view.get("model_name") or status.get("model") or props.get("model_alias"),
         "quant": detect_quant(view) if view else None,
         "context": n_ctx or eng.get("max_context"), "parallel_slots": props.get("total_slots"),
