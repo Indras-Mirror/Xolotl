@@ -115,8 +115,14 @@ class Decisions(unittest.TestCase):
             self.assertTrue(drafting.supported_model(family="qwen") and drafting.supported_model(family="gyro"))
             self.assertFalse(drafting.supported_model(family="coder") or drafting.supported_model(family="swift") or drafting.supported_model(family="nvfp4"))
 
+    def test_the_engine_serves_it(self):
+        self.assertTrue(drafting.ENGINE_SERVES_DFLASH2, "Xolotl #173: src/program/generate.cpp serves --draft dflash2 on one card")
+
     def test_while_the_engine_cannot_serve_it_the_choice_says_so_and_nothing_is_downloaded(self):
-        self.assertFalse(drafting.ENGINE_SERVES_DFLASH2, "src/program/generate.cpp: --draft dflash2 is off with --serve in this release")
+        with mock.patch.object(drafting, "ENGINE_SERVES_DFLASH2", False):
+            self._cannot_serve()
+
+    def _cannot_serve(self):
         d = drafting.decide("dflash2", klass="blackwell", model_name=GYRO, data_dir=self.data)
         self.assertEqual((d.drafter, d.note), ("mtp", drafting.NOT_SERVED))
         self.assertFalse(drafting.needs_pack("dflash2", klass="blackwell", model_name=GYRO, data_dir=self.data))
@@ -160,6 +166,16 @@ class EngineArguments(unittest.TestCase):
         self.assertEqual(c["args"].count("--draft"), 1)
         self.assertIn("--mtp", c["args"], "the MTP stays as the fallback the engine names")
 
+    def test_a_pack_the_config_names_is_kept(self):
+        # #173: the launcher used to replace a supplied --draft-model (a Q4 pack) with the downloaded Q8 pack's path, and drop --draft-tap
+        own = self.data / "own-q4.pack"
+        own.write_bytes(b"x" * (2 << 20))
+        with serving_dflash2():
+            c = self.cfg(drafting="dflash2", args=[*self.ARGS, "--draft", "dflash2", "--draft-model", str(own), "--draft-tap", "block-input"])
+            d = drafting.apply(c, klass="blackwell", data_dir=self.data)
+        self.assertEqual(d.drafter, "dflash2")
+        self.assertEqual(c["args"], [*self.ARGS, "--draft", "dflash2", "--draft-model", str(own), "--draft-tap", "block-input"])
+
     def test_mtp_removes_a_drafter_that_was_written_by_hand(self):
         c = self.cfg(drafting="mtp", args=[*self.ARGS, "--draft", "dflash2", "--draft-model", "/p"])
         drafting.apply(c, klass="blackwell", data_dir=self.data)
@@ -194,7 +210,7 @@ class EngineArguments(unittest.TestCase):
             self.assertNotIn("--mtp", off)
             self.assertEqual(drafting.take_note(), "")
             engine_args(self.cfg(drafting="dflash2"))
-            self.assertEqual(drafting.take_note(), drafting.NOT_SERVED, "the engine that starts next is told why")
+            self.assertEqual(drafting.take_note(), drafting.NOT_DOWNLOADED, "the engine that starts next is told why")
 
     def test_data_folder_of_an_argument_list(self):
         self.assertEqual(drafting.data_dir_of(["--pack", "/d/packs/x"]), Path("/d"))
@@ -215,6 +231,9 @@ class WhatTheEngineSaid(unittest.TestCase):
     def test_a_mode_this_build_does_not_run(self):
         log = "strata generate: --draft dflash2 is off: it is for one card and the CLI run (not --serve, --batch or a layer split) in this build; the MTP drafts instead\n"
         self.assertEqual(drafting.engine_info(self.ARGS, log)["drafting_note"], "Drafting: MTP (DFlash2 isn't available in this mode)")
+        for log in ("strata generate: --draft dflash2 is off: it is for one card (not --batch or a layer split) in this build; the MTP drafts instead\n",
+                    "xolotl serve: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n"):
+            self.assertEqual(drafting.engine_info(self.ARGS, log)["drafting_note"], "Drafting: MTP (DFlash2 isn't available in this mode)", log)
 
     def test_it_ran(self):
         log = "strata generate: DFlash2 drafter on (/p, graphs captured in 3 ms), the MTP layer stays as the fallback\n"
@@ -425,7 +444,8 @@ class TheAppAsksControl(unittest.TestCase):
         self.assertEqual(self.plan("--mode", "off")["drafter"], "off")
 
     def test_dflash2_is_needed_once_the_engine_can_serve_it_and_not_before(self):
-        before = self.plan("--mode", "dflash2")
+        with mock.patch.object(drafting, "ENGINE_SERVES_DFLASH2", False):
+            before = self.plan("--mode", "dflash2")
         self.assertFalse(before["needed"], "while the engine cannot serve it nothing is downloaded")
         self.assertEqual(before["line"], "Drafting: MTP (DFlash2 isn't available in this mode)")
         with serving_dflash2():
@@ -461,9 +481,10 @@ class TheDownloadPlanListsIt(unittest.TestCase):
         from strata_cli.launch.runner import Runner
         with Home() as home:
             runner = Runner(S.LaunchSettings(family="qwen", model="Q2_0", context=32768, vision="off", drafting="dflash2"), catalog=catalog(HW_12))
-            line = runner.drafting_plan_line()
-            self.assertEqual(line, "Drafting: MTP (DFlash2 isn't available in this mode)")
-            self.assertNotIn("dflash2", [p["kind"] for p in runner.download_plan()["parts"]], "nothing to fetch while the engine cannot serve it")
+            with mock.patch.object(drafting, "ENGINE_SERVES_DFLASH2", False):
+                line = runner.drafting_plan_line()
+                self.assertEqual(line, "Drafting: MTP (DFlash2 isn't available in this mode)")
+                self.assertNotIn("dflash2", [p["kind"] for p in runner.download_plan()["parts"]], "nothing to fetch while the engine cannot serve it")
             with serving_dflash2():
                 kinds = {p["kind"]: p for p in runner.download_plan()["parts"]}
                 self.assertEqual(kinds["dflash2"]["gb"], 1.2)

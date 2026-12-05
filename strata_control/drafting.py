@@ -115,11 +115,15 @@ def pack_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / FOLDER / PACK_NAME
 
 
-def pack_ready(data_dir: str | Path | None) -> bool:
+def _file_ready(path: Path) -> bool:
     try:
-        return bool(data_dir) and pack_path(data_dir).is_file() and pack_path(data_dir).stat().st_size > (1 << 20)
+        return path.is_file() and path.stat().st_size > (1 << 20)
     except OSError:
         return False
+
+
+def pack_ready(data_dir: str | Path | None) -> bool:
+    return bool(data_dir) and _file_ready(pack_path(data_dir))
 
 
 # --------------------------------------------------------------------------------------------------- a decision
@@ -143,7 +147,10 @@ def normalize(value: Any) -> str:
 #: instead". So today the choice cannot take effect when serving, and nothing is downloaded or packed for it (1.2 GB for no effect would be a bad
 #: surprise); the start says so ("Drafting: MTP (DFlash2 isn't available in this mode yet)"). Flip this when the engine serves it; everything
 #: else (flags, download, pack, fallback text) is in place and tested with it on.
-ENGINE_SERVES_DFLASH2 = False
+ENGINE_SERVES_DFLASH2 = True
+#  Xolotl (6 Dec 2026, issue #173): the engine serves DFlash2 on one card (a rollback ring with a per-request history check). A layer split or
+#  --batch still starts with the MTP, and the engine prints why ("it is for one card (not --batch or a layer split) in this build"), which
+#  fallback_note() turns into "Drafting: MTP (DFlash2 isn't available in this mode)". The launcher no longer strips the flags itself.
 
 #: Why the MTP runs when something else was asked for: a closed set of short reasons, each one is a sentence in the interface catalog in all eight
 #: languages (the line is "Drafting: MTP (<reason>)").
@@ -159,8 +166,10 @@ def mtp_line(reason: str) -> str:
     return f"Drafting: MTP ({reason})"
 
 
-def decide(mode: Any, *, klass: str, model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None) -> Decision:
-    """The drafter a start uses. Never raises: a choice that cannot be applied becomes MTP with a note."""
+def decide(mode: Any, *, klass: str, model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None,
+           draft_model: str | Path | None = None, draft_tap: str | None = None) -> Decision:
+    """The drafter a start uses. Never raises: a choice that cannot be applied becomes MTP with a note. ``draft_model`` / ``draft_tap``: what
+    the run config itself names (Xolotl, #173): a named pack is used as it is, not replaced by the downloaded Q8 pack's path."""
     asked = normalize(mode)
     if asked == "off":
         return Decision(asked, "off")
@@ -171,9 +180,12 @@ def decide(mode: Any, *, klass: str, model_name: str | None = None, family: str 
         return Decision(asked, "mtp", NOT_SUPPORTED if asked == "dflash2" else "")
     if not ENGINE_SERVES_DFLASH2:
         return Decision(asked, "mtp", NOT_SERVED if asked == "dflash2" else "")
+    tap = ("--draft-tap", str(draft_tap)) if draft_tap else ()
+    if draft_model and _file_ready(Path(draft_model)):   # the config's own pack (a Q4 pack, a fine-tune); a stale path falls through
+        return Decision(asked, "dflash2", flags=("--draft", "dflash2", "--draft-model", str(draft_model)) + tap)
     if not pack_ready(data_dir):
         return Decision(asked, "mtp", NOT_DOWNLOADED)
-    return Decision(asked, "dflash2", flags=("--draft", "dflash2", "--draft-model", str(pack_path(data_dir))))
+    return Decision(asked, "dflash2", flags=("--draft", "dflash2", "--draft-model", str(pack_path(data_dir))) + tap)
 
 
 def needs_pack(mode: Any, *, klass: str, model_name: str | None = None, family: str | None = None, data_dir: str | Path | None = None) -> bool:
@@ -183,11 +195,21 @@ def needs_pack(mode: Any, *, klass: str, model_name: str | None = None, family: 
     return want == "dflash2" and ENGINE_SERVES_DFLASH2 and supported_model(model_name, family) and not pack_ready(data_dir)
 
 
-DRAFT_FLAGS = {"--draft": True, "--draft-model": True}
+DRAFT_FLAGS = {"--draft": True, "--draft-model": True, "--draft-tap": True}
+
+
+def flag_value(args: list[Any], flag: str) -> str | None:
+    """The value of ``flag`` in an argument list (the last one wins, as in the engine), else None."""
+    items = [str(a) for a in args]
+    val = None
+    for i, a in enumerate(items[:-1]):
+        if a == flag and not items[i + 1].startswith("--"):
+            val = items[i + 1]
+    return val
 
 
 def strip_draft_flags(args: list[Any]) -> list[str]:
-    """The arguments without ``--draft`` / ``--draft-model`` (and their values)."""
+    """The arguments without ``--draft`` / ``--draft-model`` / ``--draft-tap`` (and their values)."""
     out: list[str] = []
     items = [str(a) for a in args]
     i = 0
@@ -215,7 +237,9 @@ def data_dir_of(args: list[Any]) -> Path | None:
 def apply(cfg: dict[str, Any], *, klass: str, data_dir: str | Path | None = None, family: str | None = None) -> Decision:
     """Put the config's ``"drafting"`` choice on its engine arguments (in place). ``off`` is the draft layer's own switch (``"mtp": false``)."""
     from strata_control import draft_layer
-    decision = decide(cfg.get("drafting"), klass=klass, model_name=cfg.get("model_name"), family=family, data_dir=data_dir)
+    given = cfg.get("args") or []
+    decision = decide(cfg.get("drafting"), klass=klass, model_name=cfg.get("model_name"), family=family, data_dir=data_dir,
+                      draft_model=flag_value(given, "--draft-model"), draft_tap=flag_value(given, "--draft-tap"))
     if cfg.get("drafting") is None and decision.drafter == "mtp":
         return decision                                       # nobody chose and Auto is the MTP: the arguments stay exactly as they are
     args = strip_draft_flags(cfg.get("args") or [])
@@ -244,7 +268,7 @@ def fallback_note(log_text: str) -> str:
     if "--draft dflash2" not in text:
         return ""
     low = text.lower()
-    if "it is for one card and the cli run" in low or "needs a native pack" in low or "it needs --mtp" in low:
+    if "it is for one card" in low or "needs a native pack" in low or "it needs --mtp" in low or "keeps no taps here" in low:
         reason = NOT_HERE
     else:
         reason = DIDNT_FIT
