@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tools/dense_setup.py - get Qwen3.8-27B (a DENSE qwen35 GGUF) running on Strata.
+"""tools/dense_setup.py - get Qwen3.8-27B (a DENSE qwen35 GGUF) running on Xolotl.
 
     python tools/dense_setup.py --gguf /path/Qwen3.8-27B-UD-Q4_K_M.gguf --build --arch 86 --context 32768
     python tools/dense_setup.py --download UD-Q4_K_M --build --arch 86

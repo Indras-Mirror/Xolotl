@@ -92,7 +92,7 @@ def render(m: dict, lat: dict) -> str:
            _num(totals.get("drafts_offered")))
     metric("vllm:spec_decode_num_accepted_tokens_total", "counter", "MTP draft tokens accepted.",
            _num(totals.get("drafts_accepted")))
-    metric("vllm:num_preemptions_total", "counter", "Preempted requests (Strata does not preempt).", 0)
+    metric("vllm:num_preemptions_total", "counter", "Preempted requests (Xolotl does not preempt).", 0)
     for name, key, help_ in (("vllm:time_to_first_token_seconds", "ttft", "Time to the first token."),
                              ("vllm:inter_token_latency_seconds", "itl", "Time between two tokens."),
                              ("vllm:e2e_request_latency_seconds", "e2e", "A request from start to end.")):

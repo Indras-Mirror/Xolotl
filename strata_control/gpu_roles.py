@@ -294,7 +294,7 @@ def warnings(roles: dict[int, str], cards: list[dict], *, spill_gb: float = 0.0,
         if c is None or role == "off":
             continue
         if not _can_run(c):
-            out.append({"code": "cannot_run", "card": i, "text": f"{short_name(c)} cannot run Strata.", "fix": {"card": i, "role": "off"}})
+            out.append({"code": "cannot_run", "card": i, "text": f"{short_name(c)} cannot run Xolotl.", "fix": {"card": i, "role": "off"}})
         elif role == "main" and _shares(c) and any(not _shares(x) and _can_run(x) for x in cs.values()):
             real = sorted([x for x in cs.values() if not _shares(x) and _can_run(x)], key=lambda x: (-_speed(x), -_mem(x), _idx(x)))[0]
             out.append({"code": "igpu_main", "card": i, "text": f"{short_name(c)} is built-in graphics; it is slow as Main.",
@@ -342,10 +342,10 @@ def sentence(cards: list[dict], vendor: str | None = None) -> str:
     rec = recommend(cards, vendor)
     byi = {_idx(c): c for c in cs}
     if rec["main"] is None:
-        return "No graphics card that Strata can use was found."
+        return "No graphics card that Xolotl can use was found."
     m = byi[rec["main"]]
     if len(cs) == 1:
-        return f"Strata will use your {short_name(m)}."
+        return f"Xolotl will use your {short_name(m)}."
     helpers = [byi[i] for i, r in rec["roles"].items() if r == "helper"]
     why = {"same": "the cards are alike", "memory": "it has more memory", "faster": "it is faster", "only": "it is the only card"}[rec["why"]]
     s = f"{short_name(m)} is Main: {why}."
@@ -355,7 +355,7 @@ def sentence(cards: list[dict], vendor: str | None = None) -> str:
         if r == "off":
             code = rec["reasons"][i]
             c = byi[i]
-            s += f" {short_name(c)} starts Off: " + ("Strata cannot run it." if code == "cannot_run" else "built-in graphics." if code == "igpu" else f"{OFF_AT_OR_BELOW_GB:.0f} GB or less.")
+            s += f" {short_name(c)} starts Off: " + ("Xolotl cannot run it." if code == "cannot_run" else "built-in graphics." if code == "igpu" else f"{OFF_AT_OR_BELOW_GB:.0f} GB or less.")
     return s
 
 

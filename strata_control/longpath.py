@@ -88,10 +88,10 @@ def warning_for(folder: Path, longest_inside: int) -> str | None:
     if os.name != "nt" or not too_long(Path(folder) / ("x" * (longest_inside + 1))):
         return None
     reach = len(plain(folder)) + 1 + longest_inside
-    return (f"Strata's folder is deep: some engine files will have paths of about {reach} characters, and Windows stops at 259 unless "
+    return (f"Xolotl's folder is deep: some engine files will have paths of about {reach} characters, and Windows stops at 259 unless "
             f"long paths are turned on. The install carries on, but the engine's graphics libraries may fail to load those files. "
-            f"To fix it, turn on Windows long paths (Group Policy: Enable Win32 long paths) or put Strata in a shorter folder "
-            f"(for example set STRATA_COMPONENTS_DIR to C:\\Strata) and update again.")
+            f"To fix it, turn on Windows long paths (Group Policy: Enable Win32 long paths) or put Xolotl in a shorter folder "
+            f"(for example set STRATA_COMPONENTS_DIR to C:\\Xolotl) and update again.")
 
 
 def describe_oserror(exc: BaseException) -> str:
@@ -102,14 +102,14 @@ def describe_oserror(exc: BaseException) -> str:
         shown = plain(os.fsdecode(name))
         if too_long(shown):
             return (f"a file path is longer than Windows allows ({len(os.path.abspath(shown))} characters, the limit is {PLAIN_LIMIT}): "
-                    f"{shown}. Windows long paths are off on this PC. Put Strata in a shorter folder (set STRATA_COMPONENTS_DIR "
-                    f"to something short like C:\\Strata) or turn on Windows long paths, then try again ({kind})")
+                    f"{shown}. Windows long paths are off on this PC. Put Xolotl in a shorter folder (set STRATA_COMPONENTS_DIR "
+                    f"to something short like C:\\Xolotl) or turn on Windows long paths, then try again ({kind})")
         if isinstance(exc, FileNotFoundError):
-            return f"Strata could not find or create {shown} ({kind})"
+            return f"Xolotl could not find or create {shown} ({kind})"
         if isinstance(exc, PermissionError):
-            return f"Windows or another program would not let Strata use {shown} ({kind})"
+            return f"Windows or another program would not let Xolotl use {shown} ({kind})"
         reason = getattr(exc, "strerror", None)
-        return f"Strata could not use {shown}" + (f": {reason}" if reason else "") + f" ({kind})"
+        return f"Xolotl could not use {shown}" + (f": {reason}" if reason else "") + f" ({kind})"
     return f"a file operation failed ({kind})"
 
 

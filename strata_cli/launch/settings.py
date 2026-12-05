@@ -195,7 +195,7 @@ def check_access(s: LaunchSettings) -> list[Notice]:
     out: list[Notice] = []
     if s.access not in ACCESS_KINDS:
         near = closest(s.access, list(ACCESS_KINDS))
-        out.append(Notice("error", f"'{s.access}' is not a way to share Strata.",
+        out.append(Notice("error", f"'{s.access}' is not a way to share Xolotl.",
                           f"Choose one of: {', '.join(ACCESS_KINDS)}." + (f" Did you mean '{near}'?" if near else "")))
         return out
     port = check_port(s.port)
@@ -208,7 +208,7 @@ def check_access(s: LaunchSettings) -> list[Notice]:
             out.append(Notice("warn", NO_KEY_NETWORK, "Leave --no-api-key out to get a key."))
         else:
             out.append(Notice("warn", f"{ACCESS_WORDS[s.access]} without an API key lets anyone who can reach it use your computer's model.",
-                              "Add an API key (Strata makes one for you in the Access step)."))
+                              "Add an API key (Xolotl makes one for you in the Access step)."))
     return out
 
 

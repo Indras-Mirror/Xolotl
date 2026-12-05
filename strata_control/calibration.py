@@ -59,7 +59,7 @@ def _full_folder(name: str):
             except ImportError:
                 pass
     raise ProfileError(
-        "engine calibrate needs a full Strata folder (setup.py and tools/calibrate.py); this terminal archive has "
+        "engine calibrate needs a full Xolotl folder (setup.py and tools/calibrate.py); this terminal archive has "
         "neither. Set STRATA_INSTALL_DIR to such a folder, or use `strata tune run --mode api` to tune from the "
         "archive", 5) from None
 
@@ -222,7 +222,7 @@ def _managed_exclusive():
     try:
         active = runtime.active_managed_instances()
         if active:
-            raise ProfileError("stop managed Strata runtime instances before calibration: " +
+            raise ProfileError("stop managed Xolotl runtime instances before calibration: " +
                                ", ".join(item["profile"] for item in active), 6)
         yield
     finally:

@@ -150,7 +150,7 @@ def _warn_no_acls(base: Path) -> None:
     if str(base) not in _NO_ACL_WARNED:
         _NO_ACL_WARNED.add(str(base))
         print(f"[strata] {base} is on a drive that has no file permissions (FAT or exFAT), so other accounts on this PC could "
-              f"read what Strata keeps there. Use a drive formatted as NTFS if that matters.", file=sys.stderr, flush=True)
+              f"read what Xolotl keeps there. Use a drive formatted as NTFS if that matters.", file=sys.stderr, flush=True)
 
 
 def _not_private_message(base: Path) -> str:
@@ -161,11 +161,11 @@ def _not_private_message(base: Path) -> str:
         except OSError:
             names, readable = [], False
         if not readable:
-            return (f"Strata cannot read the permissions of {base}, the folder where it keeps its running state. Run Strata once as "
-                    f"yourself (not as administrator), or delete that folder: Strata makes a private one again.")
+            return (f"Xolotl cannot read the permissions of {base}, the folder where it keeps its running state. Run Xolotl once as "
+                    f"yourself (not as administrator), or delete that folder: Xolotl makes a private one again.")
         who = ", ".join(names) if names else "other accounts"
-        return (f"Strata keeps its running state in {base}, and {who} can open that folder. Strata could not change that. "
-                f"Right-click the folder, choose Properties > Security, and remove those accounts (or delete the folder: Strata "
+        return (f"Xolotl keeps its running state in {base}, and {who} can open that folder. Xolotl could not change that. "
+                f"Right-click the folder, choose Properties > Security, and remove those accounts (or delete the folder: Xolotl "
                 f"makes a private one again).")
     return "runtime directory must be owner-only (mode 0700)"
 

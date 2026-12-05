@@ -299,7 +299,7 @@ def urls_for(s: LaunchSettings, *, tunnel_url: str | None = None) -> list[str]:
 def firewall_note(kind: str) -> str | None:
     """Windows asks the first time a program listens for other computers: say so before it happens, in plain words."""
     if WINDOWS and kind in ("lan", "tailscale"):
-        return ("Windows may ask whether to allow Strata (python.exe) on your network: choose Allow for private networks. "
+        return ("Windows may ask whether to allow Xolotl (python.exe) on your network: choose Allow for private networks. "
                 "If you choose Cancel, the model still works on this computer.")
     return None
 
@@ -387,7 +387,7 @@ def start_tunnel(name: str, port: int, *, wait: float = 45.0) -> tuple[str | Non
     running = cloudflared_procs(exclude=(int(existing["pid"]),) if existing else ())
     own = own_tunnel_pids(running, port)
     if own:
-        return None, (f"Strata’s tunnel for this address is already running (PID {', '.join(map(str, own))}), so Strata did not start a "
+        return None, (f"Xolotl’s tunnel for this address is already running (PID {', '.join(map(str, own))}), so Xolotl did not start a "
                       "second one. Stop it first (or use it as it is), then connect again here.")
     note = other_tunnel_note([pid for pid, _ in running]) if running else ""
     stop_tunnel(name)

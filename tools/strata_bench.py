@@ -905,7 +905,7 @@ def render_readme(res: dict) -> str:
          f"- OS: {mc.get('os')}; GPU driver: {mc.get('gpu_driver') or 'not read'}; "
          f"CUDA (driver supports up to): {mc.get('cuda') or 'not read'}"
          + (f"; engine built for CUDA {(mc.get('engine_build') or {}).get('cuda')}" if (mc.get('engine_build') or {}).get('cuda') else ""),
-         f"- Strata: project {mc.get('strata_version') or '?'}, commit {mc.get('strata_commit') or 'not a git checkout'}; "
+         f"- Xolotl: project {mc.get('strata_version') or '?'}, commit {mc.get('strata_commit') or 'not a git checkout'}; "
          f"engine {mc.get('engine_version') or 'not read'}"]
     for g in (mc.get("gpu_detail") or []):
         if g:
@@ -922,7 +922,7 @@ def render_readme(res: dict) -> str:
     if env:
         L += ["Environment of the config: " + ", ".join(f"`{k}={v}`" for k, v in env.items()), ""]
     L += ["## Method", "",
-          f"Run by `{p['command']}` against the HTTP API of a Strata server "
+          f"Run by `{p['command']}` against the HTTP API of an Xolotl server "
           f"({'started by the benchmark from the install configuration' if p['started_server'] else 'already running'}); model loading is not "
           f"timed. One warm-up chat and a 1K prompt are discarded first. Every prompt starts with a unique tag, so the conversation "
           f"cache cannot help the fresh-prompt tests.", "",
@@ -1018,7 +1018,7 @@ def server_base(host, port) -> str:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Measure this Strata install and write a shareable report (see the top of this file).")
+    ap = argparse.ArgumentParser(description="Measure this Xolotl install and write a shareable report (see the top of this file).")
     ap.add_argument("--config", help="the model config to run (default: the newest strata-*.json of this folder)")
     ap.add_argument("--url", help="use the server already running at this address (http://127.0.0.1:8080) instead of starting one")
     ap.add_argument("--port", type=int, help="the port to start the server on (default: the config's)")
@@ -1055,7 +1055,7 @@ def main(argv=None) -> int:
                 if len(found) > 1:
                     say(f"Several models are installed; using {cfg_path.name} (the one used last). Pick another with --config FILE.")
         if cfg_path is None or not cfg_path.is_file():
-            print("No Strata model is set up in this folder: run START-HERE.bat (Windows) or ./setup.sh (Linux) first, "
+            print("No Xolotl model is set up in this folder: run START-HERE.bat (Windows) or ./setup.sh (Linux) first, "
                   "or give --url of a running server.", file=sys.stderr)
             return 2
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -1069,13 +1069,13 @@ def main(argv=None) -> int:
     started = False
     try:
         if is_strata(base, key):
-            say(f"Using the Strata server already running at {base}.")
+            say(f"Using the Xolotl server already running at {base}.")
         elif a.url:
-            print(f"No Strata server answers at {base}.", file=sys.stderr)
+            print(f"No Xolotl server answers at {base}.", file=sys.stderr)
             return 2
         else:
             if try_json(base, "/health", key, 3) is not None:
-                print(f"Port {port} is used by something that is not Strata: pass --port N.", file=sys.stderr)
+                print(f"Port {port} is used by something that is not Xolotl: pass --port N.", file=sys.stderr)
                 return 2
             log_path = Path(tempfile.gettempdir()) / f"strata-bench-{os.getpid()}.log"
             say(f"Starting {cfg_path.name} on port {port} (loading takes 1-3 minutes; the PC may be slow meanwhile) ...")

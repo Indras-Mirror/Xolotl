@@ -104,7 +104,7 @@ def describe(step: int | None, lines: list[str], download: dict | None = None) -
             return Words("pack", "Preparing the model data for the engine (one time)")
         if "nvfp4_local_pack.py" in low:
             return Words("pack", "Converting NVIDIA's FP4 checkpoint on this PC (20 to 40 minutes, one time)")
-        return Words("pack", "Preparing your model for Strata (one time)")
+        return Words("pack", "Preparing your model for Xolotl (one time)")
     return Words("settings", "Saving the model's settings")
 
 

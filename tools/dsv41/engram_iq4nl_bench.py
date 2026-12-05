@@ -533,7 +533,7 @@ def main(argv=None) -> int:
     ap.add_argument("--verify-rows", type=int, default=8, help="rows checked bit-exactly against ggml")
     ap.add_argument("--ggml-dump", help="a compiled ggml IQ4_NL dequant dumper (see --build-ggml-dump)")
     ap.add_argument("--build-ggml-dump", action="store_true", help="compile the dumper from the source embedded here")
-    ap.add_argument("--ggml-build-dir", default="/data/dsv41-build", help="a Strata build tree with ggml built")
+    ap.add_argument("--ggml-build-dir", default="/data/dsv41-build", help="an Xolotl build tree with ggml built")
     ap.add_argument("--make-synthetic", metavar="PATH", help="write a synthetic IQ4_NL GGUF and exit (unless --gguf)")
     ap.add_argument("--size-gb", type=float, default=1.0)
     ap.add_argument("--n-embd", type=int, default=4096)

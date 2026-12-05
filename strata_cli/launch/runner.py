@@ -51,7 +51,7 @@ def install_isolation_words(catalog, data_dir: str | os.PathLike | None = None) 
         inside = False
     if inside:
         return []
-    return [f"Strata is using the earlier install in {main} ({places[0].configs} saved model setting(s) and its engine settings), not a clean one in "
+    return [f"Xolotl is using the earlier install in {main} ({places[0].configs} saved model setting(s) and its engine settings), not a clean one in "
             f"{chosen}: the data folder only says where model files are kept. To test from scratch, use a new user account or remove the earlier install first."]
 
 
@@ -128,8 +128,8 @@ def setup_failure(lines: list[str], err: str, hint: str, details: str | None, ow
     if crashed:
         where = f" The whole setup output is in {details}." if details else ""
         if missing_file(crashed):
-            return LaunchError(f"The model could not be installed. A file that setup needs is missing from this Strata install ({crashed}).",
-                               "Update Strata (`strata update`) and run it again." + where, 6)
+            return LaunchError(f"The model could not be installed. A file that setup needs is missing from this Xolotl install ({crashed}).",
+                               "Update Xolotl (`strata update`) and run it again." + where, 6)
         if crashed.startswith("PermissionError"):
             folder = re.findall(r"'([^']+)'", crashed)
             shown = folder[-1] if folder else None
@@ -137,9 +137,9 @@ def setup_failure(lines: list[str], err: str, hint: str, details: str | None, ow
                 shown = str(Path(shown).parent) if shown and Path(shown).name in ("models", "packs", "mtp") else shown
             except (OSError, ValueError):
                 pass
-            return LaunchError("The model could not be installed. " + (f"Windows would not let Strata write to {shown}" if shown else
-                               "Windows would not let Strata write to a folder") + " (access denied).",
-                               "Pick a folder you own for the model files (the Folder step, or --data-dir D:\\Strata-models) and start again. "
+            return LaunchError("The model could not be installed. " + (f"Windows would not let Xolotl write to {shown}" if shown else
+                               "Windows would not let Xolotl write to a folder") + " (access denied).",
+                               "Pick a folder you own for the model files (the Folder step, or --data-dir D:\\Xolotl-models) and start again. "
                                "Nothing was downloaded." + where, 6)
         return LaunchError(f"The model could not be installed. Setup stopped with an error ({crashed}).", "Run it again." + where, 6)
     return LaunchError("The model could not be installed." + (f" {capital(err.rstrip('.'))}." if err else ""),
@@ -177,17 +177,17 @@ class Result:
     reused: bool = False                   # the same choices were already serving: nothing was stopped or started
 
 
-NO_ENGINE_NEXT = ("Update Strata (`strata update`) and run `strata launch` again. Nothing was downloaded, and any model files you already have are kept.")
+NO_ENGINE_NEXT = ("Update Xolotl (`strata update`) and run `strata launch` again. Nothing was downloaded, and any model files you already have are kept.")
 
 STAGES = ("engine", "model", "config", "tune", "start", "access")
 
-NO_ENGINE_STEP = ("run `strata update` to get the newest engines and start again; if this stays, your graphics card is not one Strata supports yet, "
+NO_ENGINE_STEP = ("run `strata update` to get the newest engines and start again; if this stays, your graphics card is not one Xolotl supports yet, "
                   "and the model files stay on this computer for when it is")
 
 #: no graphics card Strata can use at all (an Intel UHD/Iris only, an AMD APU-only laptop, a virtual machine, Windows on ARM)
-NO_GPU_PREFIX = "no graphics card that Strata can use was found"
-NO_GPU_STEP = ("Strata needs an NVIDIA or AMD graphics card, an Intel Arc card or an Apple Silicon Mac, and there is no CPU-only engine for this "
-                "computer. Run Strata on a computer that has one; the model files stay here")
+NO_GPU_PREFIX = "no graphics card that Xolotl can use was found"
+NO_GPU_STEP = ("Xolotl needs an NVIDIA or AMD graphics card, an Intel Arc card or an Apple Silicon Mac, and there is no CPU-only engine for this "
+                "computer. Run Xolotl on a computer that has one; the model files stay here")
 
 
 def no_gpu_words(names: list[str] | None = None) -> str:
@@ -206,17 +206,17 @@ def no_engine_warning(reason: str) -> str:
     """The plain warning shown before a model is downloaded on a computer with no engine to run it."""
     reason = reason.strip().rstrip(".")
     if reason.startswith(NO_GPU_PREFIX):
-        return (f"Strata can't run on this computer: {reason}. The model will download, but it will not run here "
+        return (f"Xolotl can't run on this computer: {reason}. The model will download, but it will not run here "
                 f"(next step: {NO_GPU_STEP}).")
-    return (f"Strata couldn't find an engine for this computer ({reason}). The model will download, but it may not run until you install "
+    return (f"Xolotl couldn't find an engine for this computer ({reason}). The model will download, but it may not run until you install "
             f"the right engine (next step: {NO_ENGINE_STEP}).")
 
 
 def no_engine_final(reason: str, name: str = "") -> str:
     reason = reason.strip().rstrip(".")
     if reason.startswith(NO_GPU_PREFIX):
-        return f"The model is ready, but Strata can't start it on this computer: {reason}. Next step: {NO_GPU_STEP}."
-    return (f"The model is ready, but Strata can't start it yet: it couldn't find an engine for this computer ({reason}). "
+        return f"The model is ready, but Xolotl can't start it on this computer: {reason}. Next step: {NO_GPU_STEP}."
+    return (f"The model is ready, but Xolotl can't start it yet: it couldn't find an engine for this computer ({reason}). "
             f"Next step: {NO_ENGINE_STEP}. The model files stay on this computer.")
 
 
@@ -701,7 +701,7 @@ class Runner:
     def ensure_engine(self) -> None:
         self.warn_wsl_amd()
         if self.multi_file():                                # DeepSeek: its own engine package (setup fetches it); the Strata engine is not used
-            self.emit("engine", "DeepSeek runs on its own engine package, so the Strata engine is not downloaded for it.", 100)
+            self.emit("engine", "DeepSeek runs on its own engine package, so the Xolotl engine is not downloaded for it.", 100)
             return
         self.emit("engine", "Checking the engine for this computer…")
         from strata_control import engine_component as ec
@@ -782,7 +782,7 @@ class Runner:
             why = why or (tail[-1] if tail else "")
             why = capital(why)                         # (joined after a sentence: "the update feed could not be read ..." starts a new one)
             raise LaunchError("The engine could not be installed." + (f" {why}" if why else ""),
-                              "Check your internet connection, or point Strata at an update source with --feed, then try again.", 6)
+                              "Check your internet connection, or point Xolotl at an update source with --feed, then try again.", 6)
         self.emit("engine", "The engine is installed.", 100)
 
     def needed_engine(self) -> tuple[int, ...] | None:
@@ -835,7 +835,7 @@ class Runner:
                     note = str(res.get("note") or "").strip()
         if not note:
             note = str(report.get("notice") or "").strip()
-        if "backend" in report and report["backend"] is None:                    # not even a graphics card Strata knows: say that, not "the feed has nothing"
+        if "backend" in report and report["backend"] is None:                    # not even a graphics card Xolotl knows: say that, not "the feed has nothing"
             names = []
             try:
                 from strata_control import engine_component as ec
@@ -1107,7 +1107,7 @@ class Runner:
             if self.installed_serves_request(path):
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
                 return path
-            self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Strata uses the folder you gave "
+            self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Xolotl uses the folder you gave "
                                "and points this launch at it.", 0)
         title = f"{s.family} {s.model}"
         if sys.platform == "darwin" and not (cat.src / "strata_control" / "mac_fit.py").is_file():
@@ -1261,12 +1261,12 @@ class Runner:
                                    log=cat.root / f"strata-{tag}.log", backend=backend,
                                    vram_gb=float(cat.computer().main_vram_gb or 0), notes=self.notices, pack_name=tag.lower())
         if cfg is None:
-            raise LaunchError("The installer cannot set up this graphics card yet, and the files Strata would need to write the settings itself are not all there: "
+            raise LaunchError("The installer cannot set up this graphics card yet, and the files Xolotl would need to write the settings itself are not all there: "
                               + "; ".join(problems) + ".",
                               "Use model files that were prepared on this computer already (folder + pack), or install on a computer with an NVIDIA or AMD card.", 5)
         path = cat.root / f"strata-{tag}.json"
         adopt.write(path, cfg)
-        self.notices.append("The downloader built into this Terminal sets up NVIDIA and AMD cards only (Intel Arc cards have a separate installer), so Strata wrote the "
+        self.notices.append("The downloader built into this Terminal sets up NVIDIA and AMD cards only (Intel Arc cards have a separate installer), so Xolotl wrote the "
                             f"run settings itself from the prepared model files already on this computer ({path.name}). Nothing was downloaded.")
         self.emit("model", f"Used your prepared model files and wrote the run settings ({path.name}); this card is not one the built-in downloader sets up.", 100, level="warn")
         return path
@@ -1319,7 +1319,7 @@ class Runner:
             parts = {4: "four", 9: "nine"}.get(len(others), str(len(others)))
             raise LaunchError(f"DeepSeek-V4.1-Flash {d.get('label', model)} is in {parts} parts and {len(missing)} of them are not in {folder} "
                               f"(first missing: {missing[0]}).",
-                              "Put every part in the folder (or drop --model-path and let Strata download them). "
+                              "Put every part in the folder (or drop --model-path and let Xolotl download them). "
                               "Nothing was downloaded or changed.", 5)
         s.family, s.model, s.model_path = "deepseek41", model, str(folder)
         self.emit("model", f"These files are DeepSeek-V4.1-Flash {model}; they are used where they are.", None)
@@ -1368,7 +1368,7 @@ class Runner:
         sel = plan.get("candidate_selection") or {}
         fam, model = sel.get("family"), sel.get("model")
         if not (fam and model) or plan.get("issues"):
-            issues = models.problem_words(plan.get("issues") or [], missing=plan.get("missing_shards")) or "they are not a model Strata knows"
+            issues = models.problem_words(plan.get("issues") or [], missing=plan.get("missing_shards")) or "they are not a model Xolotl knows"
             more = " " + next((m for m in plan.get("messages") or [] if "holds" in m), "")
             raise LaunchError(f"These files cannot be used as they are ({issues}).{more.rstrip()}",
                               "Choose the matching model in the list, or check that every shard is in the folder.", 5)
@@ -1980,7 +1980,7 @@ class Runner:
                 text += " To skip the DFlash2 drafter, add --drafting mtp."
         if not engine and here:
             # B03: an engine IS installed, but this plan cannot use it (its signature cannot be checked here, or it is for another card): not "missing"
-            text += (f" An engine ({', '.join(here[:3])}) is installed, but it did not pass Strata's check on this computer, so Strata looks for a working one "
+            text += (f" An engine ({', '.join(here[:3])}) is installed, but it did not pass Xolotl's check on this computer, so Xolotl looks for a working one "
                      "first. `strata components engine` says why.")
         elif not engine:
             text += " The engine for your graphics card is downloaded first (from the update source; its size is shown when it starts)."
@@ -2248,7 +2248,7 @@ class Runner:
             ver = next((part for part in (found.parent.name.split("-")[0], ) if part[:1].isdigit()), "")
             p["lines"].append("DeepSeek engine: installed" + (f", {ver}" if ver else "") + ".")
         if engine is False:
-            warnings.append("DeepSeek runs on its own engine package (about 70 MB, separate from the Strata engine): setup downloads it first. "
+            warnings.append("DeepSeek runs on its own engine package (about 70 MB, separate from the Xolotl engine): setup downloads it first. "
                             "If it cannot be fetched, setup stops with a message before the model is downloaded.")
         return {"verdict": p["verdict"], "lines": p["lines"], "warnings": warnings, "cards": p["cards"], "args": p["args"],
                 "engine_has_dsv41": engine,
@@ -2288,7 +2288,7 @@ class Runner:
             tunnel = self.open_access()
             urls = acc.urls_for(self.s, tunnel_url=tunnel)
             res = Result(self.profile, urls, self.s.api_key, self.tune_word, self.notices, str(cfg), tunnel)
-            self.emit("done", "Strata is serving.", 100, urls=urls)
+            self.emit("done", "Xolotl is serving.", 100, urls=urls)
             return res
         except Cancelled:
             self._stop_children()
@@ -2435,7 +2435,7 @@ PROFILE_BUSY = re.compile(r"already has a live managed runtime", re.I)
 
 def _log_hint(config: Path | None, error: object = None) -> str:
     if PROFILE_BUSY.search(str(error or "")):
-        return ("Another Strata server for this preset is still running or starting, so this start never began and there is no engine log for it. "
+        return ("Another Xolotl server for this preset is still running or starting, so this start never began and there is no engine log for it. "
                 "Run the command again; if it repeats, `strata launch --stop` ends the other server first.")
     log = None
     if config:

@@ -42,7 +42,7 @@ def _round1(x: float) -> float:
 BACKEND_VENDOR = {"cuda": "nvidia", "hip": "amd", "sycl": "intel", "metal": "apple"}
 VENDOR_NAME = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel", "apple": "Apple"}
 SECOND_MODEL_SENTENCE = ("Running two models at the same time, one on each make of graphics card, is not supported yet. "
-                         "Strata runs one model at a time on the cards of one make.")
+                         "Xolotl runs one model at a time on the cards of one make.")
 
 
 def vendor_of_backend(backend: str | None) -> str | None:
@@ -101,7 +101,7 @@ def other_vendor_note(cards: list[dict], vendor: str | None) -> str | None:
         return None
     other = _vendor(best)
     return (f"This computer also has an {_short_name(best, other)} ({float(best.get('vram_gb') or 0):.0f} GB). "
-            f"The {VENDOR_NAME.get(other, other.title())} build of Strata can use it — it fits bigger models.")
+            f"The {VENDOR_NAME.get(other, other.title())} build of Xolotl can use it — it fits bigger models.")
 
 
 def memory_needed(variant: dict) -> float:
@@ -154,7 +154,7 @@ def usable_cards(cards: list[dict]) -> tuple[list[dict], list[dict]]:
         vram = float(c.get("vram_gb") or 0)
         why = None
         if c.get("usable") is False:
-            why = c.get("problem") or "Strata cannot use this card"
+            why = c.get("problem") or "Xolotl cannot use this card"
         elif _shares_memory(c):
             if has_real:
                 why = "it shares the system memory (an integrated graphics chip), so it adds nothing"
@@ -225,7 +225,7 @@ def options(memory_gb: float, ram_gb: float | None, cards: list[dict], vendor: s
     vendor = vendor or pick_vendor(cards)
     mine, others = for_vendor(cards, vendor)
     keep, ignored = usable_cards(mine)
-    ignored = ignored + [{**c, "why_ignored": f"it needs the {VENDOR_NAME.get(_vendor(c), _vendor(c))} build of Strata, and this engine drives "
+    ignored = ignored + [{**c, "why_ignored": f"it needs the {VENDOR_NAME.get(_vendor(c), _vendor(c))} build of Xolotl, and this engine drives "
                                               f"{VENDOR_NAME.get(vendor, vendor)} cards"} for c in others]
     out: dict[str, Any] = {"options": [], "recommended": None, "ignored": ignored, "cards": len(keep), "vendor": vendor,
                            "other_vendor_note": other_vendor_note(cards, vendor)}

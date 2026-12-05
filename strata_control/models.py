@@ -338,10 +338,10 @@ def _already_set_up(shards: list[Path], candidate: dict | None) -> dict | None:
 ISSUE_WORDS = {
     "multiple_model_groups": "the folder holds more than one model",
     "incomplete_or_invalid_shard_set": "some parts of the model are missing",
-    "unrecognized_or_unsupported_model_variant": "this is not a model size Strata knows",
-    "unsupported_or_missing_architecture": "this model type is not supported by the Strata engine (add it as a Custom model API with llama-server instead)",
+    "unrecognized_or_unsupported_model_variant": "this is not a model size Xolotl knows",
+    "unsupported_or_missing_architecture": "this model type is not supported by the Xolotl engine (add it as a Custom model API with llama-server instead)",
     "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
-    "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
+    "missing_or_unexpected_expert_quantization": "its quantization is not one Xolotl knows",
 }
 # the checker's own sentences about one file, in words
 _REASON_WORDS = (
@@ -351,17 +351,17 @@ _REASON_WORDS = (
     ("is missing", "the file is not there"),
     ("link to a file that is not there", "this is a shortcut to a file that is not there any more"),
     ("does not begin with a gguf header", "this is not a GGUF model file"),
-    ("header version", "this GGUF is from a format Strata does not read"),
-    ("requires gguf v3", "this GGUF is in an old format (version 2); Strata reads version 3"),
+    ("header version", "this GGUF is from a format Xolotl does not read"),
+    ("requires gguf v3", "this GGUF is in an old format (version 2); Xolotl reads version 3"),
     ("metadata is truncated", "the file is cut short (a download or copy that did not finish)"),
     ("payload is shorter", "the file is shorter than its own header says (a download or copy that did not finish)"),
-    ("exceeds the bounded inspection limit", "its header is larger than Strata reads"),
-    ("too large to inspect", "its header is larger than Strata reads"),
-    ("unsupported encoding or shape", "it stores weights in a format Strata does not read"),
-    ("unsupported array type", "its header uses a type Strata does not read"),
-    ("unsupported value type", "its header uses a type Strata does not read"),
+    ("exceeds the bounded inspection limit", "its header is larger than Xolotl reads"),
+    ("too large to inspect", "its header is larger than Xolotl reads"),
+    ("unsupported encoding or shape", "it stores weights in a format Xolotl does not read"),
+    ("unsupported array type", "its header uses a type Xolotl does not read"),
+    ("unsupported value type", "its header uses a type Xolotl does not read"),
     ("byte ranges overlap", "its header is damaged"),
-    ("unsupported_architecture", "this model type is not supported by the Strata engine (add it as a Custom model API with llama-server instead)"),
+    ("unsupported_architecture", "this model type is not supported by the Xolotl engine (add it as a Custom model API with llama-server instead)"),
     ("symlink", "this is a shortcut (symbolic link) that cannot be followed"),
 )
 
@@ -423,7 +423,7 @@ def problem_words(issues: list, limit: int = 3, missing: list | None = None) -> 
     return "; ".join(parts)
 
 
-UNSUPPORTED_MODEL_TYPE = ("This model type isn't supported by the Strata engine. "
+UNSUPPORTED_MODEL_TYPE = ("This model type isn't supported by the Xolotl engine. "
                           "Add it as a Custom model API (llama-server) instead.")
 # The picture readers Strata ships a pinned copy of (setup downloads and checks one of these next to the model).
 # (name, size in bytes) as setup.py pins them: setup would delete a file of that name with another size, so only an exact
@@ -451,14 +451,14 @@ def _assess_projector(path: Path) -> dict:
     elif info.get("projector_type") not in OUR_PROJECTOR_TYPES:
         row["status"] = "unsupported"
         row["plain"] = (f"{path.name} reads pictures for a different kind of model. "
-                        "Strata cannot use it; add that model as a Custom model API (llama-server) instead.")
+                        "Xolotl cannot use it; add that model as a Custom model API (llama-server) instead.")
     elif row["pinned"]:
         row["status"] = "ok"
-        row["plain"] = f"{path.name} is the picture reader Strata uses for this model family; pictures will work."
+        row["plain"] = f"{path.name} is the picture reader Xolotl uses for this model family; pictures will work."
     else:
         row["status"] = "other_name"
-        row["plain"] = (f"{path.name} is a picture reader of the right kind but not the file Strata checks; "
-                        "Strata uses the official one (mmproj-Qwen3.8-Flash-Next-BF16.gguf) and "
+        row["plain"] = (f"{path.name} is a picture reader of the right kind but not the file Xolotl checks; "
+                        "Xolotl uses the official one (mmproj-Qwen3.8-Flash-Next-BF16.gguf) and "
                         "downloads it when it is not in the folder.")
     return row
 
@@ -672,8 +672,8 @@ def _dsv41_plan(path: Path, details) -> dict | None:
         if not row["engram"]:
             messages.append("The n-gram table (111 GB) is not in this folder: setup downloads it, or put engram-IQ4_NL.gguf beside the model files.")
         if row["legacy"]:
-            messages.append("These are the file names of the first release; Strata uses them as they are.")
-        messages.append("Strata checks the files once when it sets them up (about 5 minutes on a fast drive); nothing is copied or downloaded for them.")
+            messages.append("These are the file names of the first release; Xolotl uses them as they are.")
+        messages.append("Xolotl checks the files once when it sets them up (about 5 minutes on a fast drive); nothing is copied or downloaded for them.")
     sizes = _dsv41_files(place)
     wanted = list(row["present"]) + ([row["engram"]] if row["engram"] else [])
     files = [{"name": n, "path": str(place / n), "bytes": sizes.get(n, 0), "gguf_version": None} for n in sorted(wanted)]
@@ -747,7 +747,7 @@ def plan_import(raw_path: str) -> dict:
             pass
         if path.name.lower().startswith("mmproj"):
             raise ProfileError("this is a picture reader (mmproj), not a model. Choose the model's own "
-                               ".gguf file; Strata finds the reader next to it", 5)
+                               ".gguf file; Xolotl finds the reader next to it", 5)
         match = SHARD.fullmatch(path.name)
         if match:
             total = int(match.group(3))
@@ -771,7 +771,7 @@ def plan_import(raw_path: str) -> dict:
             others = sorted(sorted(m, key=lambda x: x.name)[0].name for k, m in groups.items() if k != keep)
             shards = sorted(groups[keep], key=lambda item: item.name)
             notes.append("The folder also holds " + ", ".join(others[:6]) + (" and more" if len(others) > 6 else "") +
-                         f"; Strata uses {shards[0].name} and leaves the others alone.")
+                         f"; Xolotl uses {shards[0].name} and leaves the others alone.")
             groups = {keep: shards}
         else:
             issues.append("multiple_model_groups")
@@ -835,8 +835,8 @@ def plan_import(raw_path: str) -> dict:
         if candidate is None:
             candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
             if candidate is not None:
-                messages.append(f"These files are not exactly a build Strata has tested; they have the layout of {candidate['family']} "
-                                f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
+                messages.append(f"These files are not exactly a build Xolotl has tested; they have the layout of {candidate['family']} "
+                                f"{candidate['model']}, so Xolotl uses them as that model. Check a few answers before you rely on them.")
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set"} & set(issues):

@@ -241,7 +241,7 @@ def run(a) -> int:
             return 0
         _maybe_wait(a, ctx, machine)
         if not machine:
-            print(f"Strata update ({ctx.source})")
+            print(f"Xolotl update ({ctx.source})")
         out = updater.run_update(ctx, engine=not a.no_engine, control=not a.no_control, app=a.app)
         if machine:
             print(json.dumps({"schema_version": 1, "ok": out["exit_code"] == 0, **out}, ensure_ascii=False))

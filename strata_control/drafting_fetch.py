@@ -43,7 +43,7 @@ def _packer():
     """tools/dflash2_pack.py as a module: beside strata_control in a source checkout and in the packaged Control (TOOLS_SUBSET)."""
     path = Path(__file__).resolve().parents[1] / "tools" / "dflash2_pack.py"
     if not path.is_file():
-        raise DraftingError("The packing tool is missing from this installation. Update Strata, then try again.")
+        raise DraftingError("The packing tool is missing from this installation. Update Xolotl, then try again.")
     spec = importlib.util.spec_from_file_location("strata_dflash2_pack", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("strata_dflash2_pack", module)

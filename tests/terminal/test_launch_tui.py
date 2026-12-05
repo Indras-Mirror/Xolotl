@@ -356,7 +356,7 @@ class FolderStep(Base):
                 f.value = ""
                 await typed(pilot, str(self.home.base / "new-data"))
                 t = " ".join(text_of(app).replace("\n", " ").split())
-            self.assertIn("Model files Strata already keeps in", t)
+            self.assertIn("Model files Xolotl already keeps in", t)
             self.assertIn("stay there and keep working", t)
             self.assertNotIn("are moved into this folder", t)
         self.run_app(case)
@@ -733,7 +733,7 @@ class AccessStep(Base):
                 await press(pilot, *self.reach())
                 self.assertNotIn("Windows may ask", flat(app))
                 await press(pilot, "down")
-                self.assertIn("Windows may ask whether to allow Strata", flat(app))
+                self.assertIn("Windows may ask whether to allow Xolotl", flat(app))
                 self.assertIn("choose Allow for private networks", flat(app))
         self.run_app(case)
 

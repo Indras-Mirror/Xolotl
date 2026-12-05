@@ -180,7 +180,7 @@ def _time(value, what: str) -> dt.datetime:
 def _skipping(skipped: list | None, what: str, reason: str) -> None:
     if skipped is None:                                  # a caller that wants the strict reading
         raise FeedError(f"the update feed lists {what}, {reason}")
-    skipped.append(f"The update feed lists {what}, {reason}: skipped (a newer Strata may use it).")
+    skipped.append(f"The update feed lists {what}, {reason}: skipped (a newer Xolotl may use it).")
 
 
 def _engine_package(item: dict, skipped: list | None = None) -> EnginePackage | None:
@@ -193,10 +193,10 @@ def _engine_package(item: dict, skipped: list | None = None) -> EnginePackage | 
     backend = _need(item, "backend", str, where)
     label = f"{version} {platform}-{backend}" + (f"-{item['variant']}" if item.get("variant") else "")
     if platform not in PLATFORMS:
-        _skipping(skipped, f"engine {label}", f"for a platform this Strata does not know ({platform})")
+        _skipping(skipped, f"engine {label}", f"for a platform this Xolotl does not know ({platform})")
         return None
     if backend not in BACKEND_MATRIX:
-        _skipping(skipped, f"engine {label}", f"for a backend this Strata does not know ({backend})")
+        _skipping(skipped, f"engine {label}", f"for a backend this Xolotl does not know ({backend})")
         return None
     archs = item.get("archs")
     if not isinstance(archs, list) or not all(isinstance(a, str) and a for a in archs) or (backend != "cpu" and not archs):
@@ -206,7 +206,7 @@ def _engine_package(item: dict, skipped: list | None = None) -> EnginePackage | 
         raise FeedError(f"the feed's {where} has an invalid min_driver")
     fmt = _need(item, "format", str, where)
     if fmt not in FORMATS:
-        _skipping(skipped, f"engine {label}", f"in an archive format this Strata does not know ({fmt})")
+        _skipping(skipped, f"engine {label}", f"in an archive format this Xolotl does not know ({fmt})")
         return None
     size = _need(item, "size", int, where)
     installed = _need(item, "installed_bytes", int, where)
@@ -227,11 +227,11 @@ def _control_package(item: dict, version: str, skipped: list | None = None) -> C
     where = "control entry"
     platform = _need(item, "platform", str, where)
     if platform not in PLATFORMS:
-        _skipping(skipped, f"Control {version} {platform}", "for a platform this Strata does not know")
+        _skipping(skipped, f"Control {version} {platform}", "for a platform this Xolotl does not know")
         return None
     fmt = _need(item, "format", str, where)
     if fmt not in FORMATS:
-        _skipping(skipped, f"Control {version} {platform}", f"in an archive format this Strata does not know ({fmt})")
+        _skipping(skipped, f"Control {version} {platform}", f"in an archive format this Xolotl does not know ({fmt})")
         return None
     size, installed = _need(item, "size", int, where), _need(item, "installed_bytes", int, where)
     if size <= 0 or installed <= 0:
@@ -273,7 +273,7 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
         for target, entry in platforms.items():
             plat = by_tauri.get(str(target).split("-nsis")[0].split("-msi")[0])
             if plat is None:
-                _skipping(skipped, f"the app for {target}", "a platform this Strata does not know")
+                _skipping(skipped, f"the app for {target}", "a platform this Xolotl does not know")
                 continue
             if not isinstance(entry, dict):
                 raise FeedError(f"the feed's app entry for {target!r} is not an object")
@@ -488,7 +488,7 @@ def _settle_hip_variants(fitting: list, hardware: dict, reasons: list[str]) -> l
         chosen = [p for p in hip if p.variant == hardware["installed_variant"]]
         why = f"the installed {hardware['installed_variant']} build is kept, this PC's AMD card could not be identified"
     if not chosen:
-        reasons.append("Strata cannot tell which AMD build this PC needs (" + ", ".join(sorted(_hip_variants(hip))) +
+        reasons.append("Xolotl cannot tell which AMD build this PC needs (" + ", ".join(sorted(_hip_variants(hip))) +
                        "); the card was not recognised, so nothing was chosen. Name the build with STRATA_ENGINE_BACKEND=hip-<build>")
         return [p for p in fitting if p.backend != "hip"]
     reasons.append(f"several AMD builds fit; chose {chosen[0].variant}: {why}")

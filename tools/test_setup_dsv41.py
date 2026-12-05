@@ -362,7 +362,7 @@ class NoNetwork(Install):
         self.github_up = False
         rc, out = self.install(engine=False)
         self.assertEqual(rc, 1, out)
-        self.assertIn("Strata can't reach GitHub to download the DeepSeek engine.", out)
+        self.assertIn("Xolotl can't reach GitHub to download the DeepSeek engine.", out)
         self.assertIn("Check the internet connection and run the same command again.", out)
         self.assertFalse([c for c in self.calls if c[0] == "get"])
 

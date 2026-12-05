@@ -147,7 +147,7 @@ class Computer:
         from strata_control import gpu_fit
         for c in gpu_fit.usable_cards(gpu_fit.for_vendor(self.gpus, self.engine_vendor)[0])[0]:
             if c.get("vendor") == "intel" and re.search(r"Arc (?:Pro )?B\d", str(c.get("name", ""))):
-                return (f"The {str(c['name']).replace('Intel ', '')} is a B-series Arc card. It is new to Strata and we have not tested it ourselves, so pictures or long answers may fail on it.",
+                return (f"The {str(c['name']).replace('Intel ', '')} is a B-series Arc card. It is new to Xolotl and we have not tested it ourselves, so pictures or long answers may fail on it.",
                         "If something fails, start again with --vision off to turn pictures off, and tell us at https://github.com/Niko1221/Strata/issues (say it is a B-series card and attach the engine log).")
         return None
 
@@ -229,7 +229,7 @@ class Catalog:
         if not mcp.is_file() or not (self.src / "setup.py").is_file():
             raise CatalogUnavailable(
                 "This Terminal does not carry the model list. Install it again with the one-line installer, "
-                "or run `strata launch` from a full Strata folder (the folder with setup.py).")
+                "or run `strata launch` from a full Xolotl folder (the folder with setup.py).")
         self.root.mkdir(parents=True, exist_ok=True)
         name = "strata_mcp_for_launch"
         mod = sys.modules.get(name)

@@ -216,7 +216,7 @@ def _plan_ista(model: str, cards: list[dict] | None, ram_gb: float | None, disk_
                  "disk makes every word slower). The same table serves every IST-DAS set, so installing another one downloads it once.")
     if n == 0:
         out["verdict"] = "no_card"
-        warns.append("No graphics card Strata can use was found: this model needs one or more cards (8 GB or more; 12 GB is what it was "
+        warns.append("No graphics card Xolotl can use was found: this model needs one or more cards (8 GB or more; 12 GB is what it was "
                      "measured with).")
     else:
         per_dense = ISTA_DENSE_ON_GPU_GB / n
@@ -251,7 +251,7 @@ def _plan_ista(model: str, cards: list[dict] | None, ram_gb: float | None, disk_
                 lines.append(f"That fits this computer: {ram_gb:.0f} GB of RAM keeps all {out['cpu_experts_gb']:.0f} GB of the CPU's experts cached.")
             elif float(ram_gb) >= v["ram_ok_gb"]:
                 out["verdict"] = "tight"
-                lines.append(f"This computer has {ram_gb:.0f} GB of RAM: Strata keeps the experts you use most in RAM (it sizes this itself) and "
+                lines.append(f"This computer has {ram_gb:.0f} GB of RAM: Xolotl keeps the experts you use most in RAM (it sizes this itself) and "
                              "reads the rest from the SSD. Measured: about 4.7 tokens a second on 64 GB of RAM and a 12 GB card, about 7 on "
                              "46 GB with a faster drive. More RAM or a faster NVMe drive makes it quicker.")
             else:
@@ -381,7 +381,7 @@ def plan(cards: list[dict] | None, ram_gb: float | None, disk_free_gb: float | N
                  "slower. Use an NVMe drive for the model files.")
     if n == 0:
         out["verdict"] = "no_card"
-        warns.append("No graphics card Strata can use was found: this model needs one or more cards (it was run on AMD Radeon "
+        warns.append("No graphics card Xolotl can use was found: this model needs one or more cards (it was run on AMD Radeon "
                      "AI PRO R9700 cards).")
     else:
         per_dense = DENSE_ON_GPU_GB / n
