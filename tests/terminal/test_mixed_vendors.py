@@ -121,7 +121,7 @@ class LaunchMix(unittest.TestCase):
         self.assertIn("Card 2 is an AMD card", text)
         self.assertIn("cannot be split across NVIDIA and AMD cards", text)
         self.assertIn("one model at a time", text)
-        self.assertIn("install the AMD build of Strata", errors[0].next)
+        self.assertIn("install the AMD build of Xolotl", errors[0].next)
 
     def test_cards_for_launch_never_returns_the_other_make(self):
         hw = {**HW_12, "ram_gb": 32.0, "gpus": [NV_5060TI, {**NV_5060TI, "index": 1}, {**AMD_R9700, "index": 2}]}

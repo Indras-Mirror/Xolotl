@@ -38,12 +38,12 @@ class _VersionAction(argparse.Action):
 
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="strata", description="Strata serving and terminal clients")
+    ap = argparse.ArgumentParser(prog="strata", description="Xolotl serving and terminal clients")
     import strata_cli
     ap.add_argument("--version", action=_VersionAction, nargs=0,
                     help="print the version and the interpreter this terminal runs on")
     sp = ap.add_subparsers(dest="command", required=True)
-    serve = sp.add_parser("serve", help="start the existing Strata inference server in the foreground")
+    serve = sp.add_parser("serve", help="start the existing Xolotl inference server in the foreground")
     serve.add_argument("--profile", "--config", dest="config", required=True, metavar="CONFIG.json")
     serve.add_argument("--engine", choices=("strata", "xolotl", "mock"), default="strata",
                        help="strata/xolotl: the engine in the run config (default; the two names are aliases); "
@@ -104,7 +104,7 @@ def parser() -> argparse.ArgumentParser:
     profile_rollback.add_argument("--to", required=True, metavar="REVISION")
     profile_rollback.add_argument("--output", choices=("human", "json"), default="human")
 
-    repair = sp.add_parser("repair-access", help="give you back Strata files that a run as administrator locked (Windows)")
+    repair = sp.add_parser("repair-access", help="give you back Xolotl files that a run as administrator locked (Windows)")
     repair.add_argument("--output", choices=("human", "json"), default="human")
     doctor = sp.add_parser("doctor", help="read-only check of installed engine components")
     doctor.add_argument("--profile", help="saved profile name or run config JSON path")
@@ -144,15 +144,15 @@ def parser() -> argparse.ArgumentParser:
     models_scope = models_list.add_mutually_exclusive_group()
     models_scope.add_argument("--installed", action="store_true", help="limit discovery to local setup run configs")
     models_scope.add_argument("--served", action="store_true", help="inspect the currently served model")
-    models_list.add_argument("--install-dir", help="absolute path to a Strata installation")
-    models_list.add_argument("--url", help="Strata server root; remote connections require HTTPS")
+    models_list.add_argument("--install-dir", help="absolute path to a Xolotl installation")
+    models_list.add_argument("--url", help="Xolotl server root; remote connections require HTTPS")
     models_list.add_argument("--connection", help="saved read-only connection")
     models_list.add_argument("--credential-env", help="environment variable containing the server credential")
     models_list.add_argument("--timeout", type=float, help="bounded request timeout in seconds")
     models_list.add_argument("--output", choices=("human", "json"), default="human")
     models_inspect = models_sp.add_parser("inspect", help="inspect a local model run config and its components")
     models_inspect.add_argument("model_id")
-    models_inspect.add_argument("--install-dir", help="absolute path to a Strata installation")
+    models_inspect.add_argument("--install-dir", help="absolute path to a Xolotl installation")
     models_inspect.add_argument("--output", choices=("human", "json"), default="human")
     models_import = models_sp.add_parser("import", help="preview an existing GGUF file set without adopting it")
     models_import.add_argument("path", metavar="PATH")
@@ -165,7 +165,7 @@ def parser() -> argparse.ArgumentParser:
     models_move.add_argument("--leave", action="store_true", help="give up an interrupted move: keep the old folder and remove the partial copies")
     models_move.add_argument("--status", action="store_true", help="say whether a move was interrupted (changes nothing)")
     models_move.add_argument("--from", dest="source", metavar="OLD_FOLDER", help="the folder the models are in now (default: the data folder in use)")
-    models_move.add_argument("--install-dir", help="absolute path to a Strata installation whose run configs should follow the files")
+    models_move.add_argument("--install-dir", help="absolute path to a Xolotl installation whose run configs should follow the files")
     models_move.add_argument("--plan", action="store_true", help="say what would happen and change nothing")
     models_move.add_argument("--cancel-file", metavar="PATH", help="stop (safely) when this file appears")
     models_move.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
@@ -195,7 +195,7 @@ def parser() -> argparse.ArgumentParser:
     install.add_argument("setup_args", nargs=argparse.REMAINDER,
                          help="options passed to setup.py, e.g. --family qwen --model Q2_0 --yes")
     runtime = sp.add_parser(
-        "runtime", help="manage an owned local Strata server instance",
+        "runtime", help="manage an owned local Xolotl server instance",
         description="`runtime start` starts a background service: the engine keeps serving after this terminal "
                     "closes and until `runtime stop` (or the process named by --die-with-pid ends). "
                     "`strata serve` is the foreground form: it ends with this terminal.")
@@ -231,7 +231,7 @@ def parser() -> argparse.ArgumentParser:
     runtime_stop.add_argument("--if-instance-id", help="require the instance ID from --plan")
     runtime_stop.add_argument("--output", choices=("human", "json"), default="human")
     runtime_cleanup = runtime_sp.add_parser(
-        "cleanup", help="end servers and engines Strata started whose owner is gone (each is checked by PID, "
+        "cleanup", help="end servers and engines Xolotl started whose owner is gone (each is checked by PID, "
                         "start time and command line first; a running instance is never touched)")
     runtime_cleanup.add_argument("--profile", help="only this profile's leftovers")
     runtime_cleanup.add_argument("--output", choices=("human", "json"), default="human")
@@ -710,7 +710,7 @@ def _import_words(plan: dict) -> str:
     cand = plan.get("candidate_selection") or {}
     lines = [f"{plan['file_count']} GGUF file(s): {plan['file_set_status']}"]
     if cand.get("family"):
-        lines.append(f"These files are Strata's {cand['family']} {cand['model']}.")
+        lines.append(f"These files are Xolotl's {cand['family']} {cand['model']}.")
     done = plan.get("already_set_up")
     if done:
         have = [name for key, name in (("pack", "prepared model data"), ("mtp", "draft layer"), ("mmproj", "picture reader")) if done.get(key)]
@@ -2068,7 +2068,7 @@ def _install(a: argparse.Namespace) -> int:
     installer = Path(os.environ.get("STRATA_INSTALL_DIR") or ROOT) / "setup.py"
     if not installer.is_file():
         return _error("this folder has no installer (setup.py). Engines, models and updates are installed from a "
-                      "full Strata folder with SETUP.bat / ./setup.sh and UPDATE.bat / ./update.sh; "
+                      "full Xolotl folder with SETUP.bat / ./setup.sh and UPDATE.bat / ./update.sh; "
                       "set STRATA_INSTALL_DIR to that folder to run it from here. To update the engine and Control "
                       "from the signed update feed, run `strata update`", 5)
     extra = [x for x in a.setup_args if x != "--"]

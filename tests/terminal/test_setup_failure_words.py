@@ -44,7 +44,7 @@ class SetupFailureWords(unittest.TestCase):
         error = setup_failure(TRACEBACK, "", "", r"C:\Users\x\launch\a.setup.log", False)
         self.assertIsInstance(error, LaunchError)
         self.assertIn("The model could not be installed.", error.text)
-        self.assertIn("missing from this Strata install", error.text)
+        self.assertIn("missing from this Xolotl install", error.text)
         self.assertIn("No module named 'calibrate'", error.text)
         self.assertIn("strata update", error.next)
         self.assertIn(r"C:\Users\x\launch\a.setup.log", error.next)

@@ -18,7 +18,7 @@ from strata_cli import connections
 
 
 def _connection(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--url", help="Strata server root; remote connections require HTTPS")
+    p.add_argument("--url", help="Xolotl server root; remote connections require HTTPS")
     p.add_argument("--connection", metavar="NAME", help="saved read-only connection")
     p.add_argument("--credential-env", metavar="NAME",
                    help="environment variable containing the server credential")
@@ -104,7 +104,7 @@ def add_connections(sp: argparse._SubParsersAction) -> None:
 
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="strata-monitor", description="Read-only Strata serving client")
+    ap = argparse.ArgumentParser(prog="strata-monitor", description="Read-only Xolotl serving client")
     sp = ap.add_subparsers(dest="command", required=True)
     add_status(sp)
     add_monitor(sp)

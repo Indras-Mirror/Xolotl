@@ -299,7 +299,7 @@ class LaunchApp(App):
 
             asker = getattr(self.runner, "download_question", None)
             title, text = asker() if asker else (f"Download about {gb:.0f} GB?",
-                                                 f"This model is not on this computer yet. Strata will download about {gb:.0f} GB now; "
+                                                 f"This model is not on this computer yet. Xolotl will download about {gb:.0f} GB now; "
                                                  "an interrupted download continues where it stopped.")
             self.push_screen(ConfirmScreen(title, text + room + warn, [("go", "Download and start"), ("no", "Not now")]), done)
             return

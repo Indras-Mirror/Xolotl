@@ -21,8 +21,8 @@ UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported
 
 def setup_cannot_handle_this_card(message: str) -> bool:
     low = (message or "").lower()
-    return ("no nvidia gpu found" in low or "no amd gpu strata can use" in low or "nvidia-smi did not answer" in low
-            or "no mac model installer" in low)
+    return ("no nvidia gpu found" in low or "no amd gpu strata can use" in low or "no amd gpu xolotl can use" in low
+            or "nvidia-smi did not answer" in low or "no mac model installer" in low)
 
 
 def intel_driver() -> str:
@@ -65,7 +65,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
     problems: list[str] = []
     if family not in FAMILIES:
         # no full stop: the caller joins the problems with "; " and ends the sentence (a "gyro.." came out of the old text, round 8, N11)
-        return None, [f"Strata can write the settings itself only for the Qwen3.8-Flash-Next, Swift, Coder and Gyro files, not for {family}"]
+        return None, [f"Xolotl can write the settings itself only for the Qwen3.8-Flash-Next, Swift, Coder and Gyro files, not for {family}"]
     shards = find_single(model_dir) if family == "gyro" else find_shards(model_dir)
     if not shards:
         problems.append(f"the model file is not in {model_dir}" if family == "gyro" else

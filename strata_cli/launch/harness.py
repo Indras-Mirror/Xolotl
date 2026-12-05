@@ -79,7 +79,7 @@ class Harness:
     @property
     def status(self) -> str:
         if self.built_in:
-            return "built into the Strata app (tested)"
+            return "built into the Xolotl app (tested)"
         return f"tested ({self.tested})" if self.tested else "not tested yet"
 
 
@@ -94,7 +94,7 @@ def opencode_file(t: Target) -> str:
                "autoupdate": False,
                "compaction": {"auto": True, "buffer": max(1024, t.input_limit - compact_at(t))},
                "share": "disabled",
-               "provider": {"strata": {"npm": "@ai-sdk/openai-compatible", "name": "Strata (local)",
+               "provider": {"strata": {"npm": "@ai-sdk/openai-compatible", "name": "Xolotl (local)",
                                        "options": {"baseURL": t.base, "apiKey": t.key},
                                        "models": {t.model: {"name": "Qwen3.8-Flash-Next (local)", "tool_call": True, "reasoning": True,
                                                             "limit": {"context": t.context, "input": t.input_limit, "output": OUTPUT_CAP}}}}}})
@@ -104,7 +104,7 @@ def codex_file(t: Target) -> str:
     return (f'model = "{t.model}"\nmodel_provider = "strata"\nmodel_context_window = {t.context}\n'
             f"model_auto_compact_token_limit = {compact_at(t)}\nmodel_reasoning_summary = \"auto\"\napproval_policy = \"never\"\n"
             'sandbox_mode = "workspace-write"\ncheck_for_update_on_startup = false\n\n[model_providers.strata]\n'
-            f'name = "Strata (local)"\nbase_url = "{t.base}"\nwire_api = "responses"\nenv_key = "STRATA_API_KEY"\n'
+            f'name = "Xolotl (local)"\nbase_url = "{t.base}"\nwire_api = "responses"\nenv_key = "STRATA_API_KEY"\n'
             "stream_idle_timeout_ms = 600000\n")
 
 
@@ -122,7 +122,7 @@ def claude_file(t: Target) -> str:
 
 def omp_models(t: Target) -> str:
     return ("providers:\n  strata:\n    baseUrl: " + t.base + "\n    api: openai-completions\n    auth: none\n    compat:\n"
-            "      supportsDeveloperRole: false\n    models:\n      - id: " + t.model + "\n        name: Qwen3.8-Flash-Next (Strata, local)\n"
+            "      supportsDeveloperRole: false\n    models:\n      - id: " + t.model + "\n        name: Qwen3.8-Flash-Next (Xolotl, local)\n"
             "        reasoning: true\n        input: [text]\n        contextWindow: " + str(t.context) + "\n        maxTokens: " + str(OUTPUT_CAP) +
             "\n        thinking:\n          mode: effort\n          efforts: [minimal, low, medium, high]\n          defaultLevel: medium\n"
             "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}\n")
@@ -136,7 +136,7 @@ def omp_config(t: Target) -> str:
 def pi_models(t: Target) -> str:
     return _j({"providers": {"strata": {"baseUrl": t.base, "api": "openai-completions", "apiKey": t.key,
                                         "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
-                                        "models": [{"id": t.model, "name": "Qwen3.8-Flash-Next (Strata, local)", "reasoning": True,
+                                        "models": [{"id": t.model, "name": "Qwen3.8-Flash-Next (Xolotl, local)", "reasoning": True,
                                                     "input": ["text"], "contextWindow": t.context, "maxTokens": OUTPUT_CAP,
                                                     "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}})
 
@@ -154,7 +154,7 @@ def hermes_file(t: Target) -> str:
 def openclaw_file(t: Target) -> str:
     return _j({"models": {"mode": "merge", "providers": {"strata": {
         "baseUrl": t.base, "apiKey": t.key, "api": "openai-completions",
-        "models": [{"id": t.model, "name": f"{t.model} (Strata)", "contextWindow": t.context,
+        "models": [{"id": t.model, "name": f"{t.model} (Xolotl)", "contextWindow": t.context,
                     "contextTokens": int(t.context * 23192 / 32768), "maxTokens": OUTPUT_CAP, "reasoning": True, "input": ["text"],
                     "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}},
         "agents": {"defaults": {"model": {"primary": f"strata/{t.model}"},
@@ -215,7 +215,7 @@ def _limits_openclaw(t: Target) -> list[str]:
 
 
 def _limits_dsh(t: Target) -> list[str]:
-    return ["DeepSeek Harness is Strata's own coding harness inside the Strata app: nothing to write here.",
+    return ["DeepSeek Harness is Xolotl's own coding harness inside the Xolotl app: nothing to write here.",
             "Its package default compaction headroom (64K) is larger than a 32K window; the app's bridge sets it for you."]
 
 
@@ -243,7 +243,7 @@ HARNESSES: list[Harness] = [
     Harness("openclaw", "OpenClaw", "chat + tools", tested="OpenClaw 2026.10.4",
             files=[FileSpec("~/.openclaw/openclaw.json", "json", openclaw_file, merge=True)], limits=_limits_openclaw,
             run='openclaw agent --local --agent main --session-id demo --thinking low -m "your task"', install="npm install -g openclaw (Node 24.16+)"),
-    Harness("deepseek-harness", "DeepSeek Harness", "the Strata app", tested="DSH 0.2.1-alpha.3", built_in=True,
+    Harness("deepseek-harness", "DeepSeek Harness", "the Xolotl app", tested="DSH 0.2.1-alpha.3", built_in=True,
             limits=_limits_dsh, aliases=("deepseek", "dsh")),
 ]
 

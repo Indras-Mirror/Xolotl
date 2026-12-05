@@ -779,7 +779,7 @@ class CommandLineTests(StandardBase):
         out = self.root / "cli"
         code, text, errors = self.invoke("--url", self.server.url, "--out", str(out))
         self.assertEqual(code, 0, errors)
-        self.assertIn("Strata standard benchmark (strata-qwen38-thinking-v1-draft.1)", text)
+        self.assertIn("Xolotl standard benchmark (strata-qwen38-thinking-v1-draft.1)", text)
         self.assertIn("Sanity checks: 12 of 12 passed", text)
         self.assertIn("Report:", text)
         self.assertEqual(bs.load(out)["run"]["status"], "complete")
@@ -851,7 +851,7 @@ class CommandLineTests(StandardBase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(main(["bench", "report", str(out), "--output", "markdown"]), 0)
-        self.assertIn("# Strata standard benchmark", output.getvalue())
+        self.assertIn("# Xolotl standard benchmark", output.getvalue())
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(main(["bench", "report", str(out), "--output", "json"]), 0)
