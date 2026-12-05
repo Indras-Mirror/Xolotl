@@ -6388,8 +6388,10 @@ int main(int argc, char** argv) {
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     strata::core::MtpDrafter mtp;
 #if defined(STRATA_HAVE_DFLASH2)
-    strata::core::Dflash2Drafter df2;   // --draft dflash2 (CLI spec loop only)
+    strata::core::Dflash2Drafter df2;   // --draft dflash2 (the CLI spec loop, and Xolotl serve on one card)
     bool use_df2 = false;
+#else
+    constexpr bool use_df2 = false;     // no DFlash2 kernels in this build (Metal, SYCL)
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
@@ -6442,9 +6444,16 @@ int main(int argc, char** argv) {
         if (o.draft == "dflash2") {
             const char* why = o.mtp.empty() ? "it needs --mtp (the fallback) and --spec 2 or more"
                               : !native_pack ? "it needs a native pack"
-                              : multi_gpu || o.batch > 0 || o.serve ? "it is for one card and the CLI run (not --serve, --batch or a layer split) in this build"
+                              : multi_gpu || o.batch > 0 ? "it is for one card (not --batch or a layer split) in this build"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
+                // Xolotl serve: a ring wider than the 2048-row window keeps a conversation's rows across the rollback to the start
+                // of the reply that the next turn of a chat or an agent makes (XOLOTL_DF2_RING slots; default window + 16384,
+                // capped at 256 MiB of ring for packs with many K/V heads)
+                if (o.serve) {
+                    const char* rs = std::getenv("XOLOTL_DF2_RING");
+                    df2.set_ring_slots(rs != nullptr && rs[0] != '\0' ? std::max(2064, std::atoi(rs)) : -1);
+                }
                 if (df2.load(o.draft_model, 0, err)) {
                     use_df2 = true;
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
@@ -10348,6 +10357,16 @@ int main(int argc, char** argv) {
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+#if defined(STRATA_HAVE_DFLASH2)
+        // Xolotl: DFlash2 in serve (one card): the verifier keeps the pack's taps of every window row
+        if (use_df2) {
+            if (o.draft_tap_block && strata::core::tap_plan::usable_count(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+                std::fprintf(stderr, "xolotl serve: --draft-tap block-input: %s names a target layer with no layer after it\n", o.draft_model.c_str());
+                return 1;
+            }
+            ver.set_taps(df2.tap_layers(), o.draft_tap_block);
+        }
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -10357,6 +10376,21 @@ int main(int argc, char** argv) {
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
+#if defined(STRATA_HAVE_DFLASH2)
+        if (use_df2 && !ver.tapping()) {
+            std::fprintf(stderr, "xolotl serve: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
+            use_df2 = false;
+        }
+        if (use_df2 && (!df2.bind(wt, &native_head, o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err) ||
+                        !df2.prepare(ver.tap_dev(), err))) {
+            std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2)
+            std::fprintf(stderr, "xolotl serve: DFlash2 drafter on (%s, %s taps, ring %d rows), the MTP layer stays as the fallback\n",
+                         o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output", df2.ring_slots());
+#endif
+        std::vector<int64_t> df2_tokens;   // Xolotl: the token history whose rows the DFlash2 ring holds (the last session)
         auto free_slot_mtp_rows = [](float* p) { if (p != nullptr) (void) cudaFree(p); };
         std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
         if (batch_mtp) {
@@ -15441,6 +15475,17 @@ int main(int argc, char** argv) {
                 mtp.set_cell_floor(resume > 0 && reread_to <= 0 ? kva_floors.floor_for(ids.data(), resume) : 0);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) {   // Xolotl: what of the ring still matches this request's history; the prompt read taps its last 2047 rows
+                int64_t m = 0;
+                const int64_t lim = std::min<int64_t>((int64_t) df2_tokens.size(), n);
+                while (m < lim && df2_tokens[(size_t) m] == ids[(size_t) m]) ++m;
+                df2.rewind(read_from, m);
+                sp.set_taps(strata::core::tap_plan::layers_in(df2.tap_layers(), o.draft_tap_block, 0, (int) g.n_layers, (int) g.n_layers),
+                            std::max<int64_t>(read_from, n - 2047), 2048, o.draft_tap_block);
+                sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
+            }
+#endif
             pp_total = n;
             pp_from = read_from;
             pp_reached = read_from;
@@ -15641,6 +15686,9 @@ int main(int argc, char** argv) {
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (use_df2 && !df2.context(ver.tap_dev(), T, q, e)) return false;   // Xolotl: the window's rows into the drafter's ring
+#endif
                     q += T;
                     pp_reached = q;   // #471
                     pp_exact = true;
@@ -16359,7 +16407,7 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
-            const bool gated_proposal = !req_grammar.active() && use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
+            const bool gated_proposal = !req_grammar.active() && use_mtp && !use_df2 && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost, S,
                                       req_spec_min_p);
@@ -17386,6 +17434,13 @@ int main(int argc, char** argv) {
                         T = 1;
                         while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                     }
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (use_df2 && o.draft_conf > 0.0) {   // Xolotl: DFlash2's own confidence (the chance every draft so far holds)
+                        T = 1;
+                        double chain = 1.0;
+                        while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
+                    }
+#endif
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
@@ -17606,7 +17661,7 @@ int main(int argc, char** argv) {
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
-                else if (!req_grammar.active() && use_mtp && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+                else if (!req_grammar.active() && use_mtp && !use_df2 && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 // --abl-capture: this request's first window only (the last prompt token alone; a merged first window
                 // captures its last row).  Cleared by the run that writes the record.
@@ -17728,9 +17783,24 @@ int main(int argc, char** argv) {
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
                 generation = {};   // a skipped or failed production must not expose an older q view
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-                const bool drafted = !use_mtp || eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
-                                               nullptr, gated_proposal ? &generation : nullptr);
+                bool drafted = false;
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2) {   // Xolotl: the DFlash2 block from the committed rows' taps; at the end the rows still go into its ring
+                    if (eos || produced_n >= max_new) drafted = df2.context(ver.tap_dev(), a + 1, p, err);
+                    else {
+                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                        float pp[strata::core::Dflash2Drafter::kDrafts];
+                        drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                        for (size_t i = 0; drafted && i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                            drafts[i] = dd[i];
+                            dprob[i] = pp[i];
+                        }
+                    }
+                } else
+#endif
+                drafted = !use_mtp || eos || produced_n >= max_new ||
+                          mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                                    nullptr, gated_proposal ? &generation : nullptr);
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -17840,6 +17910,8 @@ int main(int argc, char** argv) {
                 }
             }
             if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
+            // Xolotl: the history the DFlash2 ring now holds (a cancelled request: none can be trusted)
+            if (use_df2) { if (!cancelled) df2_tokens.assign(consumed.begin(), consumed.end()); else df2_tokens.clear(); }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)

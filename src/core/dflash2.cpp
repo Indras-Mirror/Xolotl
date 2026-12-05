@@ -164,10 +164,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             total = std::max(total, t.off + t.bytes);
         }
     }
+    if (ring_slots_ < 0) {   // Xolotl serve (set_ring_slots(-1)): the window + 16384 rows of rollback, at most 256 MiB of ring
+        const int64_t per_slot = (int64_t) L_ * 2 * NKV_ * HD_ * 4;
+        ring_slots_ = (int) std::max<int64_t>(kRing, std::min<int64_t>((int64_t) window_ + 16384, (256LL << 20) / per_slot));
+    }
     // Xolotl: query heads in groups of 4 per attention block (nh / nkv a multiple of 4, nh <= 32 for the partials buffer): Flash-Next
     // 32 / 8 (2560 wide), the 27B (5120), Qwen4-35B-A3B 16 / 2 (2048 wide, the RadixArk pack)
     if (tensors_.empty() || NH_ < 4 || NH_ > 32 || NKV_ < 1 || NH_ % NKV_ != 0 || (NH_ / NKV_) % 4 != 0 || HD_ != 128 || rank_ != 256 ||
-        (N_ != 2048 && N_ != 2560 && N_ != 5120) || L_ > 8 || window_ + 16 > kRing) {
+        (N_ != 2048 && N_ != 2560 && N_ != 5120) || L_ > 8 || window_ + 16 > ring_slots_) {
         err = "dflash2: the pack's shape is not a drafter this engine was written for (Flash-Next 2560, the 27B 5120 or Qwen4 2048)";
         return false;
     }
@@ -241,7 +245,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
               dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
-    for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
+    for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) ring_slots_ * NKV_ * HD_) && dev(&vring_[l], (size_t) ring_slots_ * NKV_ * HD_);
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
@@ -257,7 +261,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     cudaMemset(xdp_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
     cudaMemset(xqc_, 0, (size_t) 5 * N_ * 8 + 4096);
     cudaMemset(xdc_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
-    for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); cudaMemset(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); }
+    for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, (size_t) ring_slots_ * NKV_ * HD_ * 4); cudaMemset(vring_[l], 0, (size_t) ring_slots_ * NKV_ * HD_ * 4); }
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 
@@ -364,7 +368,7 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xqc_, xdc_);
             stamp("gemm:kp");
-            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), d_meta_ + 0, rt_ctx_, kring_[l], vring_[l], kRing, n, NKV_, eps_, cs);
+            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), d_meta_ + 0, rt_ctx_, kring_[l], vring_[l], ring_slots_, n, NKV_, eps_, cs);
             stamp("df2_kv_ring");
             if (fork_) cudaEventRecord(ev_ctx_[l], cs);   // layer l's keys and values are in the ring
         }
@@ -401,7 +405,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
             stamp("df2_norm_rope_qk");
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
-            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs, NH_, NKV_);
+            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, ring_slots_, window_, part_, xqp_, xdp_, cs, NH_, NKV_);
             stamp("df2_attention");
             if (!skip_part("qkvo")) gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
             stamp("gemm:o_proj");
@@ -491,6 +495,8 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
 
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
+    note_rows(pos0, n);
+    h_meta_[18] = (int32_t) valid_lo_;
     const int tap_n = (int) taps_.size() * N_;
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
         const int m = (int) std::min<int64_t>(kRows, n - r0);
@@ -518,8 +524,10 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     }
     const int64_t s = pos0 + n_new;
     for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); h_meta_[8 + i] = (int32_t) (s + i); }
+    note_rows(pos0, n_new);
     h_meta_[16] = anchor;
     h_meta_[17] = (int32_t) s;
+    h_meta_[18] = (int32_t) valid_lo_;   // Xolotl: the attention floor (rows below are another history or a gap)
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
@@ -551,6 +559,15 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
+}
+
+void Dflash2Drafter::rewind(int64_t resume, int64_t match) {
+    // rows of this history still in the ring: [lo, hi) - not below an earlier floor, not overwritten by a later position that
+    // shares the slot (q and q + ring_slots_), not past what was fed, not past the first token that differs
+    const int64_t lo = std::max<int64_t>(valid_lo_, ring_hi_ - ring_slots_);
+    const int64_t hi = std::min<int64_t>(have_ctx_, match);
+    valid_lo_ = (hi >= resume && lo <= resume) ? lo : resume;   // a gap [hi, resume) or nothing left: start at resume
+    have_ctx_ = resume;
 }
 
 bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {

@@ -111,7 +111,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     const int vb = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;   // vb: the group of query heads vb*4 .. vb*4+3
     const int nvb = nh >> 2, kvh = vb / ((nh / nkv) >> 2);               // their K/V head
     const int s = *anchor_pos;
-    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int lo = max(max(s - (window - 1), 0), min(anchor_pos[1], s));   // Xolotl: anchor_pos[1] = the drafter's valid-row floor
     const int nctx = s - lo;
     const int nkeys = nctx + kDf2Rows;
     const int k_begin = chunk * kDf2Chunk;

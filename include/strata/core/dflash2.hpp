@@ -20,6 +20,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -50,7 +52,17 @@ public:
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
     /// A new request: the ring is empty again.
-    void reset() { have_ctx_ = 0; }
+    void reset() { have_ctx_ = 0; valid_lo_ = 0; ring_hi_ = 0; }
+    /// Xolotl serve: K/V ring slots per layer (before load; default kRing = the window + 16). A ring wider than the window
+    /// keeps a conversation's rows across a rollback of up to (slots - window) positions, so the next request drafts on.
+    void set_ring_slots(int slots) { ring_slots_ = slots; }
+    int ring_slots() const { return ring_slots_; }
+    /// Xolotl serve: a request resumes the session at `resume`; the ring's rows match the new token history below `match`
+    /// (the common prefix of the new tokens and the ones fed before). Rows that cannot be trusted (another history, a gap, or
+    /// overwritten by later positions of a wider earlier run) are kept out of the drafter's attention (valid_lo).
+    void rewind(int64_t resume, int64_t match);
+    int64_t have_ctx() const { return have_ctx_; }
+    int64_t valid_lo() const { return valid_lo_; }
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
@@ -135,6 +147,13 @@ private:
     cudaGraphExec_t exec_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
+    int64_t valid_lo_ = 0;          ///< rows below this are not attended (Xolotl serve: another history or a gap)
+    int64_t ring_hi_ = 0;           ///< one past the highest position written since the last reset
+    int ring_slots_ = kRing;
+    void note_rows(int64_t pos0, int64_t n) {   // a gap before pos0 leaves nothing below it usable
+        if (pos0 > have_ctx_) valid_lo_ = pos0;
+        ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
+    }
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
     bool timing_ = false;
 };
