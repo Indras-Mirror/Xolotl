@@ -286,7 +286,7 @@ class QuietStep(Base):
 
     def test_a_silent_pack_step_says_what_it_does_and_that_it_is_still_going(self):
         seen = self.run_steps([(0, "=== Step 5: Getting the model files ==="), (0, "all model files present"),
-                               (0, "=== Step 6: Preparing the model for Strata ==="),
+                               (0, "=== Step 6: Preparing the model for Xolotl ==="),
                                (0, "> python tools/iq_pack.py --gguf x --out y --experts-bin"), (1.6, "[X] stopped for the test")])
         pack = [x for x in seen if x.startswith("Packing the experts into one file")]
         self.assertTrue(pack, seen)
@@ -296,7 +296,7 @@ class QuietStep(Base):
         self.assertNotIn("Setup step 6", " ".join(seen))
 
     def test_no_heartbeat_while_lines_keep_coming(self):
-        seen = self.run_steps([(0, "=== Step 6: Preparing the model for Strata ==="), (0, "> python tools/iq_pack.py --gguf x --out y --experts-bin")] +
+        seen = self.run_steps([(0, "=== Step 6: Preparing the model for Xolotl ==="), (0, "> python tools/iq_pack.py --gguf x --out y --experts-bin")] +
                               [(0.1, f"  layer {i}") for i in range(5)] + [(0, "[X] stopped")], heartbeat=2.0)
         self.assertFalse([x for x in seen if "still working" in x])
 

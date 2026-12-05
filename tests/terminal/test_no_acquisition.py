@@ -246,7 +246,7 @@ class StartNeverAcquiresTests(unittest.TestCase):
         self.assertEqual(len(started), 1, text)                        # the server was started
         self.assertIn("server.py", " ".join(started[0]))
         self.assertEqual(self.env_of_start, "1")                         # the server is told, too
-        self.assertIn("is older than this Strata expects", text)
+        self.assertIn("is older than this Xolotl expects", text)
         self.assertTrue("UPDATE" in text or "update.sh" in text, text)     # UPDATE.bat on Windows, ./update.sh elsewhere
 
     def test_a_start_moves_copies_and_creates_nothing(self):
