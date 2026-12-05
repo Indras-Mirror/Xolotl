@@ -1,8 +1,8 @@
-# Strata on a Mac (Apple Silicon, Metal)
+# Xolotl on a Mac (Apple Silicon, Metal)
 
 > **To check (2026-10-31): row-interleaved CPU expert kernels.** On Apple Silicon the CPU expert tier is all ggml NEON per-token dots (our own kernels are x86-only), which is the case where a 4-row interleaved kernel was 1.5x on ARM. Worth checking first here. See [CPU_EXPERT_TILING.md](CPU_EXPERT_TILING.md).
 
-This page is for people with an Apple Silicon Mac (M1 or newer). Strata runs there on its own Metal engine: the NVIDIA kernels
+This page is for people with an Apple Silicon Mac (M1 or newer). Xolotl runs there on its own Metal engine: the NVIDIA kernels
 are replaced by Metal ones (`metal/`), and the host code and the server are the PC's. Intel Macs cannot run it.
 
 DeepSeek V4.1-Flash runs on a Mac with 64 GB of memory or more, as text only: [DEEPSEEK_MAC.md](DEEPSEEK_MAC.md). It has its
@@ -16,7 +16,7 @@ own engine, separate from the Qwen one described on this page.
 
 There are two ways in:
 
-- **The Strata app (`.dmg`) and the Terminal (`strata launch`).** The Metal engine comes ready-made: the `.dmg` has it inside and
+- **The Xolotl app (`.dmg`) and the Terminal (`strata launch`).** The Metal engine comes ready-made: the `.dmg` has it inside and
   the Terminal fetches it as an engine component. Nothing is built on your Mac and you need no Command Line Tools. If macOS says
   the app is "damaged", see [Troubleshooting](TROUBLESHOOTING.md#the-desktop-app-and-the-terminal). How the builds are signed:
   [packaging/mac/README.md](../packaging/mac/README.md).
@@ -149,7 +149,7 @@ checks the decoder against the format definition and the expert kernels against 
 
 ## Measured (M5 Max, 128 GB)
 
-**Measured on:** Apple M5 Max, 128 GB, macOS 27.2, Qwen3.8-Flash-Next packs, greedy, 200 generated tokens, Strata engine version
+**Measured on:** Apple M5 Max, 128 GB, macOS 27.2, Qwen3.8-Flash-Next packs, greedy, 200 generated tokens, Xolotl engine version
 not recorded. Decode tok/s for a short question and a story ("prompt1 / story").
 
 | | Q2_0 | IQ3_XXS | IQ3_S |

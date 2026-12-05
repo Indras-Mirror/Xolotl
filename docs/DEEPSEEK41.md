@@ -1,12 +1,12 @@
 # DeepSeek-V4.1-Flash
 
 DeepSeek-V4.1-Flash is a large mixture-of-experts model: 40 layers, 384 experts in each (6 are used for every word), and a 203 GB
-n-gram table next to them. Strata runs it with its own engine, `strata-dsv41` (`src/dsv41`, ported from Project Maya's
+n-gram table next to them. Xolotl runs it with its own engine, `strata-dsv41` (`src/dsv41`, ported from Project Maya's
 `maya-ds4`, MIT; the notice is in `third_party/project-maya`). The file is Unsloth's UD-Q8_K_XL, pinned in `setup.py`: nine
 shards, 508.4 GB, the experts as MXFP4 and the rest in BF16. The two official 2-bit sets (below) are what a normal PC runs.
 
 The 508 GB set is for a computer with several graphics cards and a lot of RAM. It was run on four Radeon AI PRO R9700 (32 GB each) with
-251 GB of RAM. Strata does not refuse a smaller computer; it tells you what to expect first.
+251 GB of RAM. Xolotl does not refuse a smaller computer; it tells you what to expect first.
 
 ## Where it goes
 
@@ -99,7 +99,7 @@ The server speaks to the engine as it does for the other models, so `/v1/chat/co
 - Thinking is on by default, as the model's template has it. `reasoning_effort: "none"` or `chat_template_kwargs.enable_thinking: false` turns it off.
   Effort words: `low` (50), `medium` (62), `high` (75, the default), `max` (100), or a whole number 1 to 100.
 - Prompts are the GGUF's own chat template, the same bytes as DeepSeek's `encoding.py` on the cases checked. Project Maya's own template lost the
-  tool associations and later system instructions (their issue #299); Strata does not use it.
+  tool associations and later system instructions (their issue #299); Xolotl does not use it.
 - Tool calls: the model writes DSML (`<｜DSML｜ calls>` ... `<｜DSML｜ invoke name="...">` ... `<｜DSML｜ parameter name="..." string="true">`). The
   server turns them into OpenAI `tool_calls` and Anthropic `tool_use`, including `tool_choice`, streamed arguments and calls written inside the thinking.
   A value marked `string="true"` stays a string.
@@ -118,7 +118,7 @@ Not in this version: several requests at once (`--parallel` is ignored with a wa
 
 ## Speed: Faster or Full quality
 
-DeepSeek picks 6 experts for every word it writes. **Faster** uses 5 of them (engine flag `--experts 5`): a small quality change, usually not noticeable, and answers come sooner. It is the default on a PC whose graphics cards total 16 GiB or less, and on an integrated GPU such as Strix Halo: the engine decides that itself (`--experts auto`), and Strata passes `--experts` only when you choose. **Full quality** uses all 6 (`--experts 6`).
+DeepSeek picks 6 experts for every word it writes. **Faster** uses 5 of them (engine flag `--experts 5`): a small quality change, usually not noticeable, and answers come sooner. It is the default on a PC whose graphics cards total 16 GiB or less, and on an integrated GPU such as Strix Halo: the engine decides that itself (`--experts auto`), and Xolotl passes `--experts` only when you choose. **Full quality** uses all 6 (`--experts 6`).
 
 The choice needs the DeepSeek engine 0.1.50 or newer (0.1.49.2 does not take `--experts`); with an older engine the step and the plan line are left out and nothing is passed. In `strata launch` the guided screens have a Speed step for DeepSeek; with flags use `--speed faster|full`, or `--full-quality` in scripts. `strata launch --plan` shows which one this PC gets.
 
@@ -133,17 +133,17 @@ says so. The RAM store (`--ssd-cache`) sizes itself when the model starts, so th
 
 ## The engine package
 
-DeepSeek's engine, `strata-dsv41`, is a separate download from the Strata engine: when you choose DeepSeek, setup (or `strata launch`) fetches the
+DeepSeek's engine, `strata-dsv41`, is a separate download from the Xolotl engine: when you choose DeepSeek, setup (or `strata launch`) fetches the
 package for your computer from the signed update feed (resumable, signature and every file checked) and installs it in `engine-dsv41/` beside
 `engine/`. The Qwen engine's files are never changed. If the feed has no package for your graphics card, setup says so in plain words and stops before
 anything big is downloaded. The Windows AMD package (`...-windows-x86_64-hip-rdna3`) carries the ROCm 10.2 runtime and the
-rocBLAS / hipBLASLt kernels for gfx1151 in `rocm/bin`, which Strata puts on the engine's library path.
+rocBLAS / hipBLASLt kernels for gfx1151 in `rocm/bin`, which Xolotl puts on the engine's library path.
 
 ### Getting the engine by hand
 
 If the automatic download does not work for you (no access to the update feed, or an offline computer), download the engine package yourself from
 the release page: the file is named `strata-dsv41-<version>-<system>-<backend>-<variant>.tar.gz` (Windows and Linux; pick the one for your system and
-graphics card). Check it against `SHA256SUMS.txt` on the release page if you like. Then give it to Strata in either of two ways:
+graphics card). Check it against `SHA256SUMS.txt` on the release page if you like. Then give it to Xolotl in either of two ways:
 
 ```
 strata launch --model ist-das-2.00bpw --dsv41-package PATH-TO-THE-FILE
@@ -151,15 +151,15 @@ python setup.py --family deepseek41 --dsv41-package PATH-TO-THE-FILE
 ```
 
 or put the file in the `engine-dsv41/` folder (setup tells you its exact place when it cannot find the engine) and run the same command again.
-Strata checks the package before it uses it: it must be the DeepSeek engine (not the Strata engine) for your system, its manifest must be signed by a key
-Strata trusts, and every file must match the hash in the manifest. A damaged or foreign file is refused with a plain line and nothing is installed.
-The unpacked folder works as well as the archive. The Strata (Qwen) engine is not touched either way.
+Xolotl checks the package before it uses it: it must be the DeepSeek engine (not the Xolotl engine) for your system, its manifest must be signed by a key
+Xolotl trusts, and every file must match the hash in the manifest. A damaged or foreign file is refused with a plain line and nothing is installed.
+The unpacked folder works as well as the archive. The Xolotl (Qwen) engine is not touched either way.
 
 ### Building the engine for your card
 
 The packages hold machine code for these NVIDIA cards (CUDA 13, Windows and Linux): sm_86 (RTX 30), sm_89 (RTX 40) and sm_120 (RTX 50), plus PTX for
-sm_120. If your card is none of these, or you want your own build, compile `strata-dsv41` and put it where Strata looks for it. You need the CUDA toolkit
-(the packages are built with 13.0), a C++ compiler, CMake, Ninja and the llama.cpp checkout Strata pins (`third_party/llama.cpp`).
+sm_120. If your card is none of these, or you want your own build, compile `strata-dsv41` and put it where Xolotl looks for it. You need the CUDA toolkit
+(the packages are built with 13.0), a C++ compiler, CMake, Ninja and the llama.cpp checkout Xolotl pins (`third_party/llama.cpp`).
 
 ```
 cmake -S . -B build-dsv41 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_NATIVE_EXPERTS=ON       "-DCMAKE_CUDA_ARCHITECTURES=89-real" -DSTRATA_GGML_DIR=third_party/llama.cpp
@@ -168,20 +168,20 @@ cmake --build build-dsv41 --target strata-dsv41 -j 8
 
 Use your card's number in `CMAKE_CUDA_ARCHITECTURES`: 86 for RTX 30, 89 for RTX 40, 120 for RTX 50, or `native` for the cards in this computer. Without the
 option a DeepSeek build is made for 86, 89 and 120. On Windows, `packaginguild_dsv41_windows.bat BUILD_DIR` does the same (`DSV41_ARCH` names the cards);
-on Linux, `packaging/build_dsv41_cuda.sh` (`ARCH=...`). Then copy the file into the `engine` folder of your Strata install (next to `strata`); setup finds it there and does not download an engine:
+on Linux, `packaging/build_dsv41_cuda.sh` (`ARCH=...`). Then copy the file into the `engine` folder of your Xolotl install (next to `strata`); setup finds it there and does not download an engine:
 
 ```
 python setup.py --family deepseek41 --model IST-DAS-2.00bpw
 ```
 
-`strata-dsv41 --version` prints the commit it was built from. A build you made yourself is not signed by Strata, which is fine for your own computer.
+`strata-dsv41 --version` prints the commit it was built from. A build you made yourself is not signed by Xolotl, which is fine for your own computer.
 Please tell us how it runs on your card (the speed, and the card and RAM): we only list a card as tested after someone has run it.
 
 ## Compressed experts (trellis), for testing
 
 `strata-dsv41` reads the routed experts in the trellis types as well as the source MXFP4: TQK6 and TQK7 (agentionai's files), and the
 experimental TQK5X / TQK4X (computed codebook) and TQK5T / TQK4T (table codebook), see `tools/trellis/README.md`. A layer may be converted
-while the others stay MXFP4. On the GPU they run on the tensor cores of gfx12 (and in plain FMAs elsewhere), on the CPU lane on Strata's
+while the others stay MXFP4. On the GPU they run on the tensor cores of gfx12 (and in plain FMAs elsewhere), on the CPU lane on Xolotl's
 AVX-512 / AVX2 kernels; the build needs `-DSTRATA_NATIVE_EXPERTS=ON` for the CPU lane.
 
 ```

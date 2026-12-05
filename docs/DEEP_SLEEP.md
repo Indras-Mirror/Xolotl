@@ -128,7 +128,7 @@ Earlier controlled Linux/CUDA runs used an EPYC 9654, 624 GB RAM and one RTX 509
   Clearing graph caches or disabling keep-cache did not fix that control. The
   metadata-clock adjustment passed the focused serial tests; this does not prove
   a particular driver corruption bug or parallel determinism.
-- Earlier serial Strata text/image comparisons matched logit dumps; parallel
+- Earlier serial Xolotl text/image comparisons matched logit dumps; parallel
   answers differed. Dense Q27 answers matched, but no logit dumps were collected.
   These are limited observations, not general numerical qualification.
 

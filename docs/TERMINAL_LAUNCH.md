@@ -61,7 +61,7 @@ and test-starts it before using it.
    the matching `strata launch` flags.
 9. **Access:** this computer only (127.0.0.1), your network (LAN address and key), a Cloudflare quick tunnel (needs `cloudflared`)
    or Tailscale (needs it installed and connected). Also the port and an API key. Beyond this computer a key is recommended:
-   Strata makes one, and `t` turns it off. Without a key the server still starts and warns that anyone who can reach the port
+   Xolotl makes one, and `t` turns it off. Without a key the server still starts and warns that anyone who can reach the port
    can use the model and its tools; `--no-api-key` does the same without screens, and the warning is stronger on a Cloudflare tunnel.
 10. **Save as preset** and launch. Downloads show progress, then the engine starts and the monitor opens. No web page opens
     unless you pass `--open`.
@@ -190,7 +190,7 @@ With `--output json` the object has the file and environment fields, `checks` (o
 `seconds`) and `checked_server`. `ok` is true only when both checks passed. The exit code is 0 when both worked and 1 otherwise;
 then `error` says which check failed or that the server could not be reached.
 
-Each configuration was tested against a Strata server at 32K context. Known limits are printed in plain words, for example:
+Each configuration was tested against an Xolotl server at 32K context. Known limits are printed in plain words, for example:
 Claude Code needs `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; OpenCode needs `limit.input`; Hermes refuses windows under 64K unless set up
 as the config does; OpenClaw needs Node 24.16 or newer.
 
@@ -205,7 +205,7 @@ as the config does; OpenClaw needs Node 24.16 or newer.
   `$XDG_DATA_HOME/strata/install` (normally `~/.local/share/strata/install`) on Linux and macOS
 
 The data folder is the one you set, else the app's (`app-settings.json` beside its install folder, else a `Documents/Strata` that holds
-models), else Strata's default.
+models), else Xolotl's default.
 
 `strata models import PATH --plan` recognises the Gyro-S and Gyro-M files (TQK6/TQK7 and TQ2_T experts) and every file set setup
 installs, also under another name when the header matches. It says which run config, prepared pack, draft layer and picture reader

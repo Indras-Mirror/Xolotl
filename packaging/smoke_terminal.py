@@ -168,7 +168,7 @@ def main() -> int:
 
         r = run([*strata, "--version"], env, root)
         inside = inside_archive(root, r["stdout"])
-        check("version", r["rc"] == 0 and r["stdout"].startswith("strata ") and inside,
+        check("version", r["rc"] == 0 and r["stdout"].startswith(("strata ", "xolotl ")) and inside,
               rc=r["rc"], output=r["stdout"].strip(), interpreter_inside_archive=inside)
 
         if os.name == "nt":

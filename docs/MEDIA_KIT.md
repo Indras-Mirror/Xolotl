@@ -1,12 +1,12 @@
-# Strata media and video guide
+# Xolotl media and video guide
 
-For people and AI tools creating an article, overview or video. Last reviewed: 25 October 2026, for Strata 0.2.5.
+For people and AI tools creating an article, overview or video. Last reviewed: 25 October 2026, for Xolotl 0.2.5.
 Use [AI_REFERENCE.md](AI_REFERENCE.md) for product facts and [README.md](../README.md) for the public introduction.
 
 ## Short description
 
-Strata runs supported AI models on your own computer. Use its desktop app to chat and work with code and images,
-use its terminal app, or connect a coding tool. One installer per system (Windows, Linux, Mac). Strata's code is free and open source under the MIT license.
+Xolotl runs supported AI models on your own computer. Use its desktop app to chat and work with code and images,
+use its terminal app, or connect a coding tool. One installer per system (Windows, Linux, Mac). Xolotl's code is free and open source under the MIT license.
 
 Suggested opening: **“Run powerful AI on your own computer. Chat, code and work with images, locally.”**
 
@@ -32,8 +32,8 @@ establish a current default model or universal performance.
 
 | Asset | File | Suggested caption / context |
 | --- | --- | --- |
-| Logo, light background | [strata-lockup-light.svg](../apps/host/public/brand/strata-lockup-light.svg) | Strata |
-| Logo, dark background | [strata-lockup-dark.svg](../apps/host/public/brand/strata-lockup-dark.svg) | Strata |
+| Logo, light background | [strata-lockup-light.svg](../apps/host/public/brand/strata-lockup-light.svg) | Xolotl |
+| Logo, dark background | [strata-lockup-dark.svg](../apps/host/public/brand/strata-lockup-dark.svg) | Xolotl |
 | Desktop app | [app-chat.png](media/app-chat.png) | Chat, files and a live preview in one window. The capture shows a Gyro model; do not relabel it as an ISTA or DeepSeek run. |
 | Terminal app | [terminal-monitor.png](media/terminal-monitor.png) | Model activity and hardware use. The capture shows a Gyro-S session; its live counters are not a standardized benchmark. |
 | Coding demo thumbnail | [pagoda-preview.webp](media/pagoda-preview.webp) | A voxel garden generated locally. |
@@ -51,7 +51,7 @@ establish a current default model or universal performance.
 - For speed comparisons, use a source report with hardware, model, quantization, engine version and workload.
   Keep reasoning tokens, decode speed, prompt speed and time to first answer distinct.
 - Local inference, internet downloads and connected tools are separate. Refer to [SAFETY.md](SAFETY.md) for privacy claims.
-- Strata's MIT license does not replace the licenses of model weights, dependencies or other creators' work.
+- Xolotl's MIT license does not replace the licenses of model weights, dependencies or other creators' work.
   Use the [credits and licensing guide](HOW_IT_WORKS.md#credits).
 
 ## Links and contact

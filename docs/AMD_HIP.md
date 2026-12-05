@@ -2,7 +2,7 @@
 
 > **To check (2026-10-31): row-interleaved CPU expert kernels.** Same CPU expert code on this build: check the 1-token path for a row-interleaved kernel. See [CPU_EXPERT_TILING.md](CPU_EXPERT_TILING.md).
 
-Strata runs on AMD Radeon cards through its HIP backend, the same engine as on NVIDIA compiled for AMD. This page is for
+Xolotl runs on AMD Radeon cards through its HIP backend, the same engine as on NVIDIA compiled for AMD. This page is for
 people with an RX 6000, 7000 or 9000 card or a Radeon AI PRO R9700, and for anyone building the engine from source.
 The Ryzen AI Max "Strix Halo" APU has its own page: [STRIX_HALO.md](STRIX_HALO.md). Integrated Radeon chips in mini PCs are
 covered under [Integrated GPUs](#integrated-gpus-mini-pcs).
@@ -24,7 +24,7 @@ Source checkout on Linux ([SOURCE_INSTALL.md](SOURCE_INSTALL.md#amd-cards)):
 ./setup.sh --backend hip
 ```
 
-Setup picks `--backend hip` by itself on a PC with no NVIDIA card Strata can use. Other AMD architectures and mixed AMD/NVIDIA
+Setup picks `--backend hip` by itself on a PC with no NVIDIA card Xolotl can use. Other AMD architectures and mixed AMD/NVIDIA
 runs are not supported. Use the [package table](#ready-made-packages) to match your card.
 
 ## Supported cards

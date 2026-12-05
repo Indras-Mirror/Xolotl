@@ -3,7 +3,7 @@
 > **To check (2026-10-31): row-interleaved CPU expert kernels.** Check the hybrid CPU experts (IQ3_S, IQ3_XXS, IQ4_XS, Q8_0) for a row-interleaved 1-token kernel, IQ4_XS and Q8_0 first. See [CPU_EXPERT_TILING.md](CPU_EXPERT_TILING.md).
 
 This page documents the opt-in MiniMax-M3.1 engine in `tools/m31` and its shim
-to Strata's common HTTP server, developed in [issue #62](https://github.com/Indras-Mirror/Xolotl/issues/62).
+to Xolotl's common HTTP server, developed in [issue #62](https://github.com/Indras-Mirror/Xolotl/issues/62).
 Feature-specific build options, numerical contracts and measured results are described below.
 DSpark is outside this contribution series.
 
@@ -37,7 +37,7 @@ ctest --test-dir build-m31 --output-on-failure -R m31
 
 `120a` is the tested RTX 5090 target. Choose your GPU's architecture when building
 elsewhere. Both CUDA options are required: `STRATA_ENABLE_CUDA` configures
-Strata's CUDA targets, and `STRATA_GGML_CUDA` enables the backend M31 uses.
+Xolotl's CUDA targets, and `STRATA_GGML_CUDA` enables the backend M31 uses.
 The port uses the tree's ggml dependency; `STRATA_GGML_DIR` is supported
 for an existing dependency checkout. It does not link the llama.cpp test oracle
 into the engine. Python server dependencies are the common server's dependencies

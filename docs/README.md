@@ -1,8 +1,8 @@
-# Strata guides
+# Xolotl guides
 
-**New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.5.
+**New here? Start with [Install Xolotl](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.5.
 
-## Use Strata
+## Use Xolotl
 
 | I want to… | Guide |
 | --- | --- |
@@ -75,4 +75,4 @@ Every guide page has this shape:
 
 Label every measurement the same way, directly above the number or table:
 
-> **Measured on:** hardware (GPU, CPU, RAM), model or set, Strata version, workload.
+> **Measured on:** hardware (GPU, CPU, RAM), model or set, Xolotl version, workload.

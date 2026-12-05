@@ -1,6 +1,6 @@
 # NVIDIA Tesla V100 / Titan V (Volta, sm_70)
 
-This page is for people running Strata on a V100 or Titan V. Volta uses the experimental CUDA 12 engine, which current releases
+This page is for people running Xolotl on a V100 or Titan V. Volta uses the experimental CUDA 12 engine, which current releases
 provide as an engine component through the app installer or the Terminal ([INSTALL.md](INSTALL.md)). CUDA 13 cannot run Volta.
 How setup selects the CUDA 12 engine and the driver requirements are in [OLDER_GPUS.md](OLDER_GPUS.md). Speeds below were
 reported on the named machines. They are not a guarantee for another V100 setup.

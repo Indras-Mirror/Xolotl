@@ -800,7 +800,7 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
     static = machine.get("hardware_static") or {}
     served_gpu = ((status.get("machine") or {}).get("gpu") or {}).get("name") or static.get("gpu_name")
     engine_version = ((machine.get("engine") or {}).get("version") or status.get("engine")
-                      or (str(props.get("build_info", "")).replace("Strata ", "") or None))
+                      or (str(props.get("build_info", "")).replace("Xolotl ", "").replace("Strata ", "") or None))
 
     plan = plan or {}
     options = facts.parse_options(plan["engine_argv"]) if plan.get("engine_argv") else None

@@ -174,7 +174,7 @@ rented GPU) is the only path to the claimed gain on our file.
 
 ## Credits
 
-Alexey Fateev ([@superalesha](https://huggingface.co/alesha-pro)) for the Looped-Qwen3.8-Flash-Next adapter, the Strata
+Alexey Fateev ([@superalesha](https://huggingface.co/alesha-pro)) for the Looped-Qwen3.8-Flash-Next adapter, the Xolotl
 fork and the scoreboard; Jason Titus ([jasontitus](https://github.com/jasontitus), sliderforthewin) for
 `loopedqwen`, `dsv41-loop-eval` and the Looped-DeepSeek-V4.1-Flash adapter; Niko1221 for Strata; Apple for
 LoopCD-Hidden ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185)); Qwen (Alibaba) for Qwen3.8-Flash-Next and
