@@ -721,6 +721,8 @@ Verifier::~Verifier() {
     if (tap_file_) std::fclose(tap_file_);
     if (tap_dev_) cudaFree(tap_dev_);
     if (tap_scratch_) cudaFree(tap_scratch_);
+    if (tap_ev_) cudaEventDestroy(tap_ev_);
+    if (tap_cs_) cudaStreamDestroy(tap_cs_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (abl_dev_) cudaFree(abl_dev_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
@@ -748,6 +750,56 @@ Verifier::~Verifier() {
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+}
+
+int Verifier::tap_total() const {
+    return g_ == nullptr ? 0 : strata::core::tap_plan::usable_count(tap_req_, (int) g_->n_layers);
+}
+
+bool Verifier::tapping_chain() const {
+    if (g_ == nullptr || tap_req_.empty()) return false;
+    int have = 0;
+    for (const Verifier* v = this; v != nullptr; v = v->next_) {
+        if (!v->tap_layers_.empty() && !v->tap_on_) return false;
+        have += (int) v->tap_layers_.size();
+        if (v->le_ >= g_->n_layers) break;
+    }
+    return have == tap_total();
+}
+
+bool Verifier::gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err) {
+    const int64_t N = g_->n_embd;
+    const int nt_all = tap_total();
+    for (Verifier* v = this; v != nullptr; v = v->next_) {
+        if (!v->tap_layers_.empty() && v->tap_on_) {
+            const OnDevice on_stage(v->device_);
+            if (v->tap_cs_ == nullptr &&
+                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+                 cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+                err = "verify: the tap gather stream could not be created";
+                return false;
+            }
+            const int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_, (int) v->lb_, (int) g_->n_layers);
+            const int64_t nv = (int64_t) v->tap_layers_.size();
+            // rows of this stage are [nv][N] contiguous; in the landing they sit at [row][slot0 .. slot0 + nv)
+            const cudaError_t ce = v->device_ == landing_device
+                ? cudaMemcpy2DAsync(landing + ((size_t) dst_row0 * (size_t) nt_all + (size_t) slot0) * (size_t) N, (size_t) nt_all * (size_t) N * 4,
+                                    v->tap_dev_ + (size_t) row0 * (size_t) (nv * N), (size_t) (nv * N) * 4, (size_t) (nv * N) * 4, (size_t) rows,
+                                    cudaMemcpyDeviceToDevice, v->tap_cs_)
+                : cudaSuccess;
+            if (ce != cudaSuccess) { err = std::string("verify: the tap gather copy: ") + cudaGetErrorString(ce); return false; }
+            for (int r = 0; v->device_ != landing_device && r < rows; ++r) {
+                const cudaError_t pe = cudaMemcpyPeerAsync(landing + ((size_t) (dst_row0 + r) * (size_t) nt_all + (size_t) slot0) * (size_t) N, landing_device,
+                                                           v->tap_dev_ + (size_t) (row0 + r) * (size_t) (nv * N), v->device_, (size_t) (nv * N) * 4, v->tap_cs_);
+                if (pe != cudaSuccess) { err = std::string("verify: the tap gather peer copy: ") + cudaGetErrorString(pe); return false; }
+            }
+            if (cudaEventRecord(v->tap_ev_, v->tap_cs_) != cudaSuccess) { err = "verify: the tap gather event"; return false; }
+            const OnDevice on_dst(landing_device);
+            if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) { err = "verify: the drafter stream cannot wait on a stage's taps"; return false; }
+        }
+        if (v->le_ >= g_->n_layers) break;
+    }
+    return true;
 }
 
 // STRATA_TAP_FILE: one record per row of the window: int32 position, int32 input token, then n_taps x n_embd floats
@@ -892,10 +944,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");
     if (tap_path != nullptr && tap_path[0] == '\0') tap_path = nullptr;
-    if ((tap_path != nullptr || !tap_req_.empty()) && lb_ == 0 && le_ == g.n_layers) {
+    // Xolotl: the drafter's taps on any stage of a layer split (this stage's own layers; a stage without one keeps none);
+    // the research dump stays whole-model only
+    if (tap_path == nullptr && !tap_req_.empty() && (lb_ != 0 || le_ != g.n_layers) &&
+        strata::core::tap_plan::layers_in(tap_req_, tap_block_, (int) lb_, (int) le_, (int) g.n_layers).empty()) {
+        tap_layers_.clear();
+    } else if ((tap_path != nullptr && lb_ == 0 && le_ == g.n_layers) || (tap_path == nullptr && !tap_req_.empty())) {
         tap_layers_.clear();
         if (tap_path == nullptr) {
-            tap_layers_ = strata::core::tap_plan::layers_in(tap_req_, tap_block_, 0, (int) g.n_layers, (int) g.n_layers);
+            tap_layers_ = strata::core::tap_plan::layers_in(tap_req_, tap_block_, (int) lb_, (int) le_, (int) g.n_layers);
         } else {
             const char* tl = std::getenv("STRATA_TAP_LAYERS");
             std::string list = tl != nullptr && tl[0] != '\0' ? tl : "5,15,25,35,45";

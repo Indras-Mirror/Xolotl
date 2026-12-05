@@ -375,6 +375,14 @@ public:
     bool tap_block_input() const { return tap_block_; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
+    /// Xolotl layer split: each stage keeps the requested taps of its own layers. tap_total() = the landing row's taps (all
+    /// stages); tapping_chain() = every stage that owns a tapped layer keeps it, from this stage to the last. gather_taps copies
+    /// rows row0 .. row0 + rows - 1 of every stage's taps into `landing` ([rows][tap_total][n_embd] on `landing_device`, from row
+    /// dst_row0) on a private stream per stage, and makes `wait_stream` (the drafter's) wait for them.  Call after the window
+    /// has finished (its result was read).
+    int tap_total() const;
+    bool tapping_chain() const;
+    bool gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err);
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -651,6 +659,8 @@ private:
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
     float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
+    cudaStream_t tap_cs_ = nullptr;               ///< Xolotl: gather_taps' copy stream on this stage's card
+    cudaEvent_t tap_ev_ = nullptr;
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
     std::FILE* tap_file_ = nullptr;
     void tap_write(int T, const int32_t* tokens, int64_t pos0);

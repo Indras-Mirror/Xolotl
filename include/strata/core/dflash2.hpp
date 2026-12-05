@@ -79,6 +79,10 @@ public:
     int mask_token() const { return mask_token_; }
     const std::vector<int>& tap_layers() const { return taps_; }
     cudaStream_t stream() const { return cs_; }
+    int device() const { return device_; }
+    /// Xolotl layer split: a [kRows][taps][n_embd] buffer on the drafter's card that the stages' taps are gathered into
+    /// (Verifier::gather_taps); the round graphs are captured on it (prepare(landing())).
+    float* landing() const { return landing_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
 
@@ -123,6 +127,7 @@ private:
     bool bound_ = false;
 
     // device buffers
+    float* landing_ = nullptr;      ///< Xolotl: the gathered taps of a layer split, [kRows][taps][n_embd]
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;

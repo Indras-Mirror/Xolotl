@@ -6444,7 +6444,9 @@ int main(int argc, char** argv) {
         if (o.draft == "dflash2") {
             const char* why = o.mtp.empty() ? "it needs --mtp (the fallback) and --spec 2 or more"
                               : !native_pack ? "it needs a native pack"
-                              : multi_gpu || o.batch > 0 ? "it is for one card (not --batch or a layer split) in this build"
+                              : o.batch > 0 ? "it is for one request at a time (not --batch) in this build"
+                              : multi_gpu && !o.serve ? "the CLI run keeps it on one card (a layer split drafts with it in --serve)"
+                              : multi_gpu && o.pipeline_windows > 0 ? "a layer split with --pipeline-windows has no tap gather"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
                 // Xolotl serve: a ring wider than the 2048-row window keeps a conversation's rows across the rollback to the start
@@ -6454,13 +6456,15 @@ int main(int argc, char** argv) {
                     const char* rs = std::getenv("XOLOTL_DF2_RING");
                     df2.set_ring_slots(rs != nullptr && rs[0] != '\0' ? std::max(2064, std::atoi(rs)) : -1);
                 }
-                if (df2.load(o.draft_model, 0, err)) {
+                // Xolotl layer split: the drafter sits on the LAST stage's card (the head rows and the draft layer's embedding
+                // path are there); the earlier stages' taps cross to it after each window, a few KB per row
+                if (df2.load(o.draft_model, multi_gpu && last_st != nullptr ? last_st->dev : 0, err)) {
                     use_df2 = true;
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
                     // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
                     cudaDeviceProp dp{};
-                    if (cudaGetDeviceProperties(&dp, 0) == cudaSuccess) {
+                    if (cudaGetDeviceProperties(&dp, df2.device()) == cudaSuccess) {
 #if defined(STRATA_USE_HIP)
                         const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
 #else
@@ -10248,6 +10252,9 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
                 if (split_same) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (use_df2 && !pipe) ver_same.set_taps(df2.tap_layers(), o.draft_tap_block);   // Xolotl: this stage's own taps
+#endif
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
@@ -10265,6 +10272,9 @@ int main(int argc, char** argv) {
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (use_df2 && !pipe) gs.ver.set_taps(df2.tap_layers(), o.draft_tap_block);   // Xolotl: this stage's own taps
+#endif
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
@@ -10377,19 +10387,121 @@ int main(int argc, char** argv) {
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && !ver.tapping()) {
+        // Xolotl layer split: every stage keeps its own taps and the window's rows are gathered onto the drafter's card
+        const bool df2_split = n_stages > 1;
+        if (use_df2 && pipe) {
+            std::fprintf(stderr, "xolotl serve: --draft dflash2: a layer split with --pipeline-windows has no tap gather; the MTP drafts instead\n");
+            use_df2 = false;
+        }
+        if (use_df2 && !(df2_split ? ver.tapping_chain() : ver.tapping())) {
             std::fprintf(stderr, "xolotl serve: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
             use_df2 = false;
         }
-        if (use_df2 && (!df2.bind(wt, &native_head, o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err) ||
-                        !df2.prepare(ver.tap_dev(), err))) {
+        if (use_df2 && (!df2.bind(last_st != nullptr ? last_st->wt : wt, last_st != nullptr ? &last_st->head : &native_head,
+                                  o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err) ||
+                        !df2.prepare(df2_split ? df2.landing() : ver.tap_dev(), err))) {
             std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
             use_df2 = false;
         }
         if (use_df2)
-            std::fprintf(stderr, "xolotl serve: DFlash2 drafter on (%s, %s taps, ring %d rows), the MTP layer stays as the fallback\n",
-                         o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output", df2.ring_slots());
+            std::fprintf(stderr, "xolotl serve: DFlash2 drafter on (%s, %s taps, ring %d rows%s), the MTP layer stays as the fallback\n",
+                         o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output", df2.ring_slots(),
+                         df2_split ? (", on the last stage's card CUDA" + std::to_string(df2.device()) + ", the other stages' taps gathered onto it").c_str() : "");
+#else
+        constexpr bool df2_split = false;
 #endif
+        // Xolotl: the taps of a window's rows row0 .. row0 + rows - 1 where the drafter reads them: the verifier's own buffer on one
+        // card; on a layer split every stage's share, gathered into the drafter's landing (from row 0). Null on an error (in `e`).
+        auto df2_win_taps = [&](int row0, int rows, std::string& e) -> const float* {
+#if defined(STRATA_HAVE_DFLASH2)
+            if (!df2_split) return ver.tap_dev() + (size_t) row0 * (size_t) ver.tap_total() * (size_t) g.n_embd;
+            return ver.gather_taps(df2.landing(), df2.device(), row0, rows, 0, df2.stream(), e) ? df2.landing() : nullptr;
+#else
+            (void) row0; (void) rows; e = "no DFlash2 in this build"; return nullptr;
+#endif
+        };
+        // Xolotl: a window's committed rows 0 .. rows - 1 (positions pos0 ...) into the drafter's ring, at most kRows per gather
+        auto df2_feed = [&](int rows, int64_t pos0, std::string& e) -> bool {
+#if defined(STRATA_HAVE_DFLASH2)
+            for (int r0 = 0; r0 < rows; r0 += strata::core::Dflash2Drafter::kRows) {
+                const int m = std::min(rows - r0, strata::core::Dflash2Drafter::kRows);
+                const float* tp = df2_win_taps(r0, m, e);
+                if (tp == nullptr || !df2.context(tp, m, pos0 + r0, e)) return false;
+            }
+            return true;
+#else
+            (void) rows; (void) pos0; e = "no DFlash2 in this build"; return false;
+#endif
+        };
+        // Xolotl layer split, prompt taps: every stage's prefill taps its own layers into one landing on the drafter's card
+        // ([2048][taps][n_embd], indexed from the request's first tapped position, each stage at its slot range); the rows go
+        // to the drafter in position order once every stage that owns a tap has reached them (the stages run on their own
+        // threads, one chunk behind each other).
+        struct Df2PromptLand {
+            std::mutex mu;
+            float* buf = nullptr;
+            int64_t first = 0, flushed = 0;
+            std::vector<int64_t> reached;
+        };
+        Df2PromptLand df2_pl;
+        auto df2_prompt_taps_begin = [&](int64_t first) -> bool {
+#if defined(STRATA_HAVE_DFLASH2)
+            const int nl = (int) g.n_layers;
+            const int nt = strata::core::tap_plan::usable_count(df2.tap_layers(), nl);
+            const size_t row = (size_t) nt * (size_t) g.n_embd;
+            if (df2_pl.buf == nullptr) {
+                const strata::core::OnDevice on(df2.device());
+                if (cudaMalloc((void**) &df2_pl.buf, (size_t) 2048 * row * sizeof(float)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    df2_pl.buf = nullptr;
+                    for (int k = 0; k < n_stages; ++k) (k == 0 ? sp : stages[(size_t) k - 1]->sp).clear_taps();
+                    return false;
+                }
+            }
+            df2_pl.first = df2_pl.flushed = first;
+            df2_pl.reached.assign((size_t) n_stages, first);
+            for (int k = 0; k < n_stages; ++k) {
+                strata::prefill::Prefill& psp = k == 0 ? sp : stages[(size_t) k - 1]->sp;
+                const int lb = k == 0 ? 0 : (int) split_at[(size_t) k - 1];
+                const int le = k + 1 < n_stages ? (int) split_at[(size_t) k] : nl;
+                const std::vector<int> mine = strata::core::tap_plan::layers_in(df2.tap_layers(), o.draft_tap_block, lb, le, nl);
+                if (mine.empty()) {
+                    psp.clear_taps();
+                    df2_pl.reached[(size_t) k] = INT64_MAX;
+                    continue;
+                }
+                psp.set_taps(mine, first, 2048, o.draft_tap_block);
+                const int s0 = strata::core::tap_plan::slot0(df2.tap_layers(), o.draft_tap_block, lb, nl);
+                const size_t nv = mine.size() * (size_t) g.n_embd;
+                const int dev_k = k == 0 ? 0 : stages[(size_t) k - 1]->dev;
+                psp.on_taps = [&, k, s0, nv, dev_k, row](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                    std::lock_guard<std::mutex> lk(df2_pl.mu);
+                    if (pos0 < df2_pl.first || pos0 + rows - df2_pl.first > 2048) { e = "dflash2: a prompt tap row outside the landing"; return false; }
+                    float* dst = df2_pl.buf + (size_t) (pos0 - df2_pl.first) * row + (size_t) s0 * (size_t) g.n_embd;
+                    cudaError_t ce = cudaSuccess;
+                    if (dev_k == df2.device())
+                        ce = cudaMemcpy2D(dst, row * sizeof(float), taps, nv * sizeof(float), nv * sizeof(float), (size_t) rows, cudaMemcpyDeviceToDevice);
+                    else
+                        for (int64_t r = 0; r < rows && ce == cudaSuccess; ++r)
+                            ce = cudaMemcpyPeer(dst + (size_t) r * row, df2.device(), taps + (size_t) r * nv, dev_k, nv * sizeof(float));
+                    if (ce != cudaSuccess) {
+                        e = std::string("dflash2: the prompt tap copy to the drafter's card: ") + cudaGetErrorString(ce);
+                        return false;
+                    }
+                    df2_pl.reached[(size_t) k] = pos0 + rows;
+                    const int64_t m = *std::min_element(df2_pl.reached.begin(), df2_pl.reached.end());
+                    if (m > df2_pl.flushed && m != INT64_MAX) {
+                        if (!df2.context(df2_pl.buf + (size_t) (df2_pl.flushed - df2_pl.first) * row, m - df2_pl.flushed, df2_pl.flushed, e)) return false;
+                        df2_pl.flushed = m;
+                    }
+                    return true;
+                };
+            }
+            return true;
+#else
+            (void) first; return false;
+#endif
+        };
         std::vector<int64_t> df2_tokens;   // Xolotl: the token history whose rows the DFlash2 ring holds (the last session)
         auto free_slot_mtp_rows = [](float* p) { if (p != nullptr) (void) cudaFree(p); };
         std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
@@ -15481,9 +15593,14 @@ int main(int argc, char** argv) {
                 const int64_t lim = std::min<int64_t>((int64_t) df2_tokens.size(), n);
                 while (m < lim && df2_tokens[(size_t) m] == ids[(size_t) m]) ++m;
                 df2.rewind(read_from, m);
-                sp.set_taps(strata::core::tap_plan::layers_in(df2.tap_layers(), o.draft_tap_block, 0, (int) g.n_layers, (int) g.n_layers),
-                            std::max<int64_t>(read_from, n - 2047), 2048, o.draft_tap_block);
-                sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
+                const int64_t tap_first = std::max<int64_t>(read_from, n - 2047);
+                if (stages.empty()) {   // one card (or --split-device 0): the prefill runs every layer and hands over whole rows
+                    sp.set_taps(strata::core::tap_plan::layers_in(df2.tap_layers(), o.draft_tap_block, 0, (int) g.n_layers, (int) g.n_layers),
+                                tap_first, 2048, o.draft_tap_block);
+                    sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
+                } else if (!df2_prompt_taps_begin(tap_first)) {
+                    std::fprintf(stderr, "xolotl serve: DFlash2: the prompt tap landing does not fit; this request drafts from its reply's rows only\n");
+                }
             }
 #endif
             pp_total = n;
@@ -15687,7 +15804,7 @@ int main(int argc, char** argv) {
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (use_df2 && !df2.context(ver.tap_dev(), T, q, e)) return false;   // Xolotl: the window's rows into the drafter's ring
+                    if (use_df2 && !df2_feed((int) T, q, e)) return false;   // Xolotl: the window's rows into the drafter's ring
 #endif
                     q += T;
                     pp_reached = q;   // #471
@@ -17786,11 +17903,12 @@ int main(int argc, char** argv) {
                 bool drafted = false;
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2) {   // Xolotl: the DFlash2 block from the committed rows' taps; at the end the rows still go into its ring
-                    if (eos || produced_n >= max_new) drafted = df2.context(ver.tap_dev(), a + 1, p, err);
+                    if (eos || produced_n >= max_new) drafted = df2_feed(a + 1, p, err);
                     else {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                        const float* tp = df2_win_taps(0, a + 1, err);   // (one card: the verifier's buffer the graphs were captured on)
+                        drafted = tp != nullptr && df2.draft(tp, a + 1, p, outv[(size_t) a], dd, pp, err);
                         for (size_t i = 0; drafted && i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
                             drafts[i] = dd[i];
                             dprob[i] = pp[i];

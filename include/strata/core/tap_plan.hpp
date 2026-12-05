@@ -34,6 +34,14 @@ inline std::vector<int> layers_in(const std::vector<int>& targets, bool block_in
     return out;
 }
 
+/// Xolotl layer split: the slot of a stage's first tap among all of them (the usable targets whose tapped layer lies below
+/// `lb`, in the pack's order). A stage's taps are contiguous in the landing row because the pack lists its targets ascending.
+inline int slot0(const std::vector<int>& targets, bool block_input, int lb, int n_layers) {
+    int n = 0;
+    for (int t : targets) n += usable(t, n_layers) && layer_of(t, block_input) < lb ? 1 : 0;
+    return n;
+}
+
 /// How many of the pack's targets are usable (the drafter allocates one landing row per tap; a short count means stale rows).
 inline int usable_count(const std::vector<int>& targets, int n_layers) {
     int n = 0;
