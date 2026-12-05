@@ -6421,6 +6421,12 @@ int main(int argc, char** argv) {
             mtp.enable_cell_floor(kc.wants_cell_floor(ke, !o.mtp.empty() && o.spec >= 2));
         }
     }
+#if defined(STRATA_HAVE_DFLASH2)
+    // #173: without --mtp the drafter block below never runs - say so instead of serving with no drafter at all
+    if (o.draft == "dflash2" && (o.mtp.empty() || o.spec < 2))
+        std::fprintf(stderr, "strata generate: --draft dflash2 is off: it needs --mtp (the fallback drafter) and --spec 2 or more; "
+                             "no drafter runs\n");
+#endif
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
             std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
