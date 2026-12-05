@@ -164,8 +164,11 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             total = std::max(total, t.off + t.bytes);
         }
     }
-    if (tensors_.empty() || NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || (N_ != 2560 && N_ != 5120) || L_ > 8 || window_ + 16 > kRing) {
-        err = "dflash2: the pack's shape is not a drafter this engine was written for (Flash-Next 2560 or the 27B 5120)";
+    // Xolotl: query heads in groups of 4 per attention block (nh / nkv a multiple of 4, nh <= 32 for the partials buffer): Flash-Next
+    // 32 / 8 (2560 wide), the 27B (5120), Qwen4-35B-A3B 16 / 2 (2048 wide, the RadixArk pack)
+    if (tensors_.empty() || NH_ < 4 || NH_ > 32 || NKV_ < 1 || NH_ % NKV_ != 0 || (NH_ / NKV_) % 4 != 0 || HD_ != 128 || rank_ != 256 ||
+        (N_ != 2048 && N_ != 2560 && N_ != 5120) || L_ > 8 || window_ + 16 > kRing) {
+        err = "dflash2: the pack's shape is not a drafter this engine was written for (Flash-Next 2560, the 27B 5120 or Qwen4 2048)";
         return false;
     }
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
@@ -398,7 +401,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
             stamp("df2_norm_rope_qk");
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
-            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs);
+            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs, NH_, NKV_);
             stamp("df2_attention");
             if (!skip_part("qkvo")) gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
             stamp("gemm:o_proj");

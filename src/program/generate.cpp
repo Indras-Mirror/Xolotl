@@ -80,6 +80,7 @@
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/kva.hpp"
@@ -908,6 +909,7 @@ struct Options {
     std::string draft, draft_model;
     double draft_conf = 0.0;   ///< --draft-conf P: with --draft dflash2 the window ends where the product of the selector's probabilities falls below P (replaces --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
+    bool draft_tap_block = false;   ///< Xolotl --draft-tap block-input: the pack reads each target layer's NEXT attention input (core/tap_plan.hpp)
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
@@ -1083,6 +1085,8 @@ void usage() {
                  "                       and keeps the MTP layer loaded as the fallback (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0 = --spec-min-p)\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 5 on Strix Halo / iGPU, --spec as given elsewhere)\n"
+                 "  --draft-tap output|block-input  which tensor of each target layer the DFlash2 pack reads (default output: the layer's\n"
+                 "                       completed output, the Flash-Next packs; block-input: the next layer's attention input, the Qwen4 RadixArk pack)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -3314,6 +3318,12 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-tap") {
+            const std::string v = next("--draft-tap");
+            if (v == "block-input" || v == "block") o.draft_tap_block = true;
+            else if (v == "output") o.draft_tap_block = false;
+            else { std::fprintf(stderr, "xolotl: --draft-tap takes output or block-input\n"); return 2; }
+        }
         else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
@@ -18494,7 +18504,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(strata::core::tap_plan::layers_in(df2.tap_layers(), o.draft_tap_block, 0, (int) g.n_layers, (int) g.n_layers),
+                             std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
         }
 #endif
@@ -18873,7 +18884,12 @@ int main(int argc, char** argv) {
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2 && o.draft_tap_block && strata::core::tap_plan::usable_count(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+            std::fprintf(stderr, "xolotl: --draft-tap block-input: %s names a target layer with no layer after it; the drafter would read short tap rows\n",
+                         o.draft_model.c_str());
+            return 1;
+        }
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());

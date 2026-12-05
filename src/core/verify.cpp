@@ -41,6 +41,7 @@
 #include "strata/kernels/route_prior.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/kernels/abl_proj.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -894,7 +895,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if ((tap_path != nullptr || !tap_req_.empty()) && lb_ == 0 && le_ == g.n_layers) {
         tap_layers_.clear();
         if (tap_path == nullptr) {
-            for (int l : tap_req_) if (l >= 0 && l < g.n_layers - 1) tap_layers_.push_back(l);
+            tap_layers_ = strata::core::tap_plan::layers_in(tap_req_, tap_block_, 0, (int) g.n_layers, (int) g.n_layers);
         } else {
             const char* tl = std::getenv("STRATA_TAP_LAYERS");
             std::string list = tl != nullptr && tl[0] != '\0' ? tl : "5,15,25,35,45";
@@ -1530,6 +1531,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+#if defined(STRATA_HAVE_DFLASH2)
+        // Xolotl --draft-tap block-input: this layer's attention input (after the hyper-connection mix and norm), the Qwen4/RadixArk
+        // tap. Captured on every pass of a looped core layer, so the last pass wins. The output style taps in post() instead.
+        if (tap_on_ && tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+            const int64_t nt = (int64_t) tap_layers_.size();
+            strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
+                                          nt * N, N, 1, n, cs);
+        }
+#endif
         if (abl_dev_ != nullptr && !batch_rec_) {   // --abl-capture: slot 0, the attention read (abl_write)
             for (int t = tb; t < te; ++t)
                 if (cudaMemcpyAsync(abl_dev_ + (((size_t) t * (size_t) abl_layers_ + (size_t) l) * 2) * (size_t) N,
@@ -2472,7 +2482,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                LoopTarget::kMlpOut, n, tb, cs);
         abl_proj_rows(bo_ + (size_t) tb * N, (int) N, n, l, cs);   // --abl-proj (no-op without it)
         stamp(l, 24, grp);
-        if (tap_on_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+        if (tap_on_ && !tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();

@@ -370,7 +370,9 @@ public:
     /// DFlash2 (before init): keep the completed outputs of these layers (zero-based; the mean of the hc streams) for every row of
     /// each window in a device buffer, tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  Single-stage
     /// verifiers only; STRATA_TAP_FILE (research dump) turns the same buffer on without this call.
-    void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    /// `block_input` (Xolotl --draft-tap block-input): each id names the attention input of the layer after it (core/tap_plan.hpp).
+    void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
+    bool tap_block_input() const { return tap_block_; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
 
@@ -644,6 +646,7 @@ private:
     // (pos, token, taps) records to the file.
     bool tap_on_ = false;
     std::vector<int> tap_req_;                    ///< set_taps
+    bool tap_block_ = false;                      ///< set_taps(..., block_input): the next layer's attention input
     std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based, completed outputs)
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
     float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
