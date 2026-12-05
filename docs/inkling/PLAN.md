@@ -25,7 +25,7 @@ borrowed from llama.cpp (MIT, credited); the engine around it is ours.
 | loop | llama.cpp PR #32694 (pcuenca) `src/models/inkling2-loop.cpp` | same file |
 | relative-position inputs, iSWA masks | llama.cpp `llama-graph.cpp` build_inp_mem_hybrid_iswa_rel, `set_input_relative_pos` | engine: we build rel_pos / masks on the host per ubatch |
 | MoE with SITU, sigmoid gating | llama.cpp `build_moe_ffn` (LLM_FFN_SITU) | engine: ggml_mul_mat_id + plain ops |
-| converter (HF -> GGUF, keeps NVFP4 / MXFP8) | PR #32694 `conversion/inkling2.py` (on top of upstream) | used as is for the GGUF; a Xolotl copy only if it needs changes |
+| converter (HF -> GGUF, keeps NVFP4 / MXFP8) | PR #32694 `conversion/inkling2.py` (on top of upstream) | used as is for the GGUF; an Xolotl copy only if it needs changes |
 | tokenizer + chat format | tiktoken o200k-style (tokenizer.json), upstream chat parser #32381 | `tools/strata_tokenizer.py`, a serve-side turn format (like serve/atem.py) |
 | engine skeleton: serve line protocol, prefix reuse, park, sampling | `src/program/glimmer_main.cpp` / `lfm3_main.cpp` | inkling_main.cpp |
 

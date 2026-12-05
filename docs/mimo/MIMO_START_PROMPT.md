@@ -1,10 +1,10 @@
-# MiMo-V2.6-Flash in Strata - start prompt for a second session (written 2026-10-07)
+# MiMo-V2.6-Flash in Xolotl - start prompt for a second session (written 2026-10-07)
 
 Paste everything below the line into a fresh Claude Code session started in **`~/AI/Strata-MiMo`**.
 
 ---
 
-We're porting the Strata inference engine to **MiMo-V2.6-Flash** (arch `mimo2`) so it decodes faster than llama.cpp
+We're porting the Xolotl inference engine to **MiMo-V2.6-Flash** (arch `mimo2`) so it decodes faster than llama.cpp
 on my RTX 4090 24 GB + Ryzen 7 5700X (8c, AVX2 only, no AVX-512) + 90 GB DDR4. Another Claude session is working on the
 DeepSeek-V4-Flash port in `~/AI/Strata-DS4` at the same time - **do not edit files there**. Work solo (no /conductor,
 no worker dispatch - they burn tokens). Measure before concluding; correctness before speed; say what was NOT tested.
@@ -16,7 +16,7 @@ no worker dispatch - they burn tokens). Measure before concluding; correctness b
    the way DS4 was: a public repo `Indras-Mirror/Strata-MiMo` (DS4 is at https://github.com/Indras-Mirror/Strata-DS4).
    Before any publish: no third-party or private text in the tree (DS4 had to strip two corpus files from its history).
    Shared kernels (`src/kernels/`, `include/strata/kernels/`): only backward-compatible additions (new formats, opt-in
-   parameters defaulting to old behaviour) so DS4, MiMo and Qwen can be merged into one Strata later; if you must
+   parameters defaulting to old behaviour) so DS4, MiMo and Qwen can be merged into one Xolotl later; if you must
    change a shared kernel's behaviour, stop and ask me.
 2. Build tree: `cmake -S . -B build-mimo-gpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON
    -DSTRATA_GGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DSTRATA_GGML_DIR=$PWD/third_party/llama.cpp` (STRATA_GGML_CUDA

@@ -1,4 +1,4 @@
-# Strata — howto operativo
+# Xolotl — howto operativo
 
 Due percorsi, due binari, due famiglie di modelli. Non sono intercambiabili.
 

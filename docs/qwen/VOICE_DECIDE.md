@@ -6,7 +6,7 @@
 - `POST /v1/decide`: one-token voice turn-taking decisions. Engine key `score=ID,...` -> `SCORE id:lp ... top=id:lp`
   from the first generated token's raw logits; server `_decide` (thinking off, max_tokens 1). Needs
   `--conversation-cache-mib/-slots` in the engine args so decisions don't evict the agent's conversation.
-- **Voice sidecar** (`serve/voice.py`, tests `serve/test_voice.py`): Strata owns a model-agnostic ASR/TTS child,
+- **Voice sidecar** (`serve/voice.py`, tests `serve/test_voice.py`): Xolotl owns a model-agnostic ASR/TTS child,
   started on the first `/v1/audio/transcriptions` or `/v1/audio/speech` and stopped after `idle_s` (mirrors
   `start_lazy_vision`: shrink the elastic cache before start, grow it back after idle). Config:
   `"voice": {"asr": {"cmd": ..., "args": [..., "{port}"], "port": 5110, "lazy_reserve_mib": 1800}, "lazy_idle_s": 120}`.

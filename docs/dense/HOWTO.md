@@ -1,4 +1,4 @@
-# Strata — operational howto
+# Xolotl — operational howto
 
 Two paths, two binaries, two model families. They are not interchangeable.
 

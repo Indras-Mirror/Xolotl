@@ -7,7 +7,7 @@ else is *estimated* from them plus the DeepSeek-V4 measurements in `docs/ds4/FIN
 ## 1. The model (card)
 - **MoE, yes.** `mimo2` arch, 308.8B stored params, ~15B active. 48 layers: layer 0 dense FFN (16384), layers 1-47
   routed, **256 experts, top-8, no shared expert**. Expert shape n_embd 4096 x n_ff 2048 x 3 matrices - **the same
-  25.2M-param expert as DeepSeek-V4-Flash**, so Strata's DS4 expert tier (Ds4MoeTier, slots, prefetch) fits it as is
+  25.2M-param expert as DeepSeek-V4-Flash**, so Xolotl's DS4 expert tier (Ds4MoeTier, slots, prefetch) fits it as is
   (kMaxParts 8 = top-8 exactly).
 - Attention: hybrid sliding-window (128) + global layers (`hybrid_layer_pattern`), GQA (4 kv heads global, 8 SWA),
   head_dim 192 / v 128, partial RoPE (0.334), sink bias on SWA layers, `attention_value_scale` 0.707. Much simpler than
@@ -31,7 +31,7 @@ minus desktop/OS headroom; never pin near the 56.6 GB bad byte lane without the 
 = **~94 GiB < 101.7 GiB** - even with VRAM-resident experts dropped from the arena (Ds4MoeTier currently keeps the
 arena a superset of the cache; a "VRAM-only resident" mode is needed), **~8 GiB (~900 coldest experts) live on the
 NVMe**. If those still draw ~2-3% of lookups that is ~80 MB/token from disk = **~30-40 ms/token** - the dominant
-cost. **3-bit: runs, but spills to SSD; ~10-12 tok/s at best in Strata, less in llama.cpp.** 3.5-bit: does not fit.
+cost. **3-bit: runs, but spills to SSD; ~10-12 tok/s at best in Xolotl, less in llama.cpp.** 3.5-bit: does not fit.
 
 A **~2.25-2.5 bpw** variant fits cleanly: DS4's recipe (IQ2_XXS gate/up + Q2_K down) = 85.2 GB experts (79.4 GiB,
 7.08 MB/expert - byte-identical expert size to DS4) + 5.9 GiB non-expert -> VRAM 16 GiB of slots (~2400) + a ~63 GiB
@@ -51,7 +51,7 @@ First thing to measure if pursued: MiMo's routing skew (route_probe + route_skew
   ~70-100 MB, refusals 95.7% -> 3.6% (140 harmful prompts, thinking suppressed; higher with thinking on), harmless KL
   0.057 vs the MXFP4 base. Applies to **any** GGUF quant of MiMo-V2.6-Flash-RL at runtime (llama.cpp `--lora`), base
   weights untouched -> **GSQ-RCO 3-bit + this LoRA = uncensored 3-bit with no requantisation**.
-  Open: which tensors it touches - if it includes the routed experts' projections, Strata's expert tier needs a
+  Open: which tensors it touches - if it includes the routed experts' projections, Xolotl's expert tier needs a
   rank-1 correction (out += B(A.x) per expert, cheap) or the edited tensors must be merged + requantised.
 - Merged versions: MorinoNushi ...-Heretic-GGUF (MXFP4, 167 GB), AliceThirty ...-UNCENSORED-gguf (MXFP4, 168 GB),
   dealignai ...-UNCENSORED (safetensors). None is a 2-3 bit quant.
@@ -61,7 +61,7 @@ First thing to measure if pursued: MiMo's routing skew (route_probe + route_skew
   source: needs the source on disk, expert-input capture over 1M tokens through a 309B model offloaded on this box
   (likely days of GPU), then the LoRA. RCO's own 3-bit result (KL 0.152) says a 2.3 bpw RCO is plausible but untested.
 
-## 6. Port effort in Strata (estimated)
+## 6. Port effort in Xolotl (estimated)
 Reusable as is: Ds4MoeTier (expert cache, CPU pool, PCIe split, predicted prefetch - top-8 fits), memguard, the
 replay harness, golden/compare tooling. New: the `mimo2` dense half (hybrid SWA/global attention with sinks,
 partial RoPE, GQA, dense layer 0, router - check MiMo's gating func + bias) - **well under DS4's dense effort**
