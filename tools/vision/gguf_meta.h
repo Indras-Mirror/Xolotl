@@ -86,6 +86,8 @@ inline bool copy_meta(const std::string& src, const std::string& dst, std::strin
         if (type == GGUF_TYPE_STRING) {
             std::string v;
             if (!r.str(v)) { err = r.err; return false; }
+            // Qwen 4 GGUFs name their pre-tokenizer "qwen4"; it is the Qwen3.5/3.8 one exactly, which the pinned llama.cpp knows
+            if (keep && key == "tokenizer.ggml.pre" && v == "qwen4") v = "qwen35";
             if (keep) gguf_set_val_str(out, key.c_str(), v.c_str());
         } else if (type == GGUF_TYPE_ARRAY) {
             uint32_t et = 0;

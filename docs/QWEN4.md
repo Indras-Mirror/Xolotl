@@ -16,6 +16,48 @@ It uses `Q2_0`, so it needs `strata`, not upstream llama.cpp.
 | 4090 alone, 14K / 56K prompt | prefill **7,084 / 8,242 tok/s**, decode 242 / 214 tok/s |
 | 4090 + 3060 expert cache, 6.4K / 14K / 56K | prefill 5,484 / 7,034 / 8,324 tok/s, decode 202 / 231 / 208 (the 4090 already serves 99.7 % of lookups) |
 
+### Long context: the full 1M on one 4090 (5 Dec)
+
+Qwen4-35B-A3B is trained for 1,048,576 tokens natively (no RoPE scaling). Measured on the 4090 alone with the shipped
+settings, `--max-context 1048576 --kv int8 --kv-resident 32768` (32K cells of K/V in VRAM, the rest streamed from pinned
+RAM): one cold prompt per length, code and docs with 8 needles placed from 2 % to 98 % deep, thinking off, then a greedy
+1,024-token code answer at that depth.
+
+| prompt | prefill | needles recalled | decode at that depth |
+|---|---|---|---|
+| 7K | 5,735 tok/s | 8/8 | 213 tok/s |
+| 30K | 7,695 tok/s | 8/8 | 212 tok/s |
+| 127K | 7,923 tok/s | 8/8 | 182 tok/s |
+| 254K | 7,241 tok/s | 8/8 | 165 tok/s |
+| 508K | 6,018-6,241 tok/s | 4/8, 7/8 (two runs) | 142-151 tok/s |
+| **1.02M** | **4,456 tok/s** (229 s) | **8/8** | **124 tok/s** |
+
+The K/V costs ~11 GB of RAM at 1M (int8; only the 10 sparse-attention layers keep one). At 508K the needle 2 % deep was
+sometimes left out of the answer. `--kv-grow` (the elastic K/V: VRAM taken from the expert cache as the context grows) is
+~5 % faster up to 512K but loses at 1M (85 vs 124 tok/s decode: 11 GB of K/V leaves the expert cache ~1,700 slots, 65 %
+hits). Keeping the K/V in VRAM with a second card as the expert tier was slower too (105 vs 182 tok/s at 127K: 30 % of
+lookups crossed PCIe). Streaming the K/V from RAM is the default for that reason.
+
+Run it with `python3 -m serve.server --engine strata --config qwen4.json --port 8162`, `qwen4.json`:
+
+```json
+{"exe": "build-xolotl/strata", "tokenizer": "<pack>/tokenizer",
+ "args": ["--pack", "<pack>", "--native", "<file>.gguf", "--ple-gguf", "<file>.gguf",
+          "--expert-profile", "<qwen4exp-40x256-basalt.bin>", "--expert-cache", "auto", "--prefill", "auto",
+          "--spec", "4", "--spec-min-p", "0.5", "--mtp", "<mtp folder>", "--mtp-q4", "all",
+          "--max-context", "1048576", "--kv", "int8", "--kv-resident", "32768",
+          "--conversation-cache-mib", "8192", "--conversation-cache-min-tokens", "4096"],
+ "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}
+```
+
+The pack, the MTP folder (with `draft_vocab.bin`) and the expert profile are on the model card.
+
+**Pictures.** The model's mmproj (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, the Qwen3-VL merger) works through
+`strata-vision` (`--vision` and a `"vision"` config section): a 1024x768 test invoice became 768 image tokens, read in
+0.5 s, every line of text and every shape right. Qwen 4 GGUFs name their pre-tokenizer `qwen4`; the reader now maps it to
+the identical `qwen35` one. Video: frames sampled once a second and sent as pictures with their times were described
+correctly; whole-video input is not right yet (the frames lose their time positions).
+
 The size was picked from a sweep (11-28 GB, predicted error per size): 24 GB is the knee; a core that fits the 4090
 alone (~19 GB) carries ~5x the error. On the 4090, 9131 of 10240 experts are resident and 99.4-99.9 % of lookups hit.
 

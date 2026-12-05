@@ -2,16 +2,17 @@
 
 <h1 align="center">Xolotl</h1>
 
-<p align="center"><b>DeepSeek-V4.1-Flash, all 552 billion parameters, on one gaming PC at 33 tok/s on real agent tasks (41 in fast mode)</b>, alongside ERNIE-5.5-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B and LFM3-Omni, all behind one OpenAI- and Anthropic-compatible server. Linux · NVIDIA · MIT.</p>
+<p align="center"><b>DeepSeek-V4.1-Flash, all 552 billion parameters, on one gaming PC at 33 tok/s on real agent tasks (41 in fast mode)</b>, alongside Qwen4-35B-A3B (1M context, 124-264 tok/s on one 4090), ERNIE-5.5-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B and LFM3-Omni, all behind one OpenAI- and Anthropic-compatible server. Linux · NVIDIA · MIT.</p>
 
 > **Built from [Strata](https://github.com/Niko1221/Strata), and grown a long way past it.** Niko1221's engine, server
 > and core kernels are still at the heart of it; Xolotl adds more than 70,000 lines on top: its own engines for
 > DeepSeek-V4.1, GLM-5.3-Flash, ERNIE-5.5-Flash, Inkling-2-Mini, LFM3-Omni and the dense Qwen3.8-27B (grown from Mirko
 > Perrone's port), plus the quantisation, expert tiering and serving behind every model here.
 
-> **Notices (4 Dec)**
+> **Notices (5 Dec)**
 > - **Qwen4-35B-A3B runs at 214-264 tok/s decode and 5.5-8.2K tok/s prefill on one RTX 4090** (5 Dec, MTP with
->   `--mtp-q4 all`, GGUF on NVMe). Our abliterated 24 GB XQ-Abl file is up at
+>   `--mtp-q4 all`, GGUF on NVMe), and **its full 1M context fits the same card**: a 1.02M-token prompt reads at
+>   4,456 tok/s, all 8 needles recalled, then decodes at 124 tok/s ([table](docs/QWEN4.md#long-context-the-full-1m-on-one-4090-5-dec)). Our abliterated 24 GB XQ-Abl file is up at
 >   [IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored).
 >   Keep the GGUF on NVMe and leave `--ple-io` unset (Qwen4 reads PLE rows every token).
 >   Status and plan: [docs/QWEN4.md](docs/QWEN4.md).
@@ -24,6 +25,7 @@
 
 Every item with its numbers, PR links and credits: [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
+- **5 Dec** - **Qwen4-35B-A3B at 1M context on one 4090**: a 1.02M-token prompt at 4,456 tok/s, 8/8 needles, 124 tok/s decode at that depth (182 at 127K, 213 at 7K); pictures through its mmproj. [docs/QWEN4.md](docs/QWEN4.md#long-context-the-full-1m-on-one-4090-5-dec)
 - **5 Dec** - **Qwen4-35B-A3B** 24 GB XQ-Abl: **214-264 tok/s decode, 5.5-8.2K tok/s prefill** on one 4090; prompt-attention fix for its 16 query heads (recall past 2K tokens). [docs/QWEN4.md](docs/QWEN4.md)
 - **4 Dec** - **Qwen4-35B-A3B** day 0: weights in, `strata` builds at its shape (kernels retargeted from Flash-Next's widths), our [abliterated XQ quant](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) in the works with a size sweep; [docs/QWEN4.md](docs/QWEN4.md).
 - **4 Dec** - [Looped adapters](docs/LOOPED_ADAPTERS.md) run natively: Looped-DeepSeek-V4.1-Flash on our XQ V4 solves **6 of the first 9** of LiveCodeBench's 13 hardest vs stock's 4, with far fewer thinking tokens (full set running); Looped-Qwen3.8-Flash-Next ported too, but not a win on our Swift file. [Qwen 4](docs/QWEN4.md): the converter is ready.
@@ -74,6 +76,7 @@ served. Decode is the generation speed during those tasks.
 | ----------------------------------------------------------------------------------------------------------------- | --------- | :----------: | :------------: | :-------------: | :-----: | :-------: |
 | **[DeepSeek-V4.1-Flash-1017 V4](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)**     | 552B MoE  |     4.99     |      32.6      |     289-409     |   512K  |    4.49   |
 | **DeepSeek-V4.1 V4, [fast mode](#fast-mode-deepseek-v41)**                                                        | 552B MoE  |     4.99     |      41.1      |     258-439     |   512K  |     -     |
+| **[Qwen4-35B-A3B XQ-Abl 24 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** (ours, uncensored, [notes](docs/QWEN4.md)) | 35B MoE, 3B active | to come | 214-264 | 5,500-8,200 | 1M | - |
 | **GLM-5.3-Flash**                                                                                                 | 320B MoE  |   to come    |     28.5-29    |     312-450     |   512K  |    5.87   |
 | **[Qwen3.8-Flash-Next XQ 45 GB](https://huggingface.co/IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored)** | 125B MoE  |     4.49     |      157       |   3,800-4,070   |   200K  |    3.90   |
 | **Qwen3.8-27B** (Swift-1.5 GSQ-RCO, 13.2 GB)                                                                      | 27B dense |     5.50     |      105       |   1,420-1,630   |   200K  |    4.47   |
@@ -114,6 +117,8 @@ Get a model:
   [GSQ build](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-GSQ-Uncensored) (152 GiB, mixed ternary /
   2-bit / 3-bit). Both cards have the download and Engram steps. Optional for V4: the
   [fast-mode](#fast-mode-deepseek-v41) sidecar (~40 GB), built once with `ds41_generate --build-shadow`.
+- **Qwen4-35B-A3B:** **[XQ-Abl 24 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** (the `.gguf`,
+  `pack-24/`, `mtp-rt/` and the expert profile; keep the GGUF on NVMe). Config: [docs/QWEN4.md](docs/QWEN4.md#long-context-the-full-1m-on-one-4090-5-dec).
 - **Qwen3.8-Flash-Next:** **[XQ 45 GB](https://huggingface.co/IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored)**
   (the two `.gguf` shards plus `pack-qfn45/`).
 - **Qwen3.8-27B:** any dense Qwen3.8-27B GGUF. `python tools/dense_setup.py --download UD-Q4_K_M --build --arch 89` fetches
@@ -125,6 +130,7 @@ Then serve it (edit the model paths in the DeepSeek and GLM configs first):
 python3 tools/v41/serve/serve_ds41.py --engine strata --config tools/v41/serve/strata-ds41.json --port 8150           # DeepSeek-V4.1-Flash
 XOLOTL_SHADOW=$(cat /nvme/V4.fast.x41s.list) python3 tools/v41/serve/serve_ds41.py ...                                # the same in fast mode (V4)
 python3 tools/glm/serve/serve_glm.py  --engine strata --config tools/glm/serve/strata-glm-maya-abl-512k.json --port 8144  # GLM-5.3-Flash
+python3 -m serve.server --engine strata --config <your-qwen4.json> --port 8162                                       # Qwen4-35B-A3B (1M context)
 ./scripts/xol-qfn.sh --serve-only --model <shard 1 .gguf> --pack <pack-qfn45>                                       # Qwen3.8-Flash-Next (port 8099)
 python3 -m serve.server --engine strata --config <your-27b.json> --port 8090                                          # Qwen3.8-27B (exe: build-xolotl/xolotl-dense)
 ```
@@ -139,7 +145,7 @@ moves the ones each token's router asks for, a layer ahead. Each model adds its 
 calibrated mixed-precision quantisation, speculative decoding with exact sampling, a bit-exact 4-bit KV cache for 512K
 context, an arena that adapts to the conversation, an opt-in fast mode that reads a 2-bit copy of its biggest experts,
 and Xolotl Direct, which lets the NVMe drive write experts straight into VRAM; GLM-5.3-Flash gets its abliteration LoRA on every path and soft
-pruning; the Qwen models get MTP speculative decoding. **[Read the full write-up](docs/xolotl/HOW_IT_WORKS.md).**
+pruning; the Qwen models get MTP speculative decoding, and Qwen4-35B-A3B streams its 1M-token K/V from RAM. **[Read the full write-up](docs/xolotl/HOW_IT_WORKS.md).**
 
 ## Read more
 
@@ -148,7 +154,7 @@ pruning; the Qwen models get MTP speculative decoding. **[Read the full write-up
 | [How Xolotl works](docs/xolotl/HOW_IT_WORKS.md)    | the three memory tiers, per-model engines, the server, the agent-loop work        |
 | [Will it run on my machine?](docs/WILL_IT_RUN.md)  | GPU, RAM and disk needs for DeepSeek-V4.1                                         |
 | [Benchmarks](docs/xolotl/BENCHMARKS.md)            | every measured number, exactness checks, how to measure your own PC               |
-| [Qwen 4](docs/QWEN4.md)                            | Qwen4-35B-A3B: status, our quant in the works, running it in Xolotl                |
+| [Qwen 4](docs/QWEN4.md)                            | Qwen4-35B-A3B: our XQ-Abl file, speed, 1M context, running it in Xolotl            |
 | [Think-less edits](docs/WSP.md)                    | Concept's weight-space programming, our MoE fits, Looped-Qwen3.8-27B              |
 | [Looped adapters](docs/LOOPED_ADAPTERS.md)         | recurrent-depth adapters for DeepSeek-V4.1 and Qwen3.8-Flash-Next: port, gates, results |
 | [Changelog](docs/xolotl/CHANGELOG.md)              | everything that landed, newest first, with the PR numbers and who did it          |
