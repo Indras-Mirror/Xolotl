@@ -922,9 +922,13 @@ struct Options {
     float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
 };
 
+/// The name this binary was invoked as (basename of argv[0]), so `xolotl --help` says xolotl while
+/// `strata --help` - the same engine through the symlink/copy - keeps saying strata.
+static std::string prog_name = "strata";
+
 void usage() {
     std::fprintf(stderr,
-                 "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
+                 "%s generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
@@ -1210,7 +1214,8 @@ void usage() {
                  "                       whole round (the arena: copy-in only).  Not bit-exact run to run.  Without the flag,\n"
                  "                       the expert arena on one CUDA GPU (no --batch) starts blocking and tries it for a\n"
                  "                       while when the swaps hold the windows up, keeping it only if it is faster; 0 = the\n"
-                 "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n");
+                 "                       blocking tier always (also STRATA_ADAPT_ASYNC=0); 1 = always on.\n",
+                 prog_name.c_str());
 }
 
 // --lookup-chain: the context's last tokens for the draft sources (at most 64), the MTP's pending drafts last
@@ -2908,6 +2913,16 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // The name on screen is the name invoked: xolotl or strata (aliases of the same engine).
+    if (argc > 0 && argv[0] && *argv[0]) {
+        std::string invoked = argv[0];
+        const size_t cut = invoked.find_last_of("/\\");
+        if (cut != std::string::npos) invoked.erase(0, cut + 1);
+        if (invoked.size() > 4 && (invoked.compare(invoked.size() - 4, 4, ".exe") == 0 ||
+                                   invoked.compare(invoked.size() - 4, 4, ".EXE") == 0))
+            invoked.resize(invoked.size() - 4);
+        if (!invoked.empty()) prog_name = invoked;
+    }
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
     {   // 0.2.1.2: hipblas / libhipblaslt / rocblas are delay-loaded (CMakeLists.txt) and live in <exe folder>\rocm\bin, which only the
         // launcher puts on PATH; make the folder part of this process's DLL search, so `strata.exe --version` run straight from the
@@ -2928,7 +2943,7 @@ int main(int argc, char** argv) {
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
-            std::printf("strata %s\n", STRATA_VERSION);
+            std::printf("%s %s\n", prog_name.c_str(), STRATA_VERSION);
             return 0;
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)

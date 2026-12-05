@@ -45,9 +45,9 @@ def parser() -> argparse.ArgumentParser:
     sp = ap.add_subparsers(dest="command", required=True)
     serve = sp.add_parser("serve", help="start the existing Strata inference server in the foreground")
     serve.add_argument("--profile", "--config", dest="config", required=True, metavar="CONFIG.json")
-    serve.add_argument("--engine", choices=("strata", "mock"), default="strata",
-                       help="strata: the engine in the run config (default); mock: a scripted engine for client tests, "
-                            "no GPU and no model")
+    serve.add_argument("--engine", choices=("strata", "xolotl", "mock"), default="strata",
+                       help="strata/xolotl: the engine in the run config (default; the two names are aliases); "
+                            "mock: a scripted engine for client tests, no GPU and no model")
     serve.add_argument("--host")
     serve.add_argument("--port", type=int)
     serve.add_argument("--parallel", type=int, help="requested concurrent engine slots")
