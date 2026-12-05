@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """throughput.py - one model's headline speeds on a served engine, the same probe for every model.
 
-  throughput.py <url> [--prompt 8000] [--decode 512] [--turn 200] [--json out.json]
+  throughput.py <url> [--prompt 8000] [--decode 512] [--turn 200] [--offset CHARS] [--json out.json]
+
+--offset: start of the prompt text in the corpus (default: a time-based offset, so repeated runs don't share a
+cached prefix). Give the same offset to every arm of an A/B: greedy decode then writes the same text, so the
+speculative-draft acceptance (which dominates decode tok/s) is the same and only the engine differs.
 
 1. prefill: a fresh ~--prompt-token user message (repo source code, distinct from anything cached), 1 token out ->
    the server's prompt tok/s on a long prompt (the HumanEval prompts are too short to show it).
@@ -41,7 +45,7 @@ def main():
     n_prompt, n_dec, n_turn = int(arg("--prompt", 8000)), int(arg("--decode", 512)), int(arg("--turn", 200))
     text = corpus()
     # ~3.3 chars/token for code; skip the first 40K chars so the text is not a prefix anything else has cached
-    cur = 40000 + int(time.time()) % 20000
+    cur = int(arg("--offset", 40000 + int(time.time()) % 20000))
     take = lambda n: text[cur:cur + int(n * 3.3)]
     msgs = [{"role": "user", "content": "Read this code carefully:\n" + take(n_prompt)}]
     cur += int(n_prompt * 3.3)
