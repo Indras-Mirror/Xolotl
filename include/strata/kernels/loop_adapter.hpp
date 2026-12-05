@@ -29,7 +29,11 @@ enum class LoopTarget : int {
     kShGate = 10,
     kShUp = 11,
     kShDown = 12,
-    kCount = 13,
+    // strata_dual_coda_loop_v1 (the Qwen4-35B-A3B Loop file): block-level LoRAs y += 0.25 B (A x), x = the sub-layer's
+    // hyper-connection-mixed input, y = its output before the residual write
+    kAttnOut = 13,   ///< the token mixer (GDN or QSA) block
+    kMlpOut = 14,    ///< the whole MoE block (routed + shared)
+    kCount = 15,
 };
 
 struct LoopLoraPair {
@@ -74,6 +78,11 @@ struct LoopAdapter {
     int total_lora_hooks = 0;
     std::string mode = "gated_workspace";
     std::string ckpt_path;
+    /// strata_dual_coda_loop_v1: each extra pass restarts from the core's input (no workspace entry), a per-layer mixer
+    /// h += sigmoid(gate) * up(silu(down(rms(m_prev - h) * (1 + norm)))) runs before every core layer, the LoRAs are
+    /// block-level (kAttnOut / kMlpOut), and the coda LoRAs are scaled by cd_omega[layer] from the first </think> on.
+    bool dual = false;
+    std::string coda_kind = "universal";
 
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
@@ -169,6 +178,11 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
 void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
                    int n_tok, void* stream);
 
+/// `loop_lora_add` for rows row0 .. row0 + n_tok - 1 of the current window / chunk (the dual format's coda flags are
+/// per row; `x` / `y` already point at row row0).
+void loop_lora_add_rows(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
+                        int n_tok, int row0, void* stream);
+
 /// Same as `loop_lora_add`, reading IEEE FP16 (`uint16_t`) activations `x_f16` (used by prefill GEMM path).
 void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer,
                        LoopTarget target, int n_tok, void* stream);
@@ -178,6 +192,11 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
 ///   beta_out[t, h] = sigmoid(beta[t, h])
 void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt, const float* ssm_a,
                           float* gate_out, float* beta_out, int hv, int n_tok, void* stream);
+
+/// strata_dual_coda_loop_v1: tell the adapter which tokens a window / prompt chunk holds (host ids, positions pos0 ..),
+/// so the coda LoRAs know which rows come after the first </think>.  No-op unless a dual adapter is loaded.  The flags
+/// live in mapped host memory (CUDA-graph safe: a replay reads the current values).
+void loop_set_tokens(const int32_t* tokens, int n_tok, int64_t pos0);
 
 /// Optional ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` when `omega != 0.0f`.
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);

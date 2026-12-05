@@ -3391,6 +3391,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 
         const auto loop_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
         const bool loop_on = strata::kernels::loop_adapter().loaded();
+        if (loop_on && strata::kernels::loop_adapter().dual) {   // the dual Loop file's </think> flags of this chunk
+            std::vector<int32_t> tk((size_t) T);
+            for (int64_t t = 0; t < T; ++t) tk[(size_t) t] = (int32_t) tokens[c0 + t];
+            strata::kernels::loop_set_tokens(tk.data(), (int) T, p0);
+        }
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
@@ -5691,6 +5696,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                 }
+                // strata_dual_coda_loop_v1: the block LoRA of this half (token mixer / whole MoE), x = the half's mixed
+                // input, y = its output before the write below (no-op without the adapter)
+                if (loop_on && strata::kernels::loop_adapter().dual)
+                    strata::kernels::loop_lora_add_rows(m.mixed, (int) N, m.bo, (int) N, pass, l,
+                                                        half == 0 ? strata::kernels::LoopTarget::kAttnOut
+                                                                  : strata::kernels::LoopTarget::kMlpOut,
+                                                        (int) T, 0, m.cs);
                 strata::kernels::abl_proj_rows(m.bo, (int) N, (int) T, l, m.cs);   // --abl-proj (no-op without it)
                 pt.mark(kPfHcWrite, cs);   // the write-back (and the next half's norm) on its own line; it used to be charged to the phase before
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else

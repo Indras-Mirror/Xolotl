@@ -2126,6 +2126,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
             }
+            // strata_dual_coda_loop_v1: the token mixer block's LoRA, x = this sub-layer's mixed input (mixed_, the
+            // attention-side read), y = its output before the residual write folds it in (no-op without the adapter)
+            if (loop_on && loop_adapter().dual)
+                loop_lora_add_rows(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
+                                   LoopTarget::kAttnOut, n, tb, cs);
             abl_proj_rows(bo_ + (size_t) tb * N, (int) N, n, l, cs);   // --abl-proj (no-op without it)
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -2461,6 +2466,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
+        // strata_dual_coda_loop_v1: the whole MoE block's LoRA, x = the FFN-side mixed input (no-op without the adapter)
+        if (loop_on && loop_adapter().dual)
+            loop_lora_add_rows(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
+                               LoopTarget::kMlpOut, n, tb, cs);
         abl_proj_rows(bo_ + (size_t) tb * N, (int) N, n, l, cs);   // --abl-proj (no-op without it)
         stamp(l, 24, grp);
         if (tap_on_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
@@ -3024,6 +3033,7 @@ bool Verifier::capture_commit(std::string& err) {
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace strata::kernels;
+    loop_set_tokens(tokens, T, pos0);   // the dual Loop file's </think> flags (no-op otherwise)
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
