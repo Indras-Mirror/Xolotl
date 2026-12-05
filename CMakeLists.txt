@@ -1008,14 +1008,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
   endif()
   # xolotl (5 Dec 2026): the engine's Xolotl name.  `xolotl` sits next to `strata` - a symlink on Linux / macOS, a copy on
-  # Windows - so new configs say build-xolotl/xolotl while every existing config, script and package keeps `strata`.
+  # Windows and on a build tree without symlinks (an exFAT / NTFS drive) - so new configs say build-xolotl/xolotl while
+  # every existing config, script and package keeps `strata`.
   if(WIN32)
     add_custom_command(TARGET strata POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
       $<TARGET_FILE:strata> $<TARGET_FILE_DIR:strata>/xolotl${CMAKE_EXECUTABLE_SUFFIX})
   else()
     add_custom_command(TARGET strata POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:strata>/xolotl
-      COMMAND ${CMAKE_COMMAND} -E create_symlink strata $<TARGET_FILE_DIR:strata>/xolotl)
+      COMMAND ${CMAKE_COMMAND} -DTHAT=$<TARGET_FILE:strata> -DALIAS=$<TARGET_FILE_DIR:strata>/xolotl
+              -P ${CMAKE_SOURCE_DIR}/cmake/alias.cmake)
   endif()
 
   # xolotl: xolotl-dense (see option STRATA_DENSE).  Same shape as the production build: dense_model.cpp in

@@ -100,16 +100,17 @@ endif()
 target_link_libraries(strata-vision PRIVATE mtmd llama)
 target_compile_features(strata-vision PRIVATE cxx_std_17)
 set_target_properties(strata-vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-# xolotl (5 Dec 2026): the picture reader's Xolotl name, `xolotl-vision`, next to it (symlink; a copy on Windows).  Only the
-# plain reader: the HIP / SYCL builds keep their own output names, which the server's fallback looks for.
+# xolotl (5 Dec 2026): the picture reader's Xolotl name, `xolotl-vision`, next to it (symlink; a copy on Windows and on a
+# build tree without symlinks).  Only the plain reader: the HIP / SYCL builds keep their own output names, which the
+# server's fallback looks for.
 if(NOT STRATA_VISION_HIP AND NOT STRATA_VISION_SYCL)
   if(WIN32)
     add_custom_command(TARGET strata-vision POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
       $<TARGET_FILE:strata-vision> $<TARGET_FILE_DIR:strata-vision>/xolotl-vision${CMAKE_EXECUTABLE_SUFFIX})
   else()
     add_custom_command(TARGET strata-vision POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:strata-vision>/xolotl-vision
-      COMMAND ${CMAKE_COMMAND} -E create_symlink strata-vision $<TARGET_FILE_DIR:strata-vision>/xolotl-vision)
+      COMMAND ${CMAKE_COMMAND} -DTHAT=$<TARGET_FILE:strata-vision> -DALIAS=$<TARGET_FILE_DIR:strata-vision>/xolotl-vision
+              -P ${CMAKE_SOURCE_DIR}/cmake/alias.cmake)
   endif()
 endif()
 if(STRATA_VISION_HIP)
