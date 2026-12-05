@@ -1,24 +1,24 @@
-# Strata's MCP server: let your AI assistant install and run Strata
+# Xolotl's MCP server: let your AI assistant install and run Xolotl
 
-This page is for people who use an AI assistant and want it to install, start, stop and check Strata. `tools/strata_mcp.py`
+This page is for people who use an AI assistant and want it to install, start, stop and check Xolotl. `tools/strata_mcp.py`
 is an [MCP](https://modelcontextprotocol.io) server for the assistant you already use (Claude Code, Claude Desktop,
 Cursor, VS Code, Codex ...). Add it once ([Quick start](#add-it)), then ask in plain words:
 
-- "Install Strata for this PC."
-- "Start Strata." / "Stop Strata."
-- "Is Strata running? How much VRAM does it use?"
-- "Which Strata model fits my PC?"
-- "Strata didn't start. What does the log say?"
-- "How fast is Strata on this PC?" (a short speed test)
-- "How do I connect Open WebUI / the OpenAI SDK / Claude Code to Strata?"
+- "Install Xolotl for this PC."
+- "Start Xolotl." / "Stop Xolotl."
+- "Is Xolotl running? How much VRAM does it use?"
+- "Which Xolotl model fits my PC?"
+- "Xolotl didn't start. What does the log say?"
+- "How fast is Xolotl on this PC?" (a short speed test)
+- "How do I connect Open WebUI / the OpenAI SDK / Claude Code to Xolotl?"
 
-The assistant calls the server's tools. The tools run Strata's own setup and start the model the way the start
+The assistant calls the server's tools. The tools run Xolotl's own setup and start the model the way the start
 scripts do. It is one Python file that uses only the standard library, so it works before setup has created
 `.venv`. It needs Python 3.10 or newer, 64-bit on Windows.
 
 It is not the same thing as [Tools from MCP servers](DETAILS.md#tools-from-mcp-servers). That feature
-(`serve/mcp.py`) lets the *Strata model* call tools from your MCP servers in its chat page. This page is the other
-direction: *your assistant* manages Strata.
+(`serve/mcp.py`) lets the *Xolotl model* call tools from your MCP servers in its chat page. This page is the other
+direction: *your assistant* manages Xolotl.
 
 ## Add it
 
@@ -187,12 +187,12 @@ If a config of the folder sets an `api_key`, the tool sends that key with its ow
   engine log a config names, if that log is inside the Strata folder or the data folder.
 - **Only its own processes.** The server records the process id *and start time* of every process it starts, in
   `.strata-mcp/*.json`. It only ends a process when both match, so a process id the OS has given to another program
-  is never touched. A Strata started some other way (its window, a run script, a service) is only asked over its
+  is never touched. An Xolotl started some other way (its window, a run script, a service) is only asked over its
   API to unload the model. To end that server, close its window.
 - **Big downloads need a yes.** `strata_install` does nothing until it is called with `confirm: true`. The plan
   shows the download size and the free space first, and the install is refused if the disk is too small.
 - **Local only.** The server checks `127.0.0.1` and never changes the network settings: it does not install with
-  `--host 0.0.0.0` or an API key. To share Strata on your network, run setup yourself (see
+  `--host 0.0.0.0` or an API key. To share Xolotl on your network, run setup yourself (see
   [Using it](DETAILS.md#using-it)). Experimental options are left off too: the speed projection, rope scaling past
   262K and `--build`. Run setup by hand for those.
 
