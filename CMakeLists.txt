@@ -1036,9 +1036,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_custom_command(TARGET xolotl-dense POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
         $<TARGET_FILE:xolotl-dense> $<TARGET_FILE_DIR:xolotl-dense>/strata-dense${CMAKE_EXECUTABLE_SUFFIX})
     else()
+      # a build dir on exFAT / NTFS (fuse) has no symlinks: copy there instead of failing the build
       add_custom_command(TARGET xolotl-dense POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E rm -f $<TARGET_FILE_DIR:xolotl-dense>/strata-dense
-        COMMAND ${CMAKE_COMMAND} -E create_symlink xolotl-dense $<TARGET_FILE_DIR:xolotl-dense>/strata-dense)
+        COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dense_alias.cmake
+        WORKING_DIRECTORY $<TARGET_FILE_DIR:xolotl-dense>)
     endif()
   endif()
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
