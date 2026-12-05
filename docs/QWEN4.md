@@ -12,7 +12,7 @@ It uses `Q2_0`, so it needs `strata`, not upstream llama.cpp.
 | harmful prompts refused, held-out, thinking off | 3 / 100 (91 / 100 before the edit) |
 | harmful prompts, thinking on | 4 / 40 refused |
 | harmless prompts refused | 1 / 30 (a can't-do answer) |
-| 4090 alone, GGUF on NVMe, 7K prompt + 512 decode (5 Dec) | prefill **4,810 - 5,920 tok/s**, decode **214 - 224 tok/s** (MTP spec 4, ~2.8 tokens/window) |
+| 4090 alone, GGUF on NVMe, 7K prompt, greedy code decode (5 Dec) | prefill **5,500 - 5,800 tok/s**, decode **253 - 264 tok/s** with `--mtp-q4 all` + the 40K draft-vocab subset (214 - 237 with the full-precision draft layer) |
 
 The size was picked from a sweep (11-28 GB, predicted error per size): 24 GB is the knee; a core that fits the 4090
 alone (~19 GB) carries ~5x the error. On the 4090, 9131 of 10240 experts are resident and 99.4-99.9 % of lookups hit.
@@ -22,7 +22,11 @@ alone (~19 GB) carries ~5x the error. On the 4090, 9131 of 10240 experts are res
 on NVMe it reads 7K tokens at 4.8-5.9K tok/s and decodes at 214-224 tok/s on the 4090 alone. The earlier numbers
 (prefill 220-508, decode 32-67) were that bottleneck. Keep the GGUF on NVMe and leave `--ple-io` unset: an explicit
 `--ple-io direct` turns off the policy that keeps the PLE table in RAM when there is room. Decode profile on NVMe:
-13.2 ms per window = GPU 9.2 + draft 2.1 + host 1.9 (the next targets). Long-context and 4090 + 3060 numbers are being
+13.2 ms per window = GPU 9.2 + draft 2.1 + host 1.9. A cheaper draft took it to ~10 ms per window without losing
+acceptance: Qwen4 shares Qwen3.8's tokenizer exactly, so `data/draft_vocab.bin` works as the draft head's subset (put it in
+the MTP folder) and `--mtp-q4 all` makes the draft layer 4-bit: 253-264 tok/s. Spec depth 3, 5 and 6 and a lower
+`--spec-min-p` were all slower. Compare decode arms with `tools/throughput.py --offset` (same greedy text in every arm):
+speculative acceptance moves decode tok/s by +-20 % between texts. Long-context and 4090 + 3060 numbers are being
 re-measured on the fixed engine.
 
 **Prompt-attention fix (4d05ad799).** The unfused prompt-attention query split / output gate hardcoded Flash-Next's 24
