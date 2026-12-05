@@ -1409,9 +1409,9 @@ struct Ds41MoeImpl {
     /// first.  A seed consumes it: those experts fill the first STRATA_WARM_SHARE (default 500) per mille of the
     /// slots, the global rank the rest.  Empty = off.
     std::vector<std::pair<int32_t, int32_t>> warm;
+    int64_t nxt_from = -1, nxt_to = -1;   ///< set_next_layer (--loop-adapter): the layer after nxt_from is nxt_to
 #if defined(DS4_MOE_CUDA)
     std::unique_ptr<ChunkStage> cstage;   ///< chunk_prefetch: the two pinned slabs
-    int64_t nxt_from = -1, nxt_to = -1;   ///< set_next_layer (--loop-adapter): the layer after nxt_from is nxt_to
 #endif
     std::unique_ptr<Rebal> rebal;         ///< STRATA_ARENA_REBAL (null = off)
     std::vector<std::array<int32_t, 3>> shrunk;   ///< shrink_cache_for: (slot, layer, expert) evicted, for regrow_cache
