@@ -675,6 +675,193 @@ __global__ void flag_scale_kernel(float* __restrict__ tmp, int rank, int nt, con
     if (i < nt * rank && flag[i / rank] > 0.5f) tmp[i] *= cd;
 }
 
+// ---- Xolotl multi-row LoRA (verify windows: nt <= kMultiMaxT rows) ----------------------------------------------
+// The per-row kernels above read A once per row (grid rank x nt) and B once per row with one thread per output
+// reading its rank-long row (strided across the warp).  A verify window has 2-9 rows, so they read every weight up
+// to nine times.  These read each weight once for all rows: A as float4 per thread, all rows' dots in registers;
+// B with a warp per output row (lanes over the rank, coalesced), the rows' tmp staged in shared memory.  Another
+// summation order than the per-row kernels (fp32, ~1e-7 relative).  XOLOTL_LOOP_LORA_MULTI=0 keeps the old kernels.
+constexpr int kMultiMaxT = 16;
+constexpr int kMultiRowsPerWarp = 4;
+
+// tmp[t, r] = sum_k x[t, k] * A[r, k]      grid (rank), block 256; in_dim % 4 == 0, x / A 16-byte aligned
+template <int MAXT>
+__global__ void __launch_bounds__(256) lora_a_multi_kernel(const float* __restrict__ x, int x_ld,
+                                                           const float* __restrict__ a, float* __restrict__ tmp,
+                                                           int in_dim, int rank, int nt) {
+    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float4* ar = reinterpret_cast<const float4*>(a + (size_t) r * (size_t) in_dim);
+    const int n4 = in_dim >> 2;
+    float acc[MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) acc[t] = 0.0f;
+    for (int k = tid; k < n4; k += 256) {
+        const float4 w = __ldg(ar + k);
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= nt) break;
+            const float4 v = *reinterpret_cast<const float4*>(x + (size_t) t * (size_t) x_ld + 4 * (size_t) k);
+            acc[t] = fmaf(w.x, v.x, fmaf(w.y, v.y, fmaf(w.z, v.z, fmaf(w.w, v.w, acc[t]))));
+        }
+    }
+    __shared__ float red[8][MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= nt) break;
+        const float v = warp_sum_f(acc[t]);
+        if (lane == 0) red[warp][t] = v;
+    }
+    __syncthreads();
+    if (tid < nt) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) s += red[w][tid];
+        tmp[(size_t) tid * (size_t) rank + (size_t) r] = s;
+    }
+}
+
+// The dual mixer's norm folded into its down projection: rms is one scalar per row, so
+//   A . ((m - x) * rs * w1) = rs * (A . ((m - x) * w1)),   rs = rsqrt(mean_k (m - x)^2 + eps)
+// Every block walks the whole row of every token for its dot anyway, so it sums (m - x)^2 on the way (each block
+// the same elements in the same order: the same rs in all of them).  No dual_norm launch, no dn round trip.
+// grid (rank), block 256; hd % 4 == 0, x / m / w1 / A 16-byte aligned
+template <int MAXT>
+__global__ void __launch_bounds__(256) lora_a_dual_kernel(const float* __restrict__ x, const float* __restrict__ m,
+                                                          const float* __restrict__ w1, const float* __restrict__ a,
+                                                          float* __restrict__ tmp, int hd, int rank, int nt, float eps) {
+    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float4* ar = reinterpret_cast<const float4*>(a + (size_t) r * (size_t) hd);
+    const float4* w4 = reinterpret_cast<const float4*>(w1);
+    const int n4 = hd >> 2;
+    float acc[MAXT], ss[MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) { acc[t] = 0.0f; ss[t] = 0.0f; }
+    for (int k = tid; k < n4; k += 256) {
+        const float4 w = __ldg(ar + k), g = __ldg(w4 + k);
+        const float4 aw = make_float4(w.x * g.x, w.y * g.y, w.z * g.z, w.w * g.w);
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= nt) break;
+            const float4 xv = *reinterpret_cast<const float4*>(x + (size_t) t * (size_t) hd + 4 * (size_t) k);
+            const float4 mv = *reinterpret_cast<const float4*>(m + (size_t) t * (size_t) hd + 4 * (size_t) k);
+            const float4 d = make_float4(mv.x - xv.x, mv.y - xv.y, mv.z - xv.z, mv.w - xv.w);
+            ss[t] = fmaf(d.x, d.x, fmaf(d.y, d.y, fmaf(d.z, d.z, fmaf(d.w, d.w, ss[t]))));
+            acc[t] = fmaf(aw.x, d.x, fmaf(aw.y, d.y, fmaf(aw.z, d.z, fmaf(aw.w, d.w, acc[t]))));
+        }
+    }
+    __shared__ float red[8][MAXT], rss[8][MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= nt) break;
+        const float v = warp_sum_f(acc[t]), q = warp_sum_f(ss[t]);
+        if (lane == 0) { red[warp][t] = v; rss[warp][t] = q; }
+    }
+    __syncthreads();
+    if (tid < nt) {
+        float s = 0.0f, q = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) { s += red[w][tid]; q += rss[w][tid]; }
+        tmp[(size_t) tid * (size_t) rank + (size_t) r] = s * rsqrtf(q / (float) hd + eps);
+    }
+}
+
+// DUAL = false: y[t, o] += sum_r s_t tmp[t, r] B[o, r]   (s_t = cd where flag[t] > 0.5, else 1; flag may be null)
+// DUAL = true:  y[t, o] = xr[t, o] + g[o] * sum_r silu(tmp[t, r]) B[o, r]   (the dual mixer's up + gate; y may alias xr)
+// grid (ceil(out_dim / (8 * kMultiRowsPerWarp))), block 256; rank % 4 == 0, rank <= kMaxRank, B 16-byte aligned
+template <int MAXT, bool DUAL>
+__global__ void __launch_bounds__(256) lora_b_multi_kernel(const float* __restrict__ tmp, const float* __restrict__ b,
+                                                           float* y, int y_ld, int out_dim, int rank, int nt,
+                                                           const float* __restrict__ flag, float cd, const float* xr,
+                                                           const float* __restrict__ g) {
+    __shared__ __align__(16) float ts[MAXT][kMaxRank];
+    __shared__ float sc[MAXT];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    // the coda flags live in mapped host memory: one read per row, all rows at once, not one per element
+    if (tid < nt) sc[tid] = (!DUAL && flag != nullptr && flag[tid] > 0.5f) ? cd : 1.0f;
+    __syncthreads();
+    for (int i = tid; i < nt * rank; i += 256) {
+        const int t = i / rank, r = i - t * rank;
+        float v = tmp[i];
+        if (DUAL) v = v / (1.0f + __expf(-v));
+        else v *= sc[t];
+        ts[t][r] = v;
+    }
+    __syncthreads();
+    const int r4 = rank >> 2;
+    const int o0 = (blockIdx.x * 8 + warp) * kMultiRowsPerWarp;
+    float4 wq[kMultiRowsPerWarp];   // every row's weights in flight before the first dot
+#pragma unroll
+    for (int q = 0; q < kMultiRowsPerWarp; ++q) {
+        wq[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (o0 + q < out_dim && lane < r4) wq[q] = __ldg(reinterpret_cast<const float4*>(b + (size_t) (o0 + q) * (size_t) rank) + lane);
+    }
+#pragma unroll
+    for (int q = 0; q < kMultiRowsPerWarp; ++q) {
+        const int o = o0 + q;
+        if (o >= out_dim) return;
+        const float4 w = wq[q];
+        float mine = 0.0f;
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= nt) break;
+            float p = 0.0f;
+            if (lane < r4) {
+                const float4 v = *reinterpret_cast<const float4*>(&ts[t][4 * lane]);
+                p = fmaf(w.x, v.x, fmaf(w.y, v.y, fmaf(w.z, v.z, w.w * v.w)));
+            }
+            p = warp_sum_f(p);
+            if (lane == t) mine = p;
+        }
+        if (lane < nt) {
+            const size_t idx = (size_t) lane * (size_t) y_ld + (size_t) o;
+            if (DUAL) y[idx] = xr[idx] + g[o] * mine;
+            else y[idx] += mine;
+        }
+    }
+}
+
+bool lora_multi_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("XOLOTL_LOOP_LORA_MULTI");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
+
+// the multi-row kernels take this call: rows, shapes and alignment fit
+bool lora_multi_fits(int nt, int in_dim, int x_ld, int rank, const float* x, const float* a, const float* b) {
+    return lora_multi_on() && nt > 0 && nt <= kMultiMaxT && rank > 0 && rank <= kMaxRank && (rank & 3) == 0 &&
+           (in_dim & 3) == 0 && (x_ld & 3) == 0 && aligned16(x) && aligned16(a) && aligned16(b);
+}
+
+void lora_multi_launch(const float* x, int x_ld, const float* a, const float* b, float* tmp, float* y, int y_ld,
+                       int in_dim, int out_dim, int rank, int nt, const float* flag, float cd, cudaStream_t cs) {
+    const unsigned gb = (unsigned) ((out_dim + 8 * kMultiRowsPerWarp - 1) / (8 * kMultiRowsPerWarp));
+    if (nt <= 8) {
+        lora_a_multi_kernel<8><<<(unsigned) rank, 256, 0, cs>>>(x, x_ld, a, tmp, in_dim, rank, nt);
+        lora_b_multi_kernel<8, false><<<gb, 256, 0, cs>>>(tmp, b, y, y_ld, out_dim, rank, nt, flag, cd, nullptr, nullptr);
+    } else {
+        lora_a_multi_kernel<kMultiMaxT><<<(unsigned) rank, 256, 0, cs>>>(x, x_ld, a, tmp, in_dim, rank, nt);
+        lora_b_multi_kernel<kMultiMaxT, false><<<gb, 256, 0, cs>>>(tmp, b, y, y_ld, out_dim, rank, nt, flag, cd, nullptr,
+                                                                    nullptr);
+    }
+}
+
+// the dual mixer for a verify window: norm + down (lora_a_dual_kernel), silu + up + gate (lora_b_multi_kernel DUAL)
+void dual_mix_multi_launch(const float* m, const float* w1, const float* a, const float* b, const float* gate, float* tmp,
+                           const float* x, float* out, int hd, int rank, int nt, float eps, cudaStream_t cs) {
+    const unsigned gb = (unsigned) ((hd + 8 * kMultiRowsPerWarp - 1) / (8 * kMultiRowsPerWarp));
+    if (nt <= 8) {
+        lora_a_dual_kernel<8><<<(unsigned) rank, 256, 0, cs>>>(x, m, w1, a, tmp, hd, rank, nt, eps);
+        lora_b_multi_kernel<8, true><<<gb, 256, 0, cs>>>(tmp, b, out, hd, hd, rank, nt, nullptr, 1.0f, x, gate);
+    } else {
+        lora_a_dual_kernel<kMultiMaxT><<<(unsigned) rank, 256, 0, cs>>>(x, m, w1, a, tmp, hd, rank, nt, eps);
+        lora_b_multi_kernel<kMultiMaxT, true><<<gb, 256, 0, cs>>>(tmp, b, out, hd, hd, rank, nt, nullptr, 1.0f, x, gate);
+    }
+}
+
 const char* target_suffix(LoopTarget t) {
     switch (t) {
         case LoopTarget::kGdnQkv: return "linear_attn.in_proj_qkv";
@@ -1509,6 +1696,11 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
             const float* xp = x + (size_t) t0 * (size_t) hd;
             const float* mp = m_prev + (size_t) t0 * (size_t) hd;
             float* op = R_out + (size_t) t0 * (size_t) hd;
+            if (lora_multi_fits(nt, hd, hd, rank, xp, dm.a, dm.b) && aligned16(mp) && aligned16(dm.norm1)) {
+                // Xolotl: norm folded into the down projection, one weight read per window
+                dual_mix_multi_launch(mp, dm.norm1, dm.a, dm.b, dm.gate, st.d_lora_tmp, xp, op, hd, rank, nt, kRmsEps, cs);
+                continue;
+            }
             dual_norm_kernel<<<(unsigned) nt, 256, 0, cs>>>(xp, mp, dm.norm1, st.d_ws_ns, hd, kRmsEps);
             if (blas)
                 cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hd, &one, dm.a, hd, st.d_ws_ns, hd, &zero,
@@ -1601,6 +1793,12 @@ void loop_lora_add_rows(const float* x, int x_ld, float* y, int y_ld, int pass, 
         const int nt = std::min(kChunkTok, n_tok - t0);
         const float* xp = x + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
+        if (lora_multi_fits(nt, lp->in_dim, x_ld, lp->rank, xp, lp->a, lp->b_eff)) {   // Xolotl: one weight read per window
+            const float* flag = (coda_cd != 1.0f && row0 + t0 + nt <= kFlagCap) ? g_flag_host + row0 + t0 : nullptr;
+            lora_multi_launch(xp, x_ld, lp->a, lp->b_eff, tmp, yp, y_ld, lp->in_dim, lp->out_dim, lp->rank, nt, flag,
+                              coda_cd, cs);
+            continue;
+        }
         if (use_blas)
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
                         &zero, tmp, lp->rank);

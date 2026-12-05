@@ -2336,7 +2336,13 @@ static bool gr_v3_default_on(int dev) {
         cudaDeviceProp p;
         const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
         if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::gr_v3_default(false, p.major, p.minor, p.integrated != 0, (double) p.totalGlobalMem, strata::qwen_defaults_026()) ? 2 : 1;
+        bool on = ok && strata::gr_v3_default(false, p.major, p.minor, p.integrated != 0, (double) p.totalGlobalMem, strata::qwen_defaults_026());
+        // Xolotl: an untuned shape (Qwen4-35B-A3B's 2048 / 256) runs the plain read, whose down projection is LR / 8 + 1
+        // blocks (33): a card with at least twice that many SMs leaves most of them idle there, and the stream-split read's
+        // HC x 33 blocks fill it.  RTX 4090 (128 SMs), loop + DFlash2 decode: 172.9 -> 187.9 tok/s.  A 3060 (28 SMs) is
+        // already full at 33 blocks and keeps the plain read.
+        if (ok && !kTunedShape && kFusedShape && p.major >= 8 && p.multiProcessorCount >= 2 * (LR / WARPS + 1)) on = true;
+        per_dev[dev] = on ? 2 : 1;
     }
     return per_dev[dev] == 2;
 #endif
@@ -2389,7 +2395,9 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     static int split3[64] = {};   // per device: 0 = not decided yet, 1 / 2 = column halves S, -1 = does not fit
     int dev3 = 0;
     cudaGetDevice(&dev3);
-    const bool v3 = kTunedShape && (v3_env >= 0 ? v3_env == 1 : gr_v3_default_on(dev3));
+    // Xolotl: the v3 kernels are generic in N / LR within kFusedShape (Qwen4-35B-A3B's 2048 / 256: 132 down blocks
+    // instead of the plain read's 33 on a 128-SM card)
+    const bool v3 = kFusedShape && (v3_env >= 0 ? v3_env == 1 : gr_v3_default_on(dev3));
     if (v3) {
         if (dev3 >= 0 && dev3 < 64 && split3[dev3] == 0) {
             int optin = 0;
