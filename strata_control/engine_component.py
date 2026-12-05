@@ -546,7 +546,7 @@ def wsl_amd_note(backend: str | None, dev_root: str = "/dev", wsl: bool | None =
     if not wsl or not Path(dev_root, "dxg").exists() or Path(dev_root, "kfd").exists():
         return None
     return ("The AMD engines do not run under WSL yet: the driver layer WSL uses for the card never finishes a GPU command, so the engine "
-            "would hang at its first step. Use the Strata app or Terminal for Windows, which run the AMD engine directly.")
+            "would hang at its first step. Use the Xolotl app or Terminal for Windows, which run the AMD engine directly.")
 
 
 def _drm_vendor_backend(root: str = "/sys/class/drm") -> str | None:
@@ -848,8 +848,8 @@ def driver_notice(have: str | None, need: str) -> str:
     major = str(need).split(".")[0]
     how = ("download it from nvidia.com/drivers" if os.name == "nt" else
            "on Ubuntu open Software & Updates > Additional Drivers, or run: sudo ubuntu-drivers install")
-    return (f"Your NVIDIA graphics driver ({have}) is too old for Strata. Install driver {major} or newer ({how}), "
-            "restart the computer and open Strata again.")
+    return (f"Your NVIDIA graphics driver ({have}) is too old for Xolotl. Install driver {major} or newer ({how}), "
+            "restart the computer and open Xolotl again.")
 
 
 #: The AMD card families a person knows by the box they bought, for the one plain line when a build is for another family.
@@ -865,7 +865,7 @@ def hip_family(arch: str) -> str:
 #: its own package (Linux `rx6000`, Windows `rdna2`; built, not tested on a real RX 6000 card). The mechanism stays for the next card family
 #: that has none: a family in this table gets the plain "no ready-made engine" line instead of "Ask for the X build".
 NO_PACKAGE_HIP: dict[str, str] = {}
-NO_PACKAGE_SENTENCE = ("This release has no ready-made Strata engine for the AMD {0} series. Strata can only run on it with an engine built for "
+NO_PACKAGE_SENTENCE = ("This release has no ready-made Xolotl engine for the AMD {0} series. Xolotl can only run on it with an engine built for "
                        "that card (docs/AMD_HIP.md, \"RDNA2\").")
 
 
@@ -890,7 +890,7 @@ def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
     built_for = sorted({hip_family(a) for a in built})
     have = sorted({hip_family(a) for a in here})
     make = lambda names: " and ".join(names)  # noqa: E731
-    return (f"This build of Strata is for AMD {make(built_for)} cards. This computer has an AMD {make(have)} card ({', '.join(sorted(set(here)))}). "
+    return (f"This build of Xolotl is for AMD {make(built_for)} cards. This computer has an AMD {make(have)} card ({', '.join(sorted(set(here)))}). "
             f"Ask for the {make(have)} build.")
 
 
@@ -903,7 +903,7 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
     families = sorted({hip_family(a) for a in archs if any(a in group for _, group in HIP_FAMILIES)})
     built_for = f"AMD {' and '.join(families)}" if built == "hip" and families else MAKE_NAMES.get(built, built)
     make = MAKE_NAMES.get(here, here)
-    return f"This Strata is for {built_for} cards. Your PC has an {make} card: download the {make} version from {RELEASES_URL}"
+    return f"This Xolotl is for {built_for} cards. Your PC has an {make} card: download the {make} version from {RELEASES_URL}"
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,

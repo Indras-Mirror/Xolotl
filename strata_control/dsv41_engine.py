@@ -105,7 +105,7 @@ def install_package(dest: Path, package: str | os.PathLike, *, emit: Callable[[s
         component = ec.read_manifest(root)
         if component.entrypoint != exe_name():
             emit(f"{src.name} is not the DeepSeek engine (its program is {component.entrypoint}, not {exe_name()}). "
-                 "The Strata engine package is a different download.")
+                 "The Xolotl engine package is a different download.")
             return None
         if component.platform != host_platform():
             emit(f"{src.name} is for {component.platform}, and this computer is {host_platform()}. Download the one for your system.")
@@ -116,7 +116,7 @@ def install_package(dest: Path, package: str | os.PathLike, *, emit: Callable[[s
             ec.verify_signature(component, {**os.environ, ec.ENV_REQUIRE_SIGNED: "1"})
             ec.verify(component, full=True)
         except ec.ComponentProblem as exc:
-            emit(f"{src.name} did not pass its check ({exc}). It may be damaged or not from the Strata release: download it again from the release page.")
+            emit(f"{src.name} did not pass its check ({exc}). It may be damaged or not from the Xolotl release: download it again from the release page.")
             return None
         finally:
             ec.register_signature_verifier(outer)

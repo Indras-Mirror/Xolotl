@@ -12,7 +12,7 @@ import re
 import uuid
 from pathlib import Path
 
-NEXT = "Pick another folder, for example one on a drive you own, like D:\\Strata-models. Nothing was downloaded or changed."
+NEXT = "Pick another folder, for example one on a drive you own, like D:\\Xolotl-models. Nothing was downloaded or changed."
 NEXT_POSIX = "Pick another folder you own, for example ~/strata-models. Nothing was downloaded or changed."
 
 _WIN_BAD = re.compile(r'[<>"|?*\x00-\x1f]')
@@ -67,24 +67,24 @@ def problem(raw: str | os.PathLike | None) -> tuple[str, str] | None:
         return None
     if _WIN_BAD.search(text.replace("\\\\?\\", "", 1)) or (os.name == "nt" and ":" in text[2:] and not text.startswith("\\\\?\\")):
         return (f"This does not look like one folder path: {text}.",
-                "Type one full path, like D:\\Strata-models, with nothing else in front of or behind it. Nothing was downloaded or changed."
+                "Type one full path, like D:\\Xolotl-models, with nothing else in front of or behind it. Nothing was downloaded or changed."
                 if os.name == "nt" else "Type one full path, like ~/strata-models. Nothing was downloaded or changed.")
     path = Path(text).expanduser()
     if not path.is_absolute():
         return (f"This is not a full path: {text}.",
-                "Type the whole path, starting with the drive, like D:\\Strata-models. Nothing was downloaded or changed."
+                "Type the whole path, starting with the drive, like D:\\Xolotl-models. Nothing was downloaded or changed."
                 if os.name == "nt" else "Type the whole path, starting with /, like /data/strata-models. Nothing was downloaded or changed.")
     full = os.path.abspath(path)
     for root in _system_roots():
         if _inside(full, root) and not _inside(full, os.path.expanduser("~")):         # the running user's own home is theirs (root's /root included)
-            return (f"{full} is a system folder, and Strata should not keep model files there.", _next())
+            return (f"{full} is a system folder, and Xolotl should not keep model files there.", _next())
     try:
         if path.exists():
             if not path.is_dir():
                 return (f"{full} is a file, not a folder.", _next())
             if not _can_write(path):
-                return (f"Strata cannot write to {full}: Windows or the folder's owner does not allow it." if os.name == "nt"
-                        else f"Strata cannot write to {full}: you do not have permission.", _next())
+                return (f"Xolotl cannot write to {full}: Windows or the folder's owner does not allow it." if os.name == "nt"
+                        else f"Xolotl cannot write to {full}: you do not have permission.", _next())
             return None
         above = path
         while not above.exists():
@@ -94,9 +94,9 @@ def problem(raw: str | os.PathLike | None) -> tuple[str, str] | None:
         if not above.is_dir():
             return (f"{above} is a file, so {full} cannot be created inside it.", _next())
         if not _can_write(above):
-            return (f"{full} does not exist yet and cannot be created: Strata cannot write to {above}.", _next())
+            return (f"{full} does not exist yet and cannot be created: Xolotl cannot write to {above}.", _next())
     except OSError as e:
-        return (f"Strata cannot look at {full} ({type(e).__name__}).", _next())
+        return (f"Xolotl cannot look at {full} ({type(e).__name__}).", _next())
     return None
 
 

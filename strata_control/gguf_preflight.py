@@ -116,7 +116,7 @@ def inspect_metadata(path: Path) -> dict:
                 raise ProfileError("file does not begin with a GGUF header", 5)
             version, tensors, keys = reader.u32(), reader.u64(), reader.u64()
             if version != 3:
-                raise ProfileError("Strata metadata preflight requires GGUF v3", 5)
+                raise ProfileError("Xolotl metadata preflight requires GGUF v3", 5)
             # tensors == 0 is a real file: a split set made with llama.cpp's gguf-split (Unsloth's) keeps only the metadata in its first shard
             if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
                 raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)

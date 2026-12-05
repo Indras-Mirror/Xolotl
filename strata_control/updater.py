@@ -73,7 +73,7 @@ class Busy(UpdateError):
 
     def __init__(self, serving: list[dict]):
         if any(str(item.get("profile", "")).startswith("launch-") for item in serving):
-            super().__init__("Strata's own launch is using the graphics card. " + LAUNCH_NEXT_STEP, 7)
+            super().__init__("Xolotl's own launch is using the graphics card. " + LAUNCH_NEXT_STEP, 7)
             self.serving = serving
             return
         names = ", ".join(item.get("profile", "an engine") for item in serving) or "an engine"
@@ -291,7 +291,7 @@ def serving_now() -> list[dict]:
         descriptor = runtime.acquire_activity_lease(shared=False)
     except profiles.ProfileError as exc:
         if "lease" in str(exc):
-            return [{"profile": "a running Strata server", "state": "serving"}]
+            return [{"profile": "a running Xolotl server", "state": "serving"}]
         return []
     except OSError:
         return []
@@ -876,7 +876,7 @@ def _test_progress(ctx: Context, component: ec.EngineComponent):
     seen = {"phase": None, "at": 0.0}
     words = {"loading": "is loading the model",
              "verifying_generation": "has loaded the model; waiting for it to answer one token",
-             "ready_file_not_matched": "says it is ready; checking that it is the engine Strata started"}
+             "ready_file_not_matched": "says it is ready; checking that it is the engine Xolotl started"}
 
     def progress(status: dict) -> None:
         phase = status.get("phase") if status.get("state") == "starting" else None
@@ -902,9 +902,9 @@ def _test_start_failure(component: ec.EngineComponent, started: dict, ctx: Conte
             return TestStartFailed(component.version, f"it loaded the model but did not answer one token within {minutes} minutes",
                                    busy=False, hint="Nothing was changed. Run `strata update` again; if it happens again, report it with the log." + kept)
         if phase == "ready_file_not_matched":
-            return TestStartFailed(component.version, f"it reported that it was ready, but Strata could not match it to the engine process it "
+            return TestStartFailed(component.version, f"it reported that it was ready, but Xolotl could not match it to the engine process it "
                                    f"started", busy=False,
-                                   hint="This looks like a problem in Strata, not in your engine or card. Nothing was changed; report it with the log." + kept)
+                                   hint="This looks like a problem in Xolotl, not in your engine or card. Nothing was changed; report it with the log." + kept)
         return TestStartFailed(component.version, f"it was still loading the model after {minutes} minutes", busy=True,
                                hint="Nothing was changed. A slow disk or a card that other programs are using can do this: close them and run "
                                     "`strata update` again." + kept)
@@ -1152,7 +1152,7 @@ def _archive_format(archive: Path) -> str:
     for suffix, fmt in ((".tar.gz", "tar.gz"), (".tgz", "tar.gz"), (".tar.xz", "tar.xz"), (".zip", "zip")):
         if name.endswith(suffix):
             return fmt
-    raise UpdateError("this is not a Strata engine package (it should be a .tar.gz or .zip file from the release page)", 5)
+    raise UpdateError("this is not an Xolotl engine package (it should be a .tar.gz or .zip file from the release page)", 5)
 
 
 def install_engine_file(ctx: Context, archive: Path) -> dict:
@@ -1181,7 +1181,7 @@ def install_engine_file(ctx: Context, archive: Path) -> dict:
             try:
                 component = ec.read_manifest(folder)
             except ec.ComponentProblem as exc:
-                raise UpdateError(f"this file is not a Strata engine package: {exc}", 5) from None
+                raise UpdateError(f"this file is not an Xolotl engine package: {exc}", 5) from None
             ctx.say("verify", "Checking the package signature and every file", component="engine")
             outer = ec._verifier
             signing.install_component_verifier(ctx.trusted)
@@ -1199,7 +1199,7 @@ def install_engine_file(ctx: Context, archive: Path) -> dict:
                 manifest_sha256=transfer.sha256_file(folder / ec.MANIFEST), installed_bytes=total)
             why = feedmod.engine_fit_reasons(pkg, ctx.hardware)
             if why:
-                raise UpdateError("this file is not a Strata engine for this PC: " + "; ".join(why), 5)
+                raise UpdateError("this file is not an Xolotl engine for this PC: " + "; ".join(why), 5)
             # the staged folder gets the name an installed package has
             final_stage = stage_root / "engine" / folder_name(pkg)
             if final_stage != folder:
@@ -1425,7 +1425,7 @@ def update_app(ctx: Context, feed: feedmod.Feed) -> dict:
         raise UpdateError("this build has no app update key (update_keys.json app_minisign_public); the app installer cannot be verified, so it was not downloaded", 5)
     root = ctx.components
     _free_space_check(root, entry["size"], ctx, entry["sha256"], "app")
-    archive = _download(ctx, "app", entry["url"], entry["size"], entry["sha256"], f"Strata app {feed.app.version}", feed)
+    archive = _download(ctx, "app", entry["url"], entry["size"], entry["sha256"], f"Xolotl app {feed.app.version}", feed)
 
     def chunks():
         with archive.open("rb") as stream:

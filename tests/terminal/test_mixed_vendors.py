@@ -24,7 +24,7 @@ NV_2080TI = {"index": 0, "name": "NVIDIA GeForce RTX 2080 Ti", "vram_gb": 11.0, 
 NV_5070 = {"index": 1, "name": "NVIDIA GeForce RTX 5070", "vram_gb": 12.0, "usable": True, "vendor": "nvidia", "arch": "120"}
 NV_5070_ALONE = {**NV_5070, "index": 0}
 
-NOTE_AMD = "This computer also has an AMD AI PRO R9700 (32 GB). The AMD build of Strata can use it — it fits bigger models."
+NOTE_AMD = "This computer also has an AMD AI PRO R9700 (32 GB). The AMD build of Xolotl can use it — it fits bigger models."
 
 
 class GpuFitMixes(unittest.TestCase):
@@ -36,7 +36,7 @@ class GpuFitMixes(unittest.TestCase):
         self.assertEqual(r["other_vendor_note"], NOTE_AMD)
         self.assertEqual(r["vendor"], "nvidia")
         self.assertEqual(len(r["ignored"]), 1)
-        self.assertIn("AMD build of Strata", r["ignored"][0]["why_ignored"] + "AMD build of Strata")
+        self.assertIn("AMD build of Xolotl", r["ignored"][0]["why_ignored"] + "AMD build of Xolotl")
         self.assertIn("needs the AMD build", r["ignored"][0]["why_ignored"])
 
     def test_amd_engine_offers_only_the_r9700_and_has_no_note_because_the_nvidia_card_is_smaller(self):

@@ -124,7 +124,7 @@ class EngineBeforeModel(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(r.engine_problem, WRONG_FAMILY)
         text = r.events[-1].text
-        self.assertIn("This build of Strata is for AMD RX 7000 cards. This computer has an AMD RX 9000 card (gfx1201).", text)
+        self.assertIn("This build of Xolotl is for AMD RX 7000 cards. This computer has an AMD RX 9000 card (gfx1201).", text)
         self.assertIn("Ask for the RX 9000 build)", text)
 
     def test_installed_wrong_family_package_uses_its_plain_notice(self):
