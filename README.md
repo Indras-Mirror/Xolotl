@@ -10,7 +10,7 @@
 > Perrone's port), plus the quantisation, expert tiering and serving behind every model here.
 
 > **Notices (4 Dec)**
-> - **Qwen4-35B-A3B runs at 253-264 tok/s decode and 5.5-5.8K tok/s prefill on one RTX 4090** (5 Dec, MTP with
+> - **Qwen4-35B-A3B runs at 214-264 tok/s decode and 5.5-8.2K tok/s prefill on one RTX 4090** (5 Dec, MTP with
 >   `--mtp-q4 all`, GGUF on NVMe). Our abliterated 24 GB XQ-Abl file is up at
 >   [IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored).
 >   Keep the GGUF on NVMe and leave `--ple-io` unset (Qwen4 reads PLE rows every token).
@@ -24,7 +24,7 @@
 
 Every item with its numbers, PR links and credits: [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
-- **5 Dec** - **Qwen4-35B-A3B** 24 GB XQ-Abl: **253-264 tok/s decode, 5.5-5.8K tok/s prefill** on one 4090; prompt-attention fix for its 16 query heads (recall past 2K tokens). [docs/QWEN4.md](docs/QWEN4.md)
+- **5 Dec** - **Qwen4-35B-A3B** 24 GB XQ-Abl: **214-264 tok/s decode, 5.5-8.2K tok/s prefill** on one 4090; prompt-attention fix for its 16 query heads (recall past 2K tokens). [docs/QWEN4.md](docs/QWEN4.md)
 - **4 Dec** - **Qwen4-35B-A3B** day 0: weights in, `strata` builds at its shape (kernels retargeted from Flash-Next's widths), our [abliterated XQ quant](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) in the works with a size sweep; [docs/QWEN4.md](docs/QWEN4.md).
 - **4 Dec** - [Looped adapters](docs/LOOPED_ADAPTERS.md) run natively: Looped-DeepSeek-V4.1-Flash on our XQ V4 solves **6 of the first 9** of LiveCodeBench's 13 hardest vs stock's 4, with far fewer thinking tokens (full set running); Looped-Qwen3.8-Flash-Next ported too, but not a win on our Swift file. [Qwen 4](docs/QWEN4.md): the converter is ready.
 - **3 Dec** - Qwen3.8-27B long context on the tensor cores: decode at 115K **29.6 -> 61 tok/s**, a 115K prompt **192 -> 76 s**; Hy4-flash takes a second card as an expert tier (+19 % decode); MCP client and Hy4 tool-call fixes (#167-#169, Pybsama).
