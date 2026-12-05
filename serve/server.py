@@ -3597,7 +3597,8 @@ class Vision:
             args += ["--max-tokens", str(limit)]
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
-        if cfg.get("video") == "native":                # local: the frontend re-encoded it at this rate (2-frame chunks)
+        if cfg.get("video") == "native" or cfg.get("video_mode") == "native":
+            # local: the frontend re-encoded it at this rate (2-frame chunks)
             args += ["--video-fps", str(cfg.get("video_fps", 2.0))]
         return args
 
@@ -10904,6 +10905,33 @@ def default_model_name(cfg: dict) -> str:
     return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
 
 
+# Qwen M-RoPE families (Qwen3-VL style vision: <|video_pad|>, a 2-frame chunk carries no temporal M-RoPE position).
+# A video part for them is read as timestamped frames, the layout that describes it correctly.
+QWEN_MROPE_ARCHS = ("qwen4exp", "qwen35moe")
+
+
+def video_mode(cfg: dict) -> str | None:
+    """How a request's video part is read: "av" (an omni encoder's mtmd, `vision.av`), "frames" (the Qwen M-RoPE
+    layout: "<t seconds>" + a picture per frame), "native" (the 2-frame <|video_pad|> chunks), or None (left out, as
+    before).  `vision.video_mode` says it outright; without it the Qwen M-RoPE families get "frames" and every other
+    model keeps what its config asked for (native only when `vision.video` is "native")."""
+    vision = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None
+    if vision is None:
+        return None
+    if vision.get("av"):
+        return "av"
+    mode = vision.get("video_mode")
+    if mode is None and vision.get("video") == "native":   # the older knob, still an explicit native request
+        mode = "native"
+    if mode is not None:
+        if mode not in ("frames", "native"):
+            raise ValueError(f'vision.video_mode must be "frames" or "native", not {mode!r}')
+        return mode
+    if (cfg.get("arch") or "qwen4exp") in QWEN_MROPE_ARCHS:
+        return "frames"
+    return "native" if vision.get("video") == "native" else None
+
+
 def with_current_reader(cfg: dict, package: Path) -> dict:
     """The picture reader (vision "exe", "cpu_exe") is written into the run config as an absolute path inside the engine package's folder,
     and that folder is named after the engine version: after an engine update, or in a container made for another card, the path is gone
@@ -11341,10 +11369,19 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     global IMAGE_PAD, VISION_START
     IMAGE_PAD = cfg.get("image_pad") or IMAGE_PAD
     VISION_START = cfg.get("vision_start") or VISION_START   # local: the token before each picture's marker (Muse Glimmer: <|image_start|>)
-    if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("av"):   # audio / video parts to the same encoder
+    try:
+        video = video_mode(cfg)
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
+    if video == "av":                                   # audio / video parts to the same encoder
         from serve import frontend as _fe
         _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.AV_PARTS
-    elif isinstance(cfg.get("vision"), dict) and cfg["vision"].get("video") == "native":   # local: Qwen native video
+    elif video == "frames":                             # local: a video as timestamped frames (Qwen M-RoPE)
+        from serve import frontend as _fe
+        _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.VIDEO_PARTS
+        _fe.VIDEO_FRAMES = {k: cfg["vision"][k] for k in ("video_fps", "video_max_frames") if k in cfg["vision"]}
+        _fe.VIDEO_LOAD = Vision.load
+    elif video == "native":                             # local: Qwen native video, 2-frame chunks
         from serve import frontend as _fe
         _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.VIDEO_PARTS
         _fe.VIDEO_NATIVE = {k: cfg["vision"][k] for k in ("video_fps", "video_max_frames") if k in cfg["vision"]}
