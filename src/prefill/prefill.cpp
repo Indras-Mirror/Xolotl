@@ -42,6 +42,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/abl_proj.hpp"
 namespace {
 // --loop-adapter LoRA row strides and the prompt path's widths: m.Kc / m.Vc (n_head_kv x head_dim), m.Qf (2 x n_head x
 // head_dim, q + gate), m.attn_h (n_head x head_dim), the expert / shared expert rows (n_ff) - from the compiled profile
@@ -5690,6 +5691,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                 }
+                strata::kernels::abl_proj_rows(m.bo, (int) N, (int) T, l, m.cs);   // --abl-proj (no-op without it)
                 pt.mark(kPfHcWrite, cs);   // the write-back (and the next half's norm) on its own line; it used to be charged to the phase before
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a

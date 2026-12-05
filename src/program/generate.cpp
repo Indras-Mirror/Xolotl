@@ -118,6 +118,7 @@
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/abl_proj.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
@@ -914,6 +915,7 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    std::string abl_proj;                  ///< --abl-proj FILE[:SCALE] (abl_proj.hpp): a runtime low-rank projection on the block outputs
     /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
@@ -1082,6 +1084,8 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --abl-proj FILE[:SCALE]  opt-in: y -= s Q (Q^T y) on the token mixer and MoE block outputs of every\n"
+                 "                       layer at run time (ABLQ/ABL2 sidecar; off = no-op)\n"
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
                  "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8)\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
@@ -3329,6 +3333,7 @@ int main(int argc, char** argv) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
+        else if (a == "--abl-proj") o.abl_proj = next("--abl-proj");
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
@@ -4983,6 +4988,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!o.abl_proj.empty()) {
+        std::string ab_sum, ab_err;
+        if (!strata::kernels::abl_proj_load(o.abl_proj, (int) g.n_embd, ab_sum, ab_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", ab_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: abl projection loaded (%s) from %s\n", ab_sum.c_str(), o.abl_proj.c_str());
+    }
     // ---- --loop-adapter (Looped Qwen3.8-Flash-Next, alesha-pro; strata/kernels/loop_adapter.hpp): loaded before the first
     // session_bytes() so the VRAM plan counts the extra passes' GDN / QSA state slots.  One compute stage only.
     if (!o.loop_adapter.empty()) {

@@ -593,6 +593,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/kernels/cuda/s2_expert_grouped.cu
                           src/kernels/cuda/shared_expert.cu
                           src/kernels/cuda/loop_adapter.cu
+                          src/kernels/cuda/abl_proj.cu
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/gdn.cu
                           src/kernels/cuda/qsa.cu
