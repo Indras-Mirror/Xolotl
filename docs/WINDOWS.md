@@ -74,7 +74,7 @@ python tools\xolotl\win_join_parts.py D:\models\dsv41-1017-gsq V41-GSQ-1017.gguf
 
 - `win_join_parts.py` is `reassemble.sh` without bash: it hashes while it joins, then checks the result against SHA256SUMS.
 - **The Engram shards are read in place on NTFS**, so `extract_engram.py` is not needed.
-- **GGUFs published as llama.cpp split shards** (`-00001-of-0000N.gguf`) must be merged first, because the expert tier reads a single file. `tools/xolotl/gguf_merge_shards.py` does it byte for byte without decoding Strata's tensor types (which llama.cpp's gguf-split cannot size):
+- **GGUFs published as llama.cpp split shards** (`-00001-of-0000N.gguf`) must be merged first, because the expert tier reads a single file. `tools/xolotl/gguf_merge_shards.py` does it byte for byte without decoding Xolotl's tensor types (which llama.cpp's gguf-split cannot size):
 
   ```bat
   python tools\xolotl\gguf_merge_shards.py <model>-00001-of-0000N.gguf <model>.gguf

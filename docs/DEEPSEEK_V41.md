@@ -576,7 +576,7 @@ resolve toward the cache. It trades quality for speed - measured: 0.05 → +9% d
   attention+router 16.5 -> 16.0 ms in the first A/B), all bit-exact on the CPU gates; an nsys profile decides what
   is kernel time and what is launch gaps.
 - DSpark (0731's native 5-token drafter) and n-gram drafting on the same verification path.
-- A server (OpenAI-compatible) and a merge back into a single multi-model Strata; a MiMo-V2.6-Flash engine is next.
+- A server (OpenAI-compatible) and a merge back into a single multi-model Xolotl; a MiMo-V2.6-Flash engine is next.
 
 ### Credits
 

@@ -3,7 +3,7 @@
 > **To check (2026-10-31): row-interleaved CPU expert kernels.** With unified memory this box has bandwidth to spare, so the CPU experts are likely compute-bound: check them for a row-interleaved 1-token kernel. See [CPU_EXPERT_TILING.md](CPU_EXPERT_TILING.md).
 
 This page is for people with a Ryzen AI Max "Strix Halo" PC (Radeon 8060S / 8050S, RDNA 3.5, `gfx1151`, one pool of LPDDR5X
-shared by the CPU and the GPU). Strata runs there through the same HIP backend as the Radeon cards in [AMD_HIP.md](AMD_HIP.md).
+shared by the CPU and the GPU). Xolotl runs there through the same HIP backend as the Radeon cards in [AMD_HIP.md](AMD_HIP.md).
 **Status: experimental.**
 
 **DeepSeek V4.1-Flash runs here on Windows** (since 0.2.7): its own engine package is built for gfx1151 and the official IST-DAS
@@ -246,7 +246,7 @@ arena on any OS. Reports with `amdgpu_top` and `dmesg` are welcome.
 
 ## 6. Measured
 
-**Measured on:** a Strix Halo PC (gfx1151, Windows), IQ3_S model, Strata 0.2.3 (engine 0.1.48), 3 pairs against 0.2.2, from
+**Measured on:** a Strix Halo PC (gfx1151, Windows), IQ3_S model, Xolotl 0.2.3 (engine 0.1.48), 3 pairs against 0.2.2, from
 [release-notes-0.2.3.md](release-notes-0.2.3.md). Answer speed +6% to +19% (tool calls +19%, code +18%, 64K prompt +13%, 8K prompt
 +12%, 4K prompt +8%, JSON +6%, agent chat +9%). Prompt speed +5% to +14% (8K +14%, 64K +5%, 4K unchanged because it is one chunk).
 Prompt speed at 4K, 8K and 64K is 685, 783 and 749 tokens per second. This is specific evidence, not validation of every APU or
@@ -259,7 +259,7 @@ section below.
 
 <a id="measured"></a>
 
-**Measured on:** Ryzen AI Max+ 395, 128 GB, gfx1151, Linux, Strata 0.1.40 code, the maintainers' fast configuration of section 5 on
+**Measured on:** Ryzen AI Max+ 395, 128 GB, gfx1151, Linux, Xolotl 0.1.40 code, the maintainers' fast configuration of section 5 on
 top of the defaults of section 4, `--spec 4`, `--mtp`, `--lookup-chain 3`, `--mtp-q4 all`, `--prefill 16384`, int8 KV, all experts
 in unified memory. Prompt tok/s is (prompt tokens - 1) / prompt time. Medians of 3 runs, one fresh process per run, two engines
 interleaved, every pair printed the same token ids. "Before" is the maintainers' earlier engine branch with the same switches set
