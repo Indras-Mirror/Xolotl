@@ -1,0 +1,146 @@
+"""q4-video-frames: for a Qwen M-RoPE model a video part becomes ordinary pictures, one per second, each preceded
+by "<t seconds>" - the layout that describes a video correctly (native <|video_pad|> chunks have no temporal M-RoPE
+position and hallucinate).  ffmpeg frames come from ~/.quetza-data/qwen4/vision (test1.mp4 is 6 s, test2.mp4 20 s);
+XOLOTL_VIDEO_TEST_DIR overrides the directory, and the tests are skipped when the assets are not there.
+
+    CUDA_VISIBLE_DEVICES="" python -m pytest serve/test_video_frames.py -q
+"""
+import base64
+import io
+import os
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import serve.frontend as fe
+import serve.server as server
+
+VIDEOS = Path(os.environ.get("XOLOTL_VIDEO_TEST_DIR", Path.home() / ".quetza-data/qwen4/vision"))
+BUDGET = fe.VIDEO_FRAME_TOKENS * 32 * 32
+
+
+def url(path: Path) -> str:
+    return "data:video/mp4;base64," + base64.b64encode(path.read_bytes()).decode()
+
+
+def video_part(path: Path) -> dict:
+    return {"type": "video_url", "video_url": {"url": url(path)}}
+
+
+def convert(*content: dict) -> list:
+    """The template content of one user message through the OpenAI chat path."""
+    req = {"messages": [{"role": "user", "content": list(content)}]}
+    return fe.openai_to_messages(req)[0][0]["content"]
+
+
+class Frames(unittest.TestCase):
+    def setUp(self):
+        self.saved = (fe.IMAGE_PARTS, fe.VIDEO_FRAMES, fe.VIDEO_NATIVE, fe.VIDEO_LOAD)
+        fe.IMAGE_PARTS = fe.IMAGE_PARTS + fe.VIDEO_PARTS
+        fe.VIDEO_NATIVE = None
+        fe.VIDEO_FRAMES = {"video_fps": 1.0, "video_max_frames": 32}
+        fe.VIDEO_LOAD = server.Vision.load
+        fe._frame_cache.clear()
+        if not (VIDEOS / "test1.mp4").exists() or not (VIDEOS / "test2.mp4").exists():
+            self.skipTest(f"video assets not found in {VIDEOS}")
+
+    def tearDown(self):
+        fe.IMAGE_PARTS, fe.VIDEO_FRAMES, fe.VIDEO_NATIVE, fe.VIDEO_LOAD = self.saved
+        fe._frame_cache.clear()
+
+    def frame_items(self, path: Path, *more: dict, fps=1.0, max_frames=32) -> list:
+        fe.VIDEO_FRAMES = {"video_fps": fps, "video_max_frames": max_frames}
+        return convert(video_part(path), *more)
+
+    @staticmethod
+    def labels_and_pictures(content):
+        labels = [p["text"] for p in content if p.get("type") == "text" and p["text"].startswith("<")]
+        images = [p for p in content if p.get("type") == "image"]
+        return labels, images
+
+    def test_six_second_video_is_six_labelled_pictures(self):
+        prompt = {"type": "text", "text": "Describe this video."}
+        content = self.frame_items(VIDEOS / "test1.mp4", prompt)
+        labels, images = self.labels_and_pictures(content)
+        self.assertEqual(len(images), 6)
+        self.assertEqual(labels, [f"<{t}.0 seconds>" for t in range(6)])
+        for image in images:                       # exactly what the image part becomes, one per frame
+            self.assertEqual(list(image), ["type", "source"])
+            self.assertEqual(image["type"], "image")
+            self.assertTrue(image["source"].startswith("data:image/png;base64,"))
+        # text, picture, text, picture, ..., then the prompt; images_of sees the six pictures (the encoder's order)
+        self.assertEqual([p.get("type") for p in content[:-1]], ["text", "image"] * 6)
+        self.assertEqual(content[-1], prompt)
+        messages = fe.openai_to_messages({"messages": [{"role": "user", "content": [video_part(VIDEOS / "test1.mp4")]}]})[0]
+        self.assertEqual(len(fe.images_of(messages)), 6)
+
+    def test_more_than_a_second_of_playback_per_picture_when_fps_is_lower(self):
+        labels, images = self.labels_and_pictures(self.frame_items(VIDEOS / "test1.mp4", fps=0.5))
+        self.assertEqual(len(images), 3)
+        self.assertEqual(labels, ["<0.0 seconds>", "<2.0 seconds>", "<4.0 seconds>"])
+
+    def test_frames_are_spread_evenly_when_the_cap_bites(self):
+        labels, images = self.labels_and_pictures(self.frame_items(VIDEOS / "test2.mp4", max_frames=4))
+        self.assertEqual(len(images), 4)
+        self.assertEqual(labels, [f"<{t}.0 seconds>" for t in (0, 5, 10, 15)])
+
+    def test_each_picture_stays_under_the_token_budget(self):
+        from PIL import Image
+        _, images = self.labels_and_pictures(self.frame_items(VIDEOS / "test1.mp4"))
+        for image in images:
+            raw = base64.b64decode(image["source"].split(",", 1)[1])
+            with Image.open(io.BytesIO(raw)) as im:
+                self.assertLessEqual(im.width * im.height, BUDGET)
+                self.assertLessEqual(max(im.width, im.height), fe.VIDEO_FRAME_LONG_SIDE)
+                self.assertLessEqual(im.width * im.height // (32 * 32), fe.VIDEO_FRAME_TOKENS)
+
+    def test_an_image_only_request_is_unchanged(self):
+        picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        content = fe._parts_of([picture, {"type": "text", "text": "What is this?"}])
+        self.assertEqual(content, [{"type": "image", "source": "data:image/png;base64,AAAA"},
+                                   {"type": "text", "text": "What is this?"}])
+
+    def test_a_missing_ffmpeg_is_a_clear_error(self):
+        fe.VIDEO_FRAMES = {"video_fps": 1.0, "video_max_frames": 7}       # a fresh cache key, so ffprobe really runs
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError("ffmpeg")):
+            with self.assertRaises(ValueError) as caught:
+                fe._frame_items(url(VIDEOS / "test1.mp4"))
+        self.assertIn("ffmpeg", str(caught.exception))
+
+    def test_a_non_qwen_model_keeps_the_native_path(self):
+        fe.VIDEO_FRAMES = None
+        fe.VIDEO_NATIVE = {"video_fps": 1.0, "video_max_frames": 8, "frame_max_pixels": BUDGET}
+        content = convert(video_part(VIDEOS / "test1.mp4"))
+        # 6 frames at 1 fps -> 3 two-frame chunks, each a video item (never an image item)
+        self.assertEqual(len([p for p in content if p.get("type") == "video"]), 3)
+        self.assertEqual([p for p in content if p.get("type") == "image"], [])
+        self.assertTrue(content[0]["text"].startswith("<"))
+
+
+class Mode(unittest.TestCase):
+    def test_qwen_mrope_families_default_to_frames(self):
+        for arch in ("qwen4exp", "qwen35moe"):
+            self.assertEqual(server.video_mode({"arch": arch, "vision": {}}), "frames")
+        self.assertEqual(server.video_mode({"vision": {}}), "frames")      # no arch: served as qwen4exp
+
+    def test_an_omni_encoder_keeps_its_av_path(self):
+        self.assertEqual(server.video_mode({"arch": "lfm3", "vision": {"av": True, "video_mode": "frames"}}), "av")
+
+    def test_other_families_keep_what_their_config_asked_for(self):
+        self.assertEqual(server.video_mode({"arch": "ernie5_5", "vision": {"video": "native"}}), "native")
+        self.assertIsNone(server.video_mode({"arch": "ernie5_5", "vision": {}}))
+        self.assertIsNone(server.video_mode({"arch": "ernie5_5"}))
+
+    def test_the_explicit_knob_wins_both_ways(self):
+        self.assertEqual(server.video_mode({"arch": "qwen4exp", "vision": {"video_mode": "native"}}), "native")
+        self.assertEqual(server.video_mode({"arch": "ernie5_5", "vision": {"video_mode": "frames"}}), "frames")
+        # the older "video": "native" is an explicit request too, and still forces the old path for Qwen
+        self.assertEqual(server.video_mode({"arch": "qwen4exp", "vision": {"video": "native"}}), "native")
+
+    def test_an_unknown_mode_is_refused(self):
+        with self.assertRaises(ValueError):
+            server.video_mode({"arch": "qwen4exp", "vision": {"video_mode": "chunks"}})
+
+
+if __name__ == "__main__":
+    unittest.main()

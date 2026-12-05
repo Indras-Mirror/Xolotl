@@ -160,7 +160,15 @@ VIDEO_PARTS = ("input_video", "video_url")
 VIDEO_NATIVE: dict | None = None
 VIDEO_LOAD = None
 VIDEO_PIXELS = 25165824           # Qwen4 video_preprocessor_config.json size.longest_edge (t x h x w budget)
+# Frame video (local, Indra's Mirror): a Qwen M-RoPE model (Qwen3-VL style vision, <|video_pad|>, no temporal M-RoPE
+# positions for native video) reads a video correctly when it arrives as ordinary pictures, one per second, each
+# preceded by "<t seconds>".  Set by the server from the run config's vision section, "video_mode": "frames" (the
+# default for qwen4exp / qwen35moe): "video_fps" 1.0, "video_max_frames" 32, the frames kept under ~300 vision tokens.
+VIDEO_FRAMES: dict | None = None
+VIDEO_FRAME_TOKENS = 300          # a frame's area budget: tokens x 32 x 32 pixels
+VIDEO_FRAME_LONG_SIDE = 640       # and its long side, whichever is smaller
 _video_cache: "OrderedDict[str, tuple]" = OrderedDict()
+_frame_cache: "OrderedDict[tuple, list]" = OrderedDict()
 _video_lock = threading.Lock()
 
 
@@ -230,6 +238,72 @@ def _video_items(source: str) -> list:
         items.append({"type": "text", "text": f"<{t:.1f} seconds>"})
         items.append({"type": "video", "chunk": k, "chunks": (n + 1) // 2,
                       "source": "data:video/mp4;base64," + base64.b64encode(mp4).decode() if k == 0 else None})
+    return items
+
+
+def _frame_items(source: str) -> list:
+    """A video source -> template items: "<t seconds>" text then an ordinary image item per sampled frame, in order.
+    The frames are scaled under the picture budget (300 vision tokens, long side 640) and capped at max_frames, evenly
+    across the duration; each is a PNG data: URL, the form the server's image path already reads."""
+    import base64
+    import hashlib
+    import math
+    import subprocess
+    import tempfile
+    cfg = VIDEO_FRAMES or {}
+    data = VIDEO_LOAD(source) if VIDEO_LOAD else b""
+    if not data:
+        raise ValueError("the video could not be read")
+    fps = float(cfg.get("video_fps") or 1.0)
+    if not fps > 0:
+        raise ValueError("vision.video_fps must be above zero")
+    cap = max(1, int(cfg.get("video_max_frames") or 32))
+    budget = max(32 * 32, int(cfg.get("frame_max_pixels") or VIDEO_FRAME_TOKENS * 32 * 32))
+    key = (hashlib.sha256(data).hexdigest(), fps, cap, budget)
+    with _video_lock:
+        frames = _frame_cache.get(key)
+        if frames is not None:
+            _frame_cache.move_to_end(key)
+    if frames is None:
+        with tempfile.TemporaryDirectory(prefix="xolotl-frames-") as td:
+            src = os.path.join(td, "in")
+            Path(src).write_bytes(data)
+            try:
+                size = _ffprobe(src, "stream=width,height")
+                w, h = int(size[0]), int(size[1])
+                duration = _ffprobe(src, "format=duration")
+                dur = float(duration[0]) if duration else float(_ffprobe(src, "stream=duration")[0])
+            except (ValueError, IndexError) as e:
+                if "ffmpeg" in str(e):
+                    raise
+                raise ValueError("the video could not be read (no size or duration)") from None
+            if not (w > 0 and h > 0 and dur > 0):
+                raise ValueError("the video could not be read (no size or duration)")
+            n = min(cap, max(1, int(math.floor(dur * fps + 0.5))))    # frames; a long video is sampled sparser
+            rate = n / dur                                             # evenly across the whole duration
+            scale = min(1.0, math.sqrt(budget / float(w * h)), VIDEO_FRAME_LONG_SIDE / float(max(w, h)))
+            tw, th = max(2, int(w * scale) // 2 * 2), max(2, int(h * scale) // 2 * 2)
+            try:
+                r = subprocess.run(["ffmpeg", "-v", "error", "-i", src, "-an", "-vf", f"fps={rate:.6f},scale={tw}:{th}",
+                                    "-frames:v", str(n), os.path.join(td, "f%04d.png")],
+                                   capture_output=True, text=True, timeout=900)
+            except FileNotFoundError:
+                raise ValueError("reading a video needs ffmpeg installed") from None
+            if r.returncode != 0:
+                raise ValueError("the video could not be read: " + (r.stderr.strip()[-200:] or "ffmpeg failed"))
+            files = sorted(Path(td).glob("f*.png"))
+            if not files:
+                raise ValueError("the video has no frames")
+            frames = [(k / rate, "data:image/png;base64," + base64.b64encode(f.read_bytes()).decode())
+                      for k, f in enumerate(files)]
+        with _video_lock:
+            _frame_cache[key] = frames
+            while len(_frame_cache) > 4:
+                _frame_cache.popitem(last=False)
+    items = []
+    for t, url in frames:
+        items.append({"type": "text", "text": f"<{t:.1f} seconds>"})
+        items.append({"type": "image", "source": url})
     return items
 
 
@@ -362,8 +436,10 @@ def _parts_of(content, cache_marker=None):
     for part in content:
         if not isinstance(part, dict):
             continue
-        if VIDEO_NATIVE is not None and part.get("type") in VIDEO_PARTS:   # local: Qwen native video, chunk by chunk
-            items.extend(_video_items(_image_source(part)))
+        if part.get("type") in VIDEO_PARTS and (VIDEO_FRAMES is not None or VIDEO_NATIVE is not None):
+            # local: a video as timestamped frames (Qwen M-RoPE), else the native 2-frame chunks
+            items.extend(_frame_items(_image_source(part)) if VIDEO_FRAMES is not None
+                         else _video_items(_image_source(part)))
             continue
         if part.get("type") in IMAGE_PARTS:
             item = {"type": "image", "source": _image_source(part)}
