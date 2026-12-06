@@ -165,6 +165,9 @@ VIDEO_PIXELS = 25165824           # Qwen4 video_preprocessor_config.json size.lo
 # preceded by "<t seconds>".  Set by the server from the run config's vision section, "video_mode": "frames" (the
 # default for qwen4exp / qwen35moe): "video_fps" 1.0, "video_max_frames" 32, the frames kept under ~300 vision tokens.
 VIDEO_FRAMES: dict | None = None
+# With native video on: the settings of the timestamped-frames fallback, used for a video the native path cannot prepare
+# (its re-encode at the exact rate fails, an odd stream); "video_frames_fps" / "video_frames_max" in the vision section.
+VIDEO_FRAMES_FALLBACK: dict | None = None
 VIDEO_FRAME_TOKENS = 300          # a frame's area budget: tokens x 32 x 32 pixels
 VIDEO_FRAME_LONG_SIDE = 640       # and its long side, whichever is smaller
 _video_cache: "OrderedDict[str, tuple]" = OrderedDict()
@@ -241,7 +244,7 @@ def _video_items(source: str) -> list:
     return items
 
 
-def _frame_items(source: str) -> list:
+def _frame_items(source: str, settings: dict | None = None) -> list:
     """A video source -> template items: "<t seconds>" text then an ordinary image item per sampled frame, in order.
     The frames are scaled under the picture budget (300 vision tokens, long side 640) and capped at max_frames, evenly
     across the duration; each is a PNG data: URL, the form the server's image path already reads."""
@@ -250,7 +253,7 @@ def _frame_items(source: str) -> list:
     import math
     import subprocess
     import tempfile
-    cfg = VIDEO_FRAMES or {}
+    cfg = settings if settings is not None else (VIDEO_FRAMES or {})
     data = VIDEO_LOAD(source) if VIDEO_LOAD else b""
     if not data:
         raise ValueError("the video could not be read")
@@ -438,8 +441,17 @@ def _parts_of(content, cache_marker=None):
             continue
         if part.get("type") in VIDEO_PARTS and (VIDEO_FRAMES is not None or VIDEO_NATIVE is not None):
             # local: a video as timestamped frames (Qwen M-RoPE), else the native 2-frame chunks
-            items.extend(_frame_items(_image_source(part)) if VIDEO_FRAMES is not None
-                         else _video_items(_image_source(part)))
+            src = _image_source(part)
+            if VIDEO_FRAMES is not None:
+                items.extend(_frame_items(src))
+            else:
+                try:
+                    items.extend(_video_items(src))
+                except ValueError as e:
+                    if "could not be read" in str(e) or "needs ffmpeg" in str(e):
+                        raise
+                    print(f"[strata] native video could not be prepared ({e}); reading it as timestamped frames", flush=True)
+                    items.extend(_frame_items(src, VIDEO_FRAMES_FALLBACK or {}))
             continue
         if part.get("type") in IMAGE_PARTS:
             item = {"type": "image", "source": _image_source(part)}

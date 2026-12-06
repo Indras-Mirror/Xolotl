@@ -10914,8 +10914,9 @@ QWEN_MROPE_ARCHS = ("qwen4exp", "qwen35moe")
 def video_mode(cfg: dict) -> str | None:
     """How a request's video part is read: "av" (an omni encoder's mtmd, `vision.av`), "frames" (the Qwen M-RoPE
     layout: "<t seconds>" + a picture per frame), "native" (the 2-frame <|video_pad|> chunks), or None (left out, as
-    before).  `vision.video_mode` says it outright; without it the Qwen M-RoPE families get "frames" and every other
-    model keeps what its config asked for (native only when `vision.video` is "native")."""
+    before).  `vision.video_mode` says it outright; without it Qwen4 (qwen4exp) gets "native" (the reference layout, 6 Dec:
+    Mal), the other Qwen M-RoPE families "frames", and every other model keeps what its config asked for (native only when
+    `vision.video` is "native").  With "native" a video the native path cannot prepare falls back to frames (frontend)."""
     vision = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else None
     if vision is None:
         return None
@@ -10928,7 +10929,10 @@ def video_mode(cfg: dict) -> str | None:
         if mode not in ("frames", "native"):
             raise ValueError(f'vision.video_mode must be "frames" or "native", not {mode!r}')
         return mode
-    if (cfg.get("arch") or "qwen4exp") in QWEN_MROPE_ARCHS:
+    arch = cfg.get("arch") or "qwen4exp"
+    if arch == "qwen4exp":
+        return "native"
+    if arch in QWEN_MROPE_ARCHS:
         return "frames"
     return "native" if vision.get("video") == "native" else None
 
@@ -11387,6 +11391,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.VIDEO_PARTS
         _fe.VIDEO_NATIVE = {k: cfg["vision"][k] for k in ("video_fps", "video_max_frames") if k in cfg["vision"]}
         _fe.VIDEO_NATIVE["frame_max_pixels"] = (Vision.token_limit(cfg["vision"]) or 1024) * 32 * 32
+        _fe.VIDEO_FRAMES_FALLBACK = {new: cfg["vision"][old] for old, new in (("video_frames_fps", "video_fps"),
+                                     ("video_frames_max", "video_max_frames")) if old in cfg["vision"]}
         _fe.VIDEO_LOAD = Vision.load
     # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"

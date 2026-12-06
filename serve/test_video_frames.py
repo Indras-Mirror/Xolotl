@@ -118,10 +118,11 @@ class Frames(unittest.TestCase):
 
 
 class Mode(unittest.TestCase):
-    def test_qwen_mrope_families_default_to_frames(self):
-        for arch in ("qwen4exp", "qwen35moe"):
-            self.assertEqual(server.video_mode({"arch": arch, "vision": {}}), "frames")
-        self.assertEqual(server.video_mode({"vision": {}}), "frames")      # no arch: served as qwen4exp
+    def test_qwen4_defaults_to_native_other_qwen_mrope_to_frames(self):
+        # 6 Dec (Mal): Qwen4 reads video natively by default (the reference layout); frames stay the fallback / option
+        self.assertEqual(server.video_mode({"arch": "qwen4exp", "vision": {}}), "native")
+        self.assertEqual(server.video_mode({"vision": {}}), "native")      # no arch: served as qwen4exp
+        self.assertEqual(server.video_mode({"arch": "qwen35moe", "vision": {}}), "frames")
 
     def test_an_omni_encoder_keeps_its_av_path(self):
         self.assertEqual(server.video_mode({"arch": "lfm3", "vision": {"av": True, "video_mode": "frames"}}), "av")
@@ -144,3 +145,29 @@ class Mode(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NativeFallback(unittest.TestCase):
+    """With native video on, a video the native path cannot prepare is read as timestamped frames instead."""
+    def setUp(self):
+        self.saved = (fe.IMAGE_PARTS, fe.VIDEO_FRAMES, fe.VIDEO_NATIVE, fe.VIDEO_FRAMES_FALLBACK)
+        fe.IMAGE_PARTS = fe.IMAGE_PARTS + fe.VIDEO_PARTS
+        fe.VIDEO_FRAMES, fe.VIDEO_NATIVE, fe.VIDEO_FRAMES_FALLBACK = None, {}, {"video_fps": 0.5}
+
+    def tearDown(self):
+        fe.IMAGE_PARTS, fe.VIDEO_FRAMES, fe.VIDEO_NATIVE, fe.VIDEO_FRAMES_FALLBACK = self.saved
+
+    def test_a_native_failure_falls_back_to_frames(self):
+        frames = [{"type": "text", "text": "<0.0 seconds>"}, {"type": "image", "source": "data:image/png;base64,AA=="}]
+        with mock.patch.object(fe, "_video_items", side_effect=ValueError("re-encode failed")), \
+             mock.patch.object(fe, "_frame_items", return_value=frames) as fr:
+            content = convert({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}})
+        self.assertEqual(fr.call_args[0][1], {"video_fps": 0.5})
+        self.assertEqual([p.get("type") for p in content if p.get("type") in ("image", "video")], ["image"])
+
+    def test_an_unreadable_video_is_still_refused(self):
+        with mock.patch.object(fe, "_video_items", side_effect=ValueError("the video could not be read")), \
+             mock.patch.object(fe, "_frame_items") as fr:
+            with self.assertRaises(ValueError):
+                convert({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}})
+        fr.assert_not_called()

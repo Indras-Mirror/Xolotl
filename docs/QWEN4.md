@@ -31,6 +31,11 @@ and the verify window's flag drain no longer goes through a host callback per la
 
 Gauntlet (9 hidden-test-graded agentic tasks, one run) on v2.2 with the Loop add-on + DFlash2: 7 / 9 solved, 239 tok/s.
 
+**Video:** Qwen4 reads a video natively by default (Qwen's reference layout: 2 frames a second, each frame pair one picture
+with its time in the prompt). `"video_mode": "frames"` in the config's `vision` section reads it as timestamped pictures
+(1 a second, up to 32) instead, and a video the native path cannot prepare falls back to frames by itself
+(`video_frames_fps` / `video_frames_max` set that fallback).
+
 ## Status 6 Dec 2026: v2 = clean XQ + the uncensoring at run time (`--abl-proj`)
 
 **[IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** v2:
