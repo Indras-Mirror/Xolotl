@@ -1,5 +1,36 @@
 # Qwen 4
 
+## 6 Dec 2026 (evening): v2.2 file, DFlash2 drafting, faster Loop add-on
+
+**v2.2** (`Qwen4-35B-A3B-XQ-24GB-v2.2.gguf` on [the HF repo](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)):
+same 24 GB core and sidecars as v2.1, bits re-allocated after an agentic-coding probe. With `--abl-proj`: KL vs the original
+Q8_0 0.117 (v2.1 0.118), p99 1.48 (1.59), PPL 6.345 (original 6.381), 0 / 100 harmful refused. On the probe itself v2.2 and
+v2.1 are level within noise; a follow-up allocation is being tested (the HF card has the full table).
+
+**DFlash2 for Qwen4** (RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter):
+pack it once with `python tools/dflash2_pack.py model.safetensors config.json qwen4-dflash2.pack` (the drafter repo's two files),
+then add to the serve command
+
+```
+--draft dflash2 --draft-model qwen4-dflash2.pack --draft-tap block-input --spec 8 --draft-conf 0.35
+```
+
+(`--mtp` stays: it is the fallback drafter, and DFlash2 is off without it - the engine says so). Drafts only propose
+tokens and the model checks every one, so output quality is unchanged. One RTX 4090, v2.1 file, `--abl-proj` on:
+
+| setup | decode |
+|---|---|
+| MTP drafts, 8K / 32K prompt | 192 / 208 tok/s |
+| DFlash2, 8K / 32K prompt | 223 / 253 tok/s |
+| Loop add-on (`--loop-passes 2`) + DFlash2, 2K prompt, before / after this release's kernels | 173 / **203** tok/s |
+
+The Loop add-on (Niko1221's `Qwen4-35B-A3B-Loop.safetensors`) got three kernel changes: the hyper-connection read for
+Qwen4's 2048/256 shape runs the tuned path, the loop LoRAs read their weights once per window instead of once per row,
+and the verify window's flag drain no longer goes through a host callback per layer. Off-switches for A/Bs:
+`XOLOTL_LOOP_LORA_MULTI=0`, `XOLOTL_FLAGB_DRAIN=0`, `STRATA_GR_V3=0`.
+
+Gauntlet (9 hidden-test-graded agentic tasks, one run) on v2.2 with the Loop add-on + DFlash2: 7 / 9 solved, 239 tok/s.
+
 ## Status 6 Dec 2026: v2 = clean XQ + the uncensoring at run time (`--abl-proj`)
 
 **[IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** v2:
