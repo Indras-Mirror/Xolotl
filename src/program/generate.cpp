@@ -7575,7 +7575,14 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
         // to hold back is the windows - and `free_b` has already lost the drafter.
-        const int64_t room = stage_room(st.dev, true, false);
+        int64_t room = stage_room(st.dev, true, false);
+#if defined(STRATA_HAVE_DFLASH2)
+        // Xolotl #173: --draft dflash2 binds its own draft head and logits on the last stage when serve starts, after
+        // this cache (as on one card, see mtp_bind above).  Unreserved, the cache took that room, the bind failed ("the
+        // draft vocabulary's head rows do not fit"), the pack stayed allocated and the KV stream then ran out of memory.
+        if (use_df2 && &st == last_st && st.head.loaded())
+            room = std::max<int64_t>(0, room - ((int64_t) mtp.bind_bytes(st.head.row_bytes(), n_vocab) + (48 << 20)));
+#endif
         const strata::core::OnDevice on(st.dev);
         {
             size_t fb = 0, tb = 0;
