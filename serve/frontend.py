@@ -402,6 +402,24 @@ def budget_effort(tokens) -> dict:
     return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else EFFORT["high"]}
 
 
+VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".avi", ".mkv", ".flv", ".wmv", ".m4v", ".ts", ".mts", ".mpg", ".mpeg", ".3gp")
+
+
+def _is_video_part(part: dict) -> bool:
+    """A video part: OpenAI/vLLM/llama.cpp's video types, or (Anthropic has no video block) an "image" block whose source is
+    a video - media_type video/*, or a url / path ending in a video extension (QuetzaCodetl sends a dropped video this way,
+    {"type": "image", "source": {"type": "url", "url": "file:///abs/clip.mp4"}}, for the native video path)."""
+    if part.get("type") in VIDEO_PARTS:
+        return True
+    if part.get("type") != "image" or not isinstance(part.get("source"), dict):
+        return False
+    src = part["source"]
+    if str(src.get("media_type", "")).startswith("video/"):
+        return True
+    loc = str(src.get("url") or src.get("path") or "").split("?")[0].lower()
+    return src.get("type") in ("url", "path", None) and loc.endswith(VIDEO_EXTENSIONS)
+
+
 def _has_image(content) -> bool:
     return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS for p in content)
 
@@ -439,7 +457,7 @@ def _parts_of(content, cache_marker=None):
     for part in content:
         if not isinstance(part, dict):
             continue
-        if part.get("type") in VIDEO_PARTS and (VIDEO_FRAMES is not None or VIDEO_NATIVE is not None):
+        if _is_video_part(part) and (VIDEO_FRAMES is not None or VIDEO_NATIVE is not None):
             # local: a video as timestamped frames (Qwen M-RoPE), else the native 2-frame chunks
             src = _image_source(part)
             if VIDEO_FRAMES is not None:

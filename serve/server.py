@@ -3598,8 +3598,12 @@ class Vision:
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
         if cfg.get("video") == "native" or cfg.get("video_mode") == "native":
-            # local: the frontend re-encoded it at this rate (2-frame chunks)
-            args += ["--video-fps", str(cfg.get("video_fps", 2.0))]
+            # local: the frontend already re-encoded the video at exactly the rate its chunk count was planned for
+            # (video_fps, or sparser for a long video: video_max_frames over the duration), so the reader takes EVERY
+            # frame of that file ("0" = the file's own rate).  Passing video_fps here made the reader resample a long
+            # video's sparse file back up to 2 fps (a 17-min clip: 1035 chunks read vs 384 planned -> "the prompt and its
+            # images do not match", 7 Dec).
+            args += ["--video-fps", "0"]
         return args
 
     def persistence_namespace(self) -> str:
