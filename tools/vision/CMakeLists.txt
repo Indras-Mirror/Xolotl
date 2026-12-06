@@ -110,7 +110,7 @@ if(NOT STRATA_VISION_HIP AND NOT STRATA_VISION_SYCL)
   else()
     add_custom_command(TARGET strata-vision POST_BUILD
       COMMAND ${CMAKE_COMMAND} -DTHAT=$<TARGET_FILE:strata-vision> -DALIAS=$<TARGET_FILE_DIR:strata-vision>/xolotl-vision
-              -P ${CMAKE_SOURCE_DIR}/cmake/alias.cmake)
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/alias.cmake)
   endif()
 endif()
 if(STRATA_VISION_HIP)
