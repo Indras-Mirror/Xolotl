@@ -8,6 +8,18 @@ What landed in Xolotl, newest first. The README keeps a one-line summary of each
 
 ## December 2026
 
+### Qwen4-35B-A3B: one main quant, lighter uncensor sidecar, native video by default, Gauntlet 8/9 (6 Dec, night)
+
+- **One file on HF:** `Qwen4-35B-A3B-XQ-24GB.gguf` (sha256 `00f4c52e...`) replaces v2.1 and v2.2. Bits inside the
+  24 GB core moved to layers 0-17, chosen on an agentic-coding probe; stock KL vs the original Q8_0 0.081 (top-1 91.8 %),
+  probe blend KL 0.042 (previous main 0.065).
+- **Sidecar strength 1.25** (was 1.5): 0/100 harmful refused, KL 0.102 vs 0.108; a screen of strength 1.0 (7/100
+  refused), a single global direction from another public build (30-45/100 refused on our prompts) and a combination
+  (5/100) all lost.
+- **Gauntlet** with Loop + DFlash2 on one 4090: 8/9 (score 8.00) with the sidecar, 4/9 (6.89) stock.
+- **Video:** Qwen4 reads videos natively by default (`227a7af33`); `"video_mode": "frames"` and the automatic fallback
+  read them as timestamped pictures.
+
 ### Qwen4-35B-A3B v2: clean XQ + `--abl-proj` sidecar; video as timestamped frames; Xolotl names on screen (5-6 Dec)
 
 - **v2 file:** the 24 GB XQ is now a clean quant of the original model, and the uncensoring ships as a sidecar applied at

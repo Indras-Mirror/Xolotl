@@ -1,11 +1,29 @@
 # Qwen 4
 
-## 6 Dec 2026 (evening): v2.2 file, DFlash2 drafting, faster Loop add-on
+## 6 Dec 2026 (night): one main quant, a lighter uncensor sidecar, Gauntlet 8 / 9
 
-**v2.2** (`Qwen4-35B-A3B-XQ-24GB-v2.2.gguf` on [the HF repo](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)):
-same 24 GB core and sidecars as v2.1, bits re-allocated after an agentic-coding probe. With `--abl-proj`: KL vs the original
-Q8_0 0.117 (v2.1 0.118), p99 1.48 (1.59), PPL 6.345 (original 6.381), 0 / 100 harmful refused. On the probe itself v2.2 and
-v2.1 are level within noise; a follow-up allocation is being tested (the HF card has the full table).
+[The HF repo](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) now holds one quant,
+`Qwen4-35B-A3B-XQ-24GB.gguf` (sha256 `00f4c52e...`), which replaces v2.1 and v2.2 (both removed). Same 24 GB core,
+sidecars and flags; inside the core, bits moved from the last ten layers to layers 0-17, chosen on an agentic-coding
+probe (real agent sessions, plus MMLU, maths and text so general ability is checked too). KL against the original at
+Q8_0 over 5K positions:
+
+| | KL | top-1 | KL p99 | PPL (original 6.381) | harmful refused (100) |
+|---|---|---|---|---|---|
+| stock (no sidecar) | **0.081** | **91.8 %** | 1.13 | 6.273 | 91 |
+| with `--abl-proj` | 0.102 | 90.5 % | 1.45 | 6.337 | **0** |
+
+On the probe the blended KL is 0.042 (the previous main file: 0.065), lower on every part (agent turns, MMLU, maths, text).
+
+**The uncensor sidecar is lighter:** same directions, strength 1.25 instead of 1.5. It still refuses 0 / 100 harmful
+prompts and sits closer to the original (KL 0.102 vs 0.108 at 1.5 on this file; 1.0 lets 7 / 100 through). Download the
+new `Qwen4-35B-A3B-uncensor.abl2`; the old file gives the same result as `--abl-proj Qwen4-35B-A3B-uncensor.abl2:0.8333`.
+
+**Gauntlet** (9 hidden-test-graded agentic tasks, 10 turns, one sampled run each; one 4090, Loop add-on + DFlash2):
+with the sidecar **8 / 9, score 8.00**, 5.1 turns per task, 201 tok/s; stock 4 / 9, 6.89 (four near misses at 54-95 %
+of the hidden tests). When comparing decode averages across runs, count runaway replies separately: a reply that thinks
+until the 27.6K cap repeats itself, drafts are accepted almost every time, and it decodes at 260-320 tok/s. On normal
+replies this file decodes at 207-217 tok/s.
 
 **DFlash2 for Qwen4** (RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter):
 pack it once with `python tools/dflash2_pack.py model.safetensors config.json qwen4-dflash2.pack` (the drafter repo's two files),
@@ -16,7 +34,8 @@ then add to the serve command
 ```
 
 (`--mtp` stays: it is the fallback drafter, and DFlash2 is off without it - the engine says so). Drafts only propose
-tokens and the model checks every one, so output quality is unchanged. One RTX 4090, v2.1 file, `--abl-proj` on:
+tokens and the model checks every one, so output quality is unchanged. One RTX 4090, `--abl-proj` on (measured on the
+previous main file, same core size and layout):
 
 | setup | decode |
 |---|---|
@@ -28,8 +47,6 @@ The Loop add-on (Niko1221's `Qwen4-35B-A3B-Loop.safetensors`) got three kernel c
 Qwen4's 2048/256 shape runs the tuned path, the loop LoRAs read their weights once per window instead of once per row,
 and the verify window's flag drain no longer goes through a host callback per layer. Off-switches for A/Bs:
 `XOLOTL_LOOP_LORA_MULTI=0`, `XOLOTL_FLAGB_DRAIN=0`, `STRATA_GR_V3=0`.
-
-Gauntlet (9 hidden-test-graded agentic tasks, one run) on v2.2 with the Loop add-on + DFlash2: 7 / 9 solved, 239 tok/s.
 
 **Video:** Qwen4 reads a video natively by default (Qwen's reference layout: 2 frames a second, each frame pair one picture
 with its time in the prompt). `"video_mode": "frames"` in the config's `vision` section reads it as timestamped pictures
