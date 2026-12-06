@@ -4959,28 +4959,47 @@ int main(int argc, char** argv) {
         {   // the hash constants of the model the table belongs to (qwen4exp.ple.*: llama.cpp's converter writes them; a
             // Qwen4-35B-A3B file has its own 10M-base vocab sizes and multipliers). Flash-Next's transcribed set is the
             // fallback for a table file without the arrays.
-            try {
-                strata::GgufFile pf(o.ple_gguf);
+            //
+            // A SPLIT GGUF KEEPS METADATA IN SHARD 1 ONLY.  A table-only shard (the ISTA GSQ-RCO n-gram GGUF, a
+            // llama.cpp -00002-of-000N file) has no qwen4exp.ple.* arrays, so reading them from --ple-gguf alone fell
+            // through to Flash-Next's 20M-base set: every 10M-base Qwen4 row is then hashed with the wrong modulus and
+            // offsets, half of the indices land past the table's 160M rows (read_row returns zeros for them) and the
+            // rest read the wrong row.  The table shard is tried first; the model's metadata is the next source.
+            auto read_consts = [&](const strata::GgufFile& pf, const std::string& where) -> int {
                 strata::MetaValue mv, ov, vv;
-                const bool have = pf.get_full("qwen4exp.ple.layer_multipliers", mv) &&
-                                  pf.get_full("qwen4exp.ple.head_offsets", ov) &&
-                                  pf.get_full("qwen4exp.ple.head_vocab_sizes", vv);
-                if (have) {
-                    if (mv.items.size() != (size_t) strata::kernels::NGRAM_SIZE ||
-                        ov.items.size() != (size_t) strata::kernels::PLE_N_HEADS ||
-                        vv.items.size() != (size_t) strata::kernels::PLE_N_HEADS) {
-                        std::fprintf(stderr, "strata generate: %s: qwen4exp.ple.* arrays have %zu / %zu / %zu items, the "
-                                             "engine hashes %d multipliers and %d heads\n", o.ple_gguf.c_str(),
-                                     mv.items.size(), ov.items.size(), vv.items.size(), strata::kernels::NGRAM_SIZE,
-                                     strata::kernels::PLE_N_HEADS);
-                        return 1;
-                    }
-                    for (int i = 0; i < strata::kernels::NGRAM_SIZE; ++i) ss.ple.consts.mult[i] = mv.items[(size_t) i].u;
-                    for (int i = 0; i < strata::kernels::PLE_N_HEADS; ++i) {
-                        ss.ple.consts.offset[i] = ov.items[(size_t) i].u;
-                        ss.ple.consts.vocab[i] = vv.items[(size_t) i].u;
-                    }
+                if (!(pf.get_full("qwen4exp.ple.layer_multipliers", mv) && pf.get_full("qwen4exp.ple.head_offsets", ov) &&
+                      pf.get_full("qwen4exp.ple.head_vocab_sizes", vv)))
+                    return 0;   // no PLE arrays here
+                if (mv.items.size() != (size_t) strata::kernels::NGRAM_SIZE ||
+                    ov.items.size() != (size_t) strata::kernels::PLE_N_HEADS ||
+                    vv.items.size() != (size_t) strata::kernels::PLE_N_HEADS) {
+                    std::fprintf(stderr, "strata generate: %s: qwen4exp.ple.* arrays have %zu / %zu / %zu items, the "
+                                         "engine hashes %d multipliers and %d heads\n", where.c_str(),
+                                 mv.items.size(), ov.items.size(), vv.items.size(), strata::kernels::NGRAM_SIZE,
+                                 strata::kernels::PLE_N_HEADS);
+                    return -1;
                 }
+                for (int i = 0; i < strata::kernels::NGRAM_SIZE; ++i) ss.ple.consts.mult[i] = mv.items[(size_t) i].u;
+                for (int i = 0; i < strata::kernels::PLE_N_HEADS; ++i) {
+                    ss.ple.consts.offset[i] = ov.items[(size_t) i].u;
+                    ss.ple.consts.vocab[i] = vv.items[(size_t) i].u;
+                }
+                return 1;
+            };
+            try {
+                int got = read_consts(strata::GgufFile(o.ple_gguf), o.ple_gguf);
+                if (got == 0 && !o.native_shards.empty()) {
+                    got = read_consts(strata::GgufFile(o.native_shards.front()), o.native_shards.front());
+                    if (got == 1)
+                        std::fprintf(stderr, "strata generate: %s carries no qwen4exp.ple.* arrays (a table-only shard); the "
+                                             "PLE hash constants come from the model's metadata shard %s\n",
+                                     o.ple_gguf.c_str(), o.native_shards.front().c_str());
+                    if (got == 0)
+                        std::fprintf(stderr, "strata generate: neither %s nor the model's metadata shard has "
+                                             "qwen4exp.ple.*; the PLE hash uses the built-in Flash-Next constants\n",
+                                     o.ple_gguf.c_str());
+                }
+                if (got < 0) return 1;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata generate: reading the PLE hash constants from %s: %s\n", o.ple_gguf.c_str(), e.what());
                 return 1;
