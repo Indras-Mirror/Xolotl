@@ -153,7 +153,7 @@ pruning; the Qwen models get MTP speculative decoding, and Qwen4-35B-A3B streams
 | [How Xolotl works](docs/xolotl/HOW_IT_WORKS.md)    | the three memory tiers, per-model engines, the server, the agent-loop work        |
 | [Will it run on my machine?](docs/WILL_IT_RUN.md)  | GPU, RAM and disk needs for DeepSeek-V4.1                                         |
 | [Benchmarks](docs/xolotl/BENCHMARKS.md)            | every measured number, exactness checks, how to measure your own PC               |
-| [Qwen 4](docs/QWEN4.md)                            | Qwen4-35B-A3B: our XQ-Abl file, speed, 1M context, running it in Xolotl            |
+| [Qwen 4](docs/QWEN4.md)                            | Qwen4-35B-A3B: our XQ file, speed, 1M context, how to run it, why it quantises badly |
 | [Think-less edits](docs/WSP.md)                    | Concept's weight-space programming, our MoE fits, Looped-Qwen3.8-27B              |
 | [Looped adapters](docs/LOOPED_ADAPTERS.md)         | recurrent-depth adapters for DeepSeek-V4.1 and Qwen3.8-Flash-Next: port, gates, results |
 | [Changelog](docs/xolotl/CHANGELOG.md)              | everything that landed, newest first, with the PR numbers and who did it          |

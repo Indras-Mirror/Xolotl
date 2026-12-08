@@ -1,5 +1,62 @@
 # Qwen 4
 
+## 8-9 Dec 2026: why Qwen4 is hard to quantise, TQP3 / TQP4, a ~10 GB-core file
+
+**The routing sits on a knife edge.** Qwen4's top-8 routing weights are nearly flat, and the median gap between the
+8th and 9th router logits is 0.011-0.025: about the size of the noise any quantisation puts on those logits. Comparing
+the 24 GB XQ file with Q8_0 token by token, 25 % of tokens already pick a different expert set at layer 1 and 81 % by
+layer 20; a perturbation grows about 1.2x per layer.
+
+Two opt-in hooks (off by default) measure this. `XOLOTL_ROUTE_DUMP=FILE` records every layer's top-k through the
+verify-window graphs, and `XOLOTL_ROUTE_REPLAY=FILE` forces a recorded set (`XOLOTL_ROUTE_REPLAY_LAYERS=a-b` limits it to
+some layers; `XOLOTL_ROUTE_DUMP_X` also writes the router inputs). With Q8_0's routes forced onto the 24 GB file, its KL
+against Q8_0 falls from 0.075 to 0.015, so about 80 % of the KL is routing. Most of that comes from layers 10-39
+(forcing layers 0-9 alone removes 12 %).
+
+**But most of that KL costs nothing.** The engine is deterministic (Q8_0 vs Q8_0 on the same card: KL 0.00000). The
+same Q8_0 file run on an RTX 3060 and on an RTX 4090 differs by KL 0.103 (top-1 92.1 %), at the same perplexity
+(8.803 vs 8.816): the two cards' rounding alone flips 7 % of routes. The 24 GB file vs Q8_0 on the same text is KL
+0.150 with perplexity +1.6 %. So for Qwen4 we judge quants on perplexity and tasks; KL and route agreement are
+diagnostics.
+
+Tried and dropped (measured, no gain): a router correction trained on the quantised model's drift (any capacity
+memorises; held-out never improves), a random-sign block-Hadamard rotation of the experts (+4 % gate/up and +13 % down
+error at TQP3/TQP4), soft top-k boundaries (`XOLOTL_SOFT_ROUTE_EPS`, about 5 % lower KL, within noise), and a
+router-margin-weighted allocation (same ranking as plain error).
+
+**TQP4 and TQP3** (ggml types 150 and 151, 2.125 and 1.625 bpw) join TQP5/6/7: the same pair trellis at K = 4 and 3,
+CUDA decode and mmvq, parity tests passing. Mixing them with the XQ tiers pays most at 2-3 bpw of experts (21-41 % less
+weighted error than XQ alone at equal size). The first file is a mixed XQ + XQT Qwen4-35B with 7.0 GB of routed experts:
+
+| part | size |
+|---|---|
+| routed experts (XQ + XQT mix, mostly TQP3) | 7.0 GB |
+| dense, attention, shared expert, router, embeddings (Q8_0) | ~3 GB |
+| **core (on the GPU)** | **~10 GB** |
+| PLE table (IQ4_NL, read from RAM / disk) | ~11 GB |
+| GGUF on disk | 21 GB |
+
+Perplexity on our clean 24-window text: 6.464 vs Q8_0 6.376 (+1.4 %; the 24 GB file: 6.384). On an RTX 3060 alone it
+decodes at 67-81 tok/s with MTP drafts, and six greedy 2K-token generations showed no repetition loops. It is not
+released yet; a route-aware requant of the same map is running.
+
+**8 Dec, also:**
+
+- Qwen's updated MTP head (1207) packs and serves. DFlash2 stays the drafter: multi-turn prose / prose / code at
+  227 / 238 / 272 tok/s vs MTP alone 193 / 199 / 238.
+- nokeep's [Unbound](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-LoRA) kit runs **in situ on our XQ file**, no
+  merge and no requant: its output-head LoRA (`XOLOTL_HEAD_LORA=FILE.hlra`) cuts the CJK leak in non-Chinese replies
+  from 10/30 to 1/30 at +0.002 KL; its refusal bake loads as an `--abl-proj` sidecar (new formats: ABL3 with per-site
+  strengths, ABL4 for an exact stack of two sidecars); its dense LoRAs load through `XOLOTL_LORA_STACK=FILE.lst` (GDN
+  qkv / z / out, QSA q / k / v / o, shared expert). Our sidecar stacked with Unbound's bake and head fix: 0/100 harmful
+  refused, KL 0.108, CJK leak 0/30.
+- KV formats on Qwen4 (KV-only KL vs fp16, 5 x 1K tokens): int8 0.044, k8v4 0.056, q4_0 rotated 0.059, NVFP4
+  (simulated) 0.064, q4_0 unrotated 0.065. int8 stays the default: q4 is no faster and frees ~165 MiB at 32K.
+- A second card as an expert tier (`--peer-device 1`, RTX 3060 on Gen3 x4 behind the chipset, no P2P) holds every
+  expert on GPUs but decodes 6-8 % slower, so it stays off for Qwen4.
+- Load time 38 -> 18 s: the vision encoder starts beside the engine, and the KV host copy is pinned on transparent huge
+  pages (needs free 2 MiB blocks; a fragmented RAM gives ~33 s).
+
 ## 6 Dec 2026 (night): one main quant, a lighter uncensor sidecar, Gauntlet 8 / 9
 
 [The HF repo](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) now holds one quant,
