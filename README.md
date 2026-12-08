@@ -9,7 +9,7 @@
 > DeepSeek-V4.1, GLM-5.3-Flash, ERNIE-5.5-Flash, Inkling-2-Mini, LFM3-Omni and the dense Qwen3.8-27B (grown from Mirko
 > Perrone's port), plus the quantisation, expert tiering and serving behind every model here.
 
-> **Notices (5 Dec)**
+> **Notices (8 Dec)**
 > - **Qwen4-35B-A3B runs at 214-264 tok/s decode and 5.5-8.2K tok/s prefill on one RTX 4090** (5 Dec, MTP with
 >   `--mtp-q4 all`, GGUF on NVMe), and **its full 1M context fits the same card**: a 1.02M-token prompt reads at
 >   4,456 tok/s, all 8 needles recalled, then decodes at 124 tok/s ([table](docs/QWEN4.md#long-context-the-full-1m-on-one-4090-5-dec)). Our abliterated 24 GB XQ-Abl file is up at
@@ -25,18 +25,11 @@
 
 Every item with its numbers, PR links and credits: [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
-- **6 Dec** - **Qwen4-35B-A3B: one main quant** (`Qwen4-35B-A3B-XQ-24GB.gguf`, replaces v2.1 / v2.2): KL vs the original 0.081 stock, 0.102 uncensored with a lighter sidecar (still 0/100 refused); **Gauntlet 8/9** with the Loop add-on + DFlash2 at ~200 tok/s on one 4090; videos read natively by default (timestamped frames as the fallback). [docs/QWEN4.md](docs/QWEN4.md)
-- **6 Dec** - **Qwen4-35B-A3B v2**: a clean XQ file + the uncensoring as a run-time sidecar (`--abl-proj`): 0/100 harmful refused, 8/8 recall at 1.02M on one 4090, 198-220 tok/s decode; the engine and web UI say Xolotl. [docs/QWEN4.md](docs/QWEN4.md)
-- **5 Dec** - **Qwen4-35B-A3B at 1M context on one 4090**: a 1.02M-token prompt at 4,456 tok/s, 8/8 needles, 124 tok/s decode at that depth (182 at 127K, 213 at 7K); pictures through its mmproj. [docs/QWEN4.md](docs/QWEN4.md#long-context-the-full-1m-on-one-4090-5-dec)
-- **6 Dec** - **Qwen4-35B-A3B** [DFlash2 drafting](docs/QWEN4.md) (223 / 253 tok/s at 8K / 32K on one 4090) and faster Loop-add-on kernels (Loop + DFlash2 173 -> **203 tok/s**); Qwen3.8-Flash-Next DFlash2 now works under `--serve` and across a 2-GPU `--layer-split` (#173: 207-222 tok/s on one 4090, 149-156 on 4090 + 3060).
-- **5 Dec** - **Qwen4-35B-A3B** 24 GB XQ-Abl: **214-264 tok/s decode, 5.5-8.2K tok/s prefill** on one 4090; prompt-attention fix for its 16 query heads (recall past 2K tokens). [docs/QWEN4.md](docs/QWEN4.md)
-- **4 Dec** - **Qwen4-35B-A3B** day 0: weights in, `strata` builds at its shape (kernels retargeted from Flash-Next's widths), our [abliterated XQ quant](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) in the works with a size sweep; [docs/QWEN4.md](docs/QWEN4.md).
-- **4 Dec** - [Looped adapters](docs/LOOPED_ADAPTERS.md) run natively: Looped-DeepSeek-V4.1-Flash on our XQ V4 solves **6 of the first 9** of LiveCodeBench's 13 hardest vs stock's 4, with far fewer thinking tokens (full set running); Looped-Qwen3.8-Flash-Next ported too, but not a win on our Swift file. [Qwen 4](docs/QWEN4.md): the converter is ready.
-- **3 Dec** - Qwen3.8-27B long context on the tensor cores: decode at 115K **29.6 -> 61 tok/s**, a 115K prompt **192 -> 76 s**; Hy4-flash takes a second card as an expert tier (+19 % decode); MCP client and Hy4 tool-call fixes (#167-#169, Pybsama).
-- **2 Dec** - [Think-less edits](docs/WSP.md) loaded at run time: Concept Country's Qwen3.8-27B edit as a 0.8 MB LoRA (AIME 12/12 at 35 % fewer tokens), Looped-Qwen3.8-27B, and our own fits for Inkling-2-Mini (24 -> 26 of 30 AIME, -28 % tokens) and Qwen3.8-Flash-Next (-18 % tokens). Hy4-flash builds in-tree.
-- **26-29 Nov** - [ERNIE-5.5-Flash](docs/ERNIE.md) on its own engine: the [XQT-93 file](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored) scores **5.50/6** on Gauntlet v3-small, level with Qwen4-Max's API; [Ternary Bonsai 2.5 27B](docs/BONSAI.md) on `xolotl-dense` (4.50/6).
-- **21-28 Nov** - [Inkling-2-Mini](docs/INKLING.md) at **127 tok/s** and 512K on one 24 GB card, its [12 GB XQT](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQT-Uncensored) at 48 tok/s on a 3060; a second card as an expert tier (DS4.1 decode 25 -> 28-30); [LoRA training](docs/LORA_TRAINING.md) on one 4090; Windows fixes (#144-#154).
-- **7-19 Nov** - DeepSeek-V4.1 decode 42.7 tok/s on agent tasks, [fast mode](#fast-mode-deepseek-v41) and [Xolotl Direct](docs/XOLOTL_DIRECT.md); Qwen3.8-27B with DFlash2 at **204 tok/s**; [Muse Glimmer 30B](docs/GLIMMER.md) at 512K.
+- **8 Dec** - **Qwen4-35B-A3B:** Qwen's updated MTP head (1207) packs and serves; DFlash2 stays the drafter (it beats MTP on prose and code alike, 227-272 vs 193-238 tok/s multi-turn). nokeep's **Unbound** output-head fix runs **in situ on our XQ file** - no merge, no requant: CJK leak 10/30 replies -> **1/30** at +0.002 KL (`XOLOTL_HEAD_LORA`); its refusal bake loads as an `--abl-proj` sidecar (new per-site and stacked formats). KV formats measured on Qwen4: int8 stays the default. [docs/QWEN4.md](docs/QWEN4.md)
+- **4-6 Dec** - **Qwen4-35B-A3B, day 0 to one main quant:** a clean 24 GB XQ file (KL 0.081 vs the original) with the uncensoring as a run-time sidecar (0/100 refused, KL 0.102); **214-264 tok/s** decode and the **full 1M context on one 4090** (1.02M-token prompt at 4,456 tok/s, 8/8 needles); DFlash2 drafting; pictures and native video. [docs/QWEN4.md](docs/QWEN4.md)
+- **2-4 Dec** - [Looped adapters](docs/LOOPED_ADAPTERS.md) and [think-less edits](docs/WSP.md) at run time (Concept's 0.8 MB Qwen3.8-27B LoRA: AIME 12/12 at 35 % fewer tokens); Qwen3.8-27B long context on the tensor cores (115K decode 29.6 -> 61 tok/s); Hy4-flash with a second card as an expert tier (+19 %).
+- **26-29 Nov** - [ERNIE-5.5-Flash](docs/ERNIE.md) on its own engine (XQT-93 scores **5.50/6**, level with Qwen4-Max's API); [Ternary Bonsai 2.5 27B](docs/BONSAI.md) on `xolotl-dense`.
+- **7-28 Nov** - [Inkling-2-Mini](docs/INKLING.md) at 127 tok/s and 512K on one card; DeepSeek-V4.1 at 42.7 tok/s on agent tasks with [fast mode](#fast-mode-deepseek-v41) and [Xolotl Direct](docs/XOLOTL_DIRECT.md); Qwen3.8-27B + DFlash2 at 204 tok/s; [Muse Glimmer 30B](docs/GLIMMER.md) at 512K; [LoRA training](docs/LORA_TRAINING.md) on one 4090.
 
 ## Opt-in extras
 
