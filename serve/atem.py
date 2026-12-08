@@ -17,17 +17,27 @@ and a tool call as a message to the tool, in ATEM markup:
 `<|eom|>` ends a message with more to come (the reasoning, a call followed by another); `<|eot|>` ends the turn (a stop
 token, never in the text).  Parameter values are written as they are (strings raw, other types as JSON).
 
-The server's OutputParser (serve/frontend.py) reads the Qwen form - reasoning, `</think>`, the answer, and calls as
-`<tool_call><function=NAME><parameter=P>...`.  AtemTranslator rewrites Glimmer's text into that form as it streams
-(holding back only a marker or tag that is still arriving), and AtemOutputParser is the OutputParser behind it - as
-serve/dsml.py does for DeepSeek-V4.1.  So tool_choice, streamed arguments, the reasoning/answer split and the
+AtemTranslator splits Glimmer's channels and parses ATEM tool calls as it streams (holding back only a marker or tag
+that is still arriving).  AtemOutputParser consumes those structured items directly without round-tripping parameter
+values or `to=self` reasoning through OutputParser's Qwen tag scanner, while AtemTranslator.feed()/flush() still render
+the Qwen form for callers that want text.  So tool_choice, streamed arguments, the reasoning/answer split and the
 recovery rules behave for Glimmer as for the other families.
 """
 from __future__ import annotations
 
+import json
 import re
 
-from serve.frontend import CALL_START, FUNC_START, Event, OutputParser
+from serve.frontend import (
+    CALL_START,
+    FUNC_START,
+    Event,
+    OutputParser,
+    ToolCall,
+    _declared,
+    _tool_properties,
+    coerce_value,
+)
 
 START, MESSAGE, EOM, EOT, EOS = "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"
 SPECIALS = (START, MESSAGE, EOM, EOT, EOS)
@@ -63,8 +73,28 @@ def _atem_prefix(s: str) -> bool:
     return any(w.startswith(s) or s.startswith(w) for w in _ATEM_WORDS)
 
 
+def _render_call(name: str, params: list[tuple[str, str]], sep: bool) -> str:
+    """Format a parsed ATEM call in Qwen's tag spelling (for AtemTranslator's string API)."""
+    lead = "\n\n" if sep else ""
+    body = "".join(f"<parameter={key}>\n{value}\n</parameter>\n" for key, value in params)
+    return f"{lead}<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>\n"
+
+
+def _render_items(items: list[tuple[str, object]]) -> str:
+    parts: list[str] = []
+    for kind, payload in items:
+        if kind in ("reasoning", "text"):
+            parts.append(payload)
+        elif kind == "close_think":
+            parts.append(THINK_CLOSE)
+        else:
+            name, params, sep = payload
+            parts.append(_render_call(name, params, sep))
+    return "".join(parts)
+
+
 class AtemTranslator:
-    """Glimmer's turn text -> the Qwen form, a delta at a time.
+    """Glimmer's turn text -> structured items or the Qwen form, a delta at a time.
 
     thinking: the parser behind starts in the reasoning (the prompt ended at `<|start|>assistant`); otherwise the
     prompt ended in the answer's header (ANSWER_OPEN) and the text is the answer from the first token."""
@@ -76,32 +106,73 @@ class AtemTranslator:
         self.tool_state = "out"           # out | calls | invoke | param
         self.tool = None
         self.prev = None                  # the channel of the message that just ended
+        self.sep = False
         self.on_open = on_open            # called with each tool name an ATEM invoke opened
+        self.opened: set[str] = set()
+        self._call_name: str | None = None
+        self._call_sep: bool = False
+        self._call_params: list[tuple[str, str]] = []
+        self._param_name: str | None = None
+        self._param_buf: list[str] = []
 
     @property
     def held(self) -> str:
         return self.buf
 
-    def feed(self, delta: str) -> str:
+    def feed_items(self, delta: str) -> list[tuple[str, object]]:
         self.buf += delta
         return self._run(final=False)
 
-    def flush(self) -> str:
+    def flush_items(self, *, keep_unclosed: bool = True) -> list[tuple[str, object]]:
         out = self._run(final=True)
         if self.state == "tool" and self.tool_state in ("invoke", "param"):
-            # the turn ended inside a call (no closing tags): close it so the parser can judge it
-            out += ("\n</parameter>\n" if self.tool_state == "param" else "") + "</function>\n</tool_call>\n"
+            # On a natural stop, recover an unclosed call; on truncation (length/cancel/disconnect), drop it.
+            self._emit_invoke(out, keep_unclosed=keep_unclosed)
             self.tool_state = "out"
         return out
 
+    def feed(self, delta: str) -> str:
+        return _render_items(self.feed_items(delta))
+
+    def flush(self) -> str:
+        return _render_items(self.flush_items(keep_unclosed=True))
+
     # ------------------------------------------------------------------------------------------------
-    def _close(self, out: list[str]) -> None:
+    @staticmethod
+    def _append_text(out: list[tuple[str, object]], kind: str, text: str) -> None:
+        if not text:
+            return
+        if out and out[-1][0] == kind:
+            out[-1] = (kind, out[-1][1] + text)
+        else:
+            out.append((kind, text))
+
+    def _close(self, out: list[tuple[str, object]]) -> None:
         if not self.closed:
-            out.append(THINK_CLOSE)
+            out.append(("close_think", None))
             self.closed = True
 
-    def _run(self, final: bool) -> str:
-        out: list[str] = []
+    def _finish_param(self) -> None:
+        if self.tool_state == "param":
+            self._call_params.append((self._param_name, "".join(self._param_buf)))
+            self._param_name = None
+            self._param_buf = []
+            self.tool_state = "invoke"
+
+    def _emit_invoke(self, out: list[tuple[str, object]], *, keep_unclosed: bool = True) -> None:
+        if keep_unclosed:
+            self._finish_param()
+            name, params, sep = self._call_name, self._call_params, self._call_sep
+            self._call_name, self._call_sep, self._call_params = None, False, []
+            self._param_name, self._param_buf = None, []
+            if name:
+                out.append(("call", (name, params, sep)))
+        else:
+            self._call_name, self._call_sep, self._call_params = None, False, []
+            self._param_name, self._param_buf = None, []
+
+    def _run(self, final: bool) -> list[tuple[str, object]]:
+        out: list[tuple[str, object]] = []
         while self.buf:
             if self.state == "header":
                 if not self._header(out, final):
@@ -124,9 +195,9 @@ class AtemTranslator:
             if got is None:                     # an ordinary '<'
                 self._text("<", out)
                 self.buf = self.buf[1:]
-        return "".join(out)
+        return out
 
-    def _header(self, out: list[str], final: bool) -> bool:
+    def _header(self, out: list[tuple[str, object]], final: bool) -> bool:
         """Read `[<|start|>assistant][ to=R]<|message|>`; False when it is still arriving."""
         at = self.buf.find(MESSAGE)
         if at < 0:
@@ -183,23 +254,55 @@ class AtemTranslator:
         rest = rest.lstrip()
         return "to=".startswith(rest) or re.fullmatch(r"to=[^\s<]*\s*", rest) is not None
 
-    def _text(self, text: str, out: list[str]) -> None:
+    def _text(self, text: str, out: list[tuple[str, object]]) -> None:
         if not text:
             return
-        if self.state == "tool" and self.tool_state in ("out", "calls", "invoke"):
-            if text.strip() == "":
+        if self.state == "tool":
+            if self.tool_state == "param":
+                self._param_buf.append(text)
+                return
+            if self.tool_state in ("out", "calls", "invoke") and text.strip() == "":
                 return                          # the layout between tags
-        out.append(text)
+            self._append_text(out, "text", text)
+            return
+        if self.state == "self" and not self.closed:
+            self._append_text(out, "reasoning", text)
+        else:
+            self._append_text(out, "text", text)
 
-    def _end_message(self, out: list[str]) -> None:
+    def _end_message(self, out: list[tuple[str, object]]) -> None:
         if self.state == "tool" and self.tool_state in ("invoke", "param"):
-            out.append(("\n</parameter>\n" if self.tool_state == "param" else "") + "</function>\n</tool_call>\n")
+            self._emit_invoke(out, keep_unclosed=True)
         self.tool_state = "out"
         self.prev, self.state = self.state, "header"
 
-    def _marker(self, outl: list[str]):
+    def _marker(self, outl: list[tuple[str, object]]):
         """The marker / tag at the start of self.buf: True (consumed), "wait" (may still become one) or None (text)."""
         s = self.buf
+        if self.state == "tool" and self.tool_state == "param":
+            # Inside a parameter value, only message boundaries (<|eom|>, <|start|>) and </atem:parameter>
+            # act as structure; quoted <|message|>, <|eot|>, <|end_of_text|> and Qwen tags stay verbatim.
+            if s.startswith(EOM):
+                self.buf = s[len(EOM):]
+                self._end_message(outl)
+                return True
+            if s.startswith(START):
+                self.buf = s[len(START):]
+                self._end_message(outl)
+                self.buf = START + self.buf
+                self.state = "header"
+                return True
+            if any(m.startswith(s) for m in (EOM, START)):
+                return "wait"
+            gt = s.find(">")
+            if gt < 0:
+                return "wait" if _atem_prefix(s) else None
+            head = s[:gt + 1]
+            if _PARAM_END.fullmatch(head):
+                self.buf = s[gt + 1:]
+                self._finish_param()
+                return True
+            return None
         for m in (EOM, EOT, EOS, START, MESSAGE):
             if s.startswith(m):
                 self.buf = s[len(m):]
@@ -219,45 +322,39 @@ class AtemTranslator:
         if gt < 0:
             return "wait" if _atem_prefix(s) else None
         head = s[:gt + 1]
-        out = outl.append
         ts = self.tool_state
         if _PARAM_END.fullmatch(head):
-            if ts == "param":
-                self.buf, self.tool_state = s[gt + 1:], "invoke"
-                out("\n</parameter>\n")
-                return True
             return None
-        if ts == "param":
-            return None                         # inside a value only its closing tag means anything
         if _CALLS.fullmatch(head):
             self.buf, self.tool_state = s[gt + 1:], "calls"
             return True
         m = _INVOKE.fullmatch(head)
         if m:
             if ts == "invoke":
-                out("</function>\n</tool_call>\n")
+                self._emit_invoke(outl, keep_unclosed=True)
             name = m.group("name") or self.tool
-            if getattr(self, "sep", False):
-                out("\n\n")
-                self.sep = False
+            sep = bool(getattr(self, "sep", False))
+            self.sep = False
             self.buf, self.tool_state, self.tool = s[gt + 1:], "invoke", name
+            self._call_name, self._call_sep, self._call_params = name, sep, []
+            self.opened.add(name)
             if self.on_open is not None:
                 self.on_open(name)
-            out(f"<tool_call>\n<function={name}>\n")
             return True
-        if _PARAM.fullmatch(head) and ts == "invoke":
+        m = _PARAM.fullmatch(head)
+        if m and ts == "invoke":
             self.buf, self.tool_state = s[gt + 1:], "param"
-            out(f"<parameter={_PARAM.fullmatch(head).group('name')}>\n")
+            self._param_name, self._param_buf = m.group("name"), []
             return True
         if _INVOKE_END.fullmatch(head):
             if ts == "invoke":
+                self._emit_invoke(outl, keep_unclosed=True)
                 self.buf, self.tool_state = s[gt + 1:], "calls"
-                out("</function>\n</tool_call>\n")
                 return True
             return None
         if _CALLS_END.fullmatch(head):
             if ts == "invoke":
-                out("</function>\n</tool_call>\n")
+                self._emit_invoke(outl, keep_unclosed=True)
             if ts in ("calls", "invoke"):
                 self.buf, self.tool_state = s[gt + 1:], "out"
                 return True
@@ -266,7 +363,7 @@ class AtemTranslator:
 
 
 class AtemOutputParser(OutputParser):
-    """OutputParser for Muse Glimmer: its channels and ATEM calls are read as the template-form text they are."""
+    """OutputParser for Muse Glimmer: its channels and ATEM calls are read directly without Qwen tag round-tripping."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -288,17 +385,56 @@ class AtemOutputParser(OutputParser):
         as text it would read as the answer) - as serve/dsml.py does for DSML calls."""
         return super()._callable(name) or name in self.opened
 
+    def _emit_call(self, name: str, params: list[tuple[str, str]]) -> list[Event]:
+        """Emit a parsed ATEM call directly without round-tripping values through Qwen's tag scanner."""
+        out: list[Event] = []
+        if self.buf and (self.state == "content" or (self.state in ("call", "json") and self.scall is None)):
+            before = self.buf.rstrip("\n")
+            if before.strip():
+                out.append(Event("content", self._track(before)))
+            self.buf = ""
+            if self.state != "content":
+                self._reset_scan()
+        resolved = self.aliases.get(name, name)
+        props = _tool_properties(self.schemas.get(resolved))
+        args = {key: coerce_value(value, _declared(props.get(key)), self.notes) for key, value in params}
+        call = ToolCall(name=resolved, arguments=args)
+        if self.stream_tools:
+            out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", json.dumps(args, ensure_ascii=False), call=call))
+        out.append(Event("tool_call", call=call))
+        self.state, self.lead = "content", True
+        return out
+
+    def _apply(self, items: list[tuple[str, object]]) -> list[Event]:
+        out: list[Event] = []
+        for kind, payload in items:
+            if kind == "reasoning":
+                # Reasoning is delimited by Glimmer's channels (`to=self` .. `<|eom|>`),
+                # so literal `</think>` or `<tool_call>` inside it stays reasoning text.
+                out.append(Event("reasoning", payload))
+            elif kind == "close_think":
+                if self.state == "reasoning":
+                    self.state, self.lead, self.after_think = "content", True, False
+                    self.fence, self.line, self.ticks = "", "", 0
+            elif kind == "text":
+                out += super().feed(payload)
+            else:
+                name, params, _ = payload
+                out += self._emit_call(name, params)
+        return out
+
     def feed(self, delta: str):
-        return self._watch(super().feed(self.atem.feed(delta)))
+        return self._watch(self._apply(self.atem.feed_items(delta)))
 
     def finish(self, reason: str | None = None):
-        if reason not in (None, "stop") and self.atem.held:
+        normal = reason in (None, "stop")
+        if not normal and self.atem.held:
             self.atem.buf = ""              # cut inside a marker or tag: no text the model meant
-        rest = self.atem.flush()
-        out = self._watch(super().feed(rest) if rest else [])
+        out = self._watch(self._apply(self.atem.flush_items(keep_unclosed=normal)))
         out += self._watch(super().finish(reason))
         text = "".join(self._reasoning).strip()
-        if reason in (None, "stop") and text and not self._answered:
+        if normal and text and not self._answered:
             # the turn ended with thinking only (no to=user message): the thinking is the answer
             self._answered = True
             out.append(Event("content", text))
@@ -306,7 +442,7 @@ class AtemOutputParser(OutputParser):
 
     @property
     def clean(self) -> bool:
-        return not self.buf and not self.atem.held
+        return not self.buf and not self.atem.held and self.atem.tool_state not in ("invoke", "param")
 
 
 def to_atem_force(force: str | None) -> str | None:

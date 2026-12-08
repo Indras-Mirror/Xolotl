@@ -90,6 +90,81 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(to_atem_force("<tool_call>\n<function=get_weather>\n"),
                          ' to=get_weather<|message|><atem:function_calls>\n<atem:invoke name="get_weather">\n')
 
+    def test_param_values_keep_qwen_tags_odd_fences_and_quoted_markers(self):
+        import json
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}}}}]
+        values = {
+            "qwen closing tags": "before </parameter>\n</function>\n</tool_call> after",
+            "embedded qwen call": "<tool_call>\n<function=other>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+            "odd code fence": "```python\nx = 1",
+            "quoted glimmer markers": "markers: <|message|> and <|eot|> and <|end_of_text|>",
+            "empty string": "",
+        }
+        for label, value in values.items():
+            text = (' to=write<|message|><atem:function_calls>\n'
+                    '<atem:invoke name="write">\n'
+                    '<atem:parameter name="path">probe.txt</atem:parameter>\n'
+                    f'<atem:parameter name="content">{value}</atem:parameter>\n'
+                    '</atem:invoke>\n</atem:function_calls>')
+            for stream in (False, True):
+                for step in (1, 7, len(text)):
+                    with self.subTest(label=label, stream=stream, step=step):
+                        p = AtemOutputParser(thinking=True, tools=tools, stream_tools=stream, recover=True)
+                        evs = []
+                        for i in range(0, len(text), step):
+                            evs += p.feed(text[i:i + step])
+                        evs += p.finish("stop")
+                        calls = [e.call for e in evs if e.kind == "tool_call"]
+                        content = "".join(e.text for e in evs if e.kind == "content").strip()
+                        self.assertEqual([(c.name, c.arguments) for c in calls],
+                                         [("write", {"path": "probe.txt", "content": value})])
+                        self.assertEqual(content, "")
+                        if stream:
+                            arg_text = "".join(e.text for e in evs if e.kind == "tool_args")
+                            self.assertEqual(json.loads(arg_text), {"path": "probe.txt", "content": value})
+
+    def test_truncated_calls_dropped_on_non_stop_reasons(self):
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}}}}]
+        mid_param = (' to=write<|message|><atem:function_calls>\n'
+                     '<atem:invoke name="write">\n'
+                     '<atem:parameter name="path">a.txt</atem:parameter>\n'
+                     '<atem:parameter name="content">half-writ')
+        empty_invoke = ' to=write<|message|><atem:function_calls>\n<atem:invoke name="write">\n'
+        first_closed_second_cut = (
+            ' to=user<|message|>Working.<|eom|><|start|>assistant to=write<|message|><atem:function_calls>\n'
+            '<atem:invoke name="write">\n<atem:parameter name="path">a.txt</atem:parameter>\n'
+            '<atem:parameter name="content">ok</atem:parameter>\n</atem:invoke>\n'
+            '<atem:invoke name="write">\n<atem:parameter name="path">b.txt</atem:parameter>\n'
+            '<atem:parameter name="content">trun'
+        )
+        for reason in ("length", "cancel", "disconnect"):
+            with self.subTest(case="mid_param", reason=reason):
+                _, c, calls = parse(mid_param, thinking=True, tools=tools, reason=reason, step=5)
+                self.assertEqual((c.strip(), calls), ("", []))
+            with self.subTest(case="empty_invoke", reason=reason):
+                _, c, calls = parse(empty_invoke, thinking=True, tools=tools, reason=reason, step=5)
+                self.assertEqual((c.strip(), calls), ("", []))
+            with self.subTest(case="first_closed_second_cut", reason=reason):
+                _, c, calls = parse(first_closed_second_cut, thinking=True, tools=tools, reason=reason, step=5)
+                self.assertEqual(c.strip(), "Working.")
+                self.assertEqual(calls, [("write", {"path": "a.txt", "content": "ok"})])
+
+        # Natural stop still recovers a call whose closing tag was omitted at EOS
+        _, _, calls = parse(mid_param, thinking=True, tools=tools, reason="stop", step=5)
+        self.assertEqual(calls, [("write", {"path": "a.txt", "content": "half-writ"})])
+
+    def test_reasoning_channel_preserves_literal_think_close_tag(self):
+        text = (' to=self<|message|>Explain </think> clearly and mention <tool_call>.\n'
+                '<|eom|><|start|>assistant to=user<|message|>Final answer.')
+        for step in (1, 5, len(text)):
+            with self.subTest(step=step):
+                r, c, calls = parse(text, thinking=True, tools=WEATHER, step=step)
+                self.assertEqual(r, "Explain </think> clearly and mention <tool_call>.\n")
+                self.assertEqual(c, "Final answer.")
+                self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
