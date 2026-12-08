@@ -4,6 +4,15 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **8-9 Dec** - Trellis TQP4 (ggml 150, 2.125 bpw) and TQP3 (151, 1.625 bpw) : the pair trellis at K = 4 / 3 next to
+  TQP5/6/7, CUDA decode + mmvq, parity tests pass; `gguf_reader` / `iq_pack` know both. First file: a mixed XQ + XQT
+  Qwen4-35B at 7 GB of experts (~10 GB core): clean24 PPL 6.464 vs Q8_0 6.376
+- **8 Dec** - Qwen4 routing research hooks (opt-in, off by default) : `XOLOTL_ROUTE_DUMP` / `XOLOTL_ROUTE_REPLAY` (+ `_LAYERS`,
+  `_DUMP_X`) record or force the top-k routes through the verify-window graphs. Finding: Qwen4's top-8 sits on a knife
+  edge (rank-8/9 logit gap 0.01-0.02); forcing Q8_0's routes on the 24 GB XQ file cuts its KL 0.075 -> 0.015, and Q8_0 on
+  a 3060 vs a 4090 already differs by KL 0.10 at equal perplexity, so for Qwen4 judge quants on perplexity and tasks
+- **8 Dec** - Qwen4 load time 38 -> 18 s (vision starts beside the engine, KV host copy on THP); in-situ adapters
+  (head LoRA, stacked `--abl-proj`), `XOLOTL_SOFT_ROUTE_EPS` experiment (off)
 - **6 Dec, night** - Qwen4-35B-A3B: one quant, lighter sidecar : one file replaces v2.1 and v2.2; stock KL 0.081 (top-1 91.8 %);
   sidecar 1.25, 0/100 refused, KL 0.102; Gauntlet 8/9 (8.00) vs 4/9 (6.89)
 - **5-6 Dec** - Qwen4-35B-A3B v2: clean XQ, `--abl-proj` sidecar : 0/100 refused, KL 0.204 vs Q8_0 (0.194 without the sidecar), 8/8

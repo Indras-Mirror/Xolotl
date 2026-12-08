@@ -18,13 +18,14 @@
 >   Status and plan: [docs/QWEN4.md](docs/QWEN4.md).
 > - **A second card is an expert tier, not a layer split** (`--remote-device 1`, DeepSeek-V4.1 and ERNIE): keep it free
 >   while serving; a 12 GB card already running another model aborts the start.
-> - **XQT files are trellis-coded** (TQP5/6/7): they need Xolotl's engines, not upstream llama.cpp. Plain XQ files use
+> - **XQT files are trellis-coded** (TQP3/4/5/6/7): they need Xolotl's engines, not upstream llama.cpp. Plain XQ files use
 >   standard GGUF types.
 
 ## Latest
 
 Every item with its numbers, PR links and credits: [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
+- **8-9 Dec** - **Trellis TQP4 / TQP3** (2.125 / 1.625 bpw) join TQP5/6/7: mixed XQ + XQT files down to ~2 bpw of experts (first one: Qwen4-35B at ~10 GB core, PPL 6.464 vs 6.376). **Why Qwen4 compresses badly**: its top-8 routing sits on a knife edge; route dump/replay hooks (`XOLOTL_ROUTE_DUMP` / `_REPLAY`, off by default) measure it: Q8_0's routes forced on the 24 GB file cut KL 0.075 -> 0.015, and the same Q8_0 on two GPUs already differs by KL 0.10 at equal perplexity. Load time 38 -> 18 s. [CHANGELOG](docs/xolotl/CHANGELOG.md)
 - **8 Dec** - **Qwen4-35B-A3B:** Qwen's updated MTP head (1207) packs and serves; DFlash2 stays the drafter (it beats MTP on prose and code alike, 227-272 vs 193-238 tok/s multi-turn). nokeep's **Unbound** output-head fix runs **in situ on our XQ file** - no merge, no requant: CJK leak 10/30 replies -> **1/30** at +0.002 KL (`XOLOTL_HEAD_LORA`); its refusal bake loads as an `--abl-proj` sidecar (new per-site and stacked formats). KV formats measured on Qwen4: int8 stays the default. [docs/QWEN4.md](docs/QWEN4.md)
 - **4-6 Dec** - **Qwen4-35B-A3B, day 0 to one main quant:** a clean 24 GB XQ file (KL 0.081 vs the original) with the uncensoring as a run-time sidecar (0/100 refused, KL 0.102); **214-264 tok/s** decode and the **full 1M context on one 4090** (1.02M-token prompt at 4,456 tok/s, 8/8 needles); DFlash2 drafting; pictures and native video. [docs/QWEN4.md](docs/QWEN4.md)
 - **2-4 Dec** - [Looped adapters](docs/LOOPED_ADAPTERS.md) and [think-less edits](docs/WSP.md) at run time (Concept's 0.8 MB Qwen3.8-27B LoRA: AIME 12/12 at 35 % fewer tokens); Qwen3.8-27B long context on the tensor cores (115K decode 29.6 -> 61 tok/s); Hy4-flash with a second card as an expert tier (+19 %).
