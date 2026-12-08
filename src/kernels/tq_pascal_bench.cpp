@@ -48,7 +48,7 @@ T* dalloc(size_t n) {
 }
 
 const char* name_of(int t) {
-    return t == 144 ? "TQ2_T" : t == 145 ? "TQK6" : t == 146 ? "TQK7" : t == 147 ? "TQP5" : t == 148 ? "TQP6" : t == 149 ? "TQP7"
+    return t == 144 ? "TQ2_T" : t == 145 ? "TQK6" : t == 146 ? "TQK7" : t == 147 ? "TQP5" : t == 148 ? "TQP6" : t == 149 ? "TQP7" : t == 150 ? "TQP4" : t == 151 ? "TQP3"
          : t == 42 ? "Q2_0" : "?";
 }
 
@@ -254,7 +254,7 @@ uint16_t f_to_half_rn(float f) {   // round to nearest even, the GPU's __float2h
 
 // the weights of `rows` rows of `n` values, as floats (d * codebook, unrounded)
 std::vector<float> tqp_ref_weights(int t, const std::vector<uint8_t>& w, int64_t rows, int64_t n) {
-    const int K = t - 142;   // 147 -> 5, 148 -> 6, 149 -> 7
+    const int K = t == 150 ? 4 : t == 151 ? 3 : t - 142;   // 147 -> 5, 148 -> 6, 149 -> 7; Xolotl 150 -> 4, 151 -> 3
     const size_t bs = k::iq_row_bytes(t, 128);
     std::vector<float> out((size_t) (rows * n));
     for (size_t b = 0; b < (size_t) (rows * n / 128); ++b) {
@@ -426,14 +426,17 @@ int main(int argc, char** argv) {
     // Gyro-L's pair trellis (own generator): decode-once == per-column, then a reference from the format definition
     // (fp16 dequantizer bit for bit, decode kernels to 3e-2)
     std::mt19937 rng_p(19);
-    for (int t : {147, 148, 149}) {
+    for (int t : {147, 148, 149, 150, 151}) {
         check_mmvq(t, 2560, 67, s, rng_p);
         check_mmvq(t, 1024, 5, s, rng_p);
         check_tqp_reference(t, 2560, 67, s, rng_p);
         check_tqp_reference(t, 1024, 5, s, rng_p);
         check_grouped(t, t, 2560, 640, s, rng_p);   // the pair trellis in both roles, as its file has it (tqp6 / tqp6)
         check_grouped(t, t, 5120, 640, s, rng_p);
+        check_grouped(t, t, 2048, 512, s, rng_p);   // Qwen4-35B-A3B's expert shape (Zac)
     }
+    check_grouped(151, 150, 2048, 512, s, rng_p);   // Zac's mixed pairs: tqp3 gate/up + tqp4 down
+    check_grouped(150, 148, 2048, 512, s, rng_p);
     check_grouped(148, 146, 2560, 640, s, rng_p);
     check_grouped(145, 148, 2560, 640, s, rng_p);
     if (do_bench) bench(s, rng);

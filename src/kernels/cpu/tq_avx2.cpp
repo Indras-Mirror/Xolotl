@@ -376,18 +376,24 @@ bool tqp_old_kernel() {
 void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                       float* const* out, int r0, int r1) {
     if (tqp_old_kernel()) {   // A/B only: the state-table kernel (b9b4ae011)
-        if (kb == 5) rows_tqp_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
+        if (kb == 3) rows_tqp_t<3>(w, row_bytes, n, a, nt, out, r0, r1);
+        else if (kb == 4) rows_tqp_t<4>(w, row_bytes, n, a, nt, out, r0, r1);
+        else if (kb == 5) rows_tqp_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
         else if (kb == 6) rows_tqp_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
         else rows_tqp_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
         return;
     }
     if (nt == 1 && tqp_2row()) {
-        if (kb == 5) rows_tqp4_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
+        if (kb == 3) rows_tqp4_t<3>(w, row_bytes, n, a, nt, out, r0, r1);
+        else if (kb == 4) rows_tqp4_t<4>(w, row_bytes, n, a, nt, out, r0, r1);
+        else if (kb == 5) rows_tqp4_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
         else if (kb == 6) rows_tqp4_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
         else rows_tqp4_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
         return;
     }
-    if (kb == 5) rows_tqp3_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
+    if (kb == 3) rows_tqp3_t<3>(w, row_bytes, n, a, nt, out, r0, r1);
+        else if (kb == 4) rows_tqp3_t<4>(w, row_bytes, n, a, nt, out, r0, r1);
+        else if (kb == 5) rows_tqp3_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
     else if (kb == 6) rows_tqp3_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
     else rows_tqp3_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
 }

@@ -625,6 +625,8 @@ template<> struct TqInfo<146> { using block_t = block_tqk7; static constexpr int
 template<> struct TqInfo<147> { using block_t = block_tqp5; static constexpr int K = 5; };
 template<> struct TqInfo<148> { using block_t = block_tqp6; static constexpr int K = 6; };
 template<> struct TqInfo<149> { using block_t = block_tqp7; static constexpr int K = 7; };
+template<> struct TqInfo<150> { using block_t = block_tqp4; static constexpr int K = 4; };   // Xolotl TQP4 (8 Dec)
+template<> struct TqInfo<151> { using block_t = block_tqp3; static constexpr int K = 3; };   // Xolotl TQP3
 __device__ __forceinline__ float tq_h2f(uint32_t bits) { return __half2float(__ushort_as_half((unsigned short) bits)); }
 // the four unscaled weights of the step with state s: (a.x, a.y, b.x, b.y)
 __device__ __forceinline__ void tq_step(uint32_t s, float2& a, float2& b) {
@@ -840,6 +842,8 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
 STRATA_TQP_FMT(147)
 STRATA_TQP_FMT(148)
 STRATA_TQP_FMT(149)
+STRATA_TQP_FMT(150)
+STRATA_TQP_FMT(151)
 #undef STRATA_TQP_FMT
 
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
@@ -1476,9 +1480,13 @@ template<int TY> struct SplitTqp {
 template<> inline constexpr bool kSplit<147> = true;
 template<> inline constexpr bool kSplit<148> = true;
 template<> inline constexpr bool kSplit<149> = true;
+template<> inline constexpr bool kSplit<150> = true;
+template<> inline constexpr bool kSplit<151> = true;
 template<> struct Split<147> : SplitTqp<147> {};
 template<> struct Split<148> : SplitTqp<148> {};
 template<> struct Split<149> : SplitTqp<149> {};
+template<> struct Split<150> : SplitTqp<150> {};
+template<> struct Split<151> : SplitTqp<151> {};
 
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
 // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
@@ -3338,6 +3346,8 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 147: dq_tqp<147>(vx, ibs, y, tid); break;
         case 148: dq_tqp<148>(vx, ibs, y, tid); break;
         case 149: dq_tqp<149>(vx, ibs, y, tid); break;
+        case 150: dq_tqp<150>(vx, ibs, y, tid); break;
+        case 151: dq_tqp<151>(vx, ibs, y, tid); break;
         default: break;
     }
 }
@@ -3380,9 +3390,9 @@ bool is_iq(int t) {
     if (t == 10 || t == 39 || t == 143 || t == 19) return true;   // fork: Q2_K, MXFP4, PTQ1_0, IQ1_S (11 = Q3_K is upstream's)
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
 #ifdef STRATA_Q6K_EXPERTS
-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
+           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149 || t == 150 || t == 151;
 #else
-           t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
+           t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149 || t == 150 || t == 151;
 #endif
 }
 // values per block of the types the grouped expert kernels take (0 = none)
@@ -5479,6 +5489,8 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 147: return (size_t) (n / 128) * sizeof(block_tqp5);
         case 148: return (size_t) (n / 128) * sizeof(block_tqp6);
         case 149: return (size_t) (n / 128) * sizeof(block_tqp7);
+        case 150: return (size_t) (n / 128) * sizeof(block_tqp4);
+        case 151: return (size_t) (n / 128) * sizeof(block_tqp3);
         default: return 0;
     }
 }

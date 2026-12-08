@@ -43,9 +43,9 @@ int old_kbits(int t) {
 
 void check_predicates() {
     for (int t = 0; t < 300; ++t) {
-        const bool pair = t >= 147 && t <= 149;
+        const bool pair = t >= 147 && t <= 151;
         if (tq_supported(t) != (old_supported(t) || pair)) fail("tq_supported", t);
-        const int want_k = pair ? (t == 147 ? 5 : t == 148 ? 6 : 7) : old_kbits(t);
+        const int want_k = pair ? (t == 147 ? 5 : t == 148 ? 6 : t == 149 ? 7 : t == 150 ? 4 : 3) : old_kbits(t);
         if (tq_kbits(t) != want_k) fail("tq_kbits", t, tq_kbits(t));
         const size_t want_b = pair ? (size_t) (2 + 8 * want_k) : (size_t) (2 + 4 * want_k);
         if (tq_block_bytes(t) != want_b) fail("tq_block_bytes", t, (int) tq_block_bytes(t));
@@ -222,7 +222,7 @@ void check_type(int type, bool reference) {
 
 int main() {
     check_predicates();
-    for (int type : {147, 148, 149}) check_type(type, true);
+    for (int type : {147, 148, 149, 150, 151}) check_type(type, true);
     for (int type : {144, 145, 146}) check_type(type, false);
     std::printf("tqp_cpu_test: %d failures\n", g_fail);
     return g_fail ? 1 : 0;

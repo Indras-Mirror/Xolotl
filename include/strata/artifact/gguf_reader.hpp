@@ -143,6 +143,10 @@ inline const char* ggml_type_name(uint32_t t) {
         return "TQP6";
     case 149:
         return "TQP7";
+    case 150:   // Xolotl: TQP4 / TQP3 (pair trellis K = 4 / 3, 8 Dec 2026)
+        return "TQP4";
+    case 151:
+        return "TQP3";
     case kTypeF8E4M3:   // upstream's F8_E4M3 (43), told apart from MXFP8 by size (GgufFile::resolve_type43)
         return "F8_E4M3";
     default:
@@ -309,6 +313,14 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 149:
         elems = 128;
         bytes = 58;
+        return true;
+    case 150:   // TQP4
+        elems = 128;
+        bytes = 34;
+        return true;
+    case 151:   // TQP3
+        elems = 128;
+        bytes = 26;
         return true;
     default:
         return false;

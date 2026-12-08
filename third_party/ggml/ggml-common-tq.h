@@ -51,6 +51,18 @@ typedef struct {
     uint8_t  qs[8*7];         // 64 steps x 7 bits
 } block_tqp7;
 static_assert(sizeof(block_tqp7) == 58, "wrong tqp7 block size/padding");
+// Xolotl (8 Dec 2026): TQP4 (150, 2.125 bpw) and TQP3 (151, 1.625 bpw) - the same pair trellis with K = 4 / 3
+// (encoder tools/trellis/tqenc_pair*.hpp K=3/4; ids above the fork's 147-149).
+typedef struct {
+    uint16_t d;
+    uint8_t  qs[8*4];         // 64 steps x 4 bits
+} block_tqp4;
+static_assert(sizeof(block_tqp4) == 34, "wrong tqp4 block size/padding");
+typedef struct {
+    uint16_t d;
+    uint8_t  qs[8*3];         // 64 steps x 3 bits
+} block_tqp3;
+static_assert(sizeof(block_tqp3) == 26, "wrong tqp3 block size/padding");
 
 // device memory in a CUDA / HIP translation unit, ordinary host data everywhere else
 #if defined(__CUDACC__) || defined(__HIPCC__)

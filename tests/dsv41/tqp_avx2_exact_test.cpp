@@ -39,7 +39,7 @@ int main() {
     }
     const td::TqAct* ap[kc::kTqMaxTokens];
     for (int t = 0; t < kc::kTqMaxTokens; ++t) ap[t] = act[t].get();
-    for (int kb = 5; kb <= 7; ++kb) {
+    for (int kb = 3; kb <= 7; ++kb) {   // + Xolotl TQP3 / TQP4 (8 Dec)
         const size_t bsz = 2 + 8 * kb, rb = (size_t) (n / 128) * bsz;
         std::vector<uint8_t> w(rb * rows);
         for (auto& b : w) b = (uint8_t) rng();

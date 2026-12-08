@@ -159,7 +159,7 @@ const int16_t* tq_state_table_computed() {
 const int16_t* tq_state_table_for(int t) { return (t == kTqTypeK5X || t == kTqTypeK4X) ? tq_state_table_computed() : tq_state_table(); }
 
 bool tq_supported(int t) noexcept {
-    return t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149 ||
+    return t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149 || t == 150 || t == 151 ||
            t == kTqTypeK5X || t == kTqTypeK4X || t == kTqTypeK5T || t == kTqTypeK4T;
 }
 
@@ -169,7 +169,8 @@ int tq_kbits(int t) noexcept {
     if (t == 146 || t == 149) return 7;
     if (t == 145) return 6;
     if (t == 147 || t == kTqTypeK5X || t == kTqTypeK5T) return 5;
-    if (t == kTqTypeK4X || t == kTqTypeK4T) return 4;
+    if (t == kTqTypeK4X || t == kTqTypeK4T || t == 150) return 4;   // 150 = TQP4
+    if (t == 151) return 3;                                            // TQP3
     return 0;
 }
 
@@ -231,7 +232,9 @@ void tq_rows_scalar(int kb, const int16_t* tab, const uint8_t* w, size_t row_byt
 
 void tq_rows_scalar_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
                         float* const* out, int r0, int r1) {
-    if (kb == 5) rows_scalar_tqp_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
+    if (kb == 3) rows_scalar_tqp_t<3>(w, row_bytes, n, a, nt, out, r0, r1);
+    else if (kb == 4) rows_scalar_tqp_t<4>(w, row_bytes, n, a, nt, out, r0, r1);
+    else if (kb == 5) rows_scalar_tqp_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
     else if (kb == 6) rows_scalar_tqp_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
     else rows_scalar_tqp_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
 }
@@ -289,7 +292,7 @@ void tq_rows(TqIsa isa, int ggml_type, const uint8_t* w, size_t row_bytes, int n
     if (!tq_isa_ok(isa)) std::abort();   // a caller bug: asked for an ISA this CPU does not have
     const int16_t* tab = tq_state_table_for(ggml_type);
     const ActSet& s = unpack_all(act, n, nt);
-    if (ggml_type >= 147 && ggml_type <= 149) {   // Gyro-L pair trellis: the AVX2 pair kernel (scalar is the reference)
+    if (tq_pair_layout(ggml_type)) {   // Gyro-L pair trellis (147-151): the AVX2 pair kernel (scalar is the reference)
         const int kb = tq_kbits(ggml_type);
         rows_pair_on(isa, kb, w, row_bytes, n, s.ptr, nt, out, r0, r1);
         return;
@@ -312,7 +315,7 @@ void tq_gu_rows(TqIsa isa, int ggml_type, const uint8_t* blob, size_t gu_row, si
         up[t] = ubuf.data() + (size_t) t * nr;
     }
     const int kb = tq_kbits(ggml_type);
-    const bool pair = ggml_type >= 147 && ggml_type <= 149;   // Gyro-L pair trellis: its own kernels
+    const bool pair = tq_pair_layout(ggml_type);   // Gyro-L pair trellis (147-151): its own kernels
     auto rows = [&](const uint8_t* w, float* const* o) {
         if (pair) rows_pair_on(isa, kb, w, gu_row, n, s.ptr, nt, o, r0, r1);
         else rows_on(isa, kb, tab, w, gu_row, n, s.ptr, nt, o, r0, r1);
