@@ -121,8 +121,9 @@ Get a model:
   [GSQ build](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-GSQ-Uncensored) (152 GiB, mixed ternary /
   2-bit / 3-bit). Both cards have the download and Engram steps. Optional for V4: the
   [fast-mode](#fast-mode-deepseek-v41) sidecar (~40 GB), built once with `ds41_generate --build-shadow`.
-- **Qwen4-35B-A3B:** **[XQ-Abl 24 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** (the `.gguf`,
-  `pack-24/`, `mtp-rt/` and the expert profile; keep the GGUF on NVMe). Config: [docs/QWEN4.md](docs/QWEN4.md#long-context-the-full-1m-on-one-4090-5-dec).
+- **Qwen4-35B-A3B:** **[XQ 24 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** (the `.gguf`,
+  `--abl-proj` sidecar, `mtp-rt/` and `qwen4exp-40x256.bin`; pack once with `tools/iq_pack.py --compat-bf16` and keep the
+  GGUF on NVMe). Config: [docs/QWEN4.md](docs/QWEN4.md#long-context-the-full-1m-on-one-4090-5-dec).
 - **Qwen3.8-Flash-Next:** **[XQ 45 GB](https://huggingface.co/IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored)**
   (the two `.gguf` shards plus `pack-qfn45/`).
 - **Qwen3.8-27B:** any dense Qwen3.8-27B GGUF. `python tools/dense_setup.py --download UD-Q4_K_M --build --arch 89` fetches

@@ -123,19 +123,31 @@ Run it with `python3 -m serve.server --engine strata --config qwen4.json --port 
 ```json
 {"exe": "build-xolotl/strata", "tokenizer": "<pack>/tokenizer",
  "args": ["--pack", "<pack>", "--native", "<file>.gguf", "--ple-gguf", "<file>.gguf",
-          "--expert-profile", "<qwen4exp-40x256-basalt.bin>", "--expert-cache", "auto", "--prefill", "auto",
-          "--spec", "4", "--spec-min-p", "0.5", "--mtp", "<mtp folder>", "--mtp-q4", "all",
+          "--expert-profile", "<qwen4exp-40x256.bin>", "--expert-cache", "auto", "--prefill", "auto",
+          "--spec", "4", "--spec-min-p", "0.5", "--mtp", "<mtp-rt>", "--mtp-q4", "all",
           "--max-context", "1048576", "--kv", "int8", "--kv-resident", "32768",
           "--conversation-cache-mib", "8192", "--conversation-cache-min-tokens", "4096"],
  "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20}}
 ```
 
-The pack, the MTP folder (with `draft_vocab.bin`) and the expert profile are on the model card.
+The model card ships `Qwen4-35B-A3B-XQ-24GB.gguf`, `Qwen4-35B-A3B-uncensor.abl2`, `mtp-rt/` (with `dense.txt`,
+`dense.bin`, `experts.bin` and `draft_vocab.bin`), and `qwen4exp-40x256.bin`; it does not ship a pre-built `pack/`
+folder. Build `<pack>` once with `tools/iq_pack.py` (see below), and pass the `mtp-rt/` directory to `--mtp`, not an
+MTP `.gguf` (passing a `.gguf` fails with `cannot open <path>/dense.txt (run tools/mtp_rt.py)`).
+
+**AVX2 CPUs and `native_experts.txt`.** `strata` treats `--pack` as a native pack only when `native_experts.txt` is in
+that folder; without it, the engine reads `--pack` as the canonical Q2_0 pack whose CPU expert kernel requires AVX-512
+(`AVX512-VNNI` and `AVX512-VBMI`) and refuses to start on AVX2 CPUs (`cpu_require_expert_support`). Packing the GGUF
+(or an i-quant GGUF) once with `STRATA_GGUF_PY=<llama.cpp>/gguf-py python tools/iq_pack.py --gguf <file>.gguf --out pack
+--compat-bf16` writes `native_experts.txt`, so the pack takes the native path and runs on AVX2 CPUs as well. Add
+`--experts-bin` only if you also want a standalone `experts.bin` copy in `pack/` instead of reading experts from the
+GGUF shards in place.
 
 **Pictures.** The model's mmproj (`mmproj-Qwen4-35B-A3B-BF16.gguf`, 0.9 GB, the Qwen3-VL merger) works through
 `strata-vision` (`--vision` and a `"vision"` config section): a 1024x768 test invoice became 768 image tokens, read in
-0.5 s, every line of text and every shape right. Qwen 4 GGUFs name their pre-tokenizer `qwen4`; the reader now maps it to
-the identical `qwen35` one.
+0.5 s, every line of text and every shape right. Qwen 4 GGUFs name their pre-tokenizer `qwen4`; the reader maps it to
+the identical `qwen35` one (`tools/vision/gguf_meta.h`), so rebuild `strata-vision` from the same checkout (older
+builds fail with `unknown pre-tokenizer type: 'qwen4'`).
 
 **Video (native).** Add `"video": "native"` to the `"vision"` section and send a `video_url` / `input_video` part. The
 server reads it the way Qwen 4's own processor does: 2 frames a second (at most 768), scaled to the processor's pixel
@@ -202,9 +214,10 @@ query heads (Qwen4-35B has 16): every prompt token past the first read wrong row
   build stays Flash-Next. Pieces that were pinned to Flash-Next's widths (router 512 x 10, fused hyper-connection read,
   verify window, remote experts) now take the profile's (256 x 8, 2048 / 256).
 - pack the GGUF once: `STRATA_GGUF_PY=<llama.cpp>/gguf-py python tools/iq_pack.py --gguf Qwen4-35B-A3B-Q8_0.gguf --out pack
-  --compat-bf16`
+  --compat-bf16` (writes `native_experts.txt` for both AVX-512 and AVX2 CPUs; add `--experts-bin` only to also write a
+  standalone `experts.bin` copy).
 - MTP sidecar (needed for `--spec`): `tools/mtp_local.py` (MTP tensors from the HF safetensors) -> `tools/mtp_pack.py`
-  -> `tools/mtp_rt.py` -> a `--mtp DIR`.
+  -> `tools/mtp_rt.py` -> a `--mtp DIR` (pass that runtime directory containing `dense.txt`, not the MTP `.gguf`).
 - expert profile for the verify window: basalt's `data/profiles/qwen4exp-40x256.prof` with the 4-byte `STRP` magic
   prepended (credit jesdga95).
 - run (4090 = CUDA 0, 3060 = CUDA 1 as expert helper):
