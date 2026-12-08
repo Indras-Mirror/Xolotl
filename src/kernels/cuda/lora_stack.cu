@@ -109,8 +109,8 @@ bool lora_stack_load_env(int n_layers, std::string& summary, std::string& err) {
     if (cudaMalloc(&g_tmp, (size_t) kLsCount * kChunk * kMaxR * 4) != cudaSuccess) { err = "XOLOTL_LORA_STACK: scratch"; return false; }
     g_on = true;
     char buf[256];
-    std::snprintf(buf, sizeof buf, "%d deltas (qkv %d z %d out %d q %d k %d v %d o %d shg %d shu %d shd %d), %.1f MiB of VRAM, from %s",
-                  n, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8], counts[9],
+    std::snprintf(buf, sizeof buf, "%d deltas (qkv %d z %d out %d q %d k %d v %d o %d shg %d shu %d shd %d router %d), %.1f MiB of VRAM, from %s",
+                  n, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8], counts[9], counts[10],
                   bytes / 1048576.0, path);
     summary = buf;
     return true;

@@ -19,6 +19,7 @@
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/router_top10.hpp"
+#include "strata/kernels/lora_stack.hpp"
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/shared_expert.hpp"
@@ -429,6 +430,7 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 //      LEDGER L41 -> L42.
 project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
 strata::kernels::expert_keep_apply(b.logits, 1, g.n_expert, layer, stream);   // STRATA_EXPERT_KEEP (no-op when unset)
+strata::kernels::lora_stack_add(x, (int) g.n_embd, b.logits, (int) g.n_expert, layer, strata::kernels::kLsRouter, 1, stream);   // 8 Dec route correction
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router: 512 x 10 (Flash-Next's pinned kernel) or 256 x 8 (Qwen4-35B-A3B); anything else takes the
 // generic top-k kernel
@@ -483,6 +485,7 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     else
         bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w_router->data, logits, g.n_embd, g.n_expert, n, stream);
     expert_keep_apply(logits, n, g.n_expert, layer, stream);   // STRATA_EXPERT_KEEP (no-op when unset)
+    lora_stack_add(x, (int) g.n_embd, logits, (int) g.n_expert, layer, kLsRouter, n, stream);   // 8 Dec route correction
     router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream);
     return true;
 }

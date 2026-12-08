@@ -2763,6 +2763,60 @@ struct ColdTrace {
     }
 };
 ColdTrace g_cold;
+
+// 8 Dec (Qwen4 route-replay research, opt-in): the layer-major path's routing dump / override.  Records
+// {layer, pos, T, K} + ids int32[T*K] + weights f32[T*K]; pos = this layer's running token count (same corpus + chunking
+// on both runs -> same keys).  STRATA_DBG_ROUTE_DUMP=<file>, STRATA_DBG_ROUTE_OVERRIDE=<file>, ..._LAYERS=a-b.
+static void dbg_route_lm(int l, int32_t* ids, float* w, int64_t T, int64_t K, cudaStream_t cs) {
+    static const char* dpath = std::getenv("STRATA_DBG_ROUTE_DUMP");
+    static const char* opath = std::getenv("STRATA_DBG_ROUTE_OVERRIDE");
+    if (dpath == nullptr && opath == nullptr) return;
+    static std::FILE* df = dpath ? std::fopen(dpath, "wb") : nullptr;
+    struct Ovr { std::vector<int32_t> ids; std::vector<float> w; };
+    static std::map<std::pair<int32_t, int32_t>, Ovr> ovr = [] {
+        std::map<std::pair<int32_t, int32_t>, Ovr> mp;
+        const char* p = std::getenv("STRATA_DBG_ROUTE_OVERRIDE");
+        std::FILE* f = p ? std::fopen(p, "rb") : nullptr;
+        if (f == nullptr) return mp;
+        int lo = 0, hi = 1 << 20;
+        if (const char* r = std::getenv("STRATA_DBG_ROUTE_OVERRIDE_LAYERS")) std::sscanf(r, "%d-%d", &lo, &hi);
+        int32_t h[4];
+        while (std::fread(h, 4, 4, f) == 4) {
+            Ovr o; o.ids.resize((size_t) h[2] * h[3]); o.w.resize((size_t) h[2] * h[3]);
+            if (std::fread(o.ids.data(), 4, o.ids.size(), f) != o.ids.size()) break;
+            if (std::fread(o.w.data(), 4, o.w.size(), f) != o.w.size()) break;
+            if (h[0] >= lo && h[0] <= hi) mp[{h[0], h[1]}] = std::move(o);
+        }
+        std::fclose(f);
+        std::fprintf(stderr, "route override (layer-major): %zu records\n", mp.size());
+        return mp;
+    }();
+    static int64_t posl[256] = {};
+    const int32_t pos = (int32_t) posl[l & 255];
+    posl[l & 255] += T;
+    cudaStreamSynchronize(cs);
+    const size_t n = (size_t) (T * K);
+    if (df != nullptr) {
+        std::vector<int32_t> hid(n); std::vector<float> hw(n);
+        cudaMemcpy(hid.data(), ids, n * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hw.data(), w, n * 4, cudaMemcpyDeviceToHost);
+        const int32_t hd[4] = {(int32_t) l, pos, (int32_t) T, (int32_t) K};
+        std::fwrite(hd, 4, 4, df); std::fwrite(hid.data(), 4, n, df); std::fwrite(hw.data(), 4, n, df);
+        std::fflush(df);
+    }
+    if (!ovr.empty()) {
+        static int64_t n_app = 0, n_miss = 0;
+        auto it = ovr.find({(int32_t) l, pos});
+        if (it != ovr.end() && it->second.ids.size() == n) {
+            cudaMemcpy(ids, it->second.ids.data(), n * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(w, it->second.w.data(), n * 4, cudaMemcpyHostToDevice);
+            if ((++n_app & (n_app - 1)) == 0) std::fprintf(stderr, "route override (layer-major): %lld applied\n", (long long) n_app);
+        } else if ((++n_miss & (n_miss - 1)) == 0) {
+            std::fprintf(stderr, "route override (layer-major): %lld MISSED (layer %d pos %d T %lld)\n", (long long) n_miss, l, (int) pos, (long long) T);
+        }
+    }
+}
+
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
@@ -4247,6 +4301,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
                     strata::kernels::expert_keep_apply(m.logits, T, m.g->n_expert, l, m.cs);   // STRATA_EXPERT_KEEP
+                    strata::kernels::lora_stack_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, l, strata::kernels::kLsRouter, (int) T, m.cs);   // 8 Dec
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
                     // RESEARCH HOOK (141-research, opt-in, never on by default): STRATA_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in STRATA_DBG_FEAT_LAYERS the router-input hidden state, bf16);
@@ -4254,7 +4309,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     {
                         static const char* feat_path = std::getenv("STRATA_DBG_FEAT");
                         static const char* ovr_path = std::getenv("STRATA_DBG_ROUTE_OVERRIDE");
-                        if (feat_path != nullptr || ovr_path != nullptr) {
+                        static const char* rdump_path = std::getenv("STRATA_DBG_ROUTE_DUMP");   // 8 Dec: exact override records
+                        if (feat_path != nullptr || ovr_path != nullptr || rdump_path != nullptr) {
+                            static std::FILE* rdf = rdump_path ? std::fopen(rdump_path, "wb") : nullptr;
                             static std::FILE* ff = feat_path ? std::fopen(feat_path, "wb") : nullptr;
                             static std::vector<bool> featl = [] {
                                 std::vector<bool> r(64, false);
@@ -4271,12 +4328,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const char* p = std::getenv("STRATA_DBG_ROUTE_OVERRIDE");
                                 std::FILE* f = p ? std::fopen(p, "rb") : nullptr;
                                 if (f == nullptr) return mp;
-                                int32_t h[3];
-                                while (std::fread(h, 4, 3, f) == 3) {
-                                    Ovr o; o.ids.resize((size_t) h[2] * 10); o.w.resize((size_t) h[2] * 10);
+                                // record: {layer, pos, T, K} then ids int32[T*K], weights f32[T*K] (8 Dec: K in the header,
+                                // was a fixed 10 - a top-8 model never matched).  STRATA_DBG_ROUTE_OVERRIDE_LAYERS=a-b keeps only those layers.
+                                int lo = 0, hi = 1 << 20;
+                                if (const char* r = std::getenv("STRATA_DBG_ROUTE_OVERRIDE_LAYERS")) std::sscanf(r, "%d-%d", &lo, &hi);
+                                int32_t h[4];
+                                while (std::fread(h, 4, 4, f) == 4) {
+                                    Ovr o; o.ids.resize((size_t) h[2] * h[3]); o.w.resize((size_t) h[2] * h[3]);
                                     if (std::fread(o.ids.data(), 4, o.ids.size(), f) != o.ids.size()) break;
                                     if (std::fread(o.w.data(), 4, o.w.size(), f) != o.w.size()) break;
-                                    mp[{h[0], h[1]}] = std::move(o);
+                                    if (h[0] >= lo && h[0] <= hi) mp[{h[0], h[1]}] = std::move(o);
                                 }
                                 std::fclose(f);
                                 std::fprintf(stderr, "route override: %zu records\n", mp.size());
@@ -4301,10 +4362,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     std::fwrite(hx.data(), 2, hx.size(), ff);
                                 }
                             }
+                            if (rdf != nullptr) {   // {layer, pos, T, K}, ids int32[T*K], weights f32[T*K]: STRATA_DBG_ROUTE_OVERRIDE's format
+                                std::vector<int32_t> hid((size_t) T * K); std::vector<float> hw((size_t) T * K);
+                                cudaMemcpy(hid.data(), m.ids, hid.size() * 4, cudaMemcpyDeviceToHost);
+                                cudaMemcpy(hw.data(), m.w, hw.size() * 4, cudaMemcpyDeviceToHost);
+                                const int32_t hd[4] = {(int32_t) l, pos, (int32_t) T, (int32_t) K};
+                                std::fwrite(hd, 4, 4, rdf); std::fwrite(hid.data(), 4, hid.size(), rdf); std::fwrite(hw.data(), 4, hw.size(), rdf);
+                                std::fflush(rdf);
+                            }
                             auto it = ovr.find({(int32_t) l, pos});
                             if (it != ovr.end() && (int64_t) it->second.ids.size() == T * K) {
                                 cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
                                 cudaMemcpy(m.w, it->second.w.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
+                                static int64_t n_applied = 0;
+                                if ((++n_applied & (n_applied - 1)) == 0) std::fprintf(stderr, "route override: %lld applied\n", (long long) n_applied);
+                            } else if (!ovr.empty()) {
+                                static int64_t n_miss = 0;
+                                if ((++n_miss & (n_miss - 1)) == 0) std::fprintf(stderr, "route override: %lld MISSED (layer %d pos %d T %lld)\n", (long long) n_miss, (int) l, (int) pos, (long long) T);
                             }
                         }
                     }
@@ -7150,7 +7224,9 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         pt.mark(kPfRouter, cs);
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                         strata::kernels::expert_keep_apply(m.logits, T, m.g->n_expert, l, cs);   // STRATA_EXPERT_KEEP
+                        strata::kernels::lora_stack_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, l, strata::kernels::kLsRouter, (int) T, cs);   // 8 Dec
                         route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
+                        dbg_route_lm((int) l, lb.ids + t0 * K, lb.w + t0 * K, T, K, (cudaStream_t) cs);   // 8 Dec research hook (opt-in)
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);

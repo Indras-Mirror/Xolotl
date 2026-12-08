@@ -1318,6 +1318,130 @@ const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) 
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
+
+// ---- 8 Dec (Qwen4 quant research, opt-in): ROUTE REPLAY through the captured verify windows.
+// XOLOTL_ROUTE_DUMP=<file>: every window's routed ids + weights (all layers) are copied, inside the graph, to a device
+// buffer and written to <file> once the window has finished.  XOLOTL_ROUTE_REPLAY=<file>: before each window launch the
+// next record is loaded into that buffer and the graph copies it OVER the router's ids/weights (after every routing
+// step, before the plan/doorbell read them).  Records are keyed by window number: the teacher-forced harness reads the
+// same text in the same windows on every model, so record k of one run is window k of another (T is checked).
+// XOLOTL_ROUTE_REPLAY_LAYERS=a-b replays only those layers (others keep their own routing).  Record: {win, T, L, K}, then
+// ids int32[L][T][K], weights f32[L][T][K].
+namespace {
+inline uint16_t rr_f2h(float f) {   // fp32 -> fp16 round-to-nearest-even (finite inputs; inf/nan saturate)
+    uint32_t x; std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t e = (int32_t) ((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t m = x & 0x7fffffu;
+    if (((x >> 23) & 0xffu) == 0xffu) return (uint16_t) (sign | 0x7c00u | (m ? 0x200u : 0u));
+    if (e >= 0x1f) return (uint16_t) (sign | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t) sign;
+        m |= 0x800000u; const int sh = 14 - e; uint32_t r = m >> sh;
+        const uint32_t rem = m & ((1u << sh) - 1u), mid = 1u << (sh - 1);
+        if (rem > mid || (rem == mid && (r & 1u))) ++r;
+        return (uint16_t) (sign | r);
+    }
+    uint32_t r = (uint32_t) e << 10 | (m >> 13); const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) ++r;
+    return (uint16_t) (sign | r);
+}
+struct RouteReplay {
+    int mode = -1;                     // -1 unset, 0 off, 1 dump, 2 replay
+    int64_t L = 0, MT = 0, K = 0, win = 0, pending_T = 0, applied = 0, mismatched = 0;
+    int lo = 0, hi = 1 << 20;
+    int32_t* d_ids = nullptr; float* d_w = nullptr;      // [L][MT][K]
+    float* d_x = nullptr; float* h_x = nullptr; int64_t N = 0; std::FILE* fx = nullptr;   // XOLOTL_ROUTE_DUMP_X: router inputs [L][MT][N]
+    int32_t* h_ids = nullptr; float* h_w = nullptr;      // pinned, same shape
+    std::FILE* f = nullptr;
+    void init(int64_t nl, int64_t mt, int64_t k, int64_t n_embd = 0) {
+        if (mode >= 0) return;
+        N = n_embd;
+        const char* dp = std::getenv("XOLOTL_ROUTE_DUMP");
+        const char* rp = std::getenv("XOLOTL_ROUTE_REPLAY");
+        mode = dp ? 1 : rp ? 2 : 0;
+        if (!mode) return;
+        L = nl; MT = mt; K = k;
+        if (const char* r = std::getenv("XOLOTL_ROUTE_REPLAY_LAYERS")) std::sscanf(r, "%d-%d", &lo, &hi);
+        const size_t n = (size_t) (L * MT * K);
+        if (cudaMalloc(&d_ids, n * 4) != cudaSuccess || cudaMalloc(&d_w, n * 4) != cudaSuccess ||
+            cudaMallocHost(&h_ids, n * 4) != cudaSuccess || cudaMallocHost(&h_w, n * 4) != cudaSuccess) {
+            std::fprintf(stderr, "route replay: allocation failed, off\n"); mode = 0; return;
+        }
+        f = std::fopen(mode == 1 ? dp : rp, mode == 1 ? "wb" : "rb");
+        if (f == nullptr) { std::fprintf(stderr, "route replay: cannot open the file, off\n"); mode = 0; return; }
+        if (const char* xp = std::getenv("XOLOTL_ROUTE_DUMP_X"); xp != nullptr && mode == 1 && N > 0) {
+            const size_t nx = (size_t) (L * MT * N);
+            if (cudaMalloc(&d_x, nx * 4) == cudaSuccess && cudaMallocHost(&h_x, nx * 4) == cudaSuccess) fx = std::fopen(xp, "wb");
+            if (fx == nullptr) std::fprintf(stderr, "route replay: router-input dump OFF (alloc/open failed)\n");
+        }
+        std::fprintf(stderr, "route replay: %s (%lld layers, max %lld tokens, K %lld, layers %d-%d)\n", mode == 1 ? "DUMP" : "REPLAY",
+                     (long long) L, (long long) MT, (long long) K, lo, hi);
+    }
+    bool layer_on(int64_t l) const { return mode == 1 || (l >= lo && l <= hi); }
+    // in the graph, after layer l's routing of tokens tb..tb+n
+    void in_graph(int64_t l, int tb, int n, int32_t* ids, float* w, cudaStream_t cs, const float* x = nullptr) const {
+        if (mode <= 0 || !layer_on(l)) return;
+        const size_t off = (size_t) ((l * MT + tb) * K), bytes = (size_t) n * K * 4;
+        if (mode == 1 && fx != nullptr && x != nullptr)
+            cudaMemcpyAsync(d_x + (size_t) ((l * MT + tb) * N), x + (size_t) tb * N, (size_t) n * N * 4, cudaMemcpyDeviceToDevice, cs);
+        if (mode == 1) {
+            cudaMemcpyAsync(d_ids + off, ids + (size_t) tb * K, bytes, cudaMemcpyDeviceToDevice, cs);
+            cudaMemcpyAsync(d_w + off, w + (size_t) tb * K, bytes, cudaMemcpyDeviceToDevice, cs);
+        } else {
+            cudaMemcpyAsync(ids + (size_t) tb * K, d_ids + off, bytes, cudaMemcpyDeviceToDevice, cs);
+            cudaMemcpyAsync(w + (size_t) tb * K, d_w + off, bytes, cudaMemcpyDeviceToDevice, cs);
+        }
+    }
+    void flush_dump(cudaStream_t cs) {   // the previous window's buffer -> file (it has finished: the host consumed its output)
+        if (mode != 1 || pending_T == 0) return;
+        cudaStreamSynchronize(cs);
+        const size_t n = (size_t) (L * MT * K);
+        cudaMemcpy(h_ids, d_ids, n * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_w, d_w, n * 4, cudaMemcpyDeviceToHost);
+        const int32_t hd[4] = {(int32_t) (win - 1), (int32_t) pending_T, (int32_t) L, (int32_t) K};
+        std::fwrite(hd, 4, 4, f);
+        for (int64_t l = 0; l < L; ++l) std::fwrite(h_ids + (size_t) (l * MT * K), 4, (size_t) (pending_T * K), f);
+        for (int64_t l = 0; l < L; ++l) std::fwrite(h_w + (size_t) (l * MT * K), 4, (size_t) (pending_T * K), f);
+        std::fflush(f);
+        if (fx != nullptr) {   // router inputs as fp16 (RNE), [L][T][N], same window order as the routes file
+            cudaMemcpy(h_x, d_x, (size_t) (L * MT * N) * 4, cudaMemcpyDeviceToHost);
+            std::vector<uint16_t> hx((size_t) (pending_T * N));
+            for (int64_t l = 0; l < L; ++l) {
+                const float* src = h_x + (size_t) (l * MT * N);
+                for (size_t i = 0; i < hx.size(); ++i) hx[i] = rr_f2h(src[i]);
+                std::fwrite(hx.data(), 2, hx.size(), fx);
+            }
+            std::fflush(fx);
+        }
+        pending_T = 0;
+    }
+    void before_launch(int T, cudaStream_t cs) {   // host, before every window graph launch
+        if (mode <= 0) return;
+        if (mode == 1) { flush_dump(cs); pending_T = T; ++win; return; }
+        int32_t hd[4];
+        if (std::fread(hd, 4, 4, f) != 4) { if (!mismatched++) std::fprintf(stderr, "route replay: file ended at window %lld\n", (long long) win); ++win; return; }
+        const size_t per = (size_t) hd[1] * hd[3];
+        std::vector<int32_t> ids((size_t) hd[2] * per); std::vector<float> w((size_t) hd[2] * per);
+        if (std::fread(ids.data(), 4, ids.size(), f) != ids.size() || std::fread(w.data(), 4, w.size(), f) != w.size()) { ++mismatched; ++win; return; }
+        if (hd[0] != win || hd[1] != T || hd[2] != L || hd[3] != K) {
+            if ((++mismatched & (mismatched - 1)) == 0)
+                std::fprintf(stderr, "route replay: MISMATCH at window %lld (file win %d T %d, engine T %d) x%lld\n", (long long) win, hd[0], hd[1], T, (long long) mismatched);
+            ++win; return;
+        }
+        for (int64_t l = 0; l < L; ++l) {
+            std::memcpy(h_ids + (size_t) (l * MT * K), ids.data() + (size_t) l * per, per * 4);
+            std::memcpy(h_w + (size_t) (l * MT * K), w.data() + (size_t) l * per, per * 4);
+        }
+        cudaMemcpyAsync(d_ids, h_ids, (size_t) (L * MT * K) * 4, cudaMemcpyHostToDevice, cs);
+        cudaMemcpyAsync(d_w, h_w, (size_t) (L * MT * K) * 4, cudaMemcpyHostToDevice, cs);
+        ++win;
+        if ((++applied & (applied - 1)) == 0) std::fprintf(stderr, "route replay: %lld windows applied, %lld mismatched\n", (long long) applied, (long long) mismatched);
+    }
+};
+RouteReplay g_rr;
+}  // namespace
+
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -2256,6 +2380,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           NE, n, cs);
                 loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l,
                               LoopTarget::kMoeGate, n, cs);
+                strata::kernels::lora_stack_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, l,
+                                                strata::kernels::kLsRouter, n, cs);   // 8 Dec route correction
                 if (native_router_enabled() && NE == 512 && K == 10)
                     native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
                 else if (native_router_enabled() && native_router_topk_supported((int) NE, (int) K))
@@ -2274,6 +2400,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
                 strata::kernels::expert_keep_apply(logits_ + tb * NE, n, NE, l, cs);   // STRATA_EXPERT_KEEP
+                strata::kernels::lora_stack_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, l,
+                                                strata::kernels::kLsRouter, n, cs);   // 8 Dec route correction (no-op unset)
                 if (NE == 512) native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
                 else native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
@@ -2312,6 +2440,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                       rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
             } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
         }
+        g_rr.init(g.n_layers, std::max<int64_t>(max_t_, strata::kernels::kVerifyMaxT), K, g.n_embd);                   // 8 Dec route replay (XOLOTL_ROUTE_DUMP / _REPLAY; off by default)
+        g_rr.in_graph(l, tb, n, ids_, w_, cs, mixed_);
         if (rs_on_ && G == 1 && n <= 8 && T <= 8)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 8, cs);
         if (ar_on()) {
@@ -2838,6 +2968,7 @@ bool Verifier::capture(int T, std::string& err) {
         else
             (void) cudaGetLastError();
     }
+    if (g_ != nullptr && ss_ != nullptr) g_rr.init(g_->n_layers, std::max<int64_t>(max_t_, strata::kernels::kVerifyMaxT), ss_->k, g_->n_embd);   // route replay: allocate before any capture
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -2990,6 +3121,7 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+    if (g_ != nullptr && ss_ != nullptr) g_rr.init(g_->n_layers, std::max<int64_t>(max_t_, strata::kernels::kVerifyMaxT), ss_->k, g_->n_embd);   // route replay: allocate before any capture
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
         return false;
@@ -3277,6 +3409,7 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
+    g_rr.before_launch(T, cs_);
     const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
@@ -3380,10 +3513,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
             return value != nullptr && value[0] == '1';
         }();
+        g_rr.before_launch(T, cs_);
         launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
 #else
+        g_rr.before_launch(T, cs_);
         const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -3996,6 +4131,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
+    if (g_ != nullptr && ss_ != nullptr) g_rr.init(g_->n_layers, std::max<int64_t>(max_t_, strata::kernels::kVerifyMaxT), ss_->k, g_->n_embd);
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
@@ -4323,6 +4459,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
     const auto key = bkey(rows, S, hbase);
+    g_rr.before_launch(S, cs_);   // 8 Dec route replay
     cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -4650,6 +4787,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const ModelGeometry& g = *g_;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    g_rr.before_launch(S, cs_);   // 8 Dec route replay
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -4819,6 +4957,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+    g_rr.before_launch(S, cs_);   // 8 Dec route replay
     cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
     if (le == cudaSuccess && !batch_self_commits(rows, S))   // (else the window has kept its rows itself)
         le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
