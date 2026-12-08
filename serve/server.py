@@ -4736,6 +4736,24 @@ def vision_card_off_igpu(env: dict, archs: dict[int, str] | None = None) -> int 
     return own[-1]
 
 
+def vision_can_start_beside_engine(cfg: dict, env: dict, lazy: bool) -> bool:
+    """xolotl: True when the resident encoder may start in a thread while the engine loads - it runs on the CPU or on
+    a CUDA card (nvidia-smi numbering) the engine does not see, so it cannot race the engine's free-VRAM sizing of
+    its expert cache; and no persistent image state needs it bound into the engine's environment first."""
+    v = cfg.get("vision") or {}
+    if lazy or os.environ.get("XOLOTL_VISION_PARALLEL", "1") == "0" or env.get("STRATA_PREFIX_CACHE_DIR"):
+        return False
+    if v.get("lazy") or v.get("elastic") is True or v.get("in_engine") or cfg.get("backend") == "hip":
+        return False
+    if v.get("gpu") is False:
+        return True
+    dev = v.get("cuda_device")
+    eng = env.get("CUDA_VISIBLE_DEVICES")
+    if dev is None or not eng or env.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
+        return False
+    return str(dev) not in [d.strip() for d in eng.split(",")]
+
+
 def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dict:
     """The image encoder's environment: the engine's, unless the config's vision section names its own "cuda_device"
     (numbered like nvidia-smi) - then the encoder runs on that card alone, so a spare GPU can hold it while the engine
@@ -8381,6 +8399,41 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
+_DUMP_DIR = os.environ.get("XOLOTL_DUMP_REQUESTS", "")
+_DUMP_N = [0]
+
+
+def _dump_request(path, req):
+    """XOLOTL_DUMP_REQUESTS=<dir> (opt-in, off by default): write each chat request body as JSON, for replaying real
+    agent traffic in decode benchmarks.  Requests carrying an image / video / document block are recorded as a stub
+    (no media is ever written)."""
+    if not _DUMP_DIR:
+        return
+    try:
+        def has_media(o):
+            if isinstance(o, dict):
+                if o.get("type") in ("image", "image_url", "video", "input_image", "document"):
+                    return True
+                return any(has_media(v) for v in o.values())
+            if isinstance(o, list):
+                return any(has_media(v) for v in o)
+            return False
+        os.makedirs(_DUMP_DIR, exist_ok=True)
+        _DUMP_N[0] += 1
+        # scan the CONVERSATION only: a tool definition in `tools` legitimately carries a "type" key (e.g. a
+        # parameter named type whose enum names image/video), which a whole-request scan misread as media - Mal's
+        # 7 Dec harness session then recorded 88/88 stubs and no text at all.
+        conv = {"messages": req.get("messages"), "system": req.get("system"),
+                "input": req.get("input"), "instructions": req.get("instructions")}
+        body = {"path": path, "media": True} if has_media(conv) else {"path": path, "req": req}
+        name = os.path.join(_DUMP_DIR, f"req-{int(time.time() * 1000)}-{os.getpid()}-{_DUMP_N[0]:05d}.json")
+        with open(name + ".part", "w") as f:
+            json.dump(body, f)
+        os.replace(name + ".part", name)
+    except Exception as e:                              # a debugging aid must never fail a request
+        print(f"[strata] request dump skipped: {e}", flush=True)
+
+
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
@@ -9499,6 +9552,7 @@ def make_handler(svc: Service):
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req, self.client_address[0] if self.client_address else None,
                                                     self.headers.get("User-Agent"))
+                    _dump_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):
@@ -11272,6 +11326,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             ap.error("--engine strata needs --config")
         cfg = with_component_engine(cfg)
         vision = None
+        vision_thread = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
         env = child_env(cfg, offline=a.offline)
@@ -11301,9 +11356,21 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                 print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
-            vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
-                            env=vision_env(cfg, env), lazy=lazy)
-            bind_persistent_vision(env, vision)
+            vlog = open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None
+            if vision_can_start_beside_engine(cfg, env, lazy):
+                # xolotl (8 Dec): the encoder warms up (~10 s) on its own card or the CPU WHILE the engine loads, instead
+                # of before it; it cannot take the engine's VRAM there. XOLOTL_VISION_PARALLEL=0 = the old serial start.
+                vision_box: dict = {}
+                def _vision_bg():
+                    try:
+                        vision_box["v"] = Vision(vcfg, log=vlog, env=vision_env(cfg, env), lazy=lazy)
+                    except BaseException as e:      # re-raised in the main thread once the engine is up
+                        vision_box["e"] = e
+                vision_thread = threading.Thread(target=_vision_bg, name="vision-start", daemon=True)
+                vision_thread.start()
+            else:
+                vision = Vision(vcfg, log=vlog, env=vision_env(cfg, env), lazy=lazy)
+                bind_persistent_vision(env, vision)
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])      # #1080
@@ -11357,6 +11424,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         else:
             engine = StrataEngine(exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"),
                                   env=env, lazy=lazy)
+        if vision_thread is not None:                   # the encoder started beside the engine: collect it
+            vision_thread.join()
+            if "e" in vision_box:
+                raise vision_box["e"]
+            vision = vision_box["v"]
+            print("[strata] vision encoder started beside the engine (XOLOTL_VISION_PARALLEL=0: before it)", flush=True)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         engine.deep_sleep = sleep_mode
         if vision is not None and getattr(vision, "in_engine", False):

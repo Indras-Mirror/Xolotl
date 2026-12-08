@@ -171,7 +171,10 @@ def main() -> int:
                            "relative_rms_error_first_experts": round(float(np.mean(errs)), 5),
                            "seconds": round(time.time() - t0, 1)})
         elif len(shape) == 1:
-            x = load_bf16(src / t["file"], shape)
+            if t.get("dtype") == "F32":          # norms kept F32 (the converter's own precision)
+                x = np.fromfile(src / t["file"], dtype="<f4").reshape(shape)
+            else:
+                x = load_bf16(src / t["file"], shape)
             w.add_tensor(name, x.astype(np.float32))
             report.append({"tensor": name, "format": "F32", "bytes": x.size * 4})
         else:

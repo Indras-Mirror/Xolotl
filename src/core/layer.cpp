@@ -1,5 +1,6 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
+#include "strata/kernels/soft_route.hpp"
 #include "strata/kernels/expert_keep.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/geometry.hpp"
@@ -39,6 +40,7 @@
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include "strata/kernels/abl_proj.hpp"
 #include <exception>
 #include <filesystem>
 #include <cuda_runtime.h>
@@ -436,6 +438,8 @@ if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (i
         else native_router_topk(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1, stream);
     } catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 } else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
+if (strata::kernels::soft_route_eps() > 0.0f)   // xolotl (8 Dec): XOLOTL_SOFT_ROUTE_EPS, continuous top-k boundary
+    strata::kernels::soft_route_boundary(b.logits, b.ids, b.weights, 1, (int) g.n_expert, (int) k, strata::kernels::soft_route_eps(), stream);
 // ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the
 //      miss list (`ids`, `weights`) are published to the host HERE, before anything that depends on them,
 //      so a CPU pool can start on them while the GPU keeps working.  Both the copy and the ring are
@@ -683,6 +687,72 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         }
         return (uint8_t*) m;
     };
+    // xolotl (8 Dec): the default on Linux is a 2 MiB-aligned anonymous mapping with MADV_HUGEPAGE, registered before
+    // any page is touched. Measured on a 10 GiB copy (4090 host, THP madvise): cudaHostAlloc 7.58 s, anonymous +
+    // register 4.78 s, + MADV_HUGEPAGE 1.15 s - the Qwen4 1M-context K/V (10.3 GiB) pinned in ~1 s instead of 8.
+    // Huge pages are asked for only when the free 2 MiB blocks could back at least half of the copy (the arena's
+    // #2126 rule: compaction on a fragmented box stalls the load), else plain 4 KB pages. STRATA_KV_HOST_REGISTER=0
+    // keeps cudaHostAlloc first (the old default); =1 the plain register.
+    static const int thp_first = [] {
+        const char* e = std::getenv("STRATA_KV_HOST_REGISTER");
+        return (e != nullptr && (e[0] == '0' || e[0] == '1')) ? 0 : 1;
+    }();
+    auto register_thp = [](uint64_t n) -> uint8_t* {
+        constexpr uint64_t kAlign = 2ull << 20;
+        const uint64_t padded = n + kAlign;
+        void* raw = mmap(nullptr, (size_t) padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) return nullptr;
+        const uintptr_t start = (uintptr_t) raw, aligned = (start + kAlign - 1) & ~(uintptr_t) (kAlign - 1);
+        if (aligned > start) munmap(raw, aligned - start);
+        const uintptr_t end = aligned + n, raw_end = start + padded;
+        if (raw_end > end) munmap((void*) end, raw_end - end);
+        void* m = (void*) aligned;
+        // free 2 MiB-or-larger blocks now (/proc/buddyinfo orders 9+), as pinned.cu's free_huge_bytes
+        uint64_t free_huge = 0;
+        if (std::FILE* f = std::fopen("/proc/buddyinfo", "r")) {
+            char line[512];
+            while (std::fgets(line, sizeof line, f) != nullptr) {
+                const char* q = std::strstr(line, "zone");
+                if (q == nullptr) continue;
+                q += 4;
+                while (*q == ' ') ++q;
+                while (*q != '\0' && *q != ' ') ++q;
+                for (int o = 0; o < 11; ++o) {
+                    char* e = nullptr;
+                    const unsigned long long v = std::strtoull(q, &e, 10);
+                    if (e == q) break;
+                    if (o >= 9) free_huge += v * (4096ull << o);
+                    q = e;
+                }
+            }
+            std::fclose(f);
+        }
+        // the expert arena is pinned AFTER the K/V and is what the CPU pool streams every token: it keeps the huge
+        // pages. The K/V copy (read only on a VRAM miss) takes them only when XOLOTL_KV_THP_HEADROOM_GIB (24) more
+        // stay free for the arena; else 4 KB pages (still ~3 s faster than cudaHostAlloc on 10 GiB).
+        static const uint64_t headroom = [] {
+            const char* e = std::getenv("XOLOTL_KV_THP_HEADROOM_GIB");
+            return (uint64_t) (e != nullptr && *e != '\0' ? std::atoll(e) : 24) << 30;
+        }();
+        const bool thp = free_huge >= n + headroom && madvise(m, (size_t) n, MADV_HUGEPAGE) == 0;
+        if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+            (void) cudaGetLastError();
+            munmap(m, (size_t) n);
+            return nullptr;
+        }
+        static bool said = false;
+        if (!said) {
+            std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister%s\n",
+                         thp ? " on transparent huge pages" : " (4 KB pages: too few free 2 MiB blocks)");
+            said = true;
+        }
+        return (uint8_t*) m;
+    };
+    if (thp_first && !register_first) {
+        if (uint8_t* m = register_thp(bytes)) return m;
+        if (uint8_t* h = host_alloc(bytes)) return h;
+        return register_anon(bytes);
+    }
     if (register_first) {
         if (uint8_t* m = register_anon(bytes)) return m;
         return host_alloc(bytes);
@@ -876,7 +946,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
+    // XOLOTL_KV_Q4_NOROT=1 (STRATA_ also; A/B only, 8 Dec): plain Q4_0 K/V without the Hadamard rotation, as llama.cpp's q4_0 cache
+    static const bool q4_norot = [] { const char* e = std::getenv("XOLOTL_KV_Q4_NOROT"); if (!e || !*e) e = std::getenv("STRATA_KV_Q4_NOROT"); return e && e[0] == '1'; }();
+    st.kv_rot = (st.kv_q4 && !q4_norot) || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
@@ -1291,6 +1363,7 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV
     strata::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
 }
+if (g.head_dim == 256) strata::kernels::kv_fp4sim(b.kcur, b.vcur, g.n_head_kv, stream);   // STRATA_KV_FP4SIM (A/B)
 if (st.kv_q4) {
     strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {

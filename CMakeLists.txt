@@ -594,6 +594,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/shared_expert.cu
                           src/kernels/cuda/loop_adapter.cu
                           src/kernels/cuda/abl_proj.cu
+                          src/kernels/cuda/lora_stack.cu
+                          src/kernels/cuda/soft_route.cu
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/gdn.cu
                           src/kernels/cuda/qsa.cu
@@ -1994,6 +1996,8 @@ if(STRATA_BUILD_TESTS)
   add_executable(draft_policy_test src/spec/draft_policy_test.cpp)
   target_link_libraries(draft_policy_test PRIVATE strata_spec)
   add_test(NAME draft_policy_test COMMAND draft_policy_test)
+  add_executable(drafter_choice_test src/spec/drafter_choice_test.cpp)   # header-only: the choice policy
+  add_test(NAME drafter_choice_test COMMAND drafter_choice_test)
   add_executable(spec_start_test src/spec/spec_start_test.cpp)
   target_include_directories(spec_start_test PRIVATE include)
   add_test(NAME spec_start_test COMMAND spec_start_test)

@@ -20,6 +20,7 @@
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/lora_stack.hpp"
 #include "strata/kernels/fuse_decode.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -239,8 +240,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
         loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
     }
+    lora_stack_add(x, (int) n_embd, gate, (int) n_ff, loop_layer, kLsShGate, n_tok, stream);   // STRATA_LORA_STACK (no-op unset)
+    lora_stack_add(x, (int) n_embd, up, (int) n_ff, loop_layer, kLsShUp, n_tok, stream);
+    const bool ls_down = lora_stack_has(loop_layer, kLsShDown);
     const bool has_down_lora =
-        has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
+        (has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown)) || ls_down;
     const int n = (int) (n_ff * n_tok);
     if (fused_swiglu_q81_enabled() && !has_down_lora) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
@@ -249,12 +253,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (ls_down) lora_stack_add(gate, (int) n_ff, out, (int) n_embd, loop_layer, kLsShDown, n_tok, stream);   // before the gate scale
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
         return;
     }
-    if (has_down_lora) {
+    if (has_down_lora && !ls_down) {
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
     }
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();

@@ -1,4 +1,5 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
+#include "strata/kernels/soft_route.hpp"
 #include "strata/kernels/expert_keep.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -43,6 +44,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/kernels/abl_proj.hpp"
+#include "strata/kernels/lora_stack.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -1707,6 +1709,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;   // the side mixer computes the gates on its branch
                 if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+                strata::kernels::lora_stack_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, l, strata::kernels::kLsGdnQkv, n, cs);
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
@@ -1749,6 +1752,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 4, grp);
                 if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+                strata::kernels::lora_stack_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, l, strata::kernels::kLsGdnZ, n, cs);
                 stamp(l, 5, grp);
                 if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the gate projection's branch could not join";
@@ -1799,6 +1803,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+                strata::kernels::lora_stack_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, l, strata::kernels::kLsGdnOut, n, cs);
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = stp.qsa_slot;
@@ -1948,6 +1953,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (has_qsa_l)
                         loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
                                       LoopTarget::kQsaQ, n, ns);
+                    strata::kernels::lora_stack_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), l,
+                                                    strata::kernels::kLsQ, n, ns);
                     if (qb) {
                         if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                             native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
@@ -2005,6 +2012,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     loop_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
                                   LoopTarget::kQsaV, n, cs);
                 }
+                strata::kernels::lora_stack_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), l, strata::kernels::kLsK, n, cs);
+                strata::kernels::lora_stack_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), l, strata::kernels::kLsV, n, cs);
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
@@ -2013,6 +2022,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else if (st.kv_hybrid) {   // K8V4: only V is rotated
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
+                if (HD == 256)   // STRATA_KV_FP4SIM (A/B): NVFP4 round trip before the store (no-op when unset)
+                    strata::kernels::kv_fp4sim(kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 stamp(l, 8, grp);
                 if (!sidem) idx_snap(cs);
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
@@ -2192,13 +2203,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (has_qsa_l)
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
+                strata::kernels::lora_stack_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
+                                                l, strata::kernels::kLsO, n, cs);
             }
             // strata_dual_coda_loop_v1: the token mixer block's LoRA, x = this sub-layer's mixed input (mixed_, the
             // attention-side read), y = its output before the residual write folds it in (no-op without the adapter)
             if (loop_on && loop_adapter().dual)
                 loop_lora_add_rows(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                    LoopTarget::kAttnOut, n, tb, cs);
-            abl_proj_rows(bo_ + (size_t) tb * N, (int) N, n, l, cs);   // --abl-proj (no-op without it)
+            abl_proj_rows(bo_ + (size_t) tb * N, (int) N, n, l, cs, 0);   // --abl-proj (no-op without it)
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
             return false;
@@ -2279,6 +2292,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
+        // xolotl (8 Dec): XOLOTL_SOFT_ROUTE_EPS - continuous top-k boundary (soft_route.hpp), off by default
+        if (strata::kernels::soft_route_eps() > 0.0f)
+            strata::kernels::soft_route_boundary(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, te - tb, (int) NE, (int) K,
+                                                 strata::kernels::soft_route_eps(), cs);
         // STRATA_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
         // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless STRATA_ROUTE_PRIOR is set
         // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
@@ -2357,7 +2374,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
                                     (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0),
-                                    loop_on ? pass : -1, loop_on ? l : -1);
+                                    loop_on ? pass : -1, l);   // layer always (lora_stack); loop LoRAs still need pass >= 0
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
@@ -2537,7 +2554,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (loop_on && loop_adapter().dual)
             loop_lora_add_rows(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                LoopTarget::kMlpOut, n, tb, cs);
-        abl_proj_rows(bo_ + (size_t) tb * N, (int) N, n, l, cs);   // --abl-proj (no-op without it)
+        abl_proj_rows(bo_ + (size_t) tb * N, (int) N, n, l, cs, 1);   // --abl-proj (no-op without it)
         stamp(l, 24, grp);
         if (tap_on_ && !tap_block_ && !batch_rec_ && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
@@ -2685,6 +2702,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
         }
+        // STRATA_HEAD_LORA (A/B, 8 Dec): logits += B (A x), x = the head's normalized input (no-op when unset)
+        strata::kernels::head_lora_rows(head_mixed_, (int) N, head_logits_, (int) n_vocab_, T, cs);
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.

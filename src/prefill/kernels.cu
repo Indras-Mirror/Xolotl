@@ -1,4 +1,5 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
+#include "strata/kernels/soft_route.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/gdn_gate.hpp"
 #include "strata/prefill/kernels.hpp"
@@ -2833,6 +2834,8 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
         route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
     else
         strata::kernels::router_top10(logits, (int) T, (int) n_expert, KX, ids, weights, stream);
+    if (strata::kernels::soft_route_eps() > 0.0f)   // xolotl (8 Dec): XOLOTL_SOFT_ROUTE_EPS, continuous top-k boundary
+        strata::kernels::soft_route_boundary(logits, ids, weights, T, (int) n_expert, KX, strata::kernels::soft_route_eps(), stream);
     check("route");
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {

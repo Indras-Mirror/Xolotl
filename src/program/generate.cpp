@@ -113,6 +113,7 @@
 #endif
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_source.hpp"
+#include "strata/spec/drafter_choice.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/batch_groups.hpp"
@@ -120,6 +121,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/abl_proj.hpp"
+#include "strata/kernels/lora_stack.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
@@ -5040,6 +5042,20 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: abl projection loaded (%s) from %s\n", ab_sum.c_str(), o.abl_proj.c_str());
     }
+    {   // XOLOTL_HEAD_LORA (A/B, 8 Dec): the Unbound lm_head calibration in situ
+        std::string hl_sum, hl_err;
+        if (!strata::kernels::head_lora_load_env((int) g.n_embd, (int64_t) g.n_vocab, hl_sum, hl_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", hl_err.c_str());
+            return 2;
+        }
+        if (!hl_sum.empty()) std::fprintf(stderr, "strata generate: head LoRA loaded (%s)\n", hl_sum.c_str());
+        std::string ls_sum, ls_err;   // XOLOTL_LORA_STACK (A/B, 8 Dec): Unbound's dense LoRAs in situ
+        if (!strata::kernels::lora_stack_load_env((int) g.n_layers, ls_sum, ls_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", ls_err.c_str());
+            return 2;
+        }
+        if (!ls_sum.empty()) std::fprintf(stderr, "strata generate: LoRA stack loaded (%s)\n", ls_sum.c_str());
+    }
     // ---- --loop-adapter (Looped Qwen3.8-Flash-Next, alesha-pro; strata/kernels/loop_adapter.hpp): loaded before the first
     // session_bytes() so the VRAM plan counts the extra passes' GDN / QSA state slots.  One compute stage only.
     if (!o.loop_adapter.empty()) {
@@ -8126,10 +8142,12 @@ int main(int argc, char** argv) {
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "strata generate: session is up (engine %s)\n", STRATA_VERSION);
     auto run_head = [&](void* stream) -> bool {
-        if (!native_head.loaded())
-            return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
-        return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
-               native_head.run(ss.block.mixed, d_logits, stream, err);
+        const bool ok = !native_head.loaded()
+            ? strata::core::lm_head(wt, g, ss.block, d_logits, stream, err)
+            : strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
+              native_head.run(ss.block.mixed, d_logits, stream, err);
+        if (ok) strata::kernels::head_lora_rows(ss.block.mixed, (int) g.n_embd, d_logits, (int) n_vocab, 1, stream);
+        return ok;
     };
     float* d_emb = nullptr;
     if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -10439,6 +10457,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xolotl serve: DFlash2 drafter on (%s, %s taps, ring %d rows%s), the MTP layer stays as the fallback\n",
                          o.draft_model.c_str(), o.draft_tap_block ? "block-input" : "output", df2.ring_slots(),
                          df2_split ? (", on the last stage's card CUDA" + std::to_string(df2.device()) + ", the other stages' taps gathered onto it").c_str() : "");
+        if (use_df2 && !o.mtp.empty() && strata::spec::drafter_switch_enabled())
+            std::fprintf(stderr, "xolotl serve: STRATA_DRAFT_SWITCH=1: each conversation drafts with DFlash2 or the MTP head, "
+                                 "whichever has measured the higher acceptance there\n");
 #else
         constexpr bool df2_split = false;
 #endif
@@ -12911,6 +12932,7 @@ int main(int argc, char** argv) {
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
+        strata::spec::DrafterChoice draft_choice;   // STRATA_DRAFT_SWITCH=1: DFlash2 or the MTP head, per conversation
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
@@ -15612,6 +15634,14 @@ int main(int argc, char** argv) {
             if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};
+            // STRATA_DRAFT_SWITCH=1: this request drafts with DFlash2 or the MTP head, chosen per conversation from
+            // the acceptance each has measured (strata/spec/drafter_choice.hpp; QEngine's per-conversation switch).
+            // Off by default: DFlash2 whenever it is bound, exactly as before.
+            const bool draft_switch = strata::spec::drafter_switch_enabled();
+            const std::uint64_t conv_key = strata::spec::conversation_key(ids.data(), n);
+            bool req_df2 = use_df2;
+            if (draft_switch && use_df2 && use_mtp)
+                req_df2 = draft_choice.pick(conv_key, true, true) == strata::spec::DrafterChoice::Which::DFlash2;
             if (use_mtp) mtp.set_prompt_len(n);
             // KVA: the draft layer's first real cell for the state this request continues from (0 for a cold read - the
             // first segment raises it if KVA approximates it - and for any state no KVA read produced)
@@ -15620,7 +15650,7 @@ int main(int argc, char** argv) {
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
 #if defined(STRATA_HAVE_DFLASH2)
-            if (use_df2) {   // Xolotl: what of the ring still matches this request's history; the prompt read taps its last 2047 rows
+            if (req_df2) {   // Xolotl: what of the ring still matches this request's history; the prompt read taps its last 2047 rows
                 int64_t m = 0;
                 const int64_t lim = std::min<int64_t>((int64_t) df2_tokens.size(), n);
                 while (m < lim && df2_tokens[(size_t) m] == ids[(size_t) m]) ++m;
@@ -15836,7 +15866,7 @@ int main(int argc, char** argv) {
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (use_df2 && !df2_feed((int) T, q, e)) return false;   // Xolotl: the window's rows into the drafter's ring
+                    if (req_df2 && !df2_feed((int) T, q, e)) return false;   // Xolotl: the window's rows into the drafter's ring
 #endif
                     q += T;
                     pp_reached = q;   // #471
@@ -16556,7 +16586,7 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
-            const bool gated_proposal = !req_grammar.active() && use_mtp && !use_df2 && mtp.prob() && strata::core::spec_gate_pick() &&
+            const bool gated_proposal = !req_grammar.active() && use_mtp && !req_df2 && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost, S,
                                       req_spec_min_p);
@@ -16815,6 +16845,8 @@ int main(int argc, char** argv) {
             strata::core::gated::Packet proposal; // immutable through the synchronous verifier call
             bool first_window = true;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
+            // STRATA_SUFFIX_DEBUG: why a lookup window was or was not taken (the 8.9 %-of-windows question)
+            int64_t sfx_calls = 0, sfx_k0 = 0, sfx_disagree = 0, sfx_polno = 0;
             int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
             int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
             int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
@@ -17102,11 +17134,13 @@ int main(int argc, char** argv) {
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
+                    ++sfx_calls;
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
-                    if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
+                    if (k <= 0) { ++sfx_k0; return; }
+                    if (pl_sbuf[0] != chain0[0]) { ++sfx_disagree; return; }
                     const strata::spec::DraftPolicy::Pick pk = policy.choose(w.T, std::min(k, S - 1), match);
-                    if (!pk.lookup) return;
+                    if (!pk.lookup) { ++sfx_polno; return; }
                     w.T = pk.t;
                     for (int i = 1; i < w.T; ++i) {
                         w.tok[i] = pl_sbuf[(size_t) i - 1];
@@ -17584,7 +17618,7 @@ int main(int argc, char** argv) {
                         while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                     }
 #if defined(STRATA_HAVE_DFLASH2)
-                    if (use_df2 && o.draft_conf > 0.0) {   // Xolotl: DFlash2's own confidence (the chance every draft so far holds)
+                    if (req_df2 && o.draft_conf > 0.0) {   // Xolotl: DFlash2's own confidence (the chance every draft so far holds)
                         T = 1;
                         double chain = 1.0;
                         while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
@@ -17594,15 +17628,19 @@ int main(int argc, char** argv) {
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
                     if (o.suffix_draft > 0 && !first_window) {
+                        ++sfx_calls;
                         const int k = sfx.propose(S - 1, sbuf.data());
                         sfx_match = sfx.last_match();
                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
                         const bool probabilistic = use_mtp && mtp.prob();
-                        if (k > 0 && (probabilistic || !use_mtp || sbuf[0] == drafts[0])) {
+                        if (k <= 0) ++sfx_k0;
+                        else if (!(probabilistic || !use_mtp || sbuf[0] == drafts[0])) ++sfx_disagree;
+                        else {
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
                                 ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match);
                             if (pk.lookup) { T = pk.t; from_sfx = true; }
+                            else ++sfx_polno;
                         }
                     }
                 }
@@ -17810,7 +17848,7 @@ int main(int argc, char** argv) {
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
-                else if (!req_grammar.active() && use_mtp && !use_df2 && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+                else if (!req_grammar.active() && use_mtp && !req_df2 && mtp.prob() && !from_sfx && !first_window && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 // --abl-capture: this request's first window only (the last prompt token alone; a merged first window
                 // captures its last row).  Cleared by the run that writes the record.
@@ -17934,7 +17972,7 @@ int main(int argc, char** argv) {
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
                 bool drafted = false;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2) {   // Xolotl: the DFlash2 block from the committed rows' taps; at the end the rows still go into its ring
+                if (req_df2) {   // Xolotl: the DFlash2 block from the committed rows' taps; at the end the rows still go into its ring
                     if (eos || produced_n >= max_new) drafted = df2_feed(a + 1, p, err);
                     else {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
@@ -18061,7 +18099,7 @@ int main(int argc, char** argv) {
             }
             if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
             // Xolotl: the history the DFlash2 ring now holds (a cancelled request: none can be trusted)
-            if (use_df2) { if (!cancelled) df2_tokens.assign(consumed.begin(), consumed.end()); else df2_tokens.clear(); }
+            if (req_df2) { if (!cancelled) df2_tokens.assign(consumed.begin(), consumed.end()); else df2_tokens.clear(); }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)
@@ -18217,6 +18255,13 @@ int main(int argc, char** argv) {
                              (unsigned long long) h_stale, (unsigned long long) h_dead,
                              (unsigned long long) h_pool_full, ss.ple_prev[0], ss.ple_prev[1]);
             }
+            // STRATA_DRAFT_SWITCH=1: teach the per-conversation choice with this request's own counts.  Coarse on
+            // purpose: the drafts a request offered all came from the drafter it used (the MTP head when DFlash2 was
+            // not chosen), so accepted/offered is that drafter's rate for the conversation.
+            if (draft_switch && use_df2 && use_mtp && draft_offered > 0)
+                draft_choice.observe(conv_key, req_df2 ? strata::spec::DrafterChoice::Which::DFlash2
+                                                       : strata::spec::DrafterChoice::Which::Mtp,
+                                     (int) draft_accepted, (int) draft_offered);
             const int64_t req_hits = drive.d.cache_hits - decode_hits0;
             const int64_t req_look = (drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused) - decode_look0;
             const int64_t req_offload = drive.d.offload_entries - offload0;
@@ -18548,6 +18593,10 @@ int main(int argc, char** argv) {
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
+            if (std::getenv("STRATA_SUFFIX_DEBUG") != nullptr)
+                std::fprintf(stderr, "strata serve: suffix gate: %lld calls, %lld no match, %lld first-token disagree, "
+                                     "%lld policy no, %lld taken\n", (long long) sfx_calls, (long long) sfx_k0,
+                             (long long) sfx_disagree, (long long) sfx_polno, (long long) sfx_windows);
             if (o.lookup_chain > 0)
                 std::fprintf(stderr, "strata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);
