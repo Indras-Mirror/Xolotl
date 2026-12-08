@@ -389,6 +389,85 @@ class Parser(unittest.TestCase):
         self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
                          [("get_weather", {"city": "Rome"})])
 
+    def test_quoted_qwen_tags_in_parameter_values_stay_verbatim(self):
+        payload = 'def f():\n    return "</parameter>\\n</function>\\n</tool_call>"\n<parameter=spoof>x'
+        json_val = json.dumps({"code": "</parameter>\n</function>\n</tool_call>"})
+        raw = call(("lookup", [("id", payload, True)]), ("lookup", [("id", json_val, False)]))
+        for stream_tools in (True, False):
+            for step in (1, 7, 4096):
+                with self.subTest(stream_tools=stream_tools, step=step):
+                    p = DsmlOutputParser(thinking=False, tools=self.TOOLS, stream_tools=stream_tools)
+                    evs = []
+                    for i in range(0, len(raw), step):
+                        evs += p.feed(raw[i:i + step])
+                    evs += p.finish("stop")
+                    calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
+                    self.assertEqual(calls, [("lookup", {"id": payload}),
+                                             ("lookup", {"id": {"code": "</parameter>\n</function>\n</tool_call>"}})])
+                    self.assertEqual("".join(e.text for e in evs if e.kind == "content").strip(), "")
+                    if stream_tools:
+                        by_id: dict[str, list[str]] = {}
+                        for e in evs:
+                            if e.kind == "tool_args":
+                                by_id.setdefault(e.call.id, []).append(e.text)
+                        streamed = [json.loads("".join(by_id[e.call.id])) for e in evs if e.kind == "tool_call"]
+                        self.assertEqual(streamed, [c[1] for c in calls])
+
+    def test_angle_bracket_in_parameter_name_stays_intact(self):
+        raw = call(("lookup", [("a>b", "val", True)]))
+        for step in (1, 7, 4096):
+            with self.subTest(step=step):
+                evs = self.run_parser(raw, thinking=False, step=step)
+                calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
+                self.assertEqual(calls, [("lookup", {"a>b": "val"})])
+                self.assertEqual(json.loads("".join(e.text for e in evs if e.kind == "tool_args")), {"a>b": "val"})
+
+    def test_string_attr_is_per_parameter_and_applies_to_undeclared_tools(self):
+        # true then false, and false then true in the same chunk must not pollute self.schemas across calls.
+        for order, want in [
+            ([("lookup", [("id", "007", True)]), ("lookup", [("id", "7", False)])], [{"id": "007"}, {"id": 7}]),
+            ([("lookup", [("id", "7", False)]), ("lookup", [("id", "007", True)])], [{"id": 7}, {"id": "007"}]),
+        ]:
+            raw = call(*order)
+            for step in (1, 4096):
+                with self.subTest(order=want, step=step):
+                    evs = self.run_parser(raw, thinking=False, step=step)
+                    self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], want)
+        # Undeclared tool opened with the DSML token keeps string="true" values as strings.
+        raw_undec = call(("bash", [("cmd", "007", True), ("flag", "true", True), ("arr", "[1, 2]", True)]))
+        for step in (1, 4096):
+            with self.subTest(undeclared=True, step=step):
+                evs = self.run_parser(raw_undec, thinking=False, step=step)
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("bash", {"cmd": "007", "flag": "true", "arr": "[1, 2]"})])
+
+    def test_code_fence_inside_parameter_value_does_not_suppress_next_bare_call(self):
+        raw = (call(("lookup", [("id", "```python\nprint(1)", True)]))
+               + '\n< invoke name="bash">\n< parameter name="cmd" string="true">ls</ parameter>\n</ invoke>')
+        for step in (1, 7, 4096):
+            with self.subTest(step=step):
+                evs = self.run_parser(raw, thinking=False, step=step)
+                calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
+                self.assertEqual(calls, [("lookup", {"id": "```python\nprint(1)"}), ("bash", {"cmd": "ls"})])
+                self.assertEqual("".join(e.text for e in evs if e.kind == "content").strip(), "")
+
+    def test_dsml_call_inside_thinking_respects_following_text_or_think_end(self):
+        # A real DSML call right before </think> (including literal </think> inside its parameter value) becomes a call.
+        real = "plan\n" + call(("get_weather", [("city", "a</think>b", True)])) + "\n</think>"
+        for step in (1, 7, 4096):
+            with self.subTest(case="real", step=step):
+                evs = self.run_parser(real, thinking=True, step=step)
+                calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
+                self.assertEqual(calls, [("get_weather", {"city": "a</think>b"})])
+                self.assertEqual("".join(e.text for e in evs if e.kind == "content").strip(), "")
+        # A quoted DSML call followed by more thinking prose stays reasoning text, not a tool call.
+        quoted = "I could run\n" + call(("get_weather", [("city", "Rome", True)])) + "\nbut let me check first.\n</think>Done."
+        for step in (1, 7, 4096):
+            with self.subTest(case="quoted", step=step):
+                evs = self.run_parser(quoted, thinking=True, step=step)
+                self.assertEqual([e.call for e in evs if e.kind == "tool_call"], [])
+                self.assertEqual("".join(e.text for e in evs if e.kind == "content").strip(), "Done.")
+
 
 class ReadyTimeout(unittest.TestCase):
     """A 300+ GB model read from a slow disk needs more than the default 900 s before READY: the config's "engine_ready_s"."""
