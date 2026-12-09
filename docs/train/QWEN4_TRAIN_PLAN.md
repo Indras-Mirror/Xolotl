@@ -38,6 +38,24 @@ Target: >= 10x the torch trainer (T 2048 windows, millions of teacher tokens), a
   out = gv + silu(depthwise_conv1d(norm_conv(gv), kernel 4, dilation 3, causal zero pad)); h += out.
 - Head: final HC collapse + norm (`qx_model.load_head` mixer) + lm_head [248320, 2048] (not tied).
 
+## GGUF facts (Zac / v3c / v4c files, checked 10 Dec)
+
+- arch keys `qwen4exp.*` = QFN's: `qfn_geom` reads them unchanged.  block_count 41 = 40 trunk + 1 MTP (nextn 1): train 40.
+- **Merged tensors (llama.cpp #33626)**, rows [a | b]: `attn_qkv_gate` [2048, 12288] = attn_qkv 8192 | attn_gate 4096;
+  `ssm_beta_alpha` [2048, 64] = beta 32 | alpha 32; `hc_{attn,ffn}_down_inject` [8192, 260] = down 256 | inject 4
+  (qx_weights._split_shared_input_merges).  The trainer makes row VIEWS with the split names (`qfn_layer_names` +
+  `qfn_top_layer` then work as on QFN; Q8_0 row views are exact).
+- Attention layer: attn_q [2048, 8192] (16 x [q 256 | gate 256]), attn_k/v [2048, 512], q/k norms [256]; the QSA indexer
+  tensors (indexer.q_proj/k_proj/norms) are unused at T <= 2048 (top_k 2048).
+- PLE (layer 1 only, `qwen4exp.ple.layers [1]`): ple_key [2048, 8192], ple_value [2048, 2048], ple_norm_{key,query,conv}
+  [8192], ple_conv1d [4, 8192] F16; table `per_layer_token_embd.weight` [128, 160003584] (IQ4_NL in Zac/v3c, Q8_0 in Q8_0c
+  /v4c) = 16 heads x 128 per token.  Hash constants in metadata: `qwen4exp.ple.layer_multipliers` (3),
+  `ple.head_offsets` / `ple.head_vocab_sizes` (16), `ple.ngram_size` 3, `ple.heads_per_ngram` 8, `ple.conv_kernel` 4
+  (dilation = ngram_size 3).
+- Experts: `ffn_{gate,up}_exps` [2048, 512, 256], `ffn_down_exps` [512, 2048, 256] in TQP3 151 / TQP4 150 / Q2_0 42 /
+  TQP5-7 (Zac) - dequantised per layer to F16 by iq_dequant_f16.  Router `ffn_gate_inp` F32 [2048, 256]; shared expert
+  Q8_0 + `ffn_gate_inp_shexp` F32 [2048, 1].  Head: output_hc_{norm,down,up} + output.weight Q8_0 [2048, 248320].
+
 ## Design
 
 - **Weights**: dense tensors (Q8_0 in every file we ship) dequantised once to F32 (or kept F16) in VRAM; ~0.8 GB BF16
