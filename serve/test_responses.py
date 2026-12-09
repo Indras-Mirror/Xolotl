@@ -115,6 +115,60 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
         self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+        self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": {"type": "none"}})[0])
+
+    def test_request_tools_validates_parameters_namespace_and_stabilizes_order(self):
+        for bad, param in (
+            ([{"type": "function", "name": "f", "parameters": "not-a-dict"}], "tools[0].parameters"),
+            ([{"type": "function", "name": "f", "parameters": []}], "tools[0].parameters"),
+            ([{"type": "namespace", "tools": [{"type": "function", "name": "f"}]}], "tools[0].name"),
+            ([{"type": "namespace", "name": 123, "tools": []}], "tools[0].name"),
+            ([{"type": "namespace", "name": "ns", "tools": "bad"}], "tools[0].tools"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ResponsesError) as e:
+                    request_tools({"tools": bad})
+                self.assertEqual(e.exception.param, param)
+        # Same tool set re-sent in another registration order keeps first-seen order for KV prefix reuse.
+        t_a = {"type": "function", "name": "stable_alpha", "parameters": {"type": "object"}}
+        t_b = {"type": "function", "name": "stable_beta", "parameters": {"type": "object"}}
+        first, _, _ = request_tools({"tools": [t_a, t_b]})
+        second, _, _ = request_tools({"tools": [t_b, t_a]})
+        self.assertEqual([t["name"] for t in first], ["stable_alpha", "stable_beta"])
+        self.assertEqual([t["name"] for t in second], ["stable_alpha", "stable_beta"])
+
+    def test_unhashable_or_duplicate_call_ids_and_empty_image_url_dict(self):
+        # Unhashable call_id values must not crash _order_tool_results with TypeError.
+        for bad_id in ([], {"k": "v"}):
+            with self.subTest(bad_id=bad_id):
+                msgs = input_messages({"input": [
+                    {"role": "user", "content": "q"},
+                    {"type": "function_call", "call_id": bad_id, "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": bad_id, "output": "x"},
+                ]})
+                self.assertEqual(msgs[-1], {"role": "tool", "content": "x"})
+                self.assertNotIn("_call_id", msgs[1]["tool_calls"][0])
+        # Duplicate call_id in the assistant turn is ambiguous -> preserve received result order.
+        dup = input_messages({"input": [
+            {"role": "user", "content": "q"},
+            {"type": "function_call", "call_id": "dup", "name": "f", "arguments": "{\"i\":1}"},
+            {"type": "function_call", "call_id": "dup", "name": "f", "arguments": "{\"i\":2}"},
+            {"type": "function_call_output", "call_id": "dup", "output": "first"},
+            {"type": "function_call_output", "call_id": "dup", "output": "second"},
+        ]})
+        self.assertEqual([m["content"] for m in dup[2:]], ["first", "second"])
+        # Valid dict-form image_url still extracts its URL string cleanly.
+        ok_img = input_messages({"input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": {"url": "https://example.com/a.png"}}]}]})
+        self.assertEqual(ok_img, [{"role": "user", "content": [{"type": "image", "source": "https://example.com/a.png"}]}])
+        # Empty dict-form image_url must be rejected as unsupported_parameter rather than passing "" through.
+        for bad_img in ({}, {"url": ""}, {"url": "   "}, 123):
+            with self.subTest(bad_img=bad_img):
+                with self.assertRaises(ResponsesError) as e:
+                    input_messages({"input": [{"role": "user", "content": [
+                        {"type": "input_image", "image_url": bad_img}]}]})
+                self.assertEqual(e.exception.param, "input[0].content[0]")
+                self.assertEqual(e.exception.code, "unsupported_parameter")
 
     def test_additional_tools_input_items_are_accepted(self):
         """#782: Codex sends an `additional_tools` input item; it used to be refused with a 400."""
@@ -616,6 +670,87 @@ class ToolRoundTrip(Server):
                                           "output": "2"}]})
         self.assertEqual([c["function"]["name"] for c in msgs[1]["tool_calls"]],
                          ["multi_agent_v1.spawn_agent", "apply_patch"])
+
+    def test_tool_choice_forces_named_function_namespace_custom_and_required(self):
+        tools = [
+            *TOOLS,
+            {"type": "namespace", "name": "multi_agent_v1", "description": "Agents.", "tools": [
+                {"type": "function", "name": "spawn_agent",
+                 "parameters": {"type": "object", "properties": {"message": {"type": "string"}}}}]},
+            {"type": "custom", "name": "apply_patch", "description": "Edit files."},
+        ]
+        # 1) Thinking off + named function tool_choice appends forced opening to prompt and emits function_call.
+        self.engine.scripts = [self.tok.encode(
+            "<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call><|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        for stream in (False, True):
+            code, r = self.post({
+                "model": "m", "input": "list files", "tools": tools, "stream": stream,
+                "reasoning": {"effort": "none"},
+                "tool_choice": {"type": "function", "name": "exec_command"},
+            })
+            self.assertEqual(code, 200, r)
+            self.assertTrue(self.tok.decode(self.engine.last_prompt).endswith("<tool_call>\n<function=exec_command>\n"))
+            final = r[-1]["response"] if stream else r
+            call, = [o for o in final["output"] if o["type"] == "function_call"]
+            self.assertEqual((call["name"], json.loads(call["arguments"]), call["status"]),
+                             ("exec_command", {"cmd": "ls"}, "completed"))
+
+        # 2) Named namespaced function tool_choice forces `namespace.name` and restores namespace on output.
+        self.engine.scripts = [self.tok.encode(
+            "<parameter=message>\nhi\n</parameter>\n</function>\n</tool_call><|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code, r = self.post({
+            "model": "m", "input": "spawn", "tools": tools, "reasoning": {"effort": "none"},
+            "tool_choice": {"type": "function", "name": "spawn_agent", "namespace": "multi_agent_v1"},
+        })
+        self.assertEqual(code, 200, r)
+        self.assertTrue(self.tok.decode(self.engine.last_prompt).endswith(
+            "<tool_call>\n<function=multi_agent_v1.spawn_agent>\n"))
+        call, = r["output"]
+        self.assertEqual((call["type"], call["namespace"], call["name"], json.loads(call["arguments"])),
+                         ("function_call", "multi_agent_v1", "spawn_agent", {"message": "hi"}))
+
+        # 3) Custom tool_choice forces custom tool and returns custom_tool_call item.
+        self.engine.scripts = [self.tok.encode(
+            "<parameter=input>\n*** Begin Patch\n</parameter>\n</function>\n</tool_call><|im_end|>",
+            parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code, r = self.post({
+            "model": "m", "input": "patch", "tools": tools, "reasoning": {"effort": "none"},
+            "tool_choice": {"type": "custom", "name": "apply_patch"},
+        })
+        self.assertEqual(code, 200, r)
+        self.assertTrue(self.tok.decode(self.engine.last_prompt).endswith("<tool_call>\n<function=apply_patch>\n"))
+        call, = r["output"]
+        self.assertEqual((call["type"], call["name"], call["input"], call["status"]),
+                         ("custom_tool_call", "apply_patch", "*** Begin Patch", "completed"))
+
+        # 4) Thinking on + tool_choice="required" injects the forced opening right after </think>.
+        self.engine.turns = 0
+        self.engine.scripts = [
+            self.tok.encode("Need a tool.\n</think>\n\nNo call.<|im_end|>", parse_special=True),
+            self.tok.encode("exec_command>\n<parameter=cmd>\npwd\n</parameter>\n</function>\n</tool_call><|im_end|>",
+                            parse_special=True),
+        ]
+        self.engine.script = self.engine.scripts[0]
+        code, r = self.post({"model": "m", "input": "where am i", "tools": tools, "tool_choice": "required"})
+        self.assertEqual(code, 200, r)
+        self.assertTrue(self.tok.decode(self.engine.last_prompt).endswith("<tool_call>\n<function="))
+        calls = [o for o in r["output"] if o["type"] == "function_call"]
+        self.assertEqual(len(calls), 1, r["output"])
+        self.assertEqual((calls[0]["name"], json.loads(calls[0]["arguments"])), ("exec_command", {"cmd": "pwd"}))
+
+        # 5) Object form tool_choice={"type": "none"} omits tools from the rendered prompt.
+        self.engine.turns = 0
+        self.engine.scripts = [self.tok.encode("Plain answer.<|im_end|>", parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        code, r = self.post({
+            "model": "m", "input": "hi", "tools": tools, "reasoning": {"effort": "none"},
+            "tool_choice": {"type": "none"},
+        })
+        self.assertEqual(code, 200, r)
+        self.assertNotIn("<tools>", self.tok.decode(self.engine.last_prompt))
 
 
 class JsonFormatWithTools(Server):

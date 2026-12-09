@@ -1188,8 +1188,8 @@ def call_end(text: str, final: bool = False) -> int:
 def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     """A client's `tool_choice` in either API's shape -> ("auto" | "none" | "required" | "named", name).  OpenAI:
     "auto" / "none" / "required", {"type": "function", "function": {"name": N}} or the flat {"type": "function",
-    "name": N}; Anthropic: {"type": "auto" | "any" | "none"} and {"type": "tool", "name": N}.  A value it does not
-    know is ("unknown", None)."""
+    "name": N} (and Responses' optional "namespace" and {"type": "custom", "name": N}); Anthropic:
+    {"type": "auto" | "any" | "none"} and {"type": "tool", "name": N}.  A value it does not know is ("unknown", None)."""
     if tool_choice is None:
         return "auto", None
     if isinstance(tool_choice, str):
@@ -1200,10 +1200,13 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
             return kind, None
         if kind in ("any", "required"):
             return "required", None
-        if kind in ("function", "tool"):
+        if kind in ("function", "tool", "custom"):
             fn = tool_choice.get("function")
             name = (fn.get("name") if isinstance(fn, dict) else None) or tool_choice.get("name")
+            ns = (fn.get("namespace") if isinstance(fn, dict) else None) or tool_choice.get("namespace")
             if isinstance(name, str) and name:
+                if isinstance(ns, str) and ns:
+                    name = f"{ns}.{name}"
                 return "named", name
     return "unknown", None
 
