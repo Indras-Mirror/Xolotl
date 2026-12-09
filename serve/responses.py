@@ -27,7 +27,7 @@ import json
 import time
 import uuid
 
-from serve.frontend import Event, _late_system_to_user, _parts_of, effort_kwargs
+from serve.frontend import Event, _late_system_to_user, _parts_of, _stable_tool_order, effort_kwargs, tool_choice_of
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -75,10 +75,12 @@ def _content(content, param):
         elif kind == "refusal":
             parts.append({"type": "text", "text": part.get("refusal") or ""})
         elif kind in ("input_image", "image_url"):
-            if not part.get("image_url"):
+            img = part.get("image_url")
+            url = img.get("url") if isinstance(img, dict) else img
+            if not isinstance(url, str) or not url.strip():
                 raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
                                      "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
-            parts.append({"type": "input_image", "image_url": part["image_url"]})
+            parts.append({"type": "input_image", "image_url": url})
         else:
             raise ResponsesError(f"content parts of type {kind!r} are not supported (text and images are)",
                                  f"{param}[{j}].type", "unsupported_parameter")
@@ -223,9 +225,15 @@ def _order_tool_results(messages):
         while j < len(messages) and messages[j]["role"] == "tool":
             j += 1
         prev = messages[i - 1] if i else {}
-        order = [c.get("_call_id") for c in prev.get("tool_calls") or []]
-        rank = {cid: k for k, cid in enumerate(order) if cid}
-        messages[i:j] = sorted(messages[i:j], key=lambda m: rank.get(m.get("_call_id"), len(order)))
+        order = [c.get("_call_id") for c in prev.get("tool_calls") or []] if prev.get("role") == "assistant" else []
+        valid_calls = [cid for cid in order if isinstance(cid, str) and cid]
+        if valid_calls and len(valid_calls) == len(set(valid_calls)):
+            rank = {cid: k for k, cid in enumerate(order) if isinstance(cid, str) and cid}
+            messages[i:j] = sorted(
+                messages[i:j],
+                key=lambda m: rank.get(m.get("_call_id"), len(order))
+                if isinstance(m.get("_call_id"), str) else len(order),
+            )
         i = j
     for m in messages:
         m.pop("_call_id", None)
@@ -256,7 +264,10 @@ def request_tools(req: dict):
         if ns_description:
             description = ns_description + ("\n\n" + description if description else "")
         if kind == "function":
-            params = tool.get("parameters") or {"type": "object", "properties": {}}
+            raw_params = tool.get("parameters")
+            if raw_params is not None and not isinstance(raw_params, dict):
+                raise ResponsesError("tool parameters must be a JSON Schema object", param + ".parameters")
+            params = raw_params or {"type": "object", "properties": {}}
         else:                                        # custom: free-form text, maybe in a grammar the model reads
             fmt = tool.get("format") or {}
             if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
@@ -274,19 +285,26 @@ def request_tools(req: dict):
         if kind in ("function", "custom"):
             add(tool, param)
         elif kind == "namespace":
-            for j, member in enumerate(tool.get("tools") or []):
+            ns_name = tool.get("name")
+            if not isinstance(ns_name, str) or not ns_name:
+                raise ResponsesError("a namespace needs a name", param + ".name")
+            members = tool.get("tools")
+            if members is None:
+                members = []
+            if not isinstance(members, list):
+                raise ResponsesError("namespace tools must be an array", param + ".tools")
+            for j, member in enumerate(members):
                 if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
-                add({"type": "function", **member}, f"{param}.tools[{j}]", tool.get("name"),
+                add({"type": "function", **member}, f"{param}.tools[{j}]", ns_name,
                     tool.get("description") or "")
         elif kind in HOSTED_TOOLS or isinstance(kind, str):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
             raise ResponsesError("a tool needs a type", param + ".type")
-    choice = req.get("tool_choice")
-    if choice == "none":
+    if tool_choice_of(req.get("tool_choice"))[0] == "none":
         return None, names, skipped
-    return tools or None, names, skipped
+    return (_stable_tool_order(tools, lambda t: t["name"]) if tools else None), names, skipped
 
 
 def _turn_body(req: dict):
