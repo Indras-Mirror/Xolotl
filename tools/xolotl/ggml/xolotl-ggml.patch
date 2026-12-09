@@ -39,10 +39,10 @@ index 1cd81eeae..f9d660259 100644
  GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
  
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index d62a63104..5d3075c86 100644
+index d62a63104..ed7a86290 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -430,7 +430,11 @@ extern "C" {
+@@ -430,7 +430,15 @@ extern "C" {
          GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
          GGML_TYPE_Q1_0    = 41,
          GGML_TYPE_Q2_0    = 42,
@@ -51,11 +51,15 @@ index d62a63104..5d3075c86 100644
 +        GGML_TYPE_TQP5    = 147,
 +        GGML_TYPE_TQP6    = 148,
 +        GGML_TYPE_TQP7    = 149,
-+        GGML_TYPE_COUNT   = 150,
++        // Xolotl K = 4 / 3 (8 Dec 2026, the ~10 GB-core Qwen4 file): 2.125 / 1.625 bpw.  ggml knows their layout and
++        // decodes them on the CPU (to_float); the engines' CUDA kernels and Xolotl's iq_dequant_* do the GPU side.
++        GGML_TYPE_TQP4    = 150,
++        GGML_TYPE_TQP3    = 151,
++        GGML_TYPE_COUNT   = 152,
      };
  
      // [TAG_GGML_PREC]
-@@ -586,6 +590,15 @@ extern "C" {
+@@ -586,6 +594,15 @@ extern "C" {
          GGML_OP_DSV4_HC_PRE,
          GGML_OP_DSV4_HC_POST,
          GGML_OP_TOP_K_MASK,
@@ -71,7 +75,7 @@ index d62a63104..5d3075c86 100644
  
          GGML_OP_UNARY,
  
-@@ -602,6 +615,8 @@ extern "C" {
+@@ -602,6 +619,8 @@ extern "C" {
  
          GGML_OP_GLU,
  
@@ -80,7 +84,7 @@ index d62a63104..5d3075c86 100644
          GGML_OP_COUNT,
      };
  
-@@ -2683,7 +2698,8 @@ extern "C" {
+@@ -2683,7 +2702,8 @@ extern "C" {
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
      // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
      // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
@@ -90,7 +94,7 @@ index d62a63104..5d3075c86 100644
      // res:     [n_kv,       n_batch,    1,       ne3 ]
      //
      // broadcast:
-@@ -2757,6 +2773,16 @@ extern "C" {
+@@ -2757,6 +2777,16 @@ extern "C" {
      // res[c, i] = mask[c, i % m] when c is a cell of a live pick of row i or an extra cell of row i, else -inf
      // picks and cells out of range are skipped
      //
@@ -107,7 +111,7 @@ index d62a63104..5d3075c86 100644
      GGML_API struct ggml_tensor * ggml_top_k_mask(
              struct ggml_context * ctx,
              struct ggml_tensor  * mask,
-@@ -2765,6 +2791,134 @@ extern "C" {
+@@ -2765,6 +2795,134 @@ extern "C" {
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
  
@@ -266,10 +270,10 @@ index fb35be352..31f3b53fe 100644
              case GGML_OP_UNARY: {
 diff --git a/ggml/src/ggml-common-tq.h b/ggml/src/ggml-common-tq.h
 new file mode 100644
-index 000000000..0ea6a6301
+index 000000000..3e8484b20
 --- /dev/null
 +++ b/ggml/src/ggml-common-tq.h
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,333 @@
 +// ggml/src/ggml-common-tq.h (Xolotl: a copy of third_party/ggml/ggml-common-tq.h) - the trellis (APR) expert formats of Agention's llama.cpp fork
 +// (agentionai/llama.cpp 073bc9e68, ggml/src/ggml-common.h; MIT, the same license as the rest of third_party/ggml).
 +// The block structs and the 2048-point "Hyb" codebook, unchanged, for Strata's device kernels and its CPU trellis
@@ -327,6 +331,16 @@ index 000000000..0ea6a6301
 +    uint8_t  qs[8*7];         // 64 steps x 7 bits
 +} block_tqp7;
 +static_assert(sizeof(block_tqp7) == 58, "wrong tqp7 block size/padding");
++typedef struct {
++    uint16_t d;
++    uint8_t  qs[8*4];         // 64 steps x 4 bits
++} block_tqp4;
++static_assert(sizeof(block_tqp4) == 34, "wrong tqp4 block size/padding");
++typedef struct {
++    uint16_t d;
++    uint8_t  qs[8*3];         // 64 steps x 3 bits
++} block_tqp3;
++static_assert(sizeof(block_tqp3) == 26, "wrong tqp3 block size/padding");
 +
 +// device memory in a CUDA / HIP translation unit, ordinary host data everywhere else
 +#if defined(__CUDACC__) || defined(__HIPCC__)
@@ -4683,10 +4697,10 @@ index d5ff93b91..d3edf44ad 100644
  #define VDR_NVFP4_Q8_1_MMQ  8
  
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index 7750a72ce..92f7cc520 100644
+index 7750a72ce..49ab8ec8d 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
-@@ -5344,6 +5344,33 @@ static bool validate_e_e8m0(uint8_t e, size_t i) {
+@@ -5344,6 +5344,35 @@ static bool validate_e_e8m0(uint8_t e, size_t i) {
      return true;
  }
  
@@ -4716,25 +4730,29 @@ index 7750a72ce..92f7cc520 100644
 +void dequantize_row_tqp5(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_tqp_impl(x, y, k, 5); }
 +void dequantize_row_tqp6(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_tqp_impl(x, y, k, 6); }
 +void dequantize_row_tqp7(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_tqp_impl(x, y, k, 7); }
++void dequantize_row_tqp4(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_tqp_impl(x, y, k, 4); }
++void dequantize_row_tqp3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) { dequantize_row_tqp_impl(x, y, k, 3); }
 +
  #define VALIDATE_ROW_DATA_D_F16_IMPL(type, data, nb) \
      const type * q = (const type *) (data); \
      for (size_t i = 0; i < (nb); ++i) { \
-@@ -5505,6 +5532,9 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+@@ -5505,6 +5534,11 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
              {
                  VALIDATE_ROW_DATA_D_F16_IMPL(block_q1_0, data, nb);
              } break;
 +        case GGML_TYPE_TQP5: { VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp5, data, nb); } break;
 +        case GGML_TYPE_TQP6: { VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp6, data, nb); } break;
 +        case GGML_TYPE_TQP7: { VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp7, data, nb); } break;
++        case GGML_TYPE_TQP4: { VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp4, data, nb); } break;
++        case GGML_TYPE_TQP3: { VALIDATE_ROW_DATA_D_F16_IMPL(block_tqp3, data, nb); } break;
          case GGML_TYPE_Q2_0:
              {
                  VALIDATE_ROW_DATA_D_F16_IMPL(block_q2_0, data, nb);
 diff --git a/ggml/src/ggml-quants.h b/ggml/src/ggml-quants.h
-index 75188f1af..92633eef8 100644
+index 75188f1af..334c00bda 100644
 --- a/ggml/src/ggml-quants.h
 +++ b/ggml/src/ggml-quants.h
-@@ -44,6 +44,10 @@ GGML_API void quantize_row_iq2_s_ref  (const float * GGML_RESTRICT x, block_iq2_
+@@ -44,6 +44,12 @@ GGML_API void quantize_row_iq2_s_ref  (const float * GGML_RESTRICT x, block_iq2_
  
  // Dequantization
  GGML_API void dequantize_row_q1_0(const block_q1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
@@ -4742,6 +4760,8 @@ index 75188f1af..92633eef8 100644
 +GGML_API void dequantize_row_tqp5(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 +GGML_API void dequantize_row_tqp6(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 +GGML_API void dequantize_row_tqp7(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void dequantize_row_tqp4(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void dequantize_row_tqp3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_q2_0(const block_q2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_q4_1(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
@@ -4759,7 +4779,7 @@ index 33936acae..cb6ff367c 100644
                  }
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index ed8554b14..14ed32ac3 100644
+index ed8554b14..10da788d6 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -10,6 +10,7 @@
@@ -4770,7 +4790,7 @@ index ed8554b14..14ed32ac3 100644
  
  #ifdef GGML_USE_CPU_HBM
  #include <hbwmalloc.h>
-@@ -690,6 +691,27 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
+@@ -690,6 +691,41 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
          .to_float                 = (ggml_to_float_t) dequantize_row_q1_0,
          .from_float_ref           = (ggml_from_float_t) quantize_row_q1_0_ref,
      },
@@ -4795,10 +4815,24 @@ index ed8554b14..14ed32ac3 100644
 +        .is_quantized             = true,
 +        .to_float                 = (ggml_to_float_t) dequantize_row_tqp7,
 +    },
++    [GGML_TYPE_TQP4] = {   // Xolotl K = 4 / 3: layout + CPU decode only (no ggml matmul kernels; see ggml.h)
++        .type_name                = "tqp4",
++        .blck_size                = QK_TQP,
++        .type_size                = sizeof(block_tqp4),
++        .is_quantized             = true,
++        .to_float                 = (ggml_to_float_t) dequantize_row_tqp4,
++    },
++    [GGML_TYPE_TQP3] = {
++        .type_name                = "tqp3",
++        .blck_size                = QK_TQP,
++        .type_size                = sizeof(block_tqp3),
++        .is_quantized             = true,
++        .to_float                 = (ggml_to_float_t) dequantize_row_tqp3,
++    },
      [GGML_TYPE_Q2_0] = {
          .type_name                = "q2_0",
          .blck_size                = QK2_0,
-@@ -1093,6 +1115,15 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+@@ -1093,6 +1129,15 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
      "DSV4_HC_PRE",
      "DSV4_HC_POST",
      "TOP_K_MASK",
@@ -4814,7 +4848,7 @@ index ed8554b14..14ed32ac3 100644
  
      "UNARY",
  
-@@ -1108,9 +1139,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+@@ -1108,9 +1153,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
      "OPT_STEP_SGD",
  
      "GLU",
@@ -4827,7 +4861,7 @@ index ed8554b14..14ed32ac3 100644
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1209,6 +1242,15 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+@@ -1209,6 +1256,15 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "dsv4_hc_pre(x, weights)",
      "dsv4_hc_post(x, residual, post, comb)",
      "top_k_mask(mask, top_k, score, blocks, extra)",
@@ -4843,7 +4877,7 @@ index ed8554b14..14ed32ac3 100644
  
      "unary(x)",
  
-@@ -1224,9 +1266,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+@@ -1224,9 +1280,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "sgd(x)",
  
      "glu(x)",
@@ -4856,7 +4890,7 @@ index ed8554b14..14ed32ac3 100644
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -3467,6 +3511,32 @@ struct ggml_tensor * ggml_mul_mat_id(
+@@ -3467,6 +3525,32 @@ struct ggml_tensor * ggml_mul_mat_id(
      return result;
  }
  
@@ -4889,7 +4923,7 @@ index ed8554b14..14ed32ac3 100644
  // ggml_out_prod
  
  static inline bool ggml_can_out_prod(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
-@@ -4033,12 +4103,15 @@ struct ggml_tensor * ggml_get_rows_back(
+@@ -4033,12 +4117,15 @@ struct ggml_tensor * ggml_get_rows_back(
          struct ggml_tensor  * a,
          struct ggml_tensor  * b,
          struct ggml_tensor  * c) {
@@ -4908,7 +4942,7 @@ index ed8554b14..14ed32ac3 100644
  
      result->op     = GGML_OP_GET_ROWS_BACK;
      result->src[0] = a;
-@@ -5498,6 +5571,9 @@ struct ggml_tensor * ggml_argsort_top_k(
+@@ -5498,6 +5585,9 @@ struct ggml_tensor * ggml_argsort_top_k(
      GGML_ASSERT(a->ne[0] >= k);
  
      struct ggml_tensor * result = ggml_argsort(ctx, a, GGML_SORT_ORDER_DESC);
@@ -4918,7 +4952,7 @@ index ed8554b14..14ed32ac3 100644
  
      result = ggml_view_4d(ctx, result,
                  k, result->ne[1], result->ne[2], result->ne[3],
-@@ -6403,10 +6479,11 @@ struct ggml_tensor * ggml_solve_tri(
+@@ -6403,10 +6493,11 @@ struct ggml_tensor * ggml_solve_tri(
      GGML_ASSERT(ggml_is_contiguous(a));
      GGML_ASSERT(ggml_is_contiguous(b));
  
@@ -4931,7 +4965,7 @@ index ed8554b14..14ed32ac3 100644
      result->op     = GGML_OP_SOLVE_TRI;
      result->src[0] = a;
      result->src[1] = b;
-@@ -6482,9 +6559,9 @@ struct ggml_tensor * ggml_lightning_indexer(
+@@ -6482,9 +6573,9 @@ struct ggml_tensor * ggml_lightning_indexer(
  
      GGML_ASSERT(       q->type == GGML_TYPE_F32);
      GGML_ASSERT( weights->type == GGML_TYPE_F32);
@@ -4943,7 +4977,7 @@ index ed8554b14..14ed32ac3 100644
      GGML_ASSERT(      q->ne[1] == weights->ne[0]);
      GGML_ASSERT(      k->ne[1] == 1);
      GGML_ASSERT(   mask->ne[1] == q->ne[2]);
-@@ -6598,6 +6675,214 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
+@@ -6598,6 +6689,214 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
      return result;
  }
  
@@ -5158,7 +5192,7 @@ index ed8554b14..14ed32ac3 100644
  struct ggml_tensor * ggml_dsv4_hc_pre(
          struct ggml_context * ctx,
          struct ggml_tensor  * x,
-@@ -6911,7 +7196,11 @@ static void ggml_compute_backward(
+@@ -6911,7 +7210,11 @@ static void ggml_compute_backward(
                  ggml_add_or_set(ctx, cgraph, isrc0, grad);
              }
              if (src1_needs_grads) {
@@ -5171,7 +5205,7 @@ index ed8554b14..14ed32ac3 100644
              }
          } break;
          case GGML_OP_MUL: {
-@@ -6931,7 +7220,11 @@ static void ggml_compute_backward(
+@@ -6931,7 +7234,11 @@ static void ggml_compute_backward(
                  ggml_add_or_set(ctx, cgraph, isrc0, ggml_div(ctx, grad, src1));
              }
              if (src1_needs_grads) {
@@ -5184,7 +5218,7 @@ index ed8554b14..14ed32ac3 100644
              }
          } break;
          case GGML_OP_SQR: {
-@@ -6991,6 +7284,25 @@ static void ggml_compute_backward(
+@@ -6991,6 +7298,25 @@ static void ggml_compute_backward(
                  ggml_add_or_set(ctx, cgraph, isrc0, ggml_rms_norm_back(ctx, grad, src0, eps));
              }
          } break;
@@ -5210,7 +5244,7 @@ index ed8554b14..14ed32ac3 100644
          case GGML_OP_MUL_MAT: {
              // https://cs231n.github.io/optimization-2/#staged
              // # forward pass
-@@ -7048,7 +7360,9 @@ static void ggml_compute_backward(
+@@ -7048,7 +7374,9 @@ static void ggml_compute_backward(
              if (src0_needs_grads) {
                  float s;
                  memcpy(&s, tensor->op_params, sizeof(float));
@@ -5221,7 +5255,7 @@ index ed8554b14..14ed32ac3 100644
              }
          } break;
          case GGML_OP_SET: {
-@@ -7094,10 +7408,11 @@ static void ggml_compute_backward(
+@@ -7094,10 +7422,11 @@ static void ggml_compute_backward(
              // same as cpy
              if (src0_needs_grads) {
                  GGML_ASSERT(!cgraph->grads[isrc0] || ggml_is_contiguous(cgraph->grads[isrc0]));
@@ -5235,7 +5269,7 @@ index ed8554b14..14ed32ac3 100644
              }
          } break;
          case GGML_OP_RESHAPE: {
-@@ -7145,12 +7460,14 @@ static void ggml_compute_backward(
+@@ -7145,12 +7474,14 @@ static void ggml_compute_backward(
                  axb[axis1] = 1;
                  axb[axis2] = 2;
                  axb[axis3] = 3;
@@ -5252,7 +5286,7 @@ index ed8554b14..14ed32ac3 100644
              }
          } break;
          case GGML_OP_GET_ROWS: {
-@@ -7161,6 +7478,12 @@ static void ggml_compute_backward(
+@@ -7161,6 +7492,12 @@ static void ggml_compute_backward(
                  // noop
              }
          } break;
@@ -5265,7 +5299,7 @@ index ed8554b14..14ed32ac3 100644
          case GGML_OP_DIAG_MASK_INF: {
              if (src0_needs_grads) {
                  /* ggml_diag_mask_inf_impl() shouldn't be here */
-@@ -7185,7 +7508,17 @@ static void ggml_compute_backward(
+@@ -7185,7 +7522,17 @@ static void ggml_compute_backward(
  
                  ggml_add_or_set(ctx, cgraph, isrc0, ggml_soft_max_ext_back(ctx, grad, tensor, scale, max_bias));
              }
@@ -5284,7 +5318,7 @@ index ed8554b14..14ed32ac3 100644
          } break;
          case GGML_OP_ROPE: {
              if (src0_needs_grads) {
-@@ -7270,6 +7603,18 @@ static void ggml_compute_backward(
+@@ -7270,6 +7617,18 @@ static void ggml_compute_backward(
                          ggml_add_or_set(ctx, cgraph, isrc0, ggml_silu_back(ctx, grad, src0));
                      }
                  } break;
@@ -5303,7 +5337,7 @@ index ed8554b14..14ed32ac3 100644
                  case GGML_UNARY_OP_EXP: {
                      if (src0_needs_grads) {
                          ggml_add_or_set(ctx, cgraph, isrc0, ggml_mul(ctx, tensor, grad));
-@@ -7309,11 +7654,101 @@ static void ggml_compute_backward(
+@@ -7309,11 +7668,101 @@ static void ggml_compute_backward(
                          ggml_add_or_set(ctx, cgraph, isrc1, ggml_mul(ctx, ggml_silu(ctx, src0), grad));
                      }
                  } break;
@@ -5405,7 +5439,7 @@ index ed8554b14..14ed32ac3 100644
          case GGML_OP_NONE: {
              // noop
          } break;
-@@ -7323,6 +7758,17 @@ static void ggml_compute_backward(
+@@ -7323,6 +7772,17 @@ static void ggml_compute_backward(
          } //break;
      }
  
@@ -5423,7 +5457,7 @@ index ed8554b14..14ed32ac3 100644
      GGML_ASSERT(!src0_needs_grads || ggml_are_same_shape(src0, cgraph->grads[isrc0]));
      GGML_ASSERT(!src1_needs_grads || ggml_are_same_shape(src1, cgraph->grads[isrc1]));
      GGML_ASSERT(!src2_needs_grads || ggml_are_same_shape(src2, cgraph->grads[isrc2]));
-@@ -7476,6 +7922,7 @@ void ggml_build_backward_expand(
+@@ -7476,6 +7936,7 @@ void ggml_build_backward_expand(
              // gradients in node->src[0] for one reason or another have no effect on output gradients
              case GGML_OP_IM2COL:      // only used for its shape
              case GGML_OP_IM2COL_BACK: // same as IM2COL
@@ -5431,7 +5465,7 @@ index ed8554b14..14ed32ac3 100644
                  ignore_src[0] = true;
                  break;
              case GGML_OP_UNARY: {
-@@ -7494,6 +7941,17 @@ void ggml_build_backward_expand(
+@@ -7494,6 +7955,17 @@ void ggml_build_backward_expand(
                  ignore_src[1] = true;
                  break;
  
