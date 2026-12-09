@@ -176,6 +176,14 @@ class UnreadContentParts(unittest.TestCase):
         self.assertIn("<|vision_start|><|image_pad|><|vision_end|>",
                       self.template.render(msgs[0], tools=msgs[1], **msgs[2]))
 
+    def test_messages_non_dict_content_items_skipped_and_bad_content_rejected(self):
+        got = anthropic_to_messages({"messages": [
+            {"role": "user", "content": ["ignored", {"type": "text", "text": "hello"}]}]})
+        self.assertEqual(got[0], [{"role": "user", "content": "hello"}])
+        for bad in (5, {"type": "text", "text": "not-a-list"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                anthropic_to_messages({"messages": [{"role": "user", "content": bad}]})
+
 
 if __name__ == "__main__":
     unittest.main()
