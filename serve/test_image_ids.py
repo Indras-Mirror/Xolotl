@@ -286,3 +286,161 @@ class SnapshotPoints(unittest.TestCase):
         self.assertEqual(ids, plain)                                # the marks leave no trace in the prompt
         self.assertNotIn(CACHE_MARK, tok.decode(ids))
         self.assertIsNone(svc.embeddings.snaps)                     # (the byte tokenizer has no marked encode)
+
+    def test_anthropic_tool_result_and_message_marks_create_snaps(self):
+        import copy
+        import sys
+        from unittest.mock import patch
+        from serve.frontend import anthropic_to_messages
+        sys.path.insert(0, str(ROOT / "tools"))
+        import strata_tokenizer as ST
+        specials = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+                    "<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<tool_response>", "</tool_response>"]
+        tok = ST.Tokenizer([ST.BYTE_TO_UNICODE[b] for b in range(256)] + specials, [],
+                           [1] * 256 + [3, 3, 3, 4, 4, 3, 3, 3, 4, 4])
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        assistant = {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a.txt"}}]}
+        cases = (
+            ("string_tool_result", "tool_result_str", [
+                {"role": "user", "content": "read a.txt"},
+                assistant,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "tool_result_str  ",
+                     "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "content": "now explain"},
+            ]),
+            ("list_tool_result_trailing_ws", "caption", [
+                {"role": "user", "content": "read img"},
+                assistant,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1",
+                     "content": [{"type": "image", "source": {"type": "url", "url": "data:image/png;base64,AA=="}},
+                                 {"type": "text", "text": "caption   "}],
+                     "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "content": "now explain"},
+            ]),
+            ("list_tool_result_image_last", "<|vision_end|>", [
+                {"role": "user", "content": "read img"},
+                assistant,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1",
+                     "content": [{"type": "text", "text": "pic"},
+                                 {"type": "image", "source": {"type": "url", "url": "data:image/png;base64,AA=="}}],
+                     "prompt_cache_breakpoint": {"mode": "explicit"}}]},
+                {"role": "user", "content": "now explain"},
+            ]),
+            ("both_inner_and_outer_marked_deduplicated", "dedup_body", [
+                {"role": "user", "content": "read a.txt"},
+                assistant,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1",
+                     "content": [{"type": "text", "text": "dedup_body  ", "cache_control": {"type": "ephemeral"}}],
+                     "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "content": "now explain"},
+            ]),
+            ("string_message_level_mark", "hello_msg", [
+                {"role": "user", "content": "hello_msg  ", "cache_control": {"type": "ephemeral"}},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "follow up"},
+            ]),
+            ("tool_result_only_message_level_mark", "tool_msg_end", [
+                {"role": "user", "content": "read a.txt"},
+                assistant,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "tool_msg_end"}],
+                 "cache_control": {"type": "ephemeral"}},
+                {"role": "user", "content": "follow up"},
+            ]),
+            ("reversed_tool_results_message_level_mark_stays_at_turn_end", "RESULT_FROM_B", [
+                {"role": "user", "content": "read both"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_a", "name": "read", "input": {"path": "a.txt"}},
+                    {"type": "tool_use", "id": "toolu_b", "name": "read", "input": {"path": "b.txt"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_b", "content": "RESULT_FROM_B"},
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": "RESULT_FROM_A"}],
+                 "cache_control": {"type": "ephemeral"}},
+                {"role": "user", "content": "follow up"},
+            ]),
+            ("empty_tool_result_mark", "<tool_response>\n", [
+                {"role": "user", "content": "run noop"},
+                assistant,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1",
+                     "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "content": "follow up"},
+            ]),
+            ("image_only_user_message_level_mark", "<|vision_end|>", [
+                {"role": "user", "content": [
+                    {"type": "image", "source": {"type": "url", "url": "data:image/png;base64,AA=="}}],
+                 "cache_control": {"type": "ephemeral"}},
+                {"role": "assistant", "content": "seen"},
+                {"role": "user", "content": "follow up"},
+            ]),
+        )
+        def strip_marks(obj):
+            if isinstance(obj, dict):
+                return {k: strip_marks(v) for k, v in obj.items()
+                        if k not in ("cache_control", "prompt_cache_breakpoint")}
+            if isinstance(obj, list):
+                return [strip_marks(x) for x in obj]
+            return obj
+
+        for name, anchor, raw_msgs in cases:
+            with self.subTest(case=name):
+                plain_req = {"messages": strip_marks(copy.deepcopy(raw_msgs))}
+                expected = svc.encode_prompt(*anthropic_to_messages(plain_req))
+                msgs, tools, kw = anthropic_to_messages({"messages": copy.deepcopy(raw_msgs)})
+                with patch.object(tok, "encode_at_offsets", wraps=tok.encode_at_offsets) as encode:
+                    actual = svc.encode_prompt(msgs, tools, kw)
+                self.assertEqual(actual, expected)
+                self.assertIsNotNone(svc.embeddings.snaps)
+                self.assertEqual(len(svc.embeddings.snaps), 1)
+                clean_prompt, offsets = encode.call_args.args[0], encode.call_args.args[1]
+                self.assertEqual(len(offsets), 1)
+                self.assertEqual(offsets[0], clean_prompt.index(anchor) + len(anchor))
+
+    def test_video_part_cache_control_and_openai_list_trailing_ws(self):
+        import sys
+        from unittest.mock import patch
+        import serve.frontend as fe
+        sys.path.insert(0, str(ROOT / "tools"))
+        import strata_tokenizer as ST
+        specials = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+                    "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+        tok = ST.Tokenizer([ST.BYTE_TO_UNICODE[b] for b in range(256)] + specials, [],
+                           [1] * 256 + [3, 3, 3, 4, 4, 3, 3, 3])
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        # OpenAI message-level cache_control on a multimodal message ending with trailing whitespace
+        oa_plain = {"messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "tail_text   "}]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"}]}
+        oa_marked = {"messages": [
+            {**oa_plain["messages"][0], "cache_control": {"type": "ephemeral"}},
+            oa_plain["messages"][1], oa_plain["messages"][2]]}
+        expected = svc.encode_prompt(*openai_to_messages(oa_plain))
+        with patch.object(tok, "encode_at_offsets", wraps=tok.encode_at_offsets) as encode:
+            actual = svc.encode_prompt(*openai_to_messages(oa_marked))
+        self.assertEqual(actual, expected)
+        self.assertEqual(len(svc.embeddings.snaps or []), 1)
+        clean_prompt, offsets = encode.call_args.args[0], encode.call_args.args[1]
+        self.assertEqual(offsets, [clean_prompt.index("tail_text") + len("tail_text")])
+        # Video part with cache_control in _parts_of
+        fake_frames = [{"type": "text", "text": "<0.0 seconds>"}, {"type": "image", "source": "data:image/png;base64,AA=="}]
+        with patch.object(fe, "VIDEO_FRAMES", {"video_fps": 1.0}), \
+             patch.object(fe, "_frame_items", return_value=fake_frames):
+            req_plain = {"messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "url", "url": "file:///clip.mp4"}}]},
+                {"role": "user", "content": "describe"}]}
+            req_marked = {"messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "url", "url": "file:///clip.mp4"},
+                 "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "content": "describe"}]}
+            expected_v = svc.encode_prompt(*fe.anthropic_to_messages(req_plain))
+            actual_v = svc.encode_prompt(*fe.anthropic_to_messages(req_marked))
+            self.assertEqual(actual_v, expected_v)
+            self.assertEqual(len(svc.embeddings.snaps or []), 1)

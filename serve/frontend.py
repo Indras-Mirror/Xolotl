@@ -338,6 +338,31 @@ def _with_mark(text: str, cache_marker=None) -> str:
     return text[:k] + cache_marker + text[k:]
 
 
+def _mark_content(content, cache_marker):
+    """Attach a snapshot point at the end of normalized message or tool content without defeating template trimming."""
+    if not cache_marker:
+        return content
+    if isinstance(content, str):
+        return content if content.rstrip().endswith(cache_marker) else _with_mark(content, cache_marker)
+    if isinstance(content, list):
+        idx = len(content) - 1
+        while idx >= 0 and isinstance(content[idx], dict) and content[idx].get("type") == "text" \
+                and isinstance(content[idx].get("text"), str):
+            text = content[idx]["text"]
+            if text.rstrip().endswith(cache_marker):
+                return content
+            if text.strip():
+                return content[:idx] + [{**content[idx], "text": _with_mark(text, cache_marker)}] + content[idx + 1:]
+            idx -= 1
+        if idx < len(content) - 1:
+            first_ws = idx + 1
+            return (content[:first_ws]
+                    + [{**content[first_ws], "text": _with_mark(content[first_ws]["text"], cache_marker)}]
+                    + content[first_ws + 1:])
+        return content + [{"type": "text", "text": cache_marker}]
+    return content
+
+
 def _cache_marked(part) -> bool:
     if not isinstance(part, dict):
         return False
@@ -470,6 +495,8 @@ def _parts_of(content, cache_marker=None):
                         raise
                     print(f"[strata] native video could not be prepared ({e}); reading it as timestamped frames", flush=True)
                     items.extend(_frame_items(src, VIDEO_FRAMES_FALLBACK or {}))
+            if cache_marker and _cache_marked(part):
+                items.append({"type": "text", "text": cache_marker})
             continue
         if part.get("type") in IMAGE_PARTS:
             item = {"type": "image", "source": _image_source(part)}
@@ -872,10 +899,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                                TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
         out = {"role": role, "content": _parts_of(content, cache_marker) if images else _text_of(content, cache_marker)}
         if _cache_marked(m):   # a message's own mark: after its content
-            if isinstance(out["content"], str):
-                out["content"] = _with_mark(out["content"], cache_marker)
-            elif isinstance(out["content"], list):
-                out["content"] = out["content"] + [{"type": "text", "text": cache_marker}]
+            out["content"] = _mark_content(out["content"], cache_marker)
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
@@ -956,21 +980,32 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     cache_marker = _request_cache_marker(req)
     messages = []
+    marked_tool_ends = []
     system = req.get("system")
     if system:
         messages.append({"role": "system",
                          "content": pin_billing_stamp(_text_of(_check_parts(system, "system", TEXT_PARTS), cache_marker))})
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
+        role = m["role"]
         content = _check_parts(m.get("content"), f"messages[{i}].content", ANTHROPIC_BLOCKS)
         if isinstance(content, str):
-            messages.append({"role": m["role"], "content": content})
+            out_content = _mark_content(content, cache_marker) if _cache_marked(m) else content
+            messages.append({"role": role, "content": out_content})
             continue
-        if m.get("role") == "user" and _has_image(content) and not any(
+        if content is not None and not isinstance(content, list):
+            raise ValueError(f"messages[{i}].content must be a string or a list of content blocks")
+        if role == "user" and _has_image(content) and not any(
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-            messages.append({"role": "user", "content": _parts_of(content, cache_marker)})
+            out_content = _parts_of(content, cache_marker)
+            if _cache_marked(m):
+                out_content = _mark_content(out_content, cache_marker)
+            messages.append({"role": "user", "content": out_content})
             continue
+        start_len = len(messages)
         text, reasoning, calls, parts = [], [], [], []
         for j, block in enumerate(content or []):
+            if not isinstance(block, dict):
+                continue
             kind = block.get("type")
             if kind == "text":
                 text.append(_with_mark(block.get("text", ""), cache_marker) if _cache_marked(block) else block.get("text", ""))
@@ -980,20 +1015,32 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
+                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))},
+                              "_call_id": block.get("id")})
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS), cache_marker)})
+                tool_content = _parts_of(_check_parts(
+                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS), cache_marker)
+                if _cache_marked(block):
+                    tool_content = _mark_content(tool_content, cache_marker)
+                messages.append({"role": "tool", "content": tool_content, "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
-            out = {"role": m["role"], "content": _parts_of(parts, cache_marker) if _has_image(parts) else "".join(text)}
+            out_content = _parts_of(parts, cache_marker) if _has_image(parts) else "".join(text)
+            if _cache_marked(m):
+                out_content = _mark_content(out_content, cache_marker)
+            out = {"role": role, "content": out_content}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
+        elif _cache_marked(m) and len(messages) > start_len:
+            marked_tool_ends.append(len(messages) - 1)
+    _order_chat_tool_results(messages)
+    for idx in marked_tool_ends:
+        messages[idx]["content"] = _mark_content(messages[idx]["content"], cache_marker)
     tools = [{"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
              for t in _tool_list(req.get("tools"), None)] or None
     kwargs = {}

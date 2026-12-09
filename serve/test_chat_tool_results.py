@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import unittest
 
-from serve.frontend import ChatTemplate, openai_to_messages
+from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 
@@ -117,6 +117,140 @@ class ChatToolResults(unittest.TestCase):
         try:
             connection.request("POST", "/v1/chat/completions", json.dumps({
                 "messages": history(), "max_tokens": 16, "reasoning_effort": "none"}),
+                {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            body = response.read()
+            self.assertEqual(response.status, 200, body)
+            prompt = tok.decode(engine.last_prompt)
+            self.assertLess(prompt.index("RESULT_FROM_A"), prompt.index("RESULT_FROM_B"))
+        finally:
+            connection.close()
+            httpd.shutdown()
+            httpd.server_close()
+
+
+def anthropic_history():
+    return [
+        {"role": "user", "content": "Read a.txt and b.txt."},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_a", "name": "read_file", "input": {"path": "a.txt"}},
+            {"type": "tool_use", "id": "toolu_b", "name": "read_file", "input": {"path": "b.txt"}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_b", "content": "RESULT_FROM_B"},
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": "RESULT_FROM_A"}]},
+    ]
+
+
+def anthropic_normalized(messages):
+    return anthropic_to_messages({"messages": messages})[0]
+
+
+def anthropic_rendered(messages):
+    return TEMPLATE.render(anthropic_normalized(messages), enable_thinking=False)
+
+
+class AnthropicToolResults(unittest.TestCase):
+    def test_reversed_results_of_the_same_function_follow_call_ids(self):
+        raw = anthropic_history()
+        before = copy.deepcopy(raw)
+        ordered = copy.deepcopy(raw)
+        ordered[2]["content"].reverse()
+        self.assertEqual(anthropic_rendered(raw), anthropic_rendered(ordered))
+        self.assertLess(anthropic_rendered(raw).index("RESULT_FROM_A"),
+                        anthropic_rendered(raw).index("RESULT_FROM_B"))
+        self.assertEqual(raw, before)
+        messages = anthropic_normalized(raw)
+        self.assertEqual([m["content"] for m in messages[2:]], ["RESULT_FROM_A", "RESULT_FROM_B"])
+        self.assertTrue(all(set(m) == {"role", "content"} for m in messages[2:]))
+        self.assertTrue(all(set(c) == {"function"} for c in messages[1]["tool_calls"]))
+
+    def test_reversed_results_with_trailing_user_text_and_split_user_turns(self):
+        raw = anthropic_history()
+        raw[2]["content"].append({"type": "text", "text": "Summarize both."})
+        messages = anthropic_normalized(raw)
+        self.assertEqual([(m["role"], m["content"]) for m in messages[2:]],
+                         [("tool", "RESULT_FROM_A"), ("tool", "RESULT_FROM_B"), ("user", "Summarize both.")])
+        split = [
+            raw[0],
+            raw[1],
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_b", "content": "RESULT_FROM_B"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_a", "content": "RESULT_FROM_A"}]},
+        ]
+        self.assertEqual([m["content"] for m in anthropic_normalized(split)[2:]],
+                         ["RESULT_FROM_A", "RESULT_FROM_B"])
+
+    def test_already_ordered_and_legacy_prompts_are_identical(self):
+        ordered = anthropic_history()
+        ordered[2]["content"].reverse()
+        legacy = copy.deepcopy(ordered)
+        for call in legacy[1]["content"]:
+            call.pop("id")
+        for result in legacy[2]["content"]:
+            result.pop("tool_use_id")
+        self.assertEqual(anthropic_normalized(ordered), anthropic_normalized(legacy))
+        self.assertEqual(anthropic_rendered(ordered), anthropic_rendered(legacy))
+
+    def test_ambiguous_or_incomplete_ids_preserve_received_order(self):
+        for case in ("missing_call", "missing_result", "duplicate_call", "duplicate_result", "unknown",
+                     "list_call", "list_result", "empty_call", "empty_result", "partial"):
+            raw = anthropic_history()
+            if case == "missing_call":
+                raw[1]["content"][0].pop("id")
+            elif case == "missing_result":
+                raw[2]["content"][0].pop("tool_use_id")
+            elif case == "duplicate_call":
+                raw[1]["content"][1]["id"] = "toolu_a"
+            elif case == "duplicate_result":
+                raw[2]["content"][1]["tool_use_id"] = "toolu_b"
+            elif case == "unknown":
+                raw[2]["content"][0]["tool_use_id"] = "unknown"
+            elif case == "list_call":
+                raw[1]["content"][0]["id"] = []
+            elif case == "list_result":
+                raw[2]["content"][0]["tool_use_id"] = []
+            elif case == "empty_call":
+                raw[1]["content"][0]["id"] = ""
+            elif case == "empty_result":
+                raw[2]["content"][0]["tool_use_id"] = ""
+            else:
+                raw[2]["content"].pop()
+            with self.subTest(case=case):
+                got = anthropic_normalized(raw)
+                self.assertEqual([m["content"] for m in got[2:]],
+                                 [b["content"] for b in raw[2]["content"]])
+                self.assertTrue(all("_call_id" not in m for m in got))
+                self.assertTrue(all("_call_id" not in c for c in got[1]["tool_calls"]))
+
+    def test_each_tool_run_is_scoped_to_its_assistant_turn(self):
+        raw = anthropic_history() + anthropic_history()
+        self.assertEqual([m["content"] for m in anthropic_normalized(raw) if m["role"] == "tool"],
+                         ["RESULT_FROM_A", "RESULT_FROM_B"] * 2)
+        raw = anthropic_history()
+        raw.insert(2, {"role": "user", "content": "intervening message"})
+        self.assertEqual([m["content"] for m in anthropic_normalized(raw) if m["role"] == "tool"],
+                         ["RESULT_FROM_B", "RESULT_FROM_A"])
+
+    def test_multimodal_result_moves_with_its_call(self):
+        raw = anthropic_history()
+        raw[2]["content"][0]["content"] = [
+            {"type": "text", "text": "RESULT_FROM_B"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]
+        messages = anthropic_normalized(raw)
+        self.assertEqual(messages[2]["content"], "RESULT_FROM_A")
+        self.assertEqual(messages[3]["content"], [
+            {"type": "text", "text": "RESULT_FROM_B"},
+            {"type": "image", "source": "data:image/png;base64,AA=="}])
+
+    def test_http_anthropic_messages_receives_the_ordered_prompt(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "ok", max_context=4096)
+        service = Service(engine, tok, TEMPLATE)
+        httpd = serve(service, port=0)
+        connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+        try:
+            connection.request("POST", "/v1/messages", json.dumps({
+                "model": "m", "messages": anthropic_history(), "max_tokens": 16,
+                "thinking": {"type": "disabled"}}),
                 {"Content-Type": "application/json"})
             response = connection.getresponse()
             body = response.read()
