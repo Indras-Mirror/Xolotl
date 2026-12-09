@@ -115,10 +115,27 @@ class Repeated(unittest.TestCase):
         self.assertIsNone(LG.repeated(template_messages(req)))
         msgs = template_messages(agent(*[[call()]] * 4))
         self.assertIsNone(LG.repeated(msgs + [{"role": "assistant", "content": "Done."}] + stop))
+        self.assertIsNone(LG.repeated(msgs + stop))
         self.assertEqual(LG.repeated(msgs + [{"role": "user", "content": "<system-reminder>x</system-reminder>"}]),
                          ("bash", 4))
         self.assertIsNone(LG.repeated([]))
         self.assertIsNone(LG.repeated(template_messages({"messages": [{"role": "user", "content": "hi"}]})))
+
+    def test_substantive_user_steering_between_turns_resets_run(self):
+        first = template_messages(agent(*[[call()]] * 2))
+        more = template_messages(agent(*[[call()]] * 2))[2:]
+        self.assertIsNone(LG.repeated(first + [{"role": "user", "content": "I fixed foo.py, run pytest again"}] + more))
+        self.assertEqual(LG.repeated(first + [{"role": "user", "content": "continue"}] + more), ("bash", 4))
+        self.assertEqual(
+            LG.repeated(first + [{"role": "user", "content": "<system-reminder>todo</system-reminder>\ncontinue"}] + more),
+            ("bash", 4),
+        )
+        img_user = {"role": "user", "content": [
+            {"type": "image", "source": "data:image/png;base64,AA=="},
+            {"type": "text", "text": "ok"},
+        ]}
+        self.assertIsNone(LG.repeated(first + [img_user] + more))
+        self.assertIsNone(LG.repeated(template_messages(agent(*[[call()]] * 4)) + [img_user]))
 
     def test_anthropic_conversation(self):
         msgs = [{"role": "user", "content": "fix it"}]
@@ -330,12 +347,114 @@ class Windowed(unittest.TestCase):
                  {"role": "tool", "tool_call_id": "z", "content": "1 failed"}]
         for text, fires in (("now look at b.py instead", False), ("continue", True), ("OK.", True),
                             ("<system-reminder>todo list changed</system-reminder>", True),
+                            ("<system-reminder>todo list changed</system-reminder>\ncontinue", True),
+                            ("ok\n<system-reminder>todo list changed</system-reminder>", True),
                             ("<system-reminder>x</system-reminder> and also fix c.py", False)):
             with self.subTest(text=text):
                 msgs = first + [{"role": "assistant", "content": "Done."}, {"role": "user", "content": text}] + again
                 self.assertEqual(LG.windowed(msgs) is not None, fires)
         parts = [{"type": "text", "text": "go on"}]
         self.assertTrue(LG.no_news({"role": "user", "content": parts}))
+        for media in (
+            [{"type": "image", "source": "data:image/png;base64,AA=="}, {"type": "text", "text": "continue"}],
+            [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+             {"type": "text", "text": "<system-reminder>x</system-reminder>"}],
+            [{"type": "video", "chunk": 0, "chunks": 1, "source": None}, {"type": "text", "text": "ok"}],
+        ):
+            with self.subTest(media=media):
+                self.assertFalse(LG.no_news({"role": "user", "content": media}))
+                msgs = first + [{"role": "assistant", "content": "Done."}, {"role": "user", "content": media}] + again
+                self.assertIsNone(LG.windowed(msgs))
+
+    def test_out_of_order_parallel_tool_results_pair_by_id(self):
+        a, b = call("read", {"path": "a.py"}), call("read", {"path": "b.py"})
+
+        def parallel_msgs(orders):
+            msgs = [{"role": "user", "content": "check both"}]
+            for k, res_order in enumerate(orders):
+                c1, c2 = dict(a, id=f"c{k}_a"), dict(b, id=f"c{k}_b")
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [c1, c2]})
+                for cid, body in res_order:
+                    msgs.append({"role": "tool", "tool_call_id": f"c{k}_{cid}", "content": body})
+            return msgs
+
+        # Turn 3 arrives in reverse completion order (b before a), with the same per-call results.
+        same = parallel_msgs([
+            [("a", "contents A"), ("b", "contents B")],
+            [("a", "contents A"), ("b", "contents B")],
+            [("b", "contents B"), ("a", "contents A")],
+        ])
+        self.assertEqual(LG.windowed(same), ("read", 3))
+
+        # Swapped payloads (a got B, b got A) must NOT look like repeats just because turn 3 arrived reversed.
+        swapped = parallel_msgs([
+            [("a", "contents A"), ("b", "contents B")],
+            [("a", "contents A"), ("b", "contents B")],
+            [("b", "contents A"), ("a", "contents B")],
+        ])
+        self.assertIsNone(LG.windowed(swapped))
+
+        # Partial result answering only call b must pair with b, not positionally with a.
+        partial = parallel_msgs([
+            [("a", "contents A"), ("b", "contents B")],
+            [("a", "contents A"), ("b", "contents B")],
+            [("b", "contents B")],
+        ])
+        self.assertEqual(LG.windowed(partial), ("read", 3))
+
+    def test_anthropic_cache_control_markers_do_not_blind_loop_guard(self):
+        from serve.frontend import CACHE_MARK, CACHE_MARK_KEY
+
+        q = QwenPrompt()
+        # Alternating loop where the latest tool_result and <system-reminder> carry ephemeral cache_control (Claude Code).
+        msgs = [{"role": "user", "content": "fix it"}]
+        for k in range(5):
+            path = "a.py" if k % 2 == 0 else "b.py"
+            msgs.append({"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"t{k}", "name": "Read", "input": {"file_path": path}}]})
+            res = {"type": "tool_result", "tool_use_id": f"t{k}", "content": f"contents of {path}"}
+            rem = {"type": "text", "text": "<system-reminder>Remember the todo list.</system-reminder>"}
+            if k == 4:
+                res["cache_control"] = {"type": "ephemeral"}
+                rem["cache_control"] = {"type": "ephemeral"}
+            msgs.append({"role": "user", "content": [res, rem]})
+
+        messages, tools, kw = anthropic_to_messages({"messages": msgs, "max_tokens": 10})
+        marker = kw.get(CACHE_MARK_KEY)
+        self.assertTrue(marker and marker.startswith(CACHE_MARK))
+        before = copy.deepcopy(messages)
+        svc = q.svc()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ids, _, _ = svc.prepare(messages, tools, kw, 10)
+        rendered = svc.tok.decode(ids)
+        self.assertEqual(messages, before)                                # cache markers in caller messages untouched
+        self.assertIn(LG.window_note("Read", 3), rendered)
+        self.assertNotIn(CACHE_MARK, rendered)
+
+        # Consecutive repeat with cache_control on trailing <system-reminder> also fires repeated().
+        rep_msgs = [{"role": "user", "content": "fix it"}]
+        for k in range(4):
+            rep_msgs.append({"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"r{k}", "name": "Bash", "input": {"command": "pytest"}}]})
+            rem = {"type": "text", "text": "<system-reminder>check</system-reminder>"}
+            if k == 3:
+                rem["cache_control"] = {"type": "ephemeral"}
+            rep_msgs.append({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"r{k}", "content": "1 failed"},
+                rem,
+            ]})
+        messages2, tools2, kw2 = anthropic_to_messages({"messages": rep_msgs, "max_tokens": 10})
+        svc2 = q.svc()
+        with contextlib.redirect_stdout(io.StringIO()):
+            ids2, _, _ = svc2.prepare(messages2, tools2, kw2, 10)
+        rendered2 = svc2.tok.decode(ids2)
+        self.assertIn(LG.note("Bash", 4), rendered2)
+        self.assertNotIn(CACHE_MARK, rendered2)
+
+        # Literal CACHE_MARK text in an unmarked user message is NOT stripped when no cache_marker was generated.
+        literal = "<system-reminder>x</system-reminder>" + CACHE_MARK + "a" * 32
+        self.assertFalse(LG.no_news({"role": "user", "content": literal}))
 
     def test_only_the_windows_results_are_read(self):
         """A long session: only the last WINDOW results are serialised and gisted, not every result before them."""
