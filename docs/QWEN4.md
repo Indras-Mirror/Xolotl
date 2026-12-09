@@ -1,5 +1,54 @@
 # Qwen 4
 
+## 10 Dec 2026: the 29 GB file and Sparkle-2.1
+
+**`Qwen4-35B-A3B-XQ-29GB.gguf`** (51.2 GB on disk, sha256 `a543001d802cab8fe9251c0b42332e682371c3d118dd6ae0ce47021c4d6e2726`)
+is the 24 GB file with two changes: the routed experts of **layers 0-11 at Q8_0** (+4.6 GB of core) and the **PLE n-gram
+table at Q8_0** (host RAM / disk, not VRAM). Same uncensor sidecar, same MTP, same serve flags.
+
+Held-out KL against Q8_0 on the *other* card (eval16, 32.7K positions; the floor is Q8_0 on an RTX 3060 vs Q8_0 on the
+4090 = pure float-order noise):
+
+| file | KL vs Q8_0 | harmful flips | confident flips |
+|---|---|---|---|
+| Q8_0 vs Q8_0 (floor) | 0.087 | 1.62 % | 0.53 % |
+| 24 GB | 0.129 | 2.35 % | 0.84 % |
+| 24 GB + PLE Q8_0 | 0.122 | 2.26 % | 0.88 % |
+| 24 GB + layers 0-11 experts Q8_0 | 0.117 | 2.04 % | 0.78 % |
+| **29 GB** (+ the Q8_0 PLE) | **0.0996** | **1.81 %** | **0.60 %** |
+
+That is ~70 % of the 24 GB file's remaining gap, and more than the two changes give apart: they work together. The early
+layers also only work as a block (layers 0-5 or 6-11 alone measured as nothing). A routing error early in the stack
+cascades through the rest. Harmful flip = the file picks a token Q8_0 gives under 5 %; confident flip = Q8_0 was over 90 %
+sure and the file picks something else.
+
+**Sparkle-2.1**: [Egzakta AI Lab's Kvark-Sparkle-2.1](https://huggingface.co/Egzakta/Kvark-Sparkle-2.1-35B-A3B) fine-tune (Apache-2.0)
+extracted as a rank-32 LoRA on the attention projections, `Qwen4-35B-A3B-Sparkle-2.1-r32.lst` in the HF repo, which Xolotl
+loads in situ: `XOLOTL_LORA_STACK=Qwen4-35B-A3B-Sparkle-2.1-r32.lst`
+(no merge, no requant, ~87 MB of VRAM). It shortens the thinking. Our 9-task Gauntlet (hidden tests, 10 turns, one
+sampled run each, temperature 0.6):
+
+| run | solved | score | output tokens |
+|---|---|---|---|
+| Q8_0 | 6/9, 4/9 | 6.97, 6.35 | 164K, 150K |
+| 24 GB | 6/9, 5/9 | 6.50, 7.49 | 159K, 108K |
+| **29 GB + Sparkle-2.1** | **6/9** | **7.19** | **71K** |
+
+Speed (one RTX 4090, served config + Sparkle, 1,024-token reply after an 8K / 32K prompt):
+
+| prompt | prefill | decode |
+|---|---|---|
+| 8K | 3,753 tok/s | 208 tok/s |
+| 32K | 4,765 tok/s | 232 tok/s |
+
+About the same speed as the 24 GB file (DFlash2 drafts, no Loop add-on), with the GGUF on NVMe.
+
+
+Serve it exactly like the 24 GB file, with the new name in `--native` and `--ple-gguf`, and pack it once with
+`tools/iq_pack.py`. **Keep the GGUF on NVMe and leave `--ple-io` unset**: the residency policy then loads the 20 GiB PLE
+table into RAM; `--ple-io mmap` from a SATA SSD measured prefill at 132-229 tok/s instead of thousands.
+
+
 ## 8-9 Dec 2026: why Qwen4 is hard to quantise, TQP3 / TQP4, a ~10 GB-core file
 
 **The routing sits on a knife edge.** Qwen4's top-8 routing weights are nearly flat, and the median gap between the

@@ -25,6 +25,7 @@
 
 Every item with its numbers, PR links and credits: [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
+- **10 Dec** - **Qwen4-35B-A3B XQ 29 GB**: the 24 GB file with layers 0-11 experts and the PLE table at Q8_0 removes ~70 % of its remaining gap to Q8_0 (held-out KL 0.129 -> 0.0996; Q8_0 vs Q8_0 across two cards = 0.087), on [Hugging Face](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) with the **Sparkle-2.1** think-less LoRA (Egzakta AI Lab) as a run-time add-on. [Notes](docs/QWEN4.md#10-dec-2026-the-29-gb-file-and-sparkle-21).
 - **8-9 Dec** - **Trellis TQP4 / TQP3** (2.125 / 1.625 bpw) join TQP5/6/7: mixed XQ + XQT files down to ~2 bpw of experts (first one: Qwen4-35B at ~10 GB core, PPL 6.464 vs 6.376). **Why Qwen4 compresses badly**: its top-8 routing sits on a knife edge; route dump/replay hooks (`XOLOTL_ROUTE_DUMP` / `_REPLAY`, off by default) measure it: Q8_0's routes forced on the 24 GB file cut KL 0.075 -> 0.015, and the same Q8_0 on two GPUs already differs by KL 0.10 at equal perplexity. Load time 38 -> 18 s. [CHANGELOG](docs/xolotl/CHANGELOG.md)
 - **8 Dec** - **Qwen4-35B-A3B:** Qwen's updated MTP head (1207) packs and serves; DFlash2 stays the drafter (it beats MTP on prose and code alike, 227-272 vs 193-238 tok/s multi-turn). nokeep's **Unbound** output-head fix runs **in situ on our XQ file** - no merge, no requant: CJK leak 10/30 replies -> **1/30** at +0.002 KL (`XOLOTL_HEAD_LORA`); its refusal bake loads as an `--abl-proj` sidecar (new per-site and stacked formats). KV formats measured on Qwen4: int8 stays the default. [docs/QWEN4.md](docs/QWEN4.md)
 - **4-6 Dec** - **Qwen4-35B-A3B, day 0 to one main quant:** a clean 24 GB XQ file (KL 0.081 vs the original) with the uncensoring as a run-time sidecar (0/100 refused, KL 0.102); **214-264 tok/s** decode and the **full 1M context on one 4090** (1.02M-token prompt at 4,456 tok/s, 8/8 needles); DFlash2 drafting; pictures and native video. [docs/QWEN4.md](docs/QWEN4.md)
@@ -38,6 +39,7 @@ Nothing here changes a model unless you pass it. Each is measured on our files; 
 
 | What | Models | What it does (measured) | How |
 |---|---|---|---|
+| [Sparkle-2.1 LoRA](docs/QWEN4.md#10-dec-2026-the-29-gb-file-and-sparkle-21) (Egzakta AI Lab, Apache-2.0) | Qwen4-35B-A3B | rank-32 LoRA, loaded in situ (no merge, no requant), shorter thinking: on the 29 GB file 6/9 on our 9-task Gauntlet with 71K tokens (Q8_0: 6/9 and 4/9 with 150-164K) | `XOLOTL_LORA_STACK=Qwen4-35B-A3B-Sparkle-2.1-r32.lst` |
 | [Concept think-less edit](docs/WSP.md) | Qwen3.8-27B | 0.8 MB LoRA: AIME first 12, 11/12 -> 12/12 at 35 % fewer tokens | `xolotl-dense --lora qwen38-27b-concept-r1-lora.gguf` |
 | [Think-less vectors](docs/WSP.md#inkling-2-mini-and-qwen38-flash-next-ports) (our fits) | Inkling-2-Mini, Qwen3.8-Flash-Next | Inkling AIME 24 -> 26 of 30, -28 % tokens; QFN 27/30 both, -18 % tokens | `XOLOTL_INKLING_OVERRIDE` / `--control-vector-scaled` |
 | [Looped-Qwen3.8-27B](docs/WSP.md#looped-qwen38-27b) | Qwen3.8-27B | layers 24-39 run 3 times; stacks with Concept (12/12, 3708 tokens) | `xolotl-dense --looped looped-v31-T3.gguf` |
@@ -71,17 +73,18 @@ served. Decode is the generation speed during those tasks.
 
 | Model                                                                                                             | Size      | Score (of 6) | Decode (tok/s) | Prefill (tok/s) | Context | API score |
 | ----------------------------------------------------------------------------------------------------------------- | --------- | :----------: | :------------: | :-------------: | :-----: | :-------: |
+| **[Qwen3.8-27B Swift-1.5 XQ 14 GB](https://huggingface.co/IndrasMirror/Qwen3.8-27B-Swift-1.5-XQ-Uncensored)** (ours, uncensored) | 27B dense |     6.00     |      120       |   1,840-2,120   |   200K  |     -     |
+| **Qwen3.8-27B** (Swift-1.5 GSQ-RCO, 13.2 GB)                                                                      | 27B dense |     5.50     |      105       |   1,420-1,630   |   200K  |    4.47   |
+| **[ERNIE-5.5-Flash XQT 93 GB](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored)** (ours, uncensored, [engine](docs/ERNIE.md); 4090 + 3060) | 280B MoE, 14B active | **5.50** | 21.6 | ~113 | 64K | - |
+| **[Qwen4-35B-A3B XQ 24 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** (ours, uncensored via `--abl-proj`, Loop add-on + DFlash2, [notes](docs/QWEN4.md)) | 35B MoE, 3B active | 5.00 | 198 | 1,340 | 1M | - |
 | **[DeepSeek-V4.1-Flash-1017 V4](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)**     | 552B MoE  |     4.99     |      32.6      |     289-409     |   512K  |    4.49   |
 | **DeepSeek-V4.1 V4, [fast mode](#fast-mode-deepseek-v41)**                                                        | 552B MoE  |     4.99     |      41.1      |     258-439     |   512K  |     -     |
-| **[Qwen4-35B-A3B XQ 24 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** (ours, uncensored via `--abl-proj`, Loop add-on + DFlash2, [notes](docs/QWEN4.md)) | 35B MoE, 3B active | 5.00 | 198 | 1,340 | 1M | - |
-| **GLM-5.3-Flash**                                                                                                 | 320B MoE  |   to come    |     28.5-29    |     312-450     |   512K  |    5.87   |
-| **[Qwen3.8-Flash-Next XQ 45 GB](https://huggingface.co/IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored)** | 125B MoE  |     4.49     |      157       |   3,800-4,070   |   200K  |    3.90   |
-| **Qwen3.8-27B** (Swift-1.5 GSQ-RCO, 13.2 GB)                                                                      | 27B dense |     5.50     |      105       |   1,420-1,630   |   200K  |    4.47   |
-| **[Qwen3.8-27B Swift-1.5 XQ 14 GB](https://huggingface.co/IndrasMirror/Qwen3.8-27B-Swift-1.5-XQ-Uncensored)** (ours, uncensored) | 27B dense |     6.00     |      120       |   1,840-2,120   |   200K  |     -     |
 | **[Muse Glimmer 30B](docs/GLIMMER.md)** (heretic IQ4_NL)                                                          | 30B dense |     4.89     |      148       |   3,330-3,410   |   512K  |     -     |
-| **[Inkling-2-Mini XQ Unbound 13.9 GB](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQ-Uncensored)** (ours, uncensored, [engine](docs/INKLING.md)) | 26B looped MoE, 3B active | 4.42 | 116.5 | 3,500-4,190 | 512K | - |
-| **[ERNIE-5.5-Flash XQT 93 GB](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored)** (ours, uncensored, [engine](docs/ERNIE.md); 4090 + 3060) | 280B MoE, 14B active | **5.50** | 21.6 | ~113 | 64K | - |
 | **[Ternary Bonsai 2.5 27B](docs/bonsai/README.md)** (PrismML Q2_0 + AtomicChat uncensor LoRA x1.25) | 27B dense | 4.50 | 107 | 2,050 | 262K | - |
+| **[Qwen3.8-Flash-Next XQ 45 GB](https://huggingface.co/IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored)** | 125B MoE  |     4.49     |      157       |   3,800-4,070   |   200K  |    3.90   |
+| **[Inkling-2-Mini XQ Unbound 13.9 GB](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQ-Uncensored)** (ours, uncensored, [engine](docs/INKLING.md)) | 26B looped MoE, 3B active | 4.42 | 116.5 | 3,500-4,190 | 512K | - |
+| **GLM-5.3-Flash**                                                                                                 | 320B MoE  |   to come    |     28.5-29    |     312-450     |   512K  |    5.87   |
+| **[Qwen4-35B-A3B XQ 29 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) + [Sparkle-2.1](#opt-in-extras)** (ours, layers 0-11 at Q8, [notes](docs/QWEN4.md#10-dec-2026-the-29-gb-file-and-sparkle-21)) | 35B MoE, 3B active | running | 208-232 | 3,750-4,770 | 1M | - |
 
 <sub>One greedy Gauntlet run per model (temperature 0, so a rerun repeats the same tokens). Score = each task's
 progress summed (1 per solve, partial credit from the hidden tests). API score = the model's own full-precision API
