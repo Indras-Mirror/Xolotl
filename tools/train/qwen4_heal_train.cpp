@@ -459,6 +459,36 @@ int main(int argc, char ** argv) {
             ads.push_back(std::move(a));
         }
     }
+    // QH_INIT_LST=<lst1>: warm-start the adapters from an earlier export (targets must match QH_TARGETS/rank).
+    // Sections of a long run then continue training instead of restarting from zero.
+    if (const char * il = std::getenv("QH_INIT_LST")) {
+        FILE * f = std::fopen(il, "rb");
+        if (!f) { std::fprintf(stderr, "QH_INIT_LST: cannot open %s\n", il); return 1; }
+        char mg[4]; int32_t n = 0;
+        if (std::fread(mg, 1, 4, f) != 4 || std::memcmp(mg, "LST1", 4) != 0 || std::fread(&n, 4, 1, f) != 1) {
+            std::fprintf(stderr, "QH_INIT_LST: not LST1\n"); return 1;
+        }
+        int loaded = 0, skipped = 0;
+        for (int i = 0; i < n; ++i) {
+            int32_t h[5];
+            if (std::fread(h, 4, 5, f) != 5) { std::fprintf(stderr, "QH_INIT_LST: truncated\n"); return 1; }
+            const int64_t a_in = h[2], a_out = h[3], a_r = h[4];
+            std::vector<float> av((size_t) (a_in * a_r)), bv((size_t) (a_r * a_out));
+            if (std::fread(av.data(), 4, av.size(), f) != av.size() || std::fread(bv.data(), 4, bv.size(), f) != bv.size()) {
+                std::fprintf(stderr, "QH_INIT_LST: truncated payload\n"); return 1;
+            }
+            Ad * t = nullptr;
+            for (auto & a : ads) if (a.layer == h[0] && a.tid == h[1]) { t = &a; break; }
+            if (!t || t->n_in != a_in || t->n_out != a_out || (int64_t) rank != a_r) { ++skipped; continue; }   // layout mismatch
+            t->a = std::move(av);
+            // export folded the scale into B; un-fold it so the trainer's own export stays consistent
+            t->b = std::move(bv);
+            for (auto & v : t->b) v /= ls;
+            ++loaded;
+        }
+        std::fclose(f);
+        std::printf("[train] warm start from %s: %d adapters loaded, %d skipped (of %d)\n", il, loaded, skipped, n);
+    }
     ggml_init_params lip = { ads.size() * 2 * ggml_tensor_overhead() + 4096, nullptr, true };
     ggml_context * lctx = ggml_init(lip);
     for (auto & a : ads) {
