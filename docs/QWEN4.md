@@ -1,5 +1,53 @@
 # Qwen 4
 
+## 11 Dec 2026: Sparkle + Unbound, and the heal LoRA
+
+**Sparkle + Unbound** (`Qwen4-35B-A3B-Sparkle-Unbound-r64.lst` on
+[Hugging Face](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored), replaces the Sparkle-only LST): the sum of
+Egzakta AI Lab's Kvark-Sparkle-2.1 (rank 32) and the v1.2 update adapter of **Qwen4-35B-A3B-Unbound by nokeep**
+(https://nokeep.ai; GDN qkv/z/out r32, QSA q/k/v/o r96, shared-expert gate/up/down r64, no routed experts), merged per
+(layer, target) and SVD-truncated to rank 64 where the sum goes past it. Both Apache-2.0; nokeep's NOTICE ships beside it.
+Load it with `XOLOTL_LORA_STACK=Qwen4-35B-A3B-Sparkle-Unbound-r64.lst`.
+
+Same 29 GB file, only the add-on changes. Gauntlet v3-small (6 tasks, 10 turns, sampled at the served settings), RTX 3060:
+
+| add-on | seeds | mean score | output tokens (all runs) |
+|---|---|---|---|
+| none | 2 | 5.27 | 111K |
+| Sparkle-2.1 | 3 | 5.09 | 143K |
+| Unbound v1.2 | 2 | 5.05 | 91K |
+| **Sparkle + Unbound** | 3 | **5.51** | **101K** |
+| Sparkle + Unbound, exact rank 96 | 3 | 4.95 | 99K |
+
+AIME25 first 15 (greedy, 32K): none 13/15 at 7,867 tokens per problem, Sparkle 11/15 at 9,327, Unbound 13/15 at 11,032,
+Sparkle + Unbound 12/15 at 7,130 (fastest wall clock).  The exact rank-96 merge is no better than the rank-64 one, so the
+rank-64 file ships (it loads on every build).  `src/kernels/cuda/lora_stack.cu` kMaxR is now 256 anyway (64 vs 256
+builds give bit-identical greedy text on rank <= 64 stacks; served greedy with spec decode is not run-to-run
+deterministic on near-ties, so compare builds in one A/B).
+
+**Heal LoRA, trained in the engine.** A heal LoRA distils a quant back toward its Q8_0 parent: the teacher (Q8_0) runs
+once over a corpus and keeps its top-64 log-probs per token, the student is the quantised file exactly as served
+(frozen) with a rank-16 LoRA on attention, GDN, shared experts and the router, loss = KL to the teacher.  The teacher
+targets do not depend on the student, so one pass serves every quant of the model.  The trainer now runs in Xolotl's own
+kernels: 2048-token windows at ~6.7 s per step on one RTX 4090 (~17x the PyTorch trainer per token), teacher targets at
+~1,000 tok/s; per-layer parity vs PyTorch ~1e-6, gradients checked against finite differences, and the old recipe
+reproduces the PyTorch run's engine score (0.2828 vs 0.2834).
+
+On **Rayn** (our experimental XQ + XQT file, routed experts mostly TQP3 ~1.6 bits, ~10 GB core; not meant as the best
+low-bit Qwen4, it is the test bed for how far a heal can go), held-out KL vs Q8_0 on the other card (floor 0.087):
+
+| Rayn + | data | KL | harmful flips | confident flips |
+|---|---|---|---|---|
+| nothing | - | 0.476 | 8.45 % | 3.45 % |
+| PyTorch heal | 196K tokens, 256-token windows | 0.290 | 6.04 % | 2.35 % |
+| engine heal | 1.2M tokens, 2048-token windows | 0.268 | 5.86 % | 2.11 % |
+| **engine heal + 5M more tokens** | ~6.3M tokens | **0.246** | **5.31 %** | **1.84 %** |
+
+More data keeps paying: on 100 fixed held-out windows, continuing 2,500 steps (~5M tokens) beat continuing 450 steps by
+0.029 KL, better on 100 of 100 windows.  Gauntlet v3-small greedy on one RTX 3060: Rayn + the PyTorch heal 1.50 at 626K
+tokens, Rayn + the 2048-token engine heal 3.00 at 237K.  A heal LoRA fits only the file it was trained on.  Rayn + its
+heal LoRA: [experimental release](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQT-Uncensored).
+
 ## 10 Dec 2026: the 29 GB file and Sparkle-2.1
 
 **`Qwen4-35B-A3B-XQ-29GB.gguf`** (51.2 GB on disk, sha256 `a543001d802cab8fe9251c0b42332e682371c3d118dd6ae0ce47021c4d6e2726`)
@@ -24,7 +72,7 @@ sure and the file picks something else.
 
 **Sparkle-2.1**: [Egzakta AI Lab's Kvark-Sparkle-2.1](https://huggingface.co/Egzakta/Kvark-Sparkle-2.1-35B-A3B) fine-tune (Apache-2.0)
 extracted as a rank-32 LoRA on the attention projections, `Qwen4-35B-A3B-Sparkle-2.1-r32.lst` in the HF repo, which Xolotl
-loads in situ: `XOLOTL_LORA_STACK=Qwen4-35B-A3B-Sparkle-2.1-r32.lst`
+loads in situ: `XOLOTL_LORA_STACK=Qwen4-35B-A3B-Sparkle-2.1-r32.lst` (replaced on 11 Dec by `Qwen4-35B-A3B-Sparkle-Unbound-r64.lst`, see above)
 (no merge, no requant, ~87 MB of VRAM). It shortens the thinking. Our 9-task Gauntlet (hidden tests, 10 turns, one
 sampled run each, temperature 0.6):
 
