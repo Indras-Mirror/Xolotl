@@ -29,7 +29,9 @@ class Config(unittest.TestCase):
 
     def test_mistakes_are_said(self):
         for cfg in ({"gpu": [0, 1, 2], "replicas": 2}, {"replicas": 2}, {"replicas": "2"},
-                    {"replicas": [{"gpus": [0, 1]}, {"gpus": [1, 2]}]}, {"replicas": [{"gpus": []}, {"gpus": [1]}]}):
+                    {"replicas": [{"gpus": [0, 1]}, {"gpus": [1, 2]}]}, {"replicas": [{"gpus": []}, {"gpus": [1]}]},
+                    {"gpu": [-1, 0], "replicas": 2}, {"replicas": [{"gpus": [-1]}, {"gpus": [0]}]},
+                    {"gpu": [True, 1], "replicas": 2}):
             with self.assertRaises(ReplicaConfigError, msg=cfg):
                 gpu_groups(cfg)
 
@@ -47,6 +49,14 @@ class Config(unittest.TestCase):
         self.assertEqual(a["expert_profile_save"], "/p/prof.r0.bin")
         self.assertEqual(cfg["args"], ["--x"])                       # the original is untouched
         self.assertEqual(replica_cfg({"gpu": [0, 1], "args": []}, 0, [3])["gpu"], 3)
+        # Missing or None base args must not raise when a replica entry adds extra args.
+        self.assertEqual(
+            replica_cfg({"gpu": [0, 1], "replicas": [{"gpus": [0], "args": ["--z"]}, {"gpus": [1]}]}, 0, [0])["args"],
+            ["--z"])
+        self.assertEqual(
+            replica_cfg({"gpu": [0, 1], "args": None,
+                         "replicas": [{"gpus": [0], "args": ["--z"]}, {"gpus": [1]}]}, 0, [0])["args"],
+            ["--z"])
 
     def test_cpu_sets_off(self):
         self.assertIsNone(cpu_sets(2, enabled=False))
@@ -155,6 +165,83 @@ class RouteChoice(unittest.TestCase):
         cancel._strata_replica_selected = selected.append
         self.assertEqual(list(engine.generate([1, 2], 1, {}, cancel)), [7])
         self.assertEqual(selected, [1])
+
+    def test_info_falls_back_to_living_replica_when_first_is_dead(self):
+        a, b = FakeEngine(), FakeEngine()
+        a.up, a.info = False, {}
+        b.up, b.info = True, {"logit_bias": 1, "model": "qwen"}
+        e = ReplicaEngine([a, b])
+        self.assertEqual(e.info, {"logit_bias": 1, "model": "qwen", "replicas": 2, "replicas_alive": 1})
+
+    def test_cancelled_while_waiting_for_run_lock_does_not_note_router(self):
+        a, b = FakeEngine(0), FakeEngine(0)
+        e = ReplicaEngine([a, b])
+        ids = list(range(BLOCK * 3))
+        e.run_locks[0].acquire()
+        try:
+            e.inflight[1] = 5                                       # steer route() to replica 0
+            cancel = threading.Event()
+            cancel.set()
+            self.assertEqual(list(e.generate(ids, 10, {}, cancel)), [])
+        finally:
+            e.run_locks[0].release()
+        self.assertEqual(e.router.matched(ids), [0, 0])
+        self.assertEqual(e.inflight[0], 0)
+
+    def test_engine_died_forgets_replica_and_triggers_heal(self):
+        from serve.server import EngineDied
+
+        class Dying(FakeEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                yield 7
+                self.up = False
+                raise EngineDied("replica crashed mid-turn")
+
+        a, b = Dying(), FakeEngine()
+        e = ReplicaEngine([a, b])
+        healed = []
+        e.heal = lambda: healed.append(True)
+        other, ids = [9] * (BLOCK * 4), list(range(BLOCK * 3))
+        e.router.note(0, other)
+        e.router.note(1, other)
+        e.inflight[0] += 1
+        with mock.patch.object(e, "route", return_value=0):
+            with self.assertRaises(EngineDied):
+                list(e.generate(ids, 10, {}, threading.Event()))
+        self.assertEqual(e.router.matched(ids)[0], 0)
+        self.assertEqual(e.router.matched(other)[0], 0)
+        self.assertEqual(e.router.matched(other)[1], len(other))
+        self.assertEqual(e.inflight[0], 0)
+        self.assertEqual(healed, [True])
+
+    def test_concurrent_heal_spawns_only_one_restart_per_dead_replica(self):
+        restarts = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowRestart(FakeEngine):
+            def restart(self):
+                restarts.append(threading.get_ident())
+                entered.set()
+                release.wait(timeout=5.0)
+                self.up = True
+
+        a, b = SlowRestart(), FakeEngine()
+        a.up = False
+        e = ReplicaEngine([a, b])
+        barrier = threading.Barrier(8)
+        ts = [threading.Thread(target=lambda: (barrier.wait(), e.heal())) for _ in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=5.0)
+        self.assertTrue(entered.wait(timeout=3.0))
+        release.set()
+        deadline = time.time() + 3.0
+        while (not a.up or e.healing.get(0)) and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(a.up)
+        self.assertEqual(len(restarts), 1, f"expected single restart, got {len(restarts)}")
 
 
 class ReplicaService(unittest.TestCase):

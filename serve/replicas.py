@@ -74,11 +74,24 @@ def gpu_groups(cfg: dict) -> list[list[int]]:
 def _cards(g) -> list[int]:
     if g is None or g == "":
         return []
+    if isinstance(g, bool):
+        raise ReplicaConfigError(f"cards must be non-negative integers, not {g!r}")
     items = g if isinstance(g, (list, tuple)) else str(g).split(",")
-    try:
-        return [int(str(x).strip()) for x in items if str(x).strip() != ""]
-    except ValueError:
-        raise ReplicaConfigError(f"cards must be numbers, not {g!r}") from None
+    out = []
+    for x in items:
+        if isinstance(x, bool):
+            raise ReplicaConfigError(f"cards must be non-negative integers, not {g!r}")
+        s = str(x).strip()
+        if s == "":
+            continue
+        try:
+            c = int(s)
+        except ValueError:
+            raise ReplicaConfigError(f"cards must be non-negative integers, not {g!r}") from None
+        if c < 0:
+            raise ReplicaConfigError(f"cards must be non-negative integers, not {g!r}")
+        out.append(c)
+    return out
 
 
 def _suffixed(path, i: int):
@@ -102,7 +115,7 @@ def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
     if entry.get("env"):
         c["env"] = {**(c.get("env") or {}), **{str(k): str(v) for k, v in entry["env"].items()}}
     if entry.get("args"):
-        c["args"] = list(c["args"]) + [str(x) for x in entry["args"]]
+        c["args"] = list(c.get("args") or []) + [str(x) for x in entry["args"]]
     return c
 
 
@@ -247,7 +260,9 @@ class ReplicaEngine:
 
     @property
     def info(self) -> dict:
-        i = dict(self.engines[0].info)
+        src = (next((e for e in self.engines if e.alive() and getattr(e, "info", None)), None)
+               or next((e for e in self.engines if getattr(e, "info", None)), self.engines[0]))
+        i = dict(src.info)
         i["replicas"] = len(self.engines)
         i["replicas_alive"] = sum(1 for e in self.engines if e.alive())
         return i
@@ -359,15 +374,18 @@ class ReplicaEngine:
 
     def heal(self) -> None:
         """Start a replica that died again, in the background (the others keep serving)."""
+        to_heal: list[int] = []
         now = time.monotonic()
-        for k, e in enumerate(self.engines):
-            if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing.get(k):
-                continue
-            if now < self.heal_at[k]:
-                continue
-            self.heal_at[k] = now + HEAL_COOLDOWN_S
-            self.healing[k] = True
-
+        with self.lock:
+            for k, e in enumerate(self.engines):
+                if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing.get(k):
+                    continue
+                if now < self.heal_at[k]:
+                    continue
+                self.heal_at[k] = now + HEAL_COOLDOWN_S
+                self.healing[k] = True
+                to_heal.append(k)
+        for k in to_heal:
             def run(k=k):
                 try:
                     print(f"[strata] replica {k} had stopped; starting it again", flush=True)
@@ -377,7 +395,8 @@ class ReplicaEngine:
                 except BaseException as x:       # noqa: BLE001
                     print(f"[strata] replica {k} did not start again: {x}", flush=True)
                 finally:
-                    self.healing[k] = False
+                    with self.lock:
+                        self.healing[k] = False
             threading.Thread(target=run, daemon=True).start()
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -391,17 +410,18 @@ class ReplicaEngine:
         produced: list[int] = []
         held = False
         nonfinite = False
+        died = False
         try:
             selected = getattr(cancel, "_strata_replica_selected", None)
             if selected is not None:
                 selected(k)
-            self.router.note(k, ids)
             if not int(getattr(e, "batch", 0) or 0):          # no slots: this replica takes one request at a time
                 lock = self.run_locks[k]
                 while not lock.acquire(timeout=0.25):
                     if cancel is not None and cancel.is_set():
                         return
                 held = True
+            self.router.note(k, ids)
             if embeddings is not None:
                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)
             else:
@@ -413,12 +433,17 @@ class ReplicaEngine:
         except EngineNonFinite:
             nonfinite = True
             raise
+        except EngineDied:
+            died = True
+            raise
         finally:
             if held:
                 self.run_locks[k].release()
             with self.lock:
                 self.inflight[k] -= 1
-            if nonfinite:                       # #879: the engine dropped every cached conversation
+            if nonfinite or died:               # #879 or crash: the engine lost its cached conversations
                 self.router.forget(k)
             elif produced:
                 self.router.note(k, list(ids) + produced)
+            if died:
+                self.heal()
