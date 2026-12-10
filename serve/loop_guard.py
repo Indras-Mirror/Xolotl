@@ -55,33 +55,63 @@ def args_key(value) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
 
 
-def _calls(message: dict) -> tuple:
-    """An assistant message's tool calls as ((name, args_key), ...), in their order."""
+def _strip_marker(value, cache_marker: str | None):
+    """Remove a request's private cache snapshot marker without mutating caller messages."""
+    if not cache_marker:
+        return value
+    if isinstance(value, str):
+        return value.replace(cache_marker, "")
+    if isinstance(value, list):
+        return [_strip_marker(item, cache_marker) for item in value]
+    if isinstance(value, dict):
+        return {k: _strip_marker(v, cache_marker) for k, v in value.items()}
+    return value
+
+
+def _calls_with_ids(message: dict) -> list[tuple[str | None, str, str]]:
+    """An assistant message's tool calls as [(call_id_or_None, name, args_key), ...], in their order."""
     out = []
     for c in message.get("tool_calls") or []:
         fn = c.get("function") if isinstance(c, dict) and isinstance(c.get("function"), dict) else c
         if not isinstance(fn, dict):
             continue
-        out.append((str(fn.get("name")), args_key(fn.get("arguments"))))
-    return tuple(out)
+        cid = c.get("id") if isinstance(c, dict) else None
+        if not isinstance(cid, str) or not cid:
+            cid = None
+        out.append((cid, str(fn.get("name")), args_key(fn.get("arguments"))))
+    return out
 
 
-def repeated(messages: list[dict], repeats: int = REPEATS) -> tuple[str, int] | None:
+def _calls(message: dict) -> tuple:
+    """An assistant message's tool calls as ((name, args_key), ...), in their order."""
+    return tuple((name, args) for _, name, args in _calls_with_ids(message))
+
+
+def repeated(messages: list[dict], repeats: int = REPEATS, cache_marker: str | None = None) -> tuple[str, int] | None:
     """The template messages of a request: does it answer tool results of a call (or a batch of calls) that the model
-    made `repeats` times or more in a row?  -> (the calls' names, how many times) or None."""
+    made `repeats` times or more in a row since the user's last substantive message?
+    -> (the calls' names, how many times) or None."""
     if not repeats or not messages:
         return None
     last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "assistant"), None)
     if last is None or not messages[last].get("tool_calls"):
         return None
-    if not any(m.get("role") == "tool" for m in messages[last + 1:]):
+    tail = messages[last + 1:]
+    if not any(m.get("role") == "tool" for m in tail):
         return None                                   # the request does not answer that call's results
+    if any(m.get("role") == "user" and not no_news(m, cache_marker=cache_marker) for m in tail):
+        return None                                   # the user steered after the last tool result
     key, times = _calls(messages[last]), 0
     if not key:
         return None
     for m in reversed(messages[:last + 1]):
-        if m.get("role") != "assistant":
-            continue                                  # tool results, and the client's own messages between
+        role = m.get("role")
+        if role == "user":
+            if not no_news(m, cache_marker=cache_marker):
+                break                                 # a substantive user turn starts the run over
+            continue
+        if role != "assistant":
+            continue                                  # tool results and system messages between
         if not m.get("tool_calls") or _calls(m) != key:
             break
         times += 1
@@ -97,12 +127,26 @@ def note(names: str, times: int) -> str:
             "different, or stop and say what is blocking you.]")
 
 
-def _text(content) -> str:
+def _has_media(content) -> bool:
+    """True when a list content carries any non-text part (such as an image, video or audio block)."""
+    return isinstance(content, list) and any(
+        isinstance(p, dict) and (
+            p.get("type") not in (None, "text", "input_text", "output_text")
+            or ("text" not in p and any(k in p for k in (
+                "source", "image_url", "input_image", "image", "input_audio", "input_video", "video_url"
+            )))
+        )
+        for p in content
+    )
+
+
+def _text(content, cache_marker: str | None = None) -> str:
     """A message's content as text: a string as is, a list of content parts by its text parts (Maya 989ee69)."""
     if isinstance(content, str):
-        return content
+        return content.replace(cache_marker, "") if cache_marker else content
     if isinstance(content, list):
-        return " ".join(p.get("text", "") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
+        text = " ".join(p.get("text", "") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
+        return text.replace(cache_marker, "") if cache_marker else text
     return ""
 
 
@@ -134,15 +178,19 @@ def strip_reminders(text: str) -> tuple[bool, str]:
     return True, "".join(out)
 
 
-def no_news(message: dict) -> bool:
+def no_news(message: dict, cache_marker: str | None = None) -> bool:
     """A user message that says nothing new: only "continue" / "ok" and the like (Maya's go_on: a user's "continue"
     set GLM-5.3 off on the same loop again), or only <system-reminder> blocks (Claude Code sends them beside its tool
-    results).  Such a message does not start the window's count over."""
-    text = _text(message.get("content"))
-    if GO_ON.fullmatch(text):
-        return True
+    results), or both together.  Any non-text media part (an image, video or audio) is always news.  Such a message
+    does not start the window's count over."""
+    content = message.get("content")
+    if _has_media(content):
+        return False
+    text = _text(content, cache_marker)
     found, rest = strip_reminders(text)
-    return found and not rest.strip()
+    if found and not rest.strip():
+        return True
+    return bool(GO_ON.fullmatch(rest))
 
 
 def _gist(result: str) -> str:
@@ -151,23 +199,32 @@ def _gist(result: str) -> str:
     return re.sub(r"\d+|[\s\x00-\x1f\x7f-\x9f]+", "", result)
 
 
-def _window_calls(messages: list[dict], window: int = WINDOW) -> list[tuple]:
+def _window_calls(messages: list[dict], window: int = WINDOW, cache_marker: str | None = None) -> list[tuple]:
     """(turn, name, args_key, result, gist) of the last `window` answered tool calls since the user's last message, in
     order.  Only those results are read (json.dumps, _gist): a long agent session holds megabytes of older ones."""
     calls, pending, turn = [], [], 0
     for m in messages:
         role = m.get("role")
-        if role == "user" and not no_news(m):
+        if role == "user" and not no_news(m, cache_marker=cache_marker):
             calls, pending = [], []
         elif role == "assistant":
             turn += 1
-            pending = list(_calls(m))
-        elif role == "tool" and pending:             # results answer the calls in their order
-            name, args = pending.pop(0)
+            pending = _calls_with_ids(m)
+        elif role == "tool" and pending:             # match by tool_call_id when present, else in call order
+            cid = m.get("tool_call_id")
+            if isinstance(cid, str) and cid:
+                idx = next((i for i, item in enumerate(pending) if item[0] == cid), None)
+                if idx is None:
+                    if all(item[0] is not None for item in pending):
+                        continue
+                    idx = 0
+            else:
+                idx = 0
+            _, name, args = pending.pop(idx)
             calls.append((turn, name, args, m.get("content")))
     out = []
     for turn, name, args, content in calls[-window:] if window > 0 else []:
-        result = json.dumps(content, sort_keys=True, ensure_ascii=False, default=str)
+        result = json.dumps(_strip_marker(content, cache_marker), sort_keys=True, ensure_ascii=False, default=str)
         out.append((turn, name, args, result, _gist(result)))
     return out
 
@@ -188,7 +245,8 @@ def _times(window: list[tuple], at: int) -> int:
     return max(exact, len(run))
 
 
-def windowed(messages: list[dict], times: int = TIMES, window: int = WINDOW) -> tuple[str, int] | None:
+def windowed(messages: list[dict], times: int = TIMES, window: int = WINDOW,
+             cache_marker: str | None = None) -> tuple[str, int] | None:
     """The template messages of a request that answers the results of the model's last turn: does the last `window`
     calls since the user's last message hold one of that turn's calls `times` times or more (_times)?
     -> (the names of the calls that do, the most times) or None."""
@@ -199,7 +257,7 @@ def windowed(messages: list[dict], times: int = TIMES, window: int = WINDOW) -> 
         return None
     if not any(m.get("role") == "tool" for m in messages[last + 1:]):
         return None
-    calls = _window_calls(messages, window)
+    calls = _window_calls(messages, window, cache_marker=cache_marker)
     turn = sum(1 for m in messages[:last + 1] if m.get("role") == "assistant")
     hits = {}
     for k, c in enumerate(calls):

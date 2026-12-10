@@ -6593,17 +6593,17 @@ class Service:
             self.prompts.forget(ids)
 
 
-    def _loop_guard(self, messages):
+    def _loop_guard(self, messages, cache_marker=None):
         """serve/loop_guard.py (Delta 0.94/0.95, after Project Maya): a request that answers the results of a tool call
         the model has made loop_guard_repeats times in a row with the same arguments - or one the last WINDOW calls hold
         loop_guard_window times with the same result - gets one short note after those results, for this prompt only.
         Any other request is returned as it came, so it renders exactly as before."""
-        hit = loop_guard.repeated(messages, self.loop_guard_repeats)
+        hit = loop_guard.repeated(messages, self.loop_guard_repeats, cache_marker=cache_marker)
         if hit is not None:
             names, times = hit
             print(f"[strata] loop guard: {names} repeated {times} times", flush=True)
             return messages + [{"role": self._loop_note_role(), "content": loop_guard.note(names, times)}]
-        hit = loop_guard.windowed(messages, self.loop_guard_window) if self.loop_guard_repeats else None
+        hit = loop_guard.windowed(messages, self.loop_guard_window, cache_marker=cache_marker) if self.loop_guard_repeats else None
         if hit is None:
             return messages
         names, times = hit
@@ -6648,7 +6648,7 @@ class Service:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
-        messages = self._loop_guard(messages)            # this prompt only; the client's conversation is not changed
+        messages = self._loop_guard(messages, cache_marker=kwargs.get(CACHE_MARK_KEY))  # this prompt only; the client's conversation is not changed
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not self.thinking_model or kwargs.get("enable_thinking", True) is False):
             ids = ids + self.tok.encode(force, parse_special=True)
