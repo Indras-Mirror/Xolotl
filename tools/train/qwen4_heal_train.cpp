@@ -62,6 +62,7 @@ static inline void pmark(int i) { if (!g_profon) return; const double t = now_s(
 // ---- one graph on the backend (qfn_harness_train.cpp G1, unchanged) ------------------------------------------------
 static ggml_gallocr_t g_alloc = nullptr;
 static size_t g_alloc_peak = 0;
+static size_t g_max_nodes = 0;
 struct GB {
     ggml_context * c = nullptr;
     ggml_cgraph * gf = nullptr;
@@ -74,6 +75,11 @@ struct GB {
         gf = ggml_new_graph_custom(c, n_nodes, true);
     }
     ~GB() { if (c) ggml_free(c); }
+    // node count of the graph as built (call after run/build_forward_expand)
+    void note_nodes() {
+        const size_t n = (size_t) ggml_graph_n_nodes(gf);
+        if (n > g_max_nodes) g_max_nodes = n;
+    }
     ggml_tensor * f32(const float * d, int64_t n0, int64_t n1 = 1, int64_t n2 = 1, int64_t n3 = 1) {
         ggml_tensor * t = ggml_new_tensor_4d(c, GGML_TYPE_F32, n0, n1, n2, n3);
         ggml_set_input(t);
@@ -112,7 +118,7 @@ struct GB {
         }
         if (!g_alloc) g_alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
         const double ta = g_profon ? now_s() : 0;
-        if (g_profon) g_prof[3] += ta - tr;
+        if (g_profon) { g_prof[3] += ta - tr; note_nodes(); }
         if (!ggml_gallocr_alloc_graph(g_alloc, gf)) { std::fprintf(stderr, "graph allocation failed (VRAM)\n"); return false; }
         const size_t bs = ggml_gallocr_get_buffer_size(g_alloc, 0);
         if (bs > g_alloc_peak) {
@@ -327,12 +333,29 @@ struct GpuModel {
         loaded_layer = l;
     }
     // rows of a host tensor via the mmap, dequantized
+    // host tensors held in RAM (QH_EMB_RAM): PLE n-gram rows are random 136-B reads into a 21.7 GB table - on the
+    // SATA-hosted GGUF that is 4 KB per read (30x amplification, measured ~2.8 s per 2048-token window).
+    std::map<std::string, std::vector<uint8_t>> ram;
+    bool lock_ram(const std::string & n) {
+        ggml_tensor * m = q.meta(n);
+        if (!m) return false;
+        auto it = ram.find(n);
+        if (it != ram.end()) return true;
+        const size_t nb = (size_t) ggml_nbytes(m);
+        std::vector<uint8_t> & v = ram[n];
+        v.resize(nb);
+        const bool ok = q.f && fseeko(q.f, (off_t) q.off(n), SEEK_SET) == 0 && std::fread(v.data(), 1, nb, q.f) == nb;
+        if (!ok) { ram.erase(n); return false; }
+        std::printf("[ram] %s locked in RAM: %.2f GiB\n", n.c_str(), nb / 1073741824.0);
+        return true;
+    }
     void rows(const std::string & n, const std::vector<int64_t> & ids, std::vector<float> & out) const {
         ggml_tensor * m = q.meta(n);
         const size_t rb = ggml_row_size(m->type, m->ne[0]);
         const auto * tr = ggml_get_type_traits(m->type);
         out.resize(ids.size() * (size_t) m->ne[0]);
-        const uint8_t * base = map + q.off(n);
+        const auto it = ram.find(n);
+        const uint8_t * base = it != ram.end() ? it->second.data() : map + q.off(n);
         for (size_t i = 0; i < ids.size(); ++i) tr->to_float(base + rb * (size_t) ids[i], &out[i * (size_t) m->ne[0]], m->ne[0]);
     }
 };
@@ -772,6 +795,33 @@ int main(int argc, char ** argv) {
         }
         std::printf("[teach] %zu tokens, start %lld, %lld windows x %lld (%lld already done), batch %lld\n", toks.size(),
                     (long long) start, (long long) nwin, (long long) T, (long long) done, (long long) B);
+        // device activations: the teacher chain needs NO host between layers (the host round trip was ~60 % of the wall:
+        // 2 tensor_set + 1 tensor_get of [D,hc,T] per layer-window).  Two live layers per window, ping-pong.
+        ggml_context * tactx = nullptr;
+        ggml_backend_buffer_t tab = nullptr;
+        std::vector<ggml_tensor *> XA((size_t) B), XBv((size_t) B);
+        {
+            const int64_t Bx = B < 1 ? 1 : B;
+            ggml_init_params tap = { (size_t) (2 * Bx + 4) * ggml_tensor_overhead(), nullptr, true };
+            tactx = ggml_init(tap);
+            for (int64_t b = 0; b < Bx; ++b) {
+                XA[(size_t) b] = ggml_new_tensor_3d(tactx, GGML_TYPE_F32, G.D, G.hc, T);
+                XBv[(size_t) b] = ggml_new_tensor_3d(tactx, GGML_TYPE_F32, G.D, G.hc, T);
+            }
+            tab = ggml_backend_alloc_ctx_tensors(tactx, be);
+            if (!tab) { std::fprintf(stderr, "teach activations: VRAM\n"); return 1; }
+            std::printf("[teach] device activations %.2f GiB for batch %lld (2 layers live)\n",
+                        ggml_backend_buffer_get_size(tab) / 1073741824.0, (long long) Bx);
+        }
+        // embedding tables into RAM: the PLE n-gram rows are random reads over 21.7 GB on the SATA GGUF (~2.8 s/window
+        // measured at B 32).  Costs ~100 s of sequential read once, ~22 GB of RAM.  QH_EMB_RAM=0 opts out.
+        if (!std::getenv("QH_EMB_RAM") || atoi(std::getenv("QH_EMB_RAM"))) {
+            const auto tr0 = std::chrono::steady_clock::now();
+            M.lock_ram("token_embd.weight");
+            if (ple_layer >= 0) M.lock_ram("per_layer_token_embd.weight");
+            std::printf("[teach] embedding tables in RAM: %.1f s\n",
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count());
+        }
         FILE * fi = std::fopen((od + "ids.i32").c_str(), "ab"), * ft = std::fopen((od + "tid.i32").c_str(), "ab"),
              * fl = std::fopen((od + "tlp.f16").c_str(), "ab");
         if (!fi || !ft || !fl) { std::fprintf(stderr, "cannot write %s\n", od.c_str()); return 1; }
@@ -779,6 +829,8 @@ int main(int argc, char ** argv) {
         int64_t made = 0;
         for (int64_t w0 = done; w0 < nwin; w0 += B) {
             const int64_t nb = std::min(B, nwin - w0);
+            const auto tb = std::chrono::steady_clock::now();
+            std::fill(g_prof, g_prof + 16, 0.0);
             std::vector<std::vector<int64_t>> wid((size_t) nb);
             std::vector<std::vector<float>> xb((size_t) nb), eb((size_t) nb);
             for (int64_t b = 0; b < nb; ++b) {
@@ -791,13 +843,21 @@ int main(int argc, char ** argv) {
                     for (int64_t s = 0; s < G.hc; ++s) std::memcpy(&xb[(size_t) b][(size_t) (t * row + s * G.D)], &e[(size_t) (t * G.D)], (size_t) G.D * 4);
                 if (ple_layer >= 0) M.rows("per_layer_token_embd.weight", PLE.ngram_ids(ids), eb[(size_t) b]);
             }
+            const auto tl = std::chrono::steady_clock::now();
+            for (int64_t b = 0; b < nb; ++b)
+                ggml_backend_tensor_set(XA[(size_t) b], xb[(size_t) b].data(), 0, ggml_nbytes(XA[(size_t) b]));
             for (int64_t l = 0; l < NL; ++l) {
                 for (int64_t b = 0; b < nb; ++b) {
                     LayerIO f;
-                    if (!layer(l, xb[(size_t) b], &eb[(size_t) b], nullptr, nullptr, f)) return 1;
-                    xb[(size_t) b] = std::move(f.out);
+                    if (!layer_d(l, XA[(size_t) b], &eb[(size_t) b], nullptr, nullptr, XBv[(size_t) b], f)) return 1;
                 }
+                std::swap(XA, XBv);
             }
+            for (int64_t b = 0; b < nb; ++b) {
+                xb[(size_t) b].resize((size_t) ggml_nelements(XA[(size_t) b]));
+                ggml_backend_tensor_get(XA[(size_t) b], xb[(size_t) b].data(), 0, xb[(size_t) b].size() * 4);
+            }
+            const auto th = std::chrono::steady_clock::now();
             for (int64_t b = 0; b < nb; ++b) {
                 std::vector<int32_t> oid((size_t) (T * 64));
                 std::vector<uint16_t> olp((size_t) (T * 64));
@@ -827,6 +887,15 @@ int main(int argc, char ** argv) {
             made += nb;
             const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
             std::printf("[teach] %lld / %lld windows  %.0f tok/s\n", (long long) (w0 + nb), (long long) nwin, (double) (made * T) / dt);
+            if (g_profon) {
+                const auto te = std::chrono::steady_clock::now();
+                const double wall = std::chrono::duration<double>(te - tb).count();
+                const double lay = std::chrono::duration<double>(th - tl).count();
+                const double hd = std::chrono::duration<double>(te - th).count();
+                std::printf("[teach-prof] batch %lld: wall %.2f s | layers %.2f s (fwd %.2f = build %.2f alloc %.2f upload %.2f"
+                            " compute %.2f | experts %.2f) | head %.2f s | max nodes %zu\n",
+                            (long long) nb, wall, lay, g_prof[1], g_prof[5], g_prof[3], g_prof[6], g_prof[7], g_prof[4], hd, g_max_nodes);
+            }
             std::fflush(stdout);
             FILE * mf = std::fopen((od + "meta.txt").c_str(), "w");
             std::fprintf(mf, "%lld %lld\n", (long long) (w0 + nb), (long long) T);
