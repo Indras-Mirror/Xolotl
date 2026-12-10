@@ -81,7 +81,7 @@ Target: >= 10x the torch trainer (T 2048 windows, millions of teacher tokens), a
 |---|---|---|---|
 | G0 | TQP dequant | CPU: the patch's `dequantize_row_tqp_impl` at K 3/4 (numpy copy, tools/train/qwen4_g0_tqp_decode.py) vs heal/tqp_torch.py on real Zac bytes; GPU: `iq_dequant_f32` the same | **CPU PASS 10 Dec** (L00 gate TQP3, L38 gate TQP4, L11 up TQP3: bit-identical); GPU pending |
 | G0b | patch safety | GGML_TYPE_COUNT 150 -> 152: audit the `t < GGML_TYPE_COUNT` loops (src/kernels/cpu/iq_avx2_parity.cpp, kq_cpu_bench.cpp, native_expert_parity.cpp) + full engine build + parity unchanged BEFORE this patch reaches main | |
-| G1 | layer forward | per layer type (GDN L0, PLE L1, attention L3, Q2_0 L11, TQP5+ L36) at T 64: ggml layer vs torch `Net.layer_fwd` dump (CPU), rel err < 1e-4 f32 | |
+| G1 | layer forward | per layer type (GDN L0, PLE L1, attention L3, Q2_0 L11, TQP5+ L36) at T 64: ggml layer vs torch `Net.layer_fwd` dump (CPU), rel err < 1e-4 f32 | **PASS 10 Dec 16:00** (`tools/train/qwen4_g1_gate.cpp`): L0/1/3/11/36/39 attention-block rel <= 1e-6, PLE n-gram ids 0/1024 differ, PLE rows exact, PLE delta 3.7e-7, router top-8 512/512, layer out rel <= 6.5e-7 with `QWEN4_EXPERTS_BF16=1` (the oracle runs experts in bf16; exact-F32 experts differ 1.3e-4..3.5e-4 = bf16 rounding, not a bug) |
 | G2 | whole forward + loss | 40 layers + head at T 256 on one teacher window: KL == torch val KL for that window (+-1e-3) | |
 | G3 | gradients | directional FD over all adapters (eps 0.1) + per-component FD on small shapes; every adapter non-zero grad | |
 | G4 | overfit | 20 steps on one window: loss falls monotonically | |
@@ -90,6 +90,18 @@ Target: >= 10x the torch trainer (T 2048 windows, millions of teacher tokens), a
 | M1 | heal h2 | the h1c recipe at T 2048 on >= 1M teacher tokens; engine eval16 qcard vs OZ / EQ8G | |
 
 ## Status log
+
+- 10 Dec 16:00: **G1 PASS.** `tools/train/qwen4_train.hpp` = Q4File (exact F32 dequant through ggml type traits, incl.
+  TQP3/TQP4/Q2_0/TQP5-7 from the patched ggml), `qwen4_load_layer` (one layer as F32, merged tensors split back into the
+  QFN names so `qfn_top_layer` / `qfn_ffn` / `qfn_hc_*` run unchanged), `Qwen4Ple` (hashed n-gram ids, host, wrapping
+  int64 like torch long), `qwen4_ple_gather`, `qwen4_ple_block` (in-graph PLE: grouped norms, signed-sqrt gate, sigmoid,
+  dilated depthwise conv by shifted views).  Build (CPU): `L=/media/Crucial1TB/xolotl-train; g++ -std=c++20 -O2
+  -march=native -I tools/train -I $L/llama-q4t/ggml/include tools/train/qwen4_g1_gate.cpp -o $L/q4bin/qwen4_g1_gate
+  -L$L/build-q4t/bin -lggml-cpu -lggml-base -lggml -Wl,-rpath,$L/build-q4t/bin`.  Run: `QWEN4_EXPERTS_BF16=1
+  qwen4_g1_gate <zac7 gguf> ~/.quetza-data/qwen4/train-ref/zac-T64 0,1,3,11,36,39 12` (ref dir = the npz exported as raw).
+  ~7 s per layer on CPU (most of it the F32 expert dequant).  Next: G2 (40 layers + head chained, KL vs the oracle's
+  top-64) then the backward (PLE's sgn/abs/clamp backward rules are the open question; the LoRA targets do not include
+  PLE but grads must flow through it to layer 0).
 
 - 10 Dec 05:15: ggml patch: TQP4 (150) / TQP3 (151) registered like TQP5-7 (enum, COUNT 152, block structs, CPU
   to_float via the generic dequantize_row_tqp_impl, validate, type traits) - layout + CPU decode only, no ggml matmul
