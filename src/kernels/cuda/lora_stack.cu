@@ -12,7 +12,7 @@
 
 namespace strata::kernels {
 namespace {
-constexpr int kMaxR = 64, kChunk = 64, kMaxLayers = 128;
+constexpr int kMaxR = 256, kChunk = 64, kMaxLayers = 128;   // 10 Dec: 64 -> 256 (Unbound v1.2 QSA deltas are rank 96; stacked adapters add ranks)
 static const char* xol_env(const char* x, const char* s) { const char* v = std::getenv(x); return (v && *v) ? v : std::getenv(s); }
 struct Ent { const float* a = nullptr; const float* b = nullptr; int in = 0, out = 0, r = 0; };
 bool g_on = false;
