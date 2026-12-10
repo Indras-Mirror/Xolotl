@@ -213,7 +213,7 @@ struct Lora {
 };
 
 inline ggml_tensor * lin(ggml_context * c, ggml_tensor * W, ggml_tensor * x, const Lora * l, float scale) {
-    ggml_tensor * y = ggml_mul_mat(c, W, x);
+    ggml_tensor * y = frozen_add(c, W, x, ggml_mul_mat(c, W, x));
     if (l && l->a && l->b) y = ggml_add(c, y, ggml_scale(c, ggml_mul_mat(c, l->b, ggml_mul_mat(c, l->a, x)), scale));
     return y;
 }

@@ -42,6 +42,8 @@
 #include <string>
 #include <tuple>
 #include <functional>
+#include <future>
+#include <thread>
 #include <vector>
 
 namespace strata::kernels {
@@ -148,7 +150,8 @@ struct GpuModel {
     struct Exp { void * gate = nullptr, * up = nullptr, * down = nullptr; int tg = 0, tu = 0, td = 0; int64_t n = 0, nd = 0;
                  const uint8_t * hg = nullptr, * hu = nullptr, * hd = nullptr; size_t bg = 0, bu = 0, bd = 0; };
     bool host_exp = false;                     // QH_HOST_EXPERTS=1 (the Q8 teacher: 34 GB of experts > VRAM): experts
-    void * stg = nullptr, * stu = nullptr, * std_ = nullptr;   // stay in the page cache (mmap), one layer staged per visit
+    void * stg = nullptr, * stu = nullptr, * std_ = nullptr;
+    ggml_context * bctx = nullptr; ggml_tensor * bg = nullptr, * bu = nullptr, * bd = nullptr; ggml_backend_t bbe = nullptr;   // stay in the page cache (mmap), one layer staged per visit
     std::vector<Exp> exps;                     // packed per layer (device)
     ggml_tensor * sg = nullptr, * su = nullptr, * sd = nullptr;   // F16 scratch [D, ff, E] / [ff, D, E]
     int64_t loaded_layer = -1;
@@ -304,6 +307,20 @@ struct GpuModel {
         sd = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, md->ne[0], md->ne[1], md->ne[2]);
         sbuf = ggml_backend_alloc_ctx_tensors(sctx, be);
         if (!sbuf) return false;
+        // BF16 experts (the BF16 teacher, 11 Dec): iq_dequant has no BF16 -> stage into BF16 ggml tensors and ggml_cpy them
+        // into the F16 scratch (one tiny graph per layer visit)
+        if (exps[0].tg == GGML_TYPE_BF16) {
+            if (!host_exp) { std::fprintf(stderr, "BF16 experts need host staging (QH_HOST_EXPERTS=1 / teacher)\n"); return false; }
+            ggml_init_params bp = { 4 * ggml_tensor_overhead(), nullptr, true };
+            bctx = ggml_init(bp);
+            bg = ggml_new_tensor_3d(bctx, GGML_TYPE_BF16, mg->ne[0], mg->ne[1], mg->ne[2]);
+            bu = ggml_new_tensor_3d(bctx, GGML_TYPE_BF16, mg->ne[0], mg->ne[1], mg->ne[2]);
+            bd = ggml_new_tensor_3d(bctx, GGML_TYPE_BF16, md->ne[0], md->ne[1], md->ne[2]);
+            if (!ggml_backend_alloc_ctx_tensors(bctx, be)) { std::fprintf(stderr, "BF16 staging: VRAM\n"); return false; }
+            cudaFree(stg); cudaFree(stu); cudaFree(std_);
+            stg = bg->data; stu = bu->data; std_ = bd->data;
+            bbe = be;
+        }
         std::printf("[model] dense %.2f GiB + experts packed %.2f GiB (%s) + F16 scratch %.2f GiB on the GPU\n",
                     ggml_backend_buffer_get_size(wbuf) / 1073741824.0, ebytes / 1073741824.0,
                     host_exp ? "HOST page cache, staged per layer" : "GPU", ggml_backend_buffer_get_size(sbuf) / 1073741824.0);
@@ -326,9 +343,21 @@ struct GpuModel {
             cudaMemcpy(std_, e.hd, e.bd, cudaMemcpyHostToDevice);
             pg = stg; pu = stu; pd = std_;
         }
+        if (e.tg == GGML_TYPE_BF16) {
+            ggml_init_params cp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+            ggml_context * cc = ggml_init(cp);
+            ggml_cgraph * cg = ggml_new_graph(cc);
+            ggml_build_forward_expand(cg, ggml_cpy(cc, bg, sg));
+            ggml_build_forward_expand(cg, ggml_cpy(cc, bu, su));
+            ggml_build_forward_expand(cg, ggml_cpy(cc, bd, sd));
+            ggml_backend_graph_compute(bbe, cg);
+            ggml_backend_synchronize(bbe);
+            ggml_free(cc);
+        } else {
         strata::kernels::iq_dequant_f16(e.tg, pg, e.n, (uint16_t *) sg->data, nullptr);
         strata::kernels::iq_dequant_f16(e.tu, pu, e.n, (uint16_t *) su->data, nullptr);
         strata::kernels::iq_dequant_f16(e.td, pd, e.nd, (uint16_t *) sd->data, nullptr);
+        }
         cudaDeviceSynchronize();
         loaded_layer = l;
     }
@@ -425,6 +454,52 @@ int main(int argc, char ** argv) {
     const int64_t n_train = N - eval_n;
     std::printf("[train] %lld windows x %lld tokens (using %lld), %lld train / %d held out\n", (long long) N, (long long) TT,
                 (long long) T, (long long) n_train, eval_n);
+
+    // ---- QH_FROZEN_LST=<lst1>: a frozen LoRA stack (e.g. Sparkle+Unbound) added to every matching projection, teacher and
+    // student alike, no gradients.  LST1 ids: 0 attn_qkv 1 attn_gate 2 ssm_out 3 attn_q 4 attn_k 5 attn_v 6 attn_output
+    // 7 ffn_gate_shexp 8 ffn_up_shexp 9 ffn_down_shexp 10 ffn_gate_inp (the engine's order); B carries the scale.
+    if (const char * fl = std::getenv("QH_FROZEN_LST")) {
+        static const char * tname[11] = { "attn_qkv", "attn_gate", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output",
+                                          "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "ffn_gate_inp" };
+        FILE * f = std::fopen(fl, "rb");
+        char mg[4]; int32_t n = 0;
+        if (!f || std::fread(mg, 1, 4, f) != 4 || std::memcmp(mg, "LST1", 4) != 0 || std::fread(&n, 4, 1, f) != 1) {
+            std::fprintf(stderr, "QH_FROZEN_LST: cannot read %s\n", fl); return 1;
+        }
+        struct E { ggml_tensor * W; std::vector<float> a, b; int64_t in, out, r; };
+        std::vector<E> es;
+        size_t bytes = 0;
+        for (int i = 0; i < n; ++i) {
+            int32_t h[5];
+            if (std::fread(h, 4, 5, f) != 5 || h[1] < 0 || h[1] > 10) { std::fprintf(stderr, "QH_FROZEN_LST: bad entry %d\n", i); return 1; }
+            E e; e.in = h[2]; e.out = h[3]; e.r = h[4];
+            e.a.resize((size_t) (e.in * e.r)); e.b.resize((size_t) (e.r * e.out));
+            if (std::fread(e.a.data(), 4, e.a.size(), f) != e.a.size() || std::fread(e.b.data(), 4, e.b.size(), f) != e.b.size()) {
+                std::fprintf(stderr, "QH_FROZEN_LST: truncated\n"); return 1;
+            }
+            const std::string nm = "blk." + std::to_string(h[0]) + "." + tname[h[1]] + ".weight";
+            if (!M.q.p.has(nm)) { std::fprintf(stderr, "QH_FROZEN_LST: %s not in the model\n", nm.c_str()); return 1; }
+            e.W = M.q.p.get(nm);
+            if (e.W->ne[0] != e.in || e.W->ne[1] != e.out) {
+                std::fprintf(stderr, "QH_FROZEN_LST: %s shape [%lld,%lld] vs LST [%lld,%lld]\n", nm.c_str(), (long long) e.W->ne[0],
+                             (long long) e.W->ne[1], (long long) e.in, (long long) e.out); return 1;
+            }
+            bytes += (e.a.size() + e.b.size()) * 4;
+            es.push_back(std::move(e));
+        }
+        std::fclose(f);
+        ggml_init_params fp = { es.size() * 2 * ggml_tensor_overhead() + 4096, nullptr, true };
+        ggml_context * fctx = ggml_init(fp);
+        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> ab;
+        for (auto & e : es) ab.emplace_back(ggml_new_tensor_2d(fctx, GGML_TYPE_F32, e.in, e.r), ggml_new_tensor_2d(fctx, GGML_TYPE_F32, e.r, e.out));
+        if (!ggml_backend_alloc_ctx_tensors(fctx, be)) { std::fprintf(stderr, "QH_FROZEN_LST: VRAM\n"); return 1; }
+        for (size_t i = 0; i < es.size(); ++i) {
+            ggml_backend_tensor_set(ab[i].first, es[i].a.data(), 0, es[i].a.size() * 4);
+            ggml_backend_tensor_set(ab[i].second, es[i].b.data(), 0, es[i].b.size() * 4);
+            g_frozen()[es[i].W] = FrozenLora{ ab[i].first, ab[i].second };
+        }
+        std::printf("[frozen] %zu LoRA deltas from %s (%.1f MiB on the GPU), no gradients\n", es.size(), fl, bytes / 1048576.0);
+    }
 
     // ---- adapters
     std::set<int> want_t;
@@ -857,21 +932,45 @@ int main(int argc, char ** argv) {
         if (!fi || !ft || !fl) { std::fprintf(stderr, "cannot write %s\n", od.c_str()); return 1; }
         const auto tt0 = std::chrono::steady_clock::now();
         int64_t made = 0;
+        const bool prefetch = !std::getenv("QH_PREFETCH") || atoi(std::getenv("QH_PREFETCH"));
+        auto prep = [&](int64_t pw0, int64_t pnb, std::vector<std::vector<int64_t>> & pwid,
+                        std::vector<std::vector<float>> & pxb, std::vector<std::vector<float>> & peb) {
+            pwid.assign((size_t) pnb, {}); pxb.assign((size_t) pnb, {}); peb.assign((size_t) pnb, {});
+            auto one = [&](int64_t b) {
+                auto & ids = pwid[(size_t) b];
+                ids.assign(toks.begin() + start + (pw0 + b) * T, toks.begin() + start + (pw0 + b + 1) * T);
+                std::vector<float> e;
+                M.rows("token_embd.weight", ids, e);
+                pxb[(size_t) b].resize((size_t) (T * row));
+                for (int64_t t = 0; t < T; ++t)
+                    for (int64_t s = 0; s < G.hc; ++s) std::memcpy(&pxb[(size_t) b][(size_t) (t * row + s * G.D)], &e[(size_t) (t * G.D)], (size_t) G.D * 4);
+                if (ple_layer >= 0) M.rows("per_layer_token_embd.weight", PLE.ngram_ids(ids), peb[(size_t) b]);
+            };
+            if (!prefetch) { for (int64_t b = 0; b < pnb; ++b) one(b); return; }
+            const int64_t NT = std::min<int64_t>(pnb, 16);
+            std::vector<std::thread> th;
+            for (int64_t k = 0; k < NT; ++k) th.emplace_back([&, k] { for (int64_t b = k; b < pnb; b += NT) one(b); });
+            for (auto & x : th) x.join();
+        };
+        std::vector<std::vector<int64_t>> nx_wid; std::vector<std::vector<float>> nx_xb, nx_eb;
+        std::future<void> nx_fut;
+        bool have_next = false;
         for (int64_t w0 = done; w0 < nwin; w0 += B) {
             const int64_t nb = std::min(B, nwin - w0);
             const auto tb = std::chrono::steady_clock::now();
             std::fill(g_prof, g_prof + 16, 0.0);
-            std::vector<std::vector<int64_t>> wid((size_t) nb);
-            std::vector<std::vector<float>> xb((size_t) nb), eb((size_t) nb);
-            for (int64_t b = 0; b < nb; ++b) {
-                auto & ids = wid[(size_t) b];
-                ids.assign(toks.begin() + start + (w0 + b) * T, toks.begin() + start + (w0 + b + 1) * T);
-                std::vector<float> e;
-                M.rows("token_embd.weight", ids, e);
-                xb[(size_t) b].resize((size_t) (T * row));
-                for (int64_t t = 0; t < T; ++t)
-                    for (int64_t s = 0; s < G.hc; ++s) std::memcpy(&xb[(size_t) b][(size_t) (t * row + s * G.D)], &e[(size_t) (t * G.D)], (size_t) G.D * 4);
-                if (ple_layer >= 0) M.rows("per_layer_token_embd.weight", PLE.ngram_ids(ids), eb[(size_t) b]);
+            // host inputs (token embedding x hc + PLE n-gram rows): s10 11 Dec - gathered on up to 16 threads, and the
+            // NEXT batch is gathered in the background while this batch's layers run (the BF16 teacher reads the 38 GiB
+            // PLE table from the NVMe mmap: random rows).  QH_PREFETCH=0 = the old serial, in-line gather.
+            if (!have_next) prep(w0, nb, nx_wid, nx_xb, nx_eb);
+            else nx_fut.wait();
+            std::vector<std::vector<int64_t>> wid; std::vector<std::vector<float>> xb, eb;
+            wid.swap(nx_wid); xb.swap(nx_xb); eb.swap(nx_eb);
+            have_next = false;
+            if (prefetch && w0 + B < nwin) {
+                const int64_t w1 = w0 + B, nb1 = std::min(B, nwin - w1);
+                nx_fut = std::async(std::launch::async, [&, w1, nb1] { prep(w1, nb1, nx_wid, nx_xb, nx_eb); });
+                have_next = true;
             }
             const auto tl = std::chrono::steady_clock::now();
             for (int64_t b = 0; b < nb; ++b)
