@@ -41,6 +41,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <functional>
 #include <vector>
 
 namespace strata::kernels {
@@ -51,6 +52,13 @@ using namespace xolotl::train;
 
 static const char * env(const char * k, const char * d) { const char * v = std::getenv(k); return v && *v ? v : d; }
 
+// ---- profiling (QH_PROF=1): wall seconds per phase, printed per step
+static double g_prof[16] = {0};   // 0 route 1 fwd 2 vjp 3 head 4 experts-dequant 5 - 6 alloc 7 compute
+static bool g_profon = std::getenv("QH_PROF") != nullptr;
+static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static double g_mark = 0;
+static inline void pmark(int i) { if (!g_profon) return; const double t = now_s(); if (i >= 0) g_prof[i] += t - g_mark; g_mark = t; }
+
 // ---- one graph on the backend (qfn_harness_train.cpp G1, unchanged) ------------------------------------------------
 static ggml_gallocr_t g_alloc = nullptr;
 static size_t g_alloc_peak = 0;
@@ -58,7 +66,9 @@ struct GB {
     ggml_context * c = nullptr;
     ggml_cgraph * gf = nullptr;
     std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> up;
+    double t_born = 0;
     explicit GB(size_t n_nodes = 1 << 17) {
+        t_born = g_profon ? now_s() : 0;
         ggml_init_params ip = { ggml_tensor_overhead() * (n_nodes * 2) + ggml_graph_overhead_custom(n_nodes, true), nullptr, true };
         c = ggml_init(ip);
         gf = ggml_new_graph_custom(c, n_nodes, true);
@@ -70,6 +80,14 @@ struct GB {
         up.emplace_back(t, std::vector<uint8_t>((const uint8_t *) d, (const uint8_t *) d + (size_t) ggml_nbytes(t)));
         return t;
     }
+    // the same without a copy: d must stay alive until run()
+    std::vector<std::pair<ggml_tensor *, const void *>> upref;
+    ggml_tensor * f32ref(const float * d, int64_t n0, int64_t n1 = 1, int64_t n2 = 1, int64_t n3 = 1) {
+        ggml_tensor * t = ggml_new_tensor_4d(c, GGML_TYPE_F32, n0, n1, n2, n3);
+        ggml_set_input(t);
+        upref.emplace_back(t, d);
+        return t;
+    }
     ggml_tensor * i32(const std::vector<int32_t> & d) {
         ggml_tensor * t = ggml_new_tensor_1d(c, GGML_TYPE_I32, (int64_t) d.size());
         ggml_set_input(t);
@@ -78,6 +96,8 @@ struct GB {
     }
     bool run(ggml_backend_t be, ggml_tensor * loss_or_null, const std::vector<ggml_tensor *> & outs,
              const std::vector<ggml_tensor *> & grads_of = {}) {
+        const double tr = g_profon ? now_s() : 0;
+        if (g_profon) g_prof[5] += tr - t_born;
         for (ggml_tensor * o : outs) if (o) { ggml_set_output(o); ggml_build_forward_expand(gf, o); }
         if (loss_or_null) {
             ggml_set_loss(loss_or_null);
@@ -91,6 +111,8 @@ struct GB {
             }
         }
         if (!g_alloc) g_alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+        const double ta = g_profon ? now_s() : 0;
+        if (g_profon) g_prof[3] += ta - tr;
         if (!ggml_gallocr_alloc_graph(g_alloc, gf)) { std::fprintf(stderr, "graph allocation failed (VRAM)\n"); return false; }
         const size_t bs = ggml_gallocr_get_buffer_size(g_alloc, 0);
         if (bs > g_alloc_peak) {
@@ -98,8 +120,12 @@ struct GB {
             std::fprintf(stderr, "[alloc] compute buffer grew to %.2f GiB (%d nodes)\n", bs / 1073741824.0, ggml_graph_n_nodes(gf));
         }
         for (auto & h : up) if (h.first->buffer) ggml_backend_tensor_set(h.first, h.second.data(), 0, h.second.size());
+        for (auto & h : upref) if (h.first->buffer) ggml_backend_tensor_set(h.first, h.second, 0, ggml_nbytes(h.first));
         if (loss_or_null) ggml_graph_reset(gf);
-        return ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
+        const double tc = g_profon ? now_s() : 0;
+        const bool ok = ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
+        if (g_profon) { ggml_backend_synchronize(be); const double te = now_s(); g_prof[6] += tc - ta; g_prof[7] += te - tc; }
+        return ok;
     }
 };
 static std::vector<float> get(ggml_tensor * t) {
@@ -284,6 +310,7 @@ struct GpuModel {
         q.p.t[b + "ffn_up_exps.weight"] = su;
         q.p.t[b + "ffn_down_exps.weight"] = sd;
         if (loaded_layer == l) return;
+        struct PE { double t; ~PE() { if (g_profon) g_prof[4] += now_s() - t; } } pe{ g_profon ? now_s() : 0 };
         const Exp & e = exps[(size_t) l];
         cudaDeviceSynchronize();
         const void * pg = e.gate, * pu = e.up, * pd = e.down;
@@ -443,12 +470,19 @@ int main(int argc, char ** argv) {
     };
     auto lo = [&](int64_t l, int tid) -> Lora { const Ad * a = lora_of(l, tid); return a ? Lora{ a->A, a->B } : Lora{}; };
     // routed MoE (router LoRA) + gated shared expert (gate/up/down LoRAs): qfn_ffn with adapters
-    auto ffn = [&](ggml_context * c, ggml_tensor * x, int64_t l, const MoeIndex & ix) {
+    static const bool old_moe = std::getenv("QH_MOE_LOOP") != nullptr;   // the per-expert graph + host routing (reference)
+    // ix == nullptr: route in the graph (top-K of the router logits incl. the router LoRA); *ids_out = the selection
+    auto ffn = [&](ggml_context * c, ggml_tensor * x, int64_t l, const MoeIndex * ix, ggml_tensor ** ids_out) {
         const std::string b = "blk." + std::to_string((long long) l) + ".";
         Lora lr = lo(l, 10), lg = lo(l, 7), lu = lo(l, 8), ldn = lo(l, 9);
         ggml_tensor * logits = lin(c, M.q.p.get(b + "ffn_gate_inp.weight"), x, &lr, ls);
-        ggml_tensor * moe = moe_ffn(c, x, M.q.p.get(b + "ffn_gate_inp.weight"), M.q.p.get(b + "ffn_up_exps.weight"),
-                                    M.q.p.get(b + "ffn_gate_exps.weight"), M.q.p.get(b + "ffn_down_exps.weight"), ix, true, 0.0f, logits);
+        ggml_tensor * sel = ix ? ix->ids : ggml_top_k(c, logits, (int) G.K);
+        if (ids_out) *ids_out = sel;
+        ggml_tensor * moe = old_moe
+            ? moe_ffn(c, x, M.q.p.get(b + "ffn_gate_inp.weight"), M.q.p.get(b + "ffn_up_exps.weight"),
+                      M.q.p.get(b + "ffn_gate_exps.weight"), M.q.p.get(b + "ffn_down_exps.weight"), *ix, true, 0.0f, logits)
+            : moe_ffn_mmid(c, x, M.q.p.get(b + "ffn_gate_inp.weight"), M.q.p.get(b + "ffn_up_exps.weight"),
+                           M.q.p.get(b + "ffn_gate_exps.weight"), M.q.p.get(b + "ffn_down_exps.weight"), sel, true, 0.0f, logits);
         ggml_tensor * sh = lin(c, M.q.p.get(b + "ffn_down_shexp.weight"),
                                ggml_mul(c, ggml_silu(c, lin(c, M.q.p.get(b + "ffn_gate_shexp.weight"), x, &lg, ls)),
                                         lin(c, M.q.p.get(b + "ffn_up_shexp.weight"), x, &lu, ls)), &ldn, ls);
@@ -470,6 +504,11 @@ int main(int argc, char ** argv) {
         std::vector<int32_t> ws((size_t) (G.K * n)), ta, pa;
         for (int64_t t = 0; t < n; ++t) for (int64_t k = 0; k < G.K; ++k) ws[(size_t) (t * G.K + k)] = (int32_t) (t * G.E + ids[(size_t) (t * G.K + k)]);
         ix.wsel = g.i32(ws);
+        {
+            ix.ids = ggml_new_tensor_2d(g.c, GGML_TYPE_I32, G.K, n);
+            ggml_set_input(ix.ids);
+            g.up.emplace_back(ix.ids, std::vector<uint8_t>((const uint8_t *) ids.data(), (const uint8_t *) (ids.data() + G.K * n)));
+        }
         ix.off.assign((size_t) G.E, 0); ix.cnt.assign((size_t) G.E, 0);
         for (int64_t e = 0; e < G.E; ++e) {
             ix.off[(size_t) e] = (int64_t) ta.size();
@@ -491,50 +530,104 @@ int main(int argc, char ** argv) {
 
     // ---- one layer graph: routing pass (ids == nullptr), forward, or VJP (gout != nullptr)
     struct LayerIO { std::vector<float> out, gx; std::vector<int32_t> ids; };
-    auto layer = [&](int64_t l, const std::vector<float> & x, const std::vector<float> * emb, const std::vector<int32_t> * ids_in,
-                     const std::vector<float> * gout, LayerIO & io) -> bool {
+
+    // activations stay on the GPU: X[l] = input of layer l (X[NL] = the head's input), GH = d loss / d x ping-pong,
+    // SCR = staging for the host-vector wrapper (teacher, G3)
+    ggml_context * actx = nullptr;
+    std::vector<ggml_tensor *> X, GH, SCR;
+    {
+        const int64_t nx = teach ? 0 : NL + 1;
+        ggml_init_params ap = { (size_t) (nx + 5) * ggml_tensor_overhead(), nullptr, true };
+        actx = ggml_init(ap);
+        for (int64_t i = 0; i < nx; ++i) X.push_back(ggml_new_tensor_3d(actx, GGML_TYPE_F32, G.D, G.hc, T));
+        for (int i = 0; i < (teach ? 0 : 2); ++i) GH.push_back(ggml_new_tensor_3d(actx, GGML_TYPE_F32, G.D, G.hc, T));
+        for (int i = 0; i < 3; ++i) SCR.push_back(ggml_new_tensor_3d(actx, GGML_TYPE_F32, G.D, G.hc, T));
+        ggml_backend_buffer_t ab = ggml_backend_alloc_ctx_tensors(actx, be);
+        if (!ab) { std::fprintf(stderr, "activation buffers: VRAM\n"); return 1; }
+        std::printf("[train] activations on the GPU: %.2f GiB\n", ggml_backend_buffer_get_size(ab) / 1073741824.0);
+    }
+    std::vector<float> gtmp;
+    // one layer on device tensors: forward (gout == nullptr) writes y to out; VJP writes d/dx to out and the adapter
+    // grads to the host (added to a.ga / a.gb).  ids_in == nullptr: routing in the graph, returned in io.ids.
+    std::function<bool(int64_t, ggml_tensor *, const std::vector<float> *, const std::vector<int32_t> *, ggml_tensor *,
+                       ggml_tensor *, LayerIO &)> layer_d;
+    layer_d = [&](int64_t l, ggml_tensor * xd, const std::vector<float> * emb, const std::vector<int32_t> * ids_in,
+                  ggml_tensor * goutd, ggml_tensor * outd, LayerIO & io) -> bool {
+        struct PL { double t; int k; ~PL() { if (g_profon) g_prof[k] += now_s() - t; } } pl{ g_profon ? now_s() : 0, goutd ? 2 : 1 };
+        pmark(-1);
         GB g;
-        ggml_tensor * xin = g.f32(x.data(), G.D, G.hc, T);
-        if (gout) ggml_set_param(xin);
+        ggml_tensor * xin = xd;
+        if (goutd) ggml_set_param(xin);
         ggml_tensor * xa = xin;
-        if (l == ple_layer) xa = ggml_add(g.c, xin, qwen4_ple_block(g.c, xin, g.f32(emb->data(), G.D, T), M.q.p, l, G));
-        g_causal_mask = G.is_qsa(l) ? g.f32(causal.data(), T, T) : nullptr;
-        TopLayer L = qfn_top_layer(g.c, M.q.p, l, G, g.f32(idv.data(), kGdnChunk, kGdnChunk));
+        if (l == ple_layer) xa = ggml_add(g.c, xin, qwen4_ple_block(g.c, xin, g.f32ref(emb->data(), G.D, T), M.q.p, l, G));
+        g_causal_mask = G.is_qsa(l) ? g.f32ref(causal.data(), T, T) : nullptr;
+        pmark(8);
+        TopLayer L = qfn_top_layer(g.c, M.q.p, l, G, g.f32ref(idv.data(), kGdnChunk, kGdnChunk));
         wire(L);
         ggml_tensor * pos = g.i32(posv);
         ggml_tensor *m2, *inj2;
         ggml_tensor * res1 = qfn_attn_half(g.c, xa, L, M.q.p, G, pos, ls, &m2, &inj2);
         const std::string b = "blk." + std::to_string((long long) l) + ".";
-        if (!ids_in) {
+        if (!ids_in && old_moe) {          // reference path: a routing graph first, host top-K
             Lora lr = lo(l, 10);
             ggml_tensor * lg = lin(g.c, M.q.p.get(b + "ffn_gate_inp.weight"), m2, &lr, ls);
-            if (!g.run(be, nullptr, { lg })) return false;
-            io.ids = route(get(lg), T);
-            return true;
+            if (!g.run(be, nullptr, { lg })) { xin->flags &= ~GGML_TENSOR_FLAG_PARAM; return false; }
+            std::vector<int32_t> hid = route(get(lg), T);
+            xin->flags &= ~GGML_TENSOR_FLAG_PARAM;
+            const bool ok = layer_d(l, xd, emb, &hid, goutd, outd, io);
+            io.ids = hid;
+            return ok;
         }
+        pmark(9);
         M.experts(l);
-        MoeIndex ix = moe_index(g, *ids_in, T);
-        ggml_tensor * y = qfn_hc_combine(g.c, res1, ffn(g.c, m2, l, ix), inj2, G.hc);
-        if (!gout) {
-            if (!g.run(be, nullptr, { y })) return false;
-            io.out = get(y);
+        MoeIndex ix;
+        if (ids_in) ix = moe_index(g, *ids_in, T);
+        pmark(10);
+        ggml_tensor * sel = nullptr;
+        ggml_tensor * y = qfn_hc_combine(g.c, res1, ffn(g.c, m2, l, ids_in ? &ix : nullptr, &sel), inj2, G.hc);
+        if (!goutd) {
+            if (!g.run(be, nullptr, { y, sel })) return false;
+            ggml_backend_tensor_copy(y, outd);
+            if (!ids_in) {
+                io.ids.resize((size_t) (G.K * T));
+                ggml_backend_tensor_get(sel, io.ids.data(), 0, io.ids.size() * 4);
+            }
             return true;
         }
         std::vector<ggml_tensor *> want;
         for (auto & a : ads) if (a.layer == l) { ggml_set_param(a.A); ggml_set_param(a.B); want.push_back(a.A); want.push_back(a.B); }
         want.push_back(xin);
-        ggml_tensor * loss = ggml_sum(g.c, ggml_mul(g.c, y, g.f32(gout->data(), G.D, G.hc, T)));
+        ggml_tensor * loss = ggml_sum(g.c, ggml_mul(g.c, y, goutd));
+        pmark(11);
         const bool ok = g.run(be, loss, {}, want);
+        pmark(12);
         if (ok) {
-            io.gx = get(ggml_graph_get_grad(g.gf, xin));
-            for (auto & a : ads) if (a.layer == l) {
-                ggml_tensor * ga = ggml_graph_get_grad(g.gf, a.A), * gb = ggml_graph_get_grad(g.gf, a.B);
-                if (ga) { auto v = get(ga); a.ga.resize(v.size(), 0); for (size_t i = 0; i < v.size(); ++i) a.ga[i] += v[i]; }
-                if (gb) { auto v = get(gb); a.gb.resize(v.size(), 0); for (size_t i = 0; i < v.size(); ++i) a.gb[i] += v[i]; }
-            }
+            ggml_backend_tensor_copy(ggml_graph_get_grad(g.gf, xin), outd);
+            auto acc = [&](ggml_tensor * gt, std::vector<float> & dst) {
+                if (!gt) return;
+                const size_t n = (size_t) ggml_nelements(gt);
+                gtmp.resize(n);
+                ggml_backend_tensor_get(gt, gtmp.data(), 0, n * 4);
+                dst.resize(n, 0.0f);
+                for (size_t i = 0; i < n; ++i) dst[i] += gtmp[i];
+            };
+            for (auto & a : ads) if (a.layer == l) { acc(ggml_graph_get_grad(g.gf, a.A), a.ga); acc(ggml_graph_get_grad(g.gf, a.B), a.gb); }
         }
         for (auto & a : ads) if (a.layer == l) { a.A->flags &= ~GGML_TENSOR_FLAG_PARAM; a.B->flags &= ~GGML_TENSOR_FLAG_PARAM; }
+        xin->flags &= ~GGML_TENSOR_FLAG_PARAM;
+        pmark(13);
         return ok;
+    };
+    // host-vector wrapper (teacher mode, G3 per-layer): x / gout staged through SCR
+    auto layer = [&](int64_t l, const std::vector<float> & x, const std::vector<float> * emb, const std::vector<int32_t> * ids_in,
+                     const std::vector<float> * gout, LayerIO & io) -> bool {
+        ggml_backend_tensor_set(SCR[0], x.data(), 0, ggml_nbytes(SCR[0]));
+        if (gout) ggml_backend_tensor_set(SCR[1], gout->data(), 0, ggml_nbytes(SCR[1]));
+        if (!layer_d(l, SCR[0], emb, ids_in, gout ? SCR[1] : nullptr, SCR[2], io)) return false;
+        std::vector<float> & dst = gout ? io.gx : io.out;
+        dst.resize((size_t) ggml_nelements(SCR[2]));
+        ggml_backend_tensor_get(SCR[2], dst.data(), 0, dst.size() * 4);
+        return true;
     };
 
     // ---- one window: KL forward (+ backward when training). Returns the mean KL per position.
@@ -549,25 +642,24 @@ int main(int argc, char ** argv) {
             for (int64_t s = 0; s < G.hc; ++s) std::memcpy(&x[(size_t) (t * row + s * G.D)], &e[(size_t) (t * G.D)], (size_t) G.D * 4);
         std::vector<float> emb;
         if (ple_layer >= 0) M.rows("per_layer_token_embd.weight", PLE.ngram_ids(ids), emb);   // [T, 16 x 128]
-        std::vector<std::vector<float>> xs((size_t) NL + 1);
         std::vector<std::vector<int32_t>> rids((size_t) NL);
-        xs[0] = std::move(x);
+        ggml_backend_tensor_set(X[0], x.data(), 0, ggml_nbytes(X[0]));
         for (int64_t l = 0; l < NL; ++l) {
-            LayerIO r, f;
-            if (fixed_rids) r.ids = (*fixed_rids)[(size_t) l];
-            else if (!layer(l, xs[(size_t) l], &emb, nullptr, nullptr, r)) return false;
-            rids[(size_t) l] = r.ids;
-            if (!layer(l, xs[(size_t) l], &emb, &r.ids, nullptr, f)) return false;
-            xs[(size_t) l + 1] = std::move(f.out);
+            LayerIO f;
+            if (!layer_d(l, X[(size_t) l], &emb, fixed_rids ? &(*fixed_rids)[(size_t) l] : nullptr, nullptr, X[(size_t) l + 1], f)) return false;
+            rids[(size_t) l] = fixed_rids ? (*fixed_rids)[(size_t) l] : f.ids;
         }
+        static std::vector<float> xl;
+        xl.resize((size_t) (T * row));
+        ggml_backend_tensor_get(X[(size_t) NL], xl.data(), 0, xl.size() * 4);
         // head: KL on positions [0, T-1) (the last row predicts past the window), chunks of CL
         const int64_t NP = T - 1;
-        std::vector<float> gh(train ? (size_t) (T * row) : 0, 0.0f);
+        static std::vector<float> gh; gh.assign(train ? (size_t) (T * row) : 0, 0.0f);
         double kl = 0;
         for (int64_t c0 = 0; c0 < NP; c0 += CL) {
             const int64_t n = std::min(CL, NP - c0);
             GB g;
-            ggml_tensor * xh = g.f32(&xs.back()[(size_t) (c0 * row)], G.D, G.hc, n);
+            ggml_tensor * xh = g.f32ref(&xl[(size_t) (c0 * row)], G.D, G.hc, n);
             if (train) ggml_set_param(xh);
             ggml_tensor * lg = qfn_head(g.c, xh, M.q.p, G);                                   // [V, n]
             ggml_tensor * lq = ggml_log(g.c, ggml_soft_max(g.c, lg));
@@ -577,7 +669,7 @@ int main(int argc, char ** argv) {
                 double ps = 0;
                 for (int j = 0; j < 64; ++j) {
                     const size_t k = (size_t) (((w * TT) + c0 + t) * 64 + j);
-                    gi[(size_t) (t * 64 + j)] = (int32_t) (t * G.n_vocab + TID[k]);
+                    gi[(size_t) (t * 64 + j)] = (int32_t) TID[k];
                     const float lpj = ggml_fp16_to_fp32(TLP[k]);
                     p[(size_t) (t * 64 + j)] = std::exp(lpj);
                     plp[(size_t) (t * 64 + j)] = std::exp(lpj) * lpj;
@@ -586,7 +678,12 @@ int main(int argc, char ** argv) {
                 rr[(size_t) t] = (float) std::max(1.0 - ps, 1e-6);
                 rlr[(size_t) t] = rr[(size_t) t] * std::log(rr[(size_t) t]);
             }
-            ggml_tensor * lqt = ggml_reshape_2d(g.c, ggml_get_rows(g.c, ggml_reshape_2d(g.c, lq, 1, G.n_vocab * n), g.i32(gi)), 64, n);
+            // batched gather [1, V, n] x [64, n]: its backward is the atomic scatter (O(64 n)); the flat [1, V*n] form's
+            // CUDA GET_ROWS_BACK loops every destination row over every index (V*n x 64n: ~12 s per 256 positions)
+            ggml_tensor * gidx = ggml_new_tensor_2d(g.c, GGML_TYPE_I32, 64, n);
+            ggml_set_input(gidx);
+            g.up.emplace_back(gidx, std::vector<uint8_t>((const uint8_t *) gi.data(), (const uint8_t *) (gi.data() + gi.size())));
+            ggml_tensor * lqt = ggml_reshape_2d(g.c, ggml_get_rows(g.c, ggml_reshape_3d(g.c, lq, 1, G.n_vocab, n), gidx), 64, n);
             // KL = sum p (lp - lq) + r (log r - log qr),  qr = max(1 - sum exp(lq), 1e-6)
             ggml_tensor * qr = ggml_clamp(g.c, ggml_scale_bias(g.c, ggml_sum_rows(g.c, ggml_exp(g.c, lqt)), -1.0f, 1.0f), 1e-6f, 1.0f);
             ggml_tensor * kl_c = ggml_sum(g.c, ggml_sub(g.c, g.f32(plp.data(), 64, n), ggml_mul(g.c, g.f32(p.data(), 64, n), lqt)));
@@ -603,10 +700,12 @@ int main(int argc, char ** argv) {
         kl_out = kl;
         last_rids = rids;
         if (!train) return true;
+        ggml_backend_tensor_set(GH[0], gh.data(), 0, ggml_nbytes(GH[0]));
+        int cur = 0;
         for (int64_t l = NL - 1; l >= 0; --l) {
             LayerIO r;
-            if (!layer(l, xs[(size_t) l], &emb, &rids[(size_t) l], &gh, r)) return false;
-            gh.swap(r.gx);
+            if (!layer_d(l, X[(size_t) l], &emb, &rids[(size_t) l], GH[(size_t) cur], GH[(size_t) (1 - cur)], r)) return false;
+            cur = 1 - cur;
         }
         return true;
     };
@@ -694,9 +793,8 @@ int main(int argc, char ** argv) {
             }
             for (int64_t l = 0; l < NL; ++l) {
                 for (int64_t b = 0; b < nb; ++b) {
-                    LayerIO r, f;
-                    if (!layer(l, xb[(size_t) b], &eb[(size_t) b], nullptr, nullptr, r)) return 1;
-                    if (!layer(l, xb[(size_t) b], &eb[(size_t) b], &r.ids, nullptr, f)) return 1;
+                    LayerIO f;
+                    if (!layer(l, xb[(size_t) b], &eb[(size_t) b], nullptr, nullptr, f)) return 1;
                     xb[(size_t) b] = std::move(f.out);
                 }
             }
@@ -860,6 +958,7 @@ int main(int argc, char ** argv) {
     std::shuffle(order.begin(), order.end(), rng);
     for (int step = 1; step <= steps; ++step) {
         const auto ts = std::chrono::steady_clock::now();
+        std::fill(g_prof, g_prof + 16, 0.0);
         for (auto & a : ads) { a.ga.assign(a.a.size(), 0.0f); a.gb.assign(a.b.size(), 0.0f); }
         double kl = 0;
         const int64_t w = order[(size_t) ((step - 1) % n_train)];
@@ -885,6 +984,10 @@ int main(int argc, char ** argv) {
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
         std::printf("[train] step %d win %lld KL %.4f gnorm %.3f lr %.2e  %.1f s (%.0f tok/s)\n", step, (long long) w, kl, gn, lr,
                     dt, (double) T / dt);
+        if (g_profon) std::printf("[prof] fwd %.2f vjp %.2f (in: build %.2f backward-expand %.2f experts %.2f alloc+upload %.2f compute %.2f) s\n",
+                                  g_prof[1], g_prof[2], g_prof[5], g_prof[3], g_prof[4], g_prof[6], g_prof[7]);
+        if (g_profon) std::printf("[prof] vjp-parts: inputs %.2f attn-build %.2f experts+index %.2f ffn-build %.2f run %.2f grads-get %.2f\n",
+                                  g_prof[8], g_prof[9], g_prof[10], g_prof[11], g_prof[12], g_prof[13]);
         std::fflush(stdout);
         mlog("{\"step\":%d,\"kl\":%.6f,\"gnorm\":%.4f,\"lr\":%.3e,\"sec\":%.2f}", step, kl, gn, lr, dt);
         if (step % eval_every == 0 || step == steps) {
