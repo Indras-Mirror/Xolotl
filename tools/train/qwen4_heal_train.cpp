@@ -1051,12 +1051,24 @@ int main(int argc, char ** argv) {
         double s = 0;
         std::vector<double> per;
         per.reserve((size_t) eval_n);
-        for (int64_t w = n_train; w < N; ++w) {
+        // QH_EVAL_IDS=<file>: explicit window indices (one int per line), so every section of a growing pool is judged
+        // on the SAME windows -> paired comparison.  The default (last QH_EVAL_N windows) moves when the pool grows.
+        std::vector<int64_t> wlist;
+        if (const char * ef = std::getenv("QH_EVAL_IDS")) {
+            FILE * x = std::fopen(ef, "r");
+            if (x) { long v; while (std::fscanf(x, "%ld", &v) == 1) if (v >= 0 && v < N) wlist.push_back(v); std::fclose(x); }
+            if (wlist.empty()) { std::fprintf(stderr, "QH_EVAL_IDS: no usable indices in %s\n", ef); return -1.0; }
+        } else {
+            for (int64_t w = n_train; w < N; ++w) wlist.push_back(w);
+        }
+        for (int64_t w : wlist) {
             double k;
             if (!window(w, false, k)) return -1.0;
             s += k;
             per.push_back(k);
         }
+        if (wlist.size() != (size_t) eval_n && step == 0)
+            std::printf("[eval] %zu eval windows (%s)\n", wlist.size(), std::getenv("QH_EVAL_IDS") ? "QH_EVAL_IDS" : "last QH_EVAL_N");
         if (const char * ed = std::getenv("QH_EVAL_DUMP")) {
             FILE * ef = std::fopen(ed, "a");
             if (ef) {
@@ -1066,22 +1078,32 @@ int main(int argc, char ** argv) {
                 std::fclose(ef);
             }
         }
-        return s / (double) eval_n;
+        return s / (double) per.size();
     };
     {
         const double ev = evaluate(0);
         std::printf("[train] step 0 held-out KL %.4f\n", ev);
         mlog("{\"step\":0,\"eval_kl\":%.6f}", ev);
     }
-    std::vector<int64_t> order((size_t) n_train);
-    for (int64_t i = 0; i < n_train; ++i) order[(size_t) i] = i;
+    // QH_EVAL_IDS: those windows are held out wherever they sit in the pool (see evaluate); never train on them
+    std::vector<int64_t> order;
+    {
+        std::set<int64_t> ev_ids;
+        if (const char * ef = std::getenv("QH_EVAL_IDS")) {
+            FILE * x = std::fopen(ef, "r");
+            if (x) { long v; while (std::fscanf(x, "%ld", &v) == 1) ev_ids.insert(v); std::fclose(x); }
+        }
+        for (int64_t i = 0; i < n_train; ++i) if (!ev_ids.count(i)) order.push_back(i);
+    }
     std::shuffle(order.begin(), order.end(), rng);
+    if (order.empty()) { std::fprintf(stderr, "no train windows\n"); return 1; }
+    std::printf("[train] %zu train windows in the order\n", order.size());
     for (int step = 1; step <= steps; ++step) {
         const auto ts = std::chrono::steady_clock::now();
         std::fill(g_prof, g_prof + 16, 0.0);
         for (auto & a : ads) { a.ga.assign(a.a.size(), 0.0f); a.gb.assign(a.b.size(), 0.0f); }
         double kl = 0;
-        const int64_t w = order[(size_t) ((step - 1) % n_train)];
+        const int64_t w = order[(size_t) ((step - 1) % order.size())];
         if (!window(w, true, kl)) { std::fprintf(stderr, "step %d failed\n", step); return 1; }
         double gn = 0;
         for (auto & a : ads) { for (float v : a.ga) gn += (double) v * v; for (float v : a.gb) gn += (double) v * v; }
