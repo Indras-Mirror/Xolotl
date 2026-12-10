@@ -46,7 +46,7 @@ low-bit Qwen4, it is the test bed for how far a heal can go), held-out KL vs Q8_
 More data keeps paying: on 100 fixed held-out windows, continuing 2,500 steps (~5M tokens) beat continuing 450 steps by
 0.029 KL, better on 100 of 100 windows.  Gauntlet v3-small greedy on one RTX 3060: Rayn + the PyTorch heal 1.50 at 626K
 tokens, Rayn + the 2048-token engine heal 3.00 at 237K.  A heal LoRA fits only the file it was trained on.  Rayn + its
-heal LoRA: [experimental release](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQT-Uncensored).
+heal LoRA: [experimental release](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQT-EXP-TrellisMix-1.6bit).
 
 ## 10 Dec 2026: the 29 GB file and Sparkle-2.1
 
