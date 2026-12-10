@@ -40,6 +40,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace strata::kernels {
@@ -112,7 +113,10 @@ struct GpuModel {
     Q4File q;                                  // kv/meta + host reads
     ggml_context * wctx = nullptr, * vctx = nullptr, * sctx = nullptr;
     ggml_backend_buffer_t wbuf = nullptr, sbuf = nullptr;
-    struct Exp { void * gate = nullptr, * up = nullptr, * down = nullptr; int tg = 0, tu = 0, td = 0; int64_t n = 0, nd = 0; };
+    struct Exp { void * gate = nullptr, * up = nullptr, * down = nullptr; int tg = 0, tu = 0, td = 0; int64_t n = 0, nd = 0;
+                 const uint8_t * hg = nullptr, * hu = nullptr, * hd = nullptr; size_t bg = 0, bu = 0, bd = 0; };
+    bool host_exp = false;                     // QH_HOST_EXPERTS=1 (the Q8 teacher: 34 GB of experts > VRAM): experts
+    void * stg = nullptr, * stu = nullptr, * std_ = nullptr;   // stay in the page cache (mmap), one layer staged per visit
     std::vector<Exp> exps;                     // packed per layer (device)
     ggml_tensor * sg = nullptr, * su = nullptr, * sd = nullptr;   // F16 scratch [D, ff, E] / [ff, D, E]
     int64_t loaded_layer = -1;
@@ -121,6 +125,15 @@ struct GpuModel {
 
     bool load(const std::string & path, ggml_backend_t be, const QfnGeom & G) {
         if (!q.open(path)) return false;
+        {
+            const int fd = ::open(path.c_str(), O_RDONLY);
+            struct stat st;
+            fstat(fd, &st);
+            map_len = (size_t) st.st_size;
+            map = (const uint8_t *) mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, 0);
+            ::close(fd);
+            if (map == MAP_FAILED) return false;
+        }
         std::vector<std::string> names = { "output.weight", "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight" };
         for (int64_t l = 0; l < G.NL - 1; ++l) {
             const std::string b = "blk." + std::to_string((long long) l) + ".";
@@ -139,7 +152,10 @@ struct GpuModel {
         wctx = ggml_init(ip);
         for (auto & n : names) {
             ggml_tensor * m = q.meta(n);
-            const bool fl = m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_BF16;
+            // QH_DENSE_F32=1 (gate G3): every dense tensor as F32 - ggml-cuda quantizes activations to q8_1 for Q8_0
+            // weights, which makes the loss piecewise constant at finite-difference step sizes
+            static const bool f32all = std::getenv("QH_DENSE_F32") && atoi(std::getenv("QH_DENSE_F32"));
+            const bool fl = m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_BF16 || f32all;
             ggml_tensor * t = ggml_new_tensor(wctx, fl ? GGML_TYPE_F32 : m->type, ggml_n_dims(m), m->ne);
             ggml_set_name(t, n.c_str());
             q.p.t[n] = t;
@@ -197,6 +213,13 @@ struct GpuModel {
             auto up_one = [&](const std::string & n, void ** dst, int * ty) {
                 ggml_tensor * m = q.meta(n);
                 *ty = (int) m->type;
+                if (host_exp) {
+                    const uint8_t * h = map + q.off(n);
+                    const size_t nb = ggml_nbytes(m);
+                    if (dst == &e.gate) { e.hg = h; e.bg = nb; } else if (dst == &e.up) { e.hu = h; e.bu = nb; } else { e.hd = h; e.bd = nb; }
+                    ebytes += nb;
+                    return true;
+                }
                 stage.resize(ggml_nbytes(m));
                 if (fseeko(q.f, (off_t) q.off(n), SEEK_SET) != 0 || std::fread(stage.data(), 1, stage.size(), q.f) != stage.size()) return false;
                 if (cudaMalloc(dst, stage.size()) != cudaSuccess) return false;
@@ -210,6 +233,38 @@ struct GpuModel {
             e.nd = ggml_nelements(q.meta(b + "ffn_down_exps.weight"));
         }
         ggml_tensor * mg = q.meta("blk.0.ffn_gate_exps.weight"), * md = q.meta("blk.0.ffn_down_exps.weight");
+        // QH_PIN_EXPERTS=1: copy the host experts once into pinned RAM (no page-cache eviction, no disk after load,
+        // full-speed H2D copies).  Needs ~32 GiB of free RAM for Qwen4 Q8.
+        if (host_exp && std::getenv("QH_PIN_EXPERTS") && atoi(std::getenv("QH_PIN_EXPERTS"))) {
+            uint8_t * pin = nullptr;
+            if (cudaHostAlloc((void **) &pin, ebytes, cudaHostAllocDefault) != cudaSuccess) {
+                std::fprintf(stderr, "cudaHostAlloc %.2f GiB failed (free RAM?)\n", ebytes / 1073741824.0); return false;
+            }
+            const auto tp = std::chrono::steady_clock::now();
+            size_t o = 0;
+            for (int64_t l = 0; l < G.NL - 1; ++l) {
+                const std::string b = "blk." + std::to_string((long long) l) + ".";
+                Exp & e = exps[(size_t) l];
+                for (auto [n, hp, nb] : { std::make_tuple(b + "ffn_gate_exps.weight", &e.hg, e.bg),
+                                          std::make_tuple(b + "ffn_up_exps.weight", &e.hu, e.bu),
+                                          std::make_tuple(b + "ffn_down_exps.weight", &e.hd, e.bd) }) {
+                    if (fseeko(q.f, (off_t) q.off(n), SEEK_SET) != 0 || std::fread(pin + o, 1, nb, q.f) != nb) {
+                        std::fprintf(stderr, "read %s failed\n", n.c_str()); return false;
+                    }
+                    *hp = pin + o;
+                    o += nb;
+                }
+            }
+            std::printf("[model] experts pinned in RAM: %.2f GiB in %.0f s\n", ebytes / 1073741824.0,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count());
+        }
+        if (host_exp) {
+            size_t mx = 0;
+            for (auto & e : exps) mx = std::max({ mx, e.bg, e.bu, e.bd });
+            if (cudaMalloc(&stg, mx) != cudaSuccess || cudaMalloc(&stu, mx) != cudaSuccess || cudaMalloc(&std_, mx) != cudaSuccess) {
+                std::fprintf(stderr, "expert staging alloc failed\n"); return false;
+            }
+        }
         ggml_init_params sp = { 4 * ggml_tensor_overhead(), nullptr, true };
         sctx = ggml_init(sp);
         sg = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, mg->ne[0], mg->ne[1], mg->ne[2]);
@@ -217,17 +272,10 @@ struct GpuModel {
         sd = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, md->ne[0], md->ne[1], md->ne[2]);
         sbuf = ggml_backend_alloc_ctx_tensors(sctx, be);
         if (!sbuf) return false;
-        std::printf("[model] dense %.2f GiB + experts packed %.2f GiB + F16 scratch %.2f GiB on the GPU\n",
+        std::printf("[model] dense %.2f GiB + experts packed %.2f GiB (%s) + F16 scratch %.2f GiB on the GPU\n",
                     ggml_backend_buffer_get_size(wbuf) / 1073741824.0, ebytes / 1073741824.0,
-                    ggml_backend_buffer_get_size(sbuf) / 1073741824.0);
-        // mmap for the embedding / PLE rows
-        const int fd = ::open(path.c_str(), O_RDONLY);
-        struct stat st;
-        fstat(fd, &st);
-        map_len = (size_t) st.st_size;
-        map = (const uint8_t *) mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, 0);
-        ::close(fd);
-        return map != MAP_FAILED;
+                    host_exp ? "HOST page cache, staged per layer" : "GPU", ggml_backend_buffer_get_size(sbuf) / 1073741824.0);
+        return true;
     }
     // the layer's experts into the scratch (and the qfn names pointed at it)
     void experts(int64_t l) {
@@ -238,9 +286,16 @@ struct GpuModel {
         if (loaded_layer == l) return;
         const Exp & e = exps[(size_t) l];
         cudaDeviceSynchronize();
-        strata::kernels::iq_dequant_f16(e.tg, e.gate, e.n, (uint16_t *) sg->data, nullptr);
-        strata::kernels::iq_dequant_f16(e.tu, e.up, e.n, (uint16_t *) su->data, nullptr);
-        strata::kernels::iq_dequant_f16(e.td, e.down, e.nd, (uint16_t *) sd->data, nullptr);
+        const void * pg = e.gate, * pu = e.up, * pd = e.down;
+        if (host_exp) {
+            cudaMemcpy(stg, e.hg, e.bg, cudaMemcpyHostToDevice);
+            cudaMemcpy(stu, e.hu, e.bu, cudaMemcpyHostToDevice);
+            cudaMemcpy(std_, e.hd, e.bd, cudaMemcpyHostToDevice);
+            pg = stg; pu = stu; pd = std_;
+        }
+        strata::kernels::iq_dequant_f16(e.tg, pg, e.n, (uint16_t *) sg->data, nullptr);
+        strata::kernels::iq_dequant_f16(e.tu, pu, e.n, (uint16_t *) su->data, nullptr);
+        strata::kernels::iq_dequant_f16(e.td, pd, e.nd, (uint16_t *) sd->data, nullptr);
         cudaDeviceSynchronize();
         loaded_layer = l;
     }
@@ -281,6 +336,8 @@ int main(int argc, char ** argv) {
     ggml_backend_t be = ggml_backend_cuda_init(0);
     if (!be) { std::fprintf(stderr, "no CUDA\n"); return 1; }
     GpuModel M;
+    const char * teach = std::getenv("QH_TEACH");          // teacher mode: argv[2] = tokens (.npy uint32/int32 1-D), argv[3] = out dir
+    M.host_exp = teach || (std::getenv("QH_HOST_EXPERTS") && atoi(std::getenv("QH_HOST_EXPERTS")));
     Q4File probe;
     if (!probe.open(argv[1])) return 1;
     const QfnGeom G = qfn_geom(probe.p);
@@ -295,7 +352,9 @@ int main(int argc, char ** argv) {
 
     // ---- data
     int64_t N = 0, TT = 0;
-    {
+    if (teach) {
+        TT = atoll(env("QH_T", "2048"));
+    } else {
         FILE * f = std::fopen((tdir + "meta.txt").c_str(), "r");
         if (!f || std::fscanf(f, "%lld %lld", (long long *) &N, (long long *) &TT) != 2) { std::fprintf(stderr, "bad %smeta.txt\n", tdir.c_str()); return 1; }
         std::fclose(f);
@@ -308,10 +367,10 @@ int main(int argc, char ** argv) {
         ::close(fd);
         return p;
     };
-    size_t l1, l2, l3;
-    const int32_t * IDS = (const int32_t *) mapf("ids.i32", l1);
-    const int32_t * TID = (const int32_t *) mapf("tid.i32", l2);
-    const uint16_t * TLP = (const uint16_t *) mapf("tlp.f16", l3);
+    size_t l1 = 0, l2 = 0, l3 = 0;
+    const int32_t * IDS = teach ? nullptr : (const int32_t *) mapf("ids.i32", l1);
+    const int32_t * TID = teach ? nullptr : (const int32_t *) mapf("tid.i32", l2);
+    const uint16_t * TLP = teach ? nullptr : (const uint16_t *) mapf("tlp.f16", l3);
     const int64_t T = std::min<int64_t>(TT, atoll(env("QH_T", "100000")));
     const int64_t n_train = N - eval_n;
     std::printf("[train] %lld windows x %lld tokens (using %lld), %lld train / %d held out\n", (long long) N, (long long) TT,
@@ -320,9 +379,10 @@ int main(int argc, char ** argv) {
     // ---- adapters
     std::set<int> want_t;
     {
-        const std::string ts = env("QH_TARGETS", "0-10");
+        const std::string ts = teach ? "" : env("QH_TARGETS", "0-10");
         int a = -1, b = -1;
-        if (std::sscanf(ts.c_str(), "%d-%d", &a, &b) == 2) for (int i = a; i <= b; ++i) want_t.insert(i);
+        if (ts.empty()) {}
+        else if (std::sscanf(ts.c_str(), "%d-%d", &a, &b) == 2) for (int i = a; i <= b; ++i) want_t.insert(i);
         else for (const char * s = ts.c_str(); *s;) { want_t.insert((int) strtol(s, (char **) &s, 10)); if (*s == ',') ++s; else break; }
     }
     std::vector<Ad> ads;
@@ -399,6 +459,8 @@ int main(int argc, char ** argv) {
     };
     std::vector<float> idv((size_t) (kGdnChunk * kGdnChunk), 0.0f);
     for (int i = 0; i < kGdnChunk; ++i) idv[(size_t) (i * kGdnChunk + i)] = 1.0f;
+    std::vector<float> causal((size_t) (T * T), 0.0f);
+    for (int64_t i = 0; i < T; ++i) for (int64_t j = i + 1; j < T; ++j) causal[(size_t) (i * T + j)] = -INFINITY;
     std::vector<int32_t> posv((size_t) T);
     for (int64_t i = 0; i < T; ++i) posv[(size_t) i] = (int32_t) i;
     auto moe_index = [&](GB & g, const std::vector<int32_t> & ids, int64_t n) {
@@ -436,6 +498,7 @@ int main(int argc, char ** argv) {
         if (gout) ggml_set_param(xin);
         ggml_tensor * xa = xin;
         if (l == ple_layer) xa = ggml_add(g.c, xin, qwen4_ple_block(g.c, xin, g.f32(emb->data(), G.D, T), M.q.p, l, G));
+        g_causal_mask = G.is_qsa(l) ? g.f32(causal.data(), T, T) : nullptr;
         TopLayer L = qfn_top_layer(g.c, M.q.p, l, G, g.f32(idv.data(), kGdnChunk, kGdnChunk));
         wire(L);
         ggml_tensor * pos = g.i32(posv);
@@ -475,6 +538,8 @@ int main(int argc, char ** argv) {
     };
 
     // ---- one window: KL forward (+ backward when training). Returns the mean KL per position.
+    std::vector<std::vector<int32_t>> * fixed_rids = nullptr;   // G3: replay the base routing (top-8 is discrete)
+    std::vector<std::vector<int32_t>> last_rids;
     auto window = [&](int64_t w, bool train, double & kl_out) -> bool {
         std::vector<int64_t> ids((size_t) T);
         for (int64_t t = 0; t < T; ++t) ids[(size_t) t] = IDS[(size_t) (w * TT + t)];
@@ -489,7 +554,8 @@ int main(int argc, char ** argv) {
         xs[0] = std::move(x);
         for (int64_t l = 0; l < NL; ++l) {
             LayerIO r, f;
-            if (!layer(l, xs[(size_t) l], &emb, nullptr, nullptr, r)) return false;
+            if (fixed_rids) r.ids = (*fixed_rids)[(size_t) l];
+            else if (!layer(l, xs[(size_t) l], &emb, nullptr, nullptr, r)) return false;
             rids[(size_t) l] = r.ids;
             if (!layer(l, xs[(size_t) l], &emb, &r.ids, nullptr, f)) return false;
             xs[(size_t) l + 1] = std::move(f.out);
@@ -535,6 +601,7 @@ int main(int argc, char ** argv) {
             }
         }
         kl_out = kl;
+        last_rids = rids;
         if (!train) return true;
         for (int64_t l = NL - 1; l >= 0; --l) {
             LayerIO r;
@@ -562,6 +629,116 @@ int main(int argc, char ** argv) {
         std::fclose(f);
     };
 
+    // ---- teacher mode (QH_TEACH=1): top-64 full-vocab log-probs of the frozen model (the Q8 teacher) for consecutive
+    // T-token windows of a token stream, written in the targets-dir format this trainer reads (resumable: appends, skips
+    // the windows already in ids.i32).  Layer-major over QH_BATCH windows so each layer's experts are staged once.
+    // QH_START (first token, default 0), QH_NWIN (windows, default all).
+    if (teach) {
+        const std::string src = tdir.substr(0, tdir.size() - 1), od = rdir + "/";
+        std::vector<int64_t> toks;
+        {
+            FILE * f = std::fopen(src.c_str(), "rb");
+            if (!f) { std::fprintf(stderr, "cannot open %s\n", src.c_str()); return 1; }
+            char mg[10];
+            if (std::fread(mg, 1, 10, f) != 10 || std::memcmp(mg, "\x93NUMPY", 6) != 0) { std::fprintf(stderr, "not a .npy\n"); return 1; }
+            const size_t hl = mg[6] == 1 ? (size_t) (uint8_t) mg[8] | ((size_t) (uint8_t) mg[9] << 8) : 0;
+            size_t hoff = 10;
+            if (mg[6] != 1) { uint8_t b2[2]; std::fread(b2, 1, 2, f); hoff = 12; (void) b2; std::fprintf(stderr, "npy v2+ unsupported\n"); return 1; }
+            std::string hdr(hl, ' ');
+            std::fread(hdr.data(), 1, hl, f);
+            const bool u32 = hdr.find("'<u4'") != std::string::npos, i32 = hdr.find("'<i4'") != std::string::npos;
+            if (!u32 && !i32) { std::fprintf(stderr, "npy dtype must be <u4 or <i4: %s\n", hdr.c_str()); return 1; }
+            fseeko(f, 0, SEEK_END);
+            const size_t n = (size_t) (ftello(f) - (off_t) (hoff + hl)) / 4;
+            fseeko(f, (off_t) (hoff + hl), SEEK_SET);
+            std::vector<uint32_t> raw(n);
+            if (std::fread(raw.data(), 4, n, f) != n) return 1;
+            std::fclose(f);
+            toks.assign(raw.begin(), raw.end());
+        }
+        const int64_t start = atoll(env("QH_START", "0"));
+        int64_t nwin = ((int64_t) toks.size() - start) / T;
+        if (std::getenv("QH_NWIN")) nwin = std::min<int64_t>(nwin, atoll(std::getenv("QH_NWIN")));
+        const int64_t B = atoll(env("QH_BATCH", "16"));
+        struct stat st;
+        int64_t done = stat((od + "ids.i32").c_str(), &st) == 0 ? (int64_t) st.st_size / (T * 4) : 0;
+        // a cut run may leave the three files at different lengths: trim to the windows complete in all three
+        if (done > 0) {
+            struct stat s2, s3;
+            stat((od + "tid.i32").c_str(), &s2); stat((od + "tlp.f16").c_str(), &s3);
+            done = std::min({ done, (int64_t) s2.st_size / (T * 64 * 4), (int64_t) s3.st_size / (T * 64 * 2) });
+            truncate((od + "ids.i32").c_str(), (off_t) (done * T * 4));
+            truncate((od + "tid.i32").c_str(), (off_t) (done * T * 64 * 4));
+            truncate((od + "tlp.f16").c_str(), (off_t) (done * T * 64 * 2));
+        }
+        std::printf("[teach] %zu tokens, start %lld, %lld windows x %lld (%lld already done), batch %lld\n", toks.size(),
+                    (long long) start, (long long) nwin, (long long) T, (long long) done, (long long) B);
+        FILE * fi = std::fopen((od + "ids.i32").c_str(), "ab"), * ft = std::fopen((od + "tid.i32").c_str(), "ab"),
+             * fl = std::fopen((od + "tlp.f16").c_str(), "ab");
+        if (!fi || !ft || !fl) { std::fprintf(stderr, "cannot write %s\n", od.c_str()); return 1; }
+        const auto tt0 = std::chrono::steady_clock::now();
+        int64_t made = 0;
+        for (int64_t w0 = done; w0 < nwin; w0 += B) {
+            const int64_t nb = std::min(B, nwin - w0);
+            std::vector<std::vector<int64_t>> wid((size_t) nb);
+            std::vector<std::vector<float>> xb((size_t) nb), eb((size_t) nb);
+            for (int64_t b = 0; b < nb; ++b) {
+                auto & ids = wid[(size_t) b];
+                ids.assign(toks.begin() + start + (w0 + b) * T, toks.begin() + start + (w0 + b + 1) * T);
+                std::vector<float> e;
+                M.rows("token_embd.weight", ids, e);
+                xb[(size_t) b].resize((size_t) (T * row));
+                for (int64_t t = 0; t < T; ++t)
+                    for (int64_t s = 0; s < G.hc; ++s) std::memcpy(&xb[(size_t) b][(size_t) (t * row + s * G.D)], &e[(size_t) (t * G.D)], (size_t) G.D * 4);
+                if (ple_layer >= 0) M.rows("per_layer_token_embd.weight", PLE.ngram_ids(ids), eb[(size_t) b]);
+            }
+            for (int64_t l = 0; l < NL; ++l) {
+                for (int64_t b = 0; b < nb; ++b) {
+                    LayerIO r, f;
+                    if (!layer(l, xb[(size_t) b], &eb[(size_t) b], nullptr, nullptr, r)) return 1;
+                    if (!layer(l, xb[(size_t) b], &eb[(size_t) b], &r.ids, nullptr, f)) return 1;
+                    xb[(size_t) b] = std::move(f.out);
+                }
+            }
+            for (int64_t b = 0; b < nb; ++b) {
+                std::vector<int32_t> oid((size_t) (T * 64));
+                std::vector<uint16_t> olp((size_t) (T * 64));
+                for (int64_t c0 = 0; c0 < T; c0 += CL) {
+                    const int64_t n = std::min(CL, T - c0);
+                    GB g;
+                    ggml_tensor * xh = g.f32(&xb[(size_t) b][(size_t) (c0 * row)], G.D, G.hc, n);
+                    ggml_tensor * lg = qfn_head(g.c, xh, M.q.p, G);                               // [V, n]
+                    ggml_tensor * tk = ggml_top_k(g.c, lg, 64);                                  // [64, n] i32
+                    ggml_tensor * lq = ggml_log(g.c, ggml_soft_max(g.c, lg));
+                    ggml_tensor * tv = ggml_get_rows(g.c, ggml_reshape_3d(g.c, lq, 1, G.n_vocab, n), tk);   // [1, 64, n]
+                    if (!g.run(be, nullptr, { tk, tv })) return 1;
+                    std::vector<int32_t> ki((size_t) (64 * n));
+                    ggml_backend_tensor_get(tk, ki.data(), 0, ki.size() * 4);
+                    const std::vector<float> kv = get(tv);
+                    for (size_t i = 0; i < ki.size(); ++i) {
+                        oid[(size_t) (c0 * 64) + i] = ki[i];
+                        olp[(size_t) (c0 * 64) + i] = ggml_fp32_to_fp16(std::max(kv[i], -80.0f));   // log 0 -> -inf would NaN p*lp
+                    }
+                }
+                std::vector<int32_t> i32v(wid[(size_t) b].begin(), wid[(size_t) b].end());
+                std::fwrite(i32v.data(), 4, i32v.size(), fi);
+                std::fwrite(oid.data(), 4, oid.size(), ft);
+                std::fwrite(olp.data(), 2, olp.size(), fl);
+            }
+            std::fflush(fi); std::fflush(ft); std::fflush(fl);
+            made += nb;
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - tt0).count();
+            std::printf("[teach] %lld / %lld windows  %.0f tok/s\n", (long long) (w0 + nb), (long long) nwin, (double) (made * T) / dt);
+            std::fflush(stdout);
+            FILE * mf = std::fopen((od + "meta.txt").c_str(), "w");
+            std::fprintf(mf, "%lld %lld\n", (long long) (w0 + nb), (long long) T);
+            std::fclose(mf);
+        }
+        std::fclose(fi); std::fclose(ft); std::fclose(fl);
+        std::printf("[teach] done\n");
+        return 0;
+    }
+
     // ---- gate G3 (QH_FD=1): directional finite differences of the window loss vs the analytic gradient, per target id
     if (std::getenv("QH_FD")) {
         std::normal_distribution<float> nb(0.0f, 0.02f);
@@ -570,6 +747,66 @@ int main(int argc, char ** argv) {
         double k0;
         for (auto & a : ads) { a.ga.assign(a.a.size(), 0.0f); a.gb.assign(a.b.size(), 0.0f); }
         if (!window(0, true, k0)) return 1;
+        std::vector<std::vector<int32_t>> base = last_rids;
+        { double k1, k2; window(0, false, k1); window(0, false, k2);
+          std::printf("[g3] determinism: loss %.9f / %.9f / %.9f\n", k0, k1, k2); }
+        if (!std::getenv("QH_FD_FREE_ROUTE")) fixed_rids = &base;
+        // QH_FD_LAYER=l: one layer alone - surrogate S = sum(y * g) for a fixed random g, input = the base forward's x_l
+        if (const char * fl = std::getenv("QH_FD_LAYER")) {
+            const int64_t L0 = atoll(fl);
+            std::vector<float> x((size_t) (T * row));
+            {   // x_l of window 0: rerun the forward up to layer L0 with the base routing
+                std::vector<int64_t> ids((size_t) T);
+                for (int64_t t = 0; t < T; ++t) ids[(size_t) t] = IDS[(size_t) t];
+                std::vector<float> e;
+                M.rows("token_embd.weight", ids, e);
+                for (int64_t t = 0; t < T; ++t)
+                    for (int64_t s2 = 0; s2 < G.hc; ++s2) std::memcpy(&x[(size_t) (t * row + s2 * G.D)], &e[(size_t) (t * G.D)], (size_t) G.D * 4);
+                std::vector<float> emb0;
+                if (ple_layer >= 0) M.rows("per_layer_token_embd.weight", PLE.ngram_ids(ids), emb0);
+                for (int64_t l = 0; l < L0; ++l) { LayerIO f; layer(l, x, &emb0, &base[(size_t) l], nullptr, f); x = std::move(f.out); }
+                std::normal_distribution<float> ng(0.0f, 1.0f);
+                std::vector<float> gv((size_t) (T * row));
+                for (auto & v : gv) v = ng(rng);
+                for (auto & a : ads) { a.ga.assign(a.a.size(), 0.0f); a.gb.assign(a.b.size(), 0.0f); }
+                LayerIO r;
+                layer(L0, x, &emb0, &base[(size_t) L0], &gv, r);
+                auto S = [&]() { LayerIO f; layer(L0, x, &emb0, &base[(size_t) L0], nullptr, f);
+                                 double s3 = 0; for (size_t i = 0; i < gv.size(); ++i) s3 += (double) f.out[i] * gv[i]; return s3; };
+                // input gradient too: direction on x
+                std::vector<float> dx((size_t) (T * row));
+                double anx = 0;
+                for (size_t i = 0; i < dx.size(); ++i) { dx[i] = ng(rng) * 1e-2f; anx += (double) dx[i] * r.gx[i]; }
+                for (float ex : { 1.0f, 0.3f, 0.1f }) {
+                    for (size_t i = 0; i < x.size(); ++i) x[i] += ex * dx[i];
+                    const double sp = S();
+                    for (size_t i = 0; i < x.size(); ++i) x[i] -= 2 * ex * dx[i];
+                    const double sm = S();
+                    for (size_t i = 0; i < x.size(); ++i) x[i] += ex * dx[i];
+                    std::printf("[g3L] layer %lld %s d/dx: analytic %.6e numeric %.6e (eps %.0e)\n", (long long) L0,
+                                G.is_qsa(L0) ? "QSA" : "GDN", anx, (sp - sm) / (2 * ex), ex);
+                }
+                for (int t = 0; t <= 10; ++t) {
+                    if (!want_t.count(t)) continue;
+                    Ad * ap = nullptr;
+                    for (auto & a : ads) if (a.layer == L0 && a.tid == t) ap = &a;
+                    if (!ap) continue;
+                    std::vector<float> da(ap->a.size()), db(ap->b.size());
+                    double an = 0;
+                    for (size_t j = 0; j < da.size(); ++j) { da[j] = ng(rng) * 0.01f; an += (double) da[j] * ap->ga[j]; }
+                    for (size_t j = 0; j < db.size(); ++j) { db[j] = ng(rng) * 0.02f; an += (double) db[j] * ap->gb[j]; }
+                    for (float ex : { 1.0f, 0.3f, 0.1f }) {
+                        auto sh = [&](float sg) { for (size_t j = 0; j < da.size(); ++j) ap->a[j] += sg * ex * da[j];
+                                                  for (size_t j = 0; j < db.size(); ++j) ap->b[j] += sg * ex * db[j]; upload(); };
+                        sh(+1); const double sp = S(); sh(-2); const double sm = S(); sh(+1);
+                        std::printf("[g3L] layer %lld target %d: analytic %.6e numeric %.6e (eps %.0e)\n", (long long) L0, t, an,
+                                    (sp - sm) / (2 * ex), ex);
+                    }
+                }
+            }
+            std::fflush(stdout);
+            return 0;
+        }
         const float eps = (float) atof(env("QH_FD_EPS", "1e-2"));
         std::vector<int> groups = { -1 };
         for (int t = 0; t <= 10; ++t) if (want_t.count(t)) groups.push_back(t);

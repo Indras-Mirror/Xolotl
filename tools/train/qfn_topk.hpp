@@ -258,6 +258,10 @@ inline void qfn_qsa_qkv(ggml_context * c, ggml_tensor * x, const PackTensors & p
     *v_out = ggml_reshape_3d(c, lin(c, p.get(b + "attn_v.weight"), x, lo ? &lo->v : nullptr, ls), hd, HK, T);
 }
 
+// optional causal mask [T, T] (0 / -inf) supplied by the caller as a graph input: ggml-cuda cannot run the backward of
+// ggml_diag_mask_inf (DIAG_MASK_ZERO), so CUDA training graphs mask through soft_max_ext instead (the mask takes no grad)
+inline thread_local ggml_tensor * g_causal_mask = nullptr;
+
 inline ggml_tensor * qfn_qsa_dense_block(ggml_context * c, ggml_tensor * x, const PackTensors & p, int64_t l,
                                          const QfnGeom & G, ggml_tensor * pos, const QsaLoras * lo, float ls,
                                          QsaCarry * carry = nullptr) {
@@ -288,6 +292,8 @@ inline ggml_tensor * qfn_qsa_dense_block(ggml_context * c, ggml_tensor * x, cons
     ggml_tensor * kq = ggml_mul_mat(c, kp, qp);                            // [TK, T_q, H]
     if (carry && carry->sel_mask)
         kq = ggml_soft_max_ext(c, kq, carry->sel_mask, 1.0f / std::sqrt((float) hd), 0.0f);   // the replayed selection
+    else if (g_causal_mask && n_past == 0 && g_causal_mask->ne[0] == TK && g_causal_mask->ne[1] == T)
+        kq = ggml_soft_max_ext(c, kq, g_causal_mask, 1.0f / std::sqrt((float) hd), 0.0f);    // CUDA has no DIAG_MASK grad
     else
         kq = ggml_soft_max(c, ggml_diag_mask_inf(c, ggml_scale(c, kq, 1.0f / std::sqrt((float) hd)), (int) n_past));
     ggml_tensor * o = ggml_mul_mat(c, vt, kq);                             // [hd, T_q, H]
