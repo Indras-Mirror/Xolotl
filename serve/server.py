@@ -8874,6 +8874,9 @@ def make_handler(svc: Service):
             server.touch()
             try:
                 status, out, ctype = server.forward(path, body, self.headers.get("Content-Type", ""))
+            except (urllib.error.URLError, HTTPException, OSError) as e:
+                self._json(502, {"error": {"type": "server_error", "message": f"{kind} server request failed: {e}"}})
+                return
             finally:
                 server.touch()
             self._raw(status, out, ctype)
