@@ -82,14 +82,32 @@ Target: >= 10x the torch trainer (T 2048 windows, millions of teacher tokens), a
 | G0 | TQP dequant | CPU: the patch's `dequantize_row_tqp_impl` at K 3/4 (numpy copy, tools/train/qwen4_g0_tqp_decode.py) vs heal/tqp_torch.py on real Zac bytes; GPU: `iq_dequant_f32` the same | **CPU PASS 10 Dec** (L00 gate TQP3, L38 gate TQP4, L11 up TQP3: bit-identical); GPU pending |
 | G0b | patch safety | GGML_TYPE_COUNT 150 -> 152: audit the `t < GGML_TYPE_COUNT` loops (src/kernels/cpu/iq_avx2_parity.cpp, kq_cpu_bench.cpp, native_expert_parity.cpp) + full engine build + parity unchanged BEFORE this patch reaches main | |
 | G1 | layer forward | per layer type (GDN L0, PLE L1, attention L3, Q2_0 L11, TQP5+ L36) at T 64: ggml layer vs torch `Net.layer_fwd` dump (CPU), rel err < 1e-4 f32 | **PASS 10 Dec 16:00** (`tools/train/qwen4_g1_gate.cpp`): L0/1/3/11/36/39 attention-block rel <= 1e-6, PLE n-gram ids 0/1024 differ, PLE rows exact, PLE delta 3.7e-7, router top-8 512/512, layer out rel <= 6.5e-7 with `QWEN4_EXPERTS_BF16=1` (the oracle runs experts in bf16; exact-F32 experts differ 1.3e-4..3.5e-4 = bf16 rounding, not a bug) |
-| G2 | whole forward + loss | 40 layers + head at T 256 on one teacher window: KL == torch val KL for that window (+-1e-3) | |
-| G3 | gradients | directional FD over all adapters (eps 0.1) + per-component FD on small shapes; every adapter non-zero grad | |
-| G4 | overfit | 20 steps on one window: loss falls monotonically | |
+| G2 | whole forward + loss | 40 layers + head at T 256 on one teacher window: KL == torch val KL for that window (+-1e-3) | **PASS 10 Dec** (per-layer out rel <= 1.3e-6, head KL vs oracle top-64 3.4e-7, top-1 64/64) |
+| G3 | gradients | directional FD over all adapters (eps 0.1) + per-component FD on small shapes; every adapter non-zero grad | **PASS 10 Dec** with `QH_DENSE_F32=1` (see log): ALL rel err 6e-4, per target 0.04-17 % (small targets, F16 experts) |
+| G4 | overfit | 20 steps on one window: loss falls monotonically | **PASS 10 Dec**: 40 steps lr 1e-3, 0.2045 -> 0.0070 |
 | G5 | export parity | trained LST in the engine (eval16 seg0) vs the trainer's own logits: KL ~ engine floor (0.005) | |
-| G6 | speed + memory | tokens/s and VRAM at T 1024 / 2048 vs the torch trainer (18 tok/s, T 256) | |
+| G6 | speed + memory | tokens/s and VRAM at T 1024 / 2048 vs the torch trainer (18 tok/s, T 256) | **10 Dec**: T 256 2.2 s/step (116 tok/s), T 2048 6.7 s/step (**307 tok/s**, 17x torch); compute buffer 3.3 GiB + activations 2.75 GiB at T 2048 |
 | M1 | heal h2 | the h1c recipe at T 2048 on >= 1M teacher tokens; engine eval16 qcard vs OZ / EQ8G | |
 
 ## Status log
+
+- 10 Dec 17:20: **G3, G4 PASS; G6 speed pass** (commits 941091a2e, f78d8f14e).
+  * CUDA has no backward for `ggml_diag_mask_inf` (DIAG_MASK_ZERO): the QSA causal mask is now an input to
+    `ggml_soft_max_ext` (`g_causal_mask` in qfn_topk.hpp; the mask takes no gradient).
+  * Finite differences only work with `QH_DENSE_F32=1`: ggml-cuda quantizes activations to q8_1 for Q8_0 weights, so
+    the loss is piecewise constant at FD step sizes.  `QH_FD=1` (whole chain, routing replayed - top-K is discrete),
+    `QH_FD_LAYER=l` (one layer, surrogate sum(y*g)).  Layers 0 (GDN), 1 (PLE), 3 (QSA), 39 checked.
+  * Speed: the KL head's flat `get_rows` on [1, V*n] had an O(V*n x 64n) CUDA backward (12 of 16 s per step) ->
+    batched gather [1, V, n] x [64, n] (atomic scatter backward).  MoE = `moe_ffn_mmid` (3 x `mul_mat_id`,
+    `MUL_MAT_ID_BACK` in the backward) instead of per-expert nodes (`QH_MOE_LOOP=1` keeps the old path as a
+    reference); routing top-K inside the forward graph (no routing pass); activations X[l] and the gradient
+    ping-pong on the GPU; `GB::f32ref` inputs without host copies.  `QH_PROF=1` prints per-phase timers.
+  * Teacher mode `QH_TEACH=1 <q8.gguf> <tokens.npy> <out-dir>` (QH_T, QH_BATCH, QH_START, QH_NWIN;
+    `QH_HOST_EXPERTS=1` implied, `QH_PIN_EXPERTS=1` = experts read once into pinned RAM): top-64 full-vocab
+    log-probs (clamped at -80) in the trainer's targets format, layer-major over a batch, resumable.  Self-check
+    (trainer eval vs its own targets) KL 0.0000.  Speed not measured yet.
+  * Next speed levers at T 2048 (compute 5.5 of 6.7 s): MUL_MAT_ID_BACK is a per-expert dequant + SGEMM loop ->
+    grouped F16 GEMM; the VJP re-runs the layer forward; AdamW on the host.
 
 - 10 Dec 16:00: **G1 PASS.** `tools/train/qwen4_train.hpp` = Q4File (exact F32 dequant through ggml type traits, incl.
   TQP3/TQP4/Q2_0/TQP5-7 from the patched ggml), `qwen4_load_layer` (one layer as F32, merged tensors split back into the
