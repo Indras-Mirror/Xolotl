@@ -37,6 +37,15 @@ test('MiniMax-M3.1-Flash sends the selected Max effort', async t => {
  await f.service.stream({ selection: f.selection, message: 'Test', thinking: 'Max', onFrame: () => {} });
  assert.equal(f.mock.requests.at(-1).body.reasoning_effort, 'max');
 });
+test('hosted MiniMax-M4 uses the closest supported effort for each composer choice', async t => {
+ const f = await fixture(t, {
+  kind: 'provider', provider: 'minimax', models: [{ id: 'MiniMax-M4', reasoning: true }],
+ });
+ for (const [thinking, effort] of Object.entries({ Off: 'low', Low: 'low', Medium: 'medium', High: 'high', Max: 'max' })) {
+  await f.service.stream({ selection: f.selection, message: 'Test', thinking, onFrame: () => {} });
+  assert.equal(f.mock.requests.at(-1).body.reasoning_effort, effort);
+ }
+});
 test('invalid or omitted efforts keep the provider default',async t=>{
  const f=await fixture(t);
  for(const thinking of [undefined,null,false,1,{},'','Default','Provider Default','ultra','none','__proto__']){
