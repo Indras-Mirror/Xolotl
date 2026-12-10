@@ -113,12 +113,13 @@ inline MoeIndex moe_make_index(ggml_context * c, const std::vector<int32_t> & id
 // -> [n_embd, T]
 inline ggml_tensor * moe_ffn(ggml_context * c, ggml_tensor * cur, ggml_tensor * gate_inp,
                              ggml_tensor * up_exps, ggml_tensor * gate_exps, ggml_tensor * down_exps,
-                             const MoeIndex & ix, bool norm_w, float w_scale) {
+                             const MoeIndex & ix, bool norm_w, float w_scale, ggml_tensor * logits = nullptr) {
     const int64_t n_embd = cur->ne[0], T = cur->ne[1];
     const int64_t E = gate_inp->ne[1], K = ix.wsel->ne[0] / T;
     const int64_t n_ff = up_exps->ne[1];
 
-    ggml_tensor * probs = ggml_soft_max(c, ggml_mul_mat(c, gate_inp, cur));      // [E, T]
+    // logits: the router output when the caller adds to it (a router LoRA, Qwen4 heal); default gate_inp^T cur
+    ggml_tensor * probs = ggml_soft_max(c, logits ? logits : ggml_mul_mat(c, gate_inp, cur));      // [E, T]
     ggml_tensor * w = ggml_get_rows(c, ggml_reshape_2d(c, probs, 1, E * T), ix.wsel);
     w = ggml_reshape_2d(c, w, K, T);
     if (norm_w) w = ggml_div(c, w, ggml_clamp(c, ggml_sum_rows(c, w), 6.103515625e-5f, INFINITY));

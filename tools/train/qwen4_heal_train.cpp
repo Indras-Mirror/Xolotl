@@ -1,0 +1,662 @@
+// qwen4_heal_train <model.gguf> <targets-dir> <run-dir> [steps]
+//
+// Engine-native heal LoRA training for Qwen4-35B-A3B (docs/train/QWEN4_TRAIN_PLAN.md) on ONE RTX 4090, with the
+// frozen weights exactly as served: dense tensors in their GGUF types (Q8_0) on the GPU, routed experts PACKED on the
+// GPU (any Xolotl type incl. TQP3/TQP4/Q2_0) and dequantized per layer visit into an F16 scratch with the engine's own
+// iq_dequant_f16, the PLE n-gram block in-graph (qwen4_train.hpp, gate G1 PASS vs the torch oracle).
+//
+// Loss = KL(teacher || student) on the teacher's top-64 log-probs + one remainder bucket (heal_train.py kl_chunk),
+// mean per position.  Per step (one window of T tokens), the qfn_harness_train pattern:
+//   1. forward 40 layers (no grad): per layer a routing graph (router logits -> host top-8) and a forward graph;
+//      every layer's input saved on the host
+//   2. head in chunks of 256 positions: KL -> d loss / d h_40
+//   3. layers 39 -> 0: one VJP graph per layer (surrogate sum(out * g_out)) -> d/d h_l and the adapter grads
+//   4. AdamW on the host (global-norm clip, warmup + cosine), adapters re-uploaded
+// Adapters (LST1 targets): GDN attn_qkv (0), attn_gate (1), ssm_out (2); attention q (3), k (4), v (5), o (6);
+// shared expert gate (7), up (8), down (9); router (10).  Rows are in the GGUF/engine order already (no maps).
+//
+// targets-dir (tools: ~/.quetza-data/qwen4/heal/targets_to_raw.py): meta.txt "N T", ids.i32 [N, T],
+// tid.i32 [N, T, 64], tlp.f16 [N, T, 64]; the last QH_EVAL_N windows are held out.
+// env: QH_LR (1e-4) QH_RANK (16) QH_ALPHA (32) QH_WARMUP (20) QH_EVAL_EVERY (25) QH_EVAL_N (8) QH_CLIP (1.0)
+//      QH_SAVE_EVERY (100) QH_SEED (1) QH_T (window length cap) QH_TARGETS ("0-10")
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cuda.h"
+#include "qwen4_train.hpp"
+
+#include <cuda_runtime.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace strata::kernels {
+void iq_dequant_f16(int ggml_type, const void * src, int64_t n, uint16_t * dst, void * stream, const float * scale = nullptr);
+}
+
+using namespace xolotl::train;
+
+static const char * env(const char * k, const char * d) { const char * v = std::getenv(k); return v && *v ? v : d; }
+
+// ---- one graph on the backend (qfn_harness_train.cpp G1, unchanged) ------------------------------------------------
+static ggml_gallocr_t g_alloc = nullptr;
+static size_t g_alloc_peak = 0;
+struct GB {
+    ggml_context * c = nullptr;
+    ggml_cgraph * gf = nullptr;
+    std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> up;
+    explicit GB(size_t n_nodes = 1 << 17) {
+        ggml_init_params ip = { ggml_tensor_overhead() * (n_nodes * 2) + ggml_graph_overhead_custom(n_nodes, true), nullptr, true };
+        c = ggml_init(ip);
+        gf = ggml_new_graph_custom(c, n_nodes, true);
+    }
+    ~GB() { if (c) ggml_free(c); }
+    ggml_tensor * f32(const float * d, int64_t n0, int64_t n1 = 1, int64_t n2 = 1, int64_t n3 = 1) {
+        ggml_tensor * t = ggml_new_tensor_4d(c, GGML_TYPE_F32, n0, n1, n2, n3);
+        ggml_set_input(t);
+        up.emplace_back(t, std::vector<uint8_t>((const uint8_t *) d, (const uint8_t *) d + (size_t) ggml_nbytes(t)));
+        return t;
+    }
+    ggml_tensor * i32(const std::vector<int32_t> & d) {
+        ggml_tensor * t = ggml_new_tensor_1d(c, GGML_TYPE_I32, (int64_t) d.size());
+        ggml_set_input(t);
+        up.emplace_back(t, std::vector<uint8_t>((const uint8_t *) d.data(), (const uint8_t *) (d.data() + d.size())));
+        return t;
+    }
+    bool run(ggml_backend_t be, ggml_tensor * loss_or_null, const std::vector<ggml_tensor *> & outs,
+             const std::vector<ggml_tensor *> & grads_of = {}) {
+        for (ggml_tensor * o : outs) if (o) { ggml_set_output(o); ggml_build_forward_expand(gf, o); }
+        if (loss_or_null) {
+            ggml_set_loss(loss_or_null);
+            ggml_build_forward_expand(gf, loss_or_null);
+            ggml_build_backward_expand(c, gf, nullptr);
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i)
+                if (ggml_tensor * acc = ggml_graph_get_grad_acc(gf, ggml_graph_node(gf, i))) ggml_set_input(acc);
+            for (ggml_tensor * t : grads_of) {
+                if (ggml_tensor * acc = ggml_graph_get_grad_acc(gf, t)) ggml_set_input(acc);
+                if (ggml_tensor * gr = ggml_graph_get_grad(gf, t)) ggml_set_output(gr);
+            }
+        }
+        if (!g_alloc) g_alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+        if (!ggml_gallocr_alloc_graph(g_alloc, gf)) { std::fprintf(stderr, "graph allocation failed (VRAM)\n"); return false; }
+        const size_t bs = ggml_gallocr_get_buffer_size(g_alloc, 0);
+        if (bs > g_alloc_peak) {
+            g_alloc_peak = bs;
+            std::fprintf(stderr, "[alloc] compute buffer grew to %.2f GiB (%d nodes)\n", bs / 1073741824.0, ggml_graph_n_nodes(gf));
+        }
+        for (auto & h : up) if (h.first->buffer) ggml_backend_tensor_set(h.first, h.second.data(), 0, h.second.size());
+        if (loss_or_null) ggml_graph_reset(gf);
+        return ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
+    }
+};
+static std::vector<float> get(ggml_tensor * t) {
+    std::vector<float> v((size_t) ggml_nelements(t));
+    ggml_backend_tensor_get(t, v.data(), 0, v.size() * 4);
+    return v;
+}
+
+// ---- the model on the GPU --------------------------------------------------------------------------------------
+struct GpuModel {
+    Q4File q;                                  // kv/meta + host reads
+    ggml_context * wctx = nullptr, * vctx = nullptr, * sctx = nullptr;
+    ggml_backend_buffer_t wbuf = nullptr, sbuf = nullptr;
+    struct Exp { void * gate = nullptr, * up = nullptr, * down = nullptr; int tg = 0, tu = 0, td = 0; int64_t n = 0, nd = 0; };
+    std::vector<Exp> exps;                     // packed per layer (device)
+    ggml_tensor * sg = nullptr, * su = nullptr, * sd = nullptr;   // F16 scratch [D, ff, E] / [ff, D, E]
+    int64_t loaded_layer = -1;
+    const uint8_t * map = nullptr;            // mmap of the GGUF (embedding + PLE rows)
+    size_t map_len = 0;
+
+    bool load(const std::string & path, ggml_backend_t be, const QfnGeom & G) {
+        if (!q.open(path)) return false;
+        std::vector<std::string> names = { "output.weight", "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight" };
+        for (int64_t l = 0; l < G.NL - 1; ++l) {
+            const std::string b = "blk." + std::to_string((long long) l) + ".";
+            for (const char * s : { "attn_qkv_gate.weight", "ssm_beta_alpha.weight", "ssm_conv1d.weight", "ssm_a", "ssm_dt.bias",
+                                    "ssm_norm.weight", "ssm_out.weight", "attn_q.weight", "attn_q_norm.weight", "attn_k.weight",
+                                    "attn_k_norm.weight", "attn_v.weight", "attn_output.weight", "hc_attn_norm.weight",
+                                    "hc_attn_down_inject.weight", "hc_attn_up.weight", "hc_ffn_norm.weight",
+                                    "hc_ffn_down_inject.weight", "hc_ffn_up.weight", "ffn_gate_inp.weight",
+                                    "ffn_gate_inp_shexp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+                                    "ffn_down_shexp.weight", "ple_key.weight", "ple_value.weight", "ple_norm_key.weight",
+                                    "ple_norm_query.weight", "ple_norm_conv.weight", "ple_conv1d.weight" })
+                if (q.meta(b + s)) names.push_back(b + s);
+        }
+        // dense tensors: quantized types as stored, F16/BF16 -> F32 (elementwise ops want F32)
+        ggml_init_params ip = { names.size() * ggml_tensor_overhead() + (1u << 20), nullptr, true };
+        wctx = ggml_init(ip);
+        for (auto & n : names) {
+            ggml_tensor * m = q.meta(n);
+            const bool fl = m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_BF16;
+            ggml_tensor * t = ggml_new_tensor(wctx, fl ? GGML_TYPE_F32 : m->type, ggml_n_dims(m), m->ne);
+            ggml_set_name(t, n.c_str());
+            q.p.t[n] = t;
+        }
+        wbuf = ggml_backend_alloc_ctx_tensors(wctx, be);
+        if (!wbuf) return false;
+        std::vector<uint8_t> stage;
+        for (auto & n : names) {
+            ggml_tensor * m = q.meta(n), * t = q.p.t[n];
+            if (t->type == m->type) {
+                stage.resize(ggml_nbytes(m));
+                if (fseeko(q.f, (off_t) q.off(n), SEEK_SET) != 0 || std::fread(stage.data(), 1, stage.size(), q.f) != stage.size()) return false;
+                ggml_backend_tensor_set(t, stage.data(), 0, stage.size());
+            } else {
+                const std::vector<float> v = q.all_f32(n);
+                ggml_backend_tensor_set(t, v.data(), 0, v.size() * 4);
+            }
+        }
+        // merged -> split VIEWS (row ranges; Q8_0 rows are whole blocks so the views are exact)
+        ggml_init_params vp = { (size_t) (G.NL * 8 + 8) * ggml_tensor_overhead(), nullptr, true };
+        vctx = ggml_init(vp);
+        auto split = [&](const std::string & src, const std::vector<std::pair<std::string, int64_t>> & parts) {
+            ggml_tensor * s = q.p.t[src];
+            int64_t r0 = 0;
+            for (auto & [n, nr] : parts) {
+                ggml_tensor * v = ggml_view_2d(vctx, s, s->ne[0], nr, s->nb[1], (size_t) r0 * s->nb[1]);
+                ggml_backend_view_init(v);
+                ggml_set_name(v, n.c_str());
+                q.p.t[n] = v;
+                r0 += nr;
+            }
+        };
+        for (int64_t l = 0; l < G.NL - 1; ++l) {
+            const std::string b = "blk." + std::to_string((long long) l) + ".";
+            if (q.p.has(b + "attn_qkv_gate.weight")) {
+                const int64_t n = q.p.t[b + "attn_qkv_gate.weight"]->ne[1];
+                split(b + "attn_qkv_gate.weight", { { b + "attn_qkv.weight", n * 2 / 3 }, { b + "attn_gate.weight", n / 3 } });
+            }
+            if (q.p.has(b + "ssm_beta_alpha.weight")) {
+                const int64_t n = q.p.t[b + "ssm_beta_alpha.weight"]->ne[1];
+                split(b + "ssm_beta_alpha.weight", { { b + "ssm_beta.weight", n / 2 }, { b + "ssm_alpha.weight", n / 2 } });
+            }
+            for (const char * h : { "hc_attn", "hc_ffn" }) {
+                const std::string src = b + h + "_down_inject.weight";
+                const int64_t n = q.p.t[src]->ne[1];
+                split(src, { { b + h + "_down.weight", n - 4 }, { b + h + "_inject.weight", 4 } });
+            }
+        }
+        // experts: packed bytes on the device, one F16 scratch set
+        exps.resize((size_t) (G.NL - 1));
+        size_t ebytes = 0;
+        for (int64_t l = 0; l < G.NL - 1; ++l) {
+            const std::string b = "blk." + std::to_string((long long) l) + ".";
+            Exp & e = exps[(size_t) l];
+            auto up_one = [&](const std::string & n, void ** dst, int * ty) {
+                ggml_tensor * m = q.meta(n);
+                *ty = (int) m->type;
+                stage.resize(ggml_nbytes(m));
+                if (fseeko(q.f, (off_t) q.off(n), SEEK_SET) != 0 || std::fread(stage.data(), 1, stage.size(), q.f) != stage.size()) return false;
+                if (cudaMalloc(dst, stage.size()) != cudaSuccess) return false;
+                cudaMemcpy(*dst, stage.data(), stage.size(), cudaMemcpyHostToDevice);
+                ebytes += stage.size();
+                return true;
+            };
+            if (!up_one(b + "ffn_gate_exps.weight", &e.gate, &e.tg) || !up_one(b + "ffn_up_exps.weight", &e.up, &e.tu) ||
+                !up_one(b + "ffn_down_exps.weight", &e.down, &e.td)) { std::fprintf(stderr, "expert upload failed (VRAM?)\n"); return false; }
+            e.n = ggml_nelements(q.meta(b + "ffn_gate_exps.weight"));
+            e.nd = ggml_nelements(q.meta(b + "ffn_down_exps.weight"));
+        }
+        ggml_tensor * mg = q.meta("blk.0.ffn_gate_exps.weight"), * md = q.meta("blk.0.ffn_down_exps.weight");
+        ggml_init_params sp = { 4 * ggml_tensor_overhead(), nullptr, true };
+        sctx = ggml_init(sp);
+        sg = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, mg->ne[0], mg->ne[1], mg->ne[2]);
+        su = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, mg->ne[0], mg->ne[1], mg->ne[2]);
+        sd = ggml_new_tensor_3d(sctx, GGML_TYPE_F16, md->ne[0], md->ne[1], md->ne[2]);
+        sbuf = ggml_backend_alloc_ctx_tensors(sctx, be);
+        if (!sbuf) return false;
+        std::printf("[model] dense %.2f GiB + experts packed %.2f GiB + F16 scratch %.2f GiB on the GPU\n",
+                    ggml_backend_buffer_get_size(wbuf) / 1073741824.0, ebytes / 1073741824.0,
+                    ggml_backend_buffer_get_size(sbuf) / 1073741824.0);
+        // mmap for the embedding / PLE rows
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        struct stat st;
+        fstat(fd, &st);
+        map_len = (size_t) st.st_size;
+        map = (const uint8_t *) mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        return map != MAP_FAILED;
+    }
+    // the layer's experts into the scratch (and the qfn names pointed at it)
+    void experts(int64_t l) {
+        const std::string b = "blk." + std::to_string((long long) l) + ".";
+        q.p.t[b + "ffn_gate_exps.weight"] = sg;
+        q.p.t[b + "ffn_up_exps.weight"] = su;
+        q.p.t[b + "ffn_down_exps.weight"] = sd;
+        if (loaded_layer == l) return;
+        const Exp & e = exps[(size_t) l];
+        cudaDeviceSynchronize();
+        strata::kernels::iq_dequant_f16(e.tg, e.gate, e.n, (uint16_t *) sg->data, nullptr);
+        strata::kernels::iq_dequant_f16(e.tu, e.up, e.n, (uint16_t *) su->data, nullptr);
+        strata::kernels::iq_dequant_f16(e.td, e.down, e.nd, (uint16_t *) sd->data, nullptr);
+        cudaDeviceSynchronize();
+        loaded_layer = l;
+    }
+    // rows of a host tensor via the mmap, dequantized
+    void rows(const std::string & n, const std::vector<int64_t> & ids, std::vector<float> & out) const {
+        ggml_tensor * m = q.meta(n);
+        const size_t rb = ggml_row_size(m->type, m->ne[0]);
+        const auto * tr = ggml_get_type_traits(m->type);
+        out.resize(ids.size() * (size_t) m->ne[0]);
+        const uint8_t * base = map + q.off(n);
+        for (size_t i = 0; i < ids.size(); ++i) tr->to_float(base + rb * (size_t) ids[i], &out[i * (size_t) m->ne[0]], m->ne[0]);
+    }
+};
+
+// ---- adapters -------------------------------------------------------------------------------------------------
+struct Ad {
+    std::string name;
+    int64_t layer, n_in, n_out;
+    int tid;
+    ggml_tensor * A = nullptr, * B = nullptr;
+    std::vector<float> a, b, ma, va, mb, vb, ga, gb;
+};
+
+int main(int argc, char ** argv) {
+    if (argc < 4) { std::fprintf(stderr, "usage: %s <model.gguf> <targets-dir> <run-dir> [steps]\n", argv[0]); return 2; }
+    const std::string tdir = std::string(argv[2]) + "/", rdir = argv[3];
+    const int steps = argc > 4 ? atoi(argv[4]) : 600;
+    const float lr0 = (float) atof(env("QH_LR", "1e-4"));
+    const int64_t rank = atoll(env("QH_RANK", "16"));
+    const float alpha = (float) atof(env("QH_ALPHA", "32"));
+    const int warmup = atoi(env("QH_WARMUP", "20")), eval_every = atoi(env("QH_EVAL_EVERY", "25"));
+    const int eval_n = atoi(env("QH_EVAL_N", "8")), save_every = atoi(env("QH_SAVE_EVERY", "100"));
+    const float clip = (float) atof(env("QH_CLIP", "1.0"));
+    const int64_t CL = 256;
+    const float ls = alpha / (float) rank;
+    mkdir(rdir.c_str(), 0755);
+
+    ggml_backend_t be = ggml_backend_cuda_init(0);
+    if (!be) { std::fprintf(stderr, "no CUDA\n"); return 1; }
+    GpuModel M;
+    Q4File probe;
+    if (!probe.open(argv[1])) return 1;
+    const QfnGeom G = qfn_geom(probe.p);
+    const int64_t NL = G.NL - 1, row = G.hc * G.D;
+    auto t0 = std::chrono::steady_clock::now();
+    if (!M.load(argv[1], be, G)) { std::fprintf(stderr, "model load failed\n"); return 1; }
+    std::printf("[train] model on the GPU in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    Qwen4Ple PLE;
+    PLE.read(M.q.p);
+    int64_t ple_layer = -1;
+    for (int64_t l = 0; l < NL; ++l) if (M.q.p.has("blk." + std::to_string((long long) l) + ".ple_key.weight")) ple_layer = l;
+
+    // ---- data
+    int64_t N = 0, TT = 0;
+    {
+        FILE * f = std::fopen((tdir + "meta.txt").c_str(), "r");
+        if (!f || std::fscanf(f, "%lld %lld", (long long *) &N, (long long *) &TT) != 2) { std::fprintf(stderr, "bad %smeta.txt\n", tdir.c_str()); return 1; }
+        std::fclose(f);
+    }
+    auto mapf = [&](const std::string & n, size_t & len) -> const uint8_t * {
+        const int fd = ::open((tdir + n).c_str(), O_RDONLY);
+        if (fd < 0) { std::fprintf(stderr, "cannot open %s\n", n.c_str()); std::exit(1); }
+        struct stat st; fstat(fd, &st); len = (size_t) st.st_size;
+        auto * p = (const uint8_t *) mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        return p;
+    };
+    size_t l1, l2, l3;
+    const int32_t * IDS = (const int32_t *) mapf("ids.i32", l1);
+    const int32_t * TID = (const int32_t *) mapf("tid.i32", l2);
+    const uint16_t * TLP = (const uint16_t *) mapf("tlp.f16", l3);
+    const int64_t T = std::min<int64_t>(TT, atoll(env("QH_T", "100000")));
+    const int64_t n_train = N - eval_n;
+    std::printf("[train] %lld windows x %lld tokens (using %lld), %lld train / %d held out\n", (long long) N, (long long) TT,
+                (long long) T, (long long) n_train, eval_n);
+
+    // ---- adapters
+    std::set<int> want_t;
+    {
+        const std::string ts = env("QH_TARGETS", "0-10");
+        int a = -1, b = -1;
+        if (std::sscanf(ts.c_str(), "%d-%d", &a, &b) == 2) for (int i = a; i <= b; ++i) want_t.insert(i);
+        else for (const char * s = ts.c_str(); *s;) { want_t.insert((int) strtol(s, (char **) &s, 10)); if (*s == ',') ++s; else break; }
+    }
+    std::vector<Ad> ads;
+    std::mt19937 rng((unsigned) atoi(env("QH_SEED", "1")));
+    for (int64_t l = 0; l < NL; ++l) {
+        const std::string b = "blk." + std::to_string((long long) l) + ".";
+        std::vector<std::pair<std::string, int>> tg;
+        if (G.is_qsa(l)) tg = { { "attn_q.weight", 3 }, { "attn_k.weight", 4 }, { "attn_v.weight", 5 }, { "attn_output.weight", 6 } };
+        else tg = { { "attn_qkv.weight", 0 }, { "attn_gate.weight", 1 }, { "ssm_out.weight", 2 } };
+        for (auto x : std::vector<std::pair<std::string, int>>{ { "ffn_gate_shexp.weight", 7 }, { "ffn_up_shexp.weight", 8 },
+                                                                 { "ffn_down_shexp.weight", 9 }, { "ffn_gate_inp.weight", 10 } })
+            tg.push_back(x);
+        for (auto & [t, id] : tg) {
+            if (!want_t.count(id)) continue;
+            Ad a;
+            a.name = b + t; a.layer = l; a.tid = id;
+            ggml_tensor * W = M.q.p.get(a.name);
+            a.n_in = W->ne[0]; a.n_out = W->ne[1];
+            std::normal_distribution<float> nd(0.0f, 1.0f / std::sqrt((float) a.n_in));
+            a.a.resize((size_t) (a.n_in * rank));
+            for (auto & x : a.a) x = nd(rng);
+            a.b.assign((size_t) (rank * a.n_out), 0.0f);
+            a.ma.assign(a.a.size(), 0); a.va.assign(a.a.size(), 0); a.mb.assign(a.b.size(), 0); a.vb.assign(a.b.size(), 0);
+            ads.push_back(std::move(a));
+        }
+    }
+    ggml_init_params lip = { ads.size() * 2 * ggml_tensor_overhead() + 4096, nullptr, true };
+    ggml_context * lctx = ggml_init(lip);
+    for (auto & a : ads) {
+        a.A = ggml_new_tensor_2d(lctx, GGML_TYPE_F32, a.n_in, rank);
+        a.B = ggml_new_tensor_2d(lctx, GGML_TYPE_F32, rank, a.n_out);
+    }
+    ggml_backend_buffer_t lbuf = ggml_backend_alloc_ctx_tensors(lctx, be);
+    (void) lbuf;
+    auto upload = [&]() { for (auto & a : ads) { ggml_backend_tensor_set(a.A, a.a.data(), 0, a.a.size() * 4);
+                                                 ggml_backend_tensor_set(a.B, a.b.data(), 0, a.b.size() * 4); } };
+    upload();
+    size_t n_par = 0;
+    for (auto & a : ads) n_par += a.a.size() + a.b.size();
+    std::printf("[train] %zu adapters (targets %s), rank %lld alpha %.0f, %.1f M params\n", ads.size(), env("QH_TARGETS", "0-10"),
+                (long long) rank, alpha, n_par / 1e6);
+
+    // adapters of layer l by target id
+    auto lora_of = [&](int64_t l, int tid) -> const Ad * {
+        for (auto & a : ads) if (a.layer == l && a.tid == tid) return &a;
+        return nullptr;
+    };
+    auto wire = [&](TopLayer & L) {
+        if (const Ad * a = lora_of(L.l, 0)) { L.gdn.lora_a_qkv = a->A; L.gdn.lora_b_qkv = a->B; }
+        if (const Ad * a = lora_of(L.l, 1)) { L.gdn.lora_a_gate = a->A; L.gdn.lora_b_gate = a->B; }
+        if (const Ad * a = lora_of(L.l, 2)) { L.gdn.lora_a_out = a->A; L.gdn.lora_b_out = a->B; }
+        if (const Ad * a = lora_of(L.l, 3)) L.qsa_lora.q = { a->A, a->B };
+        if (const Ad * a = lora_of(L.l, 4)) L.qsa_lora.k = { a->A, a->B };
+        if (const Ad * a = lora_of(L.l, 5)) L.qsa_lora.v = { a->A, a->B };
+        if (const Ad * a = lora_of(L.l, 6)) L.qsa_lora.o = { a->A, a->B };
+        L.gdn.lora_alpha = alpha;
+        L.gdn.lora_rank = rank;
+    };
+    auto lo = [&](int64_t l, int tid) -> Lora { const Ad * a = lora_of(l, tid); return a ? Lora{ a->A, a->B } : Lora{}; };
+    // routed MoE (router LoRA) + gated shared expert (gate/up/down LoRAs): qfn_ffn with adapters
+    auto ffn = [&](ggml_context * c, ggml_tensor * x, int64_t l, const MoeIndex & ix) {
+        const std::string b = "blk." + std::to_string((long long) l) + ".";
+        Lora lr = lo(l, 10), lg = lo(l, 7), lu = lo(l, 8), ldn = lo(l, 9);
+        ggml_tensor * logits = lin(c, M.q.p.get(b + "ffn_gate_inp.weight"), x, &lr, ls);
+        ggml_tensor * moe = moe_ffn(c, x, M.q.p.get(b + "ffn_gate_inp.weight"), M.q.p.get(b + "ffn_up_exps.weight"),
+                                    M.q.p.get(b + "ffn_gate_exps.weight"), M.q.p.get(b + "ffn_down_exps.weight"), ix, true, 0.0f, logits);
+        ggml_tensor * sh = lin(c, M.q.p.get(b + "ffn_down_shexp.weight"),
+                               ggml_mul(c, ggml_silu(c, lin(c, M.q.p.get(b + "ffn_gate_shexp.weight"), x, &lg, ls)),
+                                        lin(c, M.q.p.get(b + "ffn_up_shexp.weight"), x, &lu, ls)), &ldn, ls);
+        ggml_tensor * gin = M.q.p.get(b + "ffn_gate_inp_shexp.weight");
+        ggml_tensor * sgt = ggml_sigmoid(c, ggml_mul_mat(c, ggml_reshape_2d(c, gin, gin->ne[0], 1), x));
+        sh = ggml_mul(c, sh, ggml_repeat_4d(c, sgt, sh->ne[0], sh->ne[1], 1, 1));
+        return moe ? ggml_add(c, moe, sh) : sh;
+    };
+    std::vector<float> idv((size_t) (kGdnChunk * kGdnChunk), 0.0f);
+    for (int i = 0; i < kGdnChunk; ++i) idv[(size_t) (i * kGdnChunk + i)] = 1.0f;
+    std::vector<int32_t> posv((size_t) T);
+    for (int64_t i = 0; i < T; ++i) posv[(size_t) i] = (int32_t) i;
+    auto moe_index = [&](GB & g, const std::vector<int32_t> & ids, int64_t n) {
+        std::vector<std::vector<int32_t>> tok_of, pair_of;
+        moe_expert_lists(ids, G.K, n, G.E, tok_of, pair_of);
+        MoeIndex ix;
+        std::vector<int32_t> ws((size_t) (G.K * n)), ta, pa;
+        for (int64_t t = 0; t < n; ++t) for (int64_t k = 0; k < G.K; ++k) ws[(size_t) (t * G.K + k)] = (int32_t) (t * G.E + ids[(size_t) (t * G.K + k)]);
+        ix.wsel = g.i32(ws);
+        ix.off.assign((size_t) G.E, 0); ix.cnt.assign((size_t) G.E, 0);
+        for (int64_t e = 0; e < G.E; ++e) {
+            ix.off[(size_t) e] = (int64_t) ta.size();
+            ix.cnt[(size_t) e] = (int64_t) tok_of[(size_t) e].size();
+            ta.insert(ta.end(), tok_of[(size_t) e].begin(), tok_of[(size_t) e].end());
+            pa.insert(pa.end(), pair_of[(size_t) e].begin(), pair_of[(size_t) e].end());
+        }
+        ix.tok_all = g.i32(ta); ix.pair_all = g.i32(pa);
+        ix.tok.assign((size_t) G.E, nullptr); ix.pair.assign((size_t) G.E, nullptr);
+        return ix;
+    };
+    auto route = [&](const std::vector<float> & lte, int64_t n) {
+        std::vector<float> lt((size_t) (G.E * n));
+        for (int64_t t = 0; t < n; ++t) for (int64_t e = 0; e < G.E; ++e) lt[(size_t) (e * n + t)] = lte[(size_t) (t * G.E + e)];
+        std::vector<int32_t> ids; std::vector<float> w;
+        moe_route(lt.data(), G.E, n, G.K, ids, w);
+        return ids;
+    };
+
+    // ---- one layer graph: routing pass (ids == nullptr), forward, or VJP (gout != nullptr)
+    struct LayerIO { std::vector<float> out, gx; std::vector<int32_t> ids; };
+    auto layer = [&](int64_t l, const std::vector<float> & x, const std::vector<float> * emb, const std::vector<int32_t> * ids_in,
+                     const std::vector<float> * gout, LayerIO & io) -> bool {
+        GB g;
+        ggml_tensor * xin = g.f32(x.data(), G.D, G.hc, T);
+        if (gout) ggml_set_param(xin);
+        ggml_tensor * xa = xin;
+        if (l == ple_layer) xa = ggml_add(g.c, xin, qwen4_ple_block(g.c, xin, g.f32(emb->data(), G.D, T), M.q.p, l, G));
+        TopLayer L = qfn_top_layer(g.c, M.q.p, l, G, g.f32(idv.data(), kGdnChunk, kGdnChunk));
+        wire(L);
+        ggml_tensor * pos = g.i32(posv);
+        ggml_tensor *m2, *inj2;
+        ggml_tensor * res1 = qfn_attn_half(g.c, xa, L, M.q.p, G, pos, ls, &m2, &inj2);
+        const std::string b = "blk." + std::to_string((long long) l) + ".";
+        if (!ids_in) {
+            Lora lr = lo(l, 10);
+            ggml_tensor * lg = lin(g.c, M.q.p.get(b + "ffn_gate_inp.weight"), m2, &lr, ls);
+            if (!g.run(be, nullptr, { lg })) return false;
+            io.ids = route(get(lg), T);
+            return true;
+        }
+        M.experts(l);
+        MoeIndex ix = moe_index(g, *ids_in, T);
+        ggml_tensor * y = qfn_hc_combine(g.c, res1, ffn(g.c, m2, l, ix), inj2, G.hc);
+        if (!gout) {
+            if (!g.run(be, nullptr, { y })) return false;
+            io.out = get(y);
+            return true;
+        }
+        std::vector<ggml_tensor *> want;
+        for (auto & a : ads) if (a.layer == l) { ggml_set_param(a.A); ggml_set_param(a.B); want.push_back(a.A); want.push_back(a.B); }
+        want.push_back(xin);
+        ggml_tensor * loss = ggml_sum(g.c, ggml_mul(g.c, y, g.f32(gout->data(), G.D, G.hc, T)));
+        const bool ok = g.run(be, loss, {}, want);
+        if (ok) {
+            io.gx = get(ggml_graph_get_grad(g.gf, xin));
+            for (auto & a : ads) if (a.layer == l) {
+                ggml_tensor * ga = ggml_graph_get_grad(g.gf, a.A), * gb = ggml_graph_get_grad(g.gf, a.B);
+                if (ga) { auto v = get(ga); a.ga.resize(v.size(), 0); for (size_t i = 0; i < v.size(); ++i) a.ga[i] += v[i]; }
+                if (gb) { auto v = get(gb); a.gb.resize(v.size(), 0); for (size_t i = 0; i < v.size(); ++i) a.gb[i] += v[i]; }
+            }
+        }
+        for (auto & a : ads) if (a.layer == l) { a.A->flags &= ~GGML_TENSOR_FLAG_PARAM; a.B->flags &= ~GGML_TENSOR_FLAG_PARAM; }
+        return ok;
+    };
+
+    // ---- one window: KL forward (+ backward when training). Returns the mean KL per position.
+    auto window = [&](int64_t w, bool train, double & kl_out) -> bool {
+        std::vector<int64_t> ids((size_t) T);
+        for (int64_t t = 0; t < T; ++t) ids[(size_t) t] = IDS[(size_t) (w * TT + t)];
+        std::vector<float> x((size_t) (T * row)), e;
+        M.rows("token_embd.weight", ids, e);
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t s = 0; s < G.hc; ++s) std::memcpy(&x[(size_t) (t * row + s * G.D)], &e[(size_t) (t * G.D)], (size_t) G.D * 4);
+        std::vector<float> emb;
+        if (ple_layer >= 0) M.rows("per_layer_token_embd.weight", PLE.ngram_ids(ids), emb);   // [T, 16 x 128]
+        std::vector<std::vector<float>> xs((size_t) NL + 1);
+        std::vector<std::vector<int32_t>> rids((size_t) NL);
+        xs[0] = std::move(x);
+        for (int64_t l = 0; l < NL; ++l) {
+            LayerIO r, f;
+            if (!layer(l, xs[(size_t) l], &emb, nullptr, nullptr, r)) return false;
+            rids[(size_t) l] = r.ids;
+            if (!layer(l, xs[(size_t) l], &emb, &r.ids, nullptr, f)) return false;
+            xs[(size_t) l + 1] = std::move(f.out);
+        }
+        // head: KL on positions [0, T-1) (the last row predicts past the window), chunks of CL
+        const int64_t NP = T - 1;
+        std::vector<float> gh(train ? (size_t) (T * row) : 0, 0.0f);
+        double kl = 0;
+        for (int64_t c0 = 0; c0 < NP; c0 += CL) {
+            const int64_t n = std::min(CL, NP - c0);
+            GB g;
+            ggml_tensor * xh = g.f32(&xs.back()[(size_t) (c0 * row)], G.D, G.hc, n);
+            if (train) ggml_set_param(xh);
+            ggml_tensor * lg = qfn_head(g.c, xh, M.q.p, G);                                   // [V, n]
+            ggml_tensor * lq = ggml_log(g.c, ggml_soft_max(g.c, lg));
+            std::vector<int32_t> gi((size_t) (64 * n));
+            std::vector<float> p((size_t) (64 * n)), plp((size_t) (64 * n)), rr((size_t) n), rlr((size_t) n);
+            for (int64_t t = 0; t < n; ++t) {
+                double ps = 0;
+                for (int j = 0; j < 64; ++j) {
+                    const size_t k = (size_t) (((w * TT) + c0 + t) * 64 + j);
+                    gi[(size_t) (t * 64 + j)] = (int32_t) (t * G.n_vocab + TID[k]);
+                    const float lpj = ggml_fp16_to_fp32(TLP[k]);
+                    p[(size_t) (t * 64 + j)] = std::exp(lpj);
+                    plp[(size_t) (t * 64 + j)] = std::exp(lpj) * lpj;
+                    ps += std::exp(lpj);
+                }
+                rr[(size_t) t] = (float) std::max(1.0 - ps, 1e-6);
+                rlr[(size_t) t] = rr[(size_t) t] * std::log(rr[(size_t) t]);
+            }
+            ggml_tensor * lqt = ggml_reshape_2d(g.c, ggml_get_rows(g.c, ggml_reshape_2d(g.c, lq, 1, G.n_vocab * n), g.i32(gi)), 64, n);
+            // KL = sum p (lp - lq) + r (log r - log qr),  qr = max(1 - sum exp(lq), 1e-6)
+            ggml_tensor * qr = ggml_clamp(g.c, ggml_scale_bias(g.c, ggml_sum_rows(g.c, ggml_exp(g.c, lqt)), -1.0f, 1.0f), 1e-6f, 1.0f);
+            ggml_tensor * kl_c = ggml_sum(g.c, ggml_sub(g.c, g.f32(plp.data(), 64, n), ggml_mul(g.c, g.f32(p.data(), 64, n), lqt)));
+            kl_c = ggml_add(g.c, kl_c, ggml_sum(g.c, ggml_sub(g.c, g.f32(rlr.data(), 1, n),
+                                                               ggml_mul(g.c, g.f32(rr.data(), 1, n), ggml_log(g.c, qr)))));
+            ggml_tensor * loss = ggml_scale(g.c, kl_c, 1.0f / (float) NP);
+            if (!g.run(be, train ? loss : nullptr, { loss }, train ? std::vector<ggml_tensor *>{ xh } : std::vector<ggml_tensor *>{})) return false;
+            kl += get(loss)[0];
+            if (train) {
+                const std::vector<float> gv = get(ggml_graph_get_grad(g.gf, xh));
+                std::memcpy(&gh[(size_t) (c0 * row)], gv.data(), gv.size() * 4);
+            }
+        }
+        kl_out = kl;
+        if (!train) return true;
+        for (int64_t l = NL - 1; l >= 0; --l) {
+            LayerIO r;
+            if (!layer(l, xs[(size_t) l], &emb, &rids[(size_t) l], &gh, r)) return false;
+            gh.swap(r.gx);
+        }
+        return true;
+    };
+
+    // ---- LST1 export (scale folded into B; engine layout = GGUF layout)
+    auto export_lst = [&](const std::string & path) {
+        FILE * f = std::fopen(path.c_str(), "wb");
+        const int32_t n = (int32_t) ads.size();
+        std::fwrite("LST1", 1, 4, f);
+        std::fwrite(&n, 4, 1, f);
+        for (auto & a : ads) {
+            const int32_t h[5] = { (int32_t) a.layer, a.tid, (int32_t) a.n_in, (int32_t) a.n_out, (int32_t) rank };
+            std::fwrite(h, 4, 5, f);
+            // ggml A [n_in, r] (row j = r index, contiguous n_in) == LST A[r][in]; ggml B [r, n_out] -> LST B[out][r]
+            std::fwrite(a.a.data(), 4, a.a.size(), f);
+            std::vector<float> bt((size_t) (a.n_out * rank));
+            for (int64_t o = 0; o < a.n_out; ++o) for (int64_t j = 0; j < rank; ++j) bt[(size_t) (o * rank + j)] = a.b[(size_t) (o * rank + j)] * ls;
+            std::fwrite(bt.data(), 4, bt.size(), f);
+        }
+        std::fclose(f);
+    };
+
+    // ---- gate G3 (QH_FD=1): directional finite differences of the window loss vs the analytic gradient, per target id
+    if (std::getenv("QH_FD")) {
+        std::normal_distribution<float> nb(0.0f, 0.02f);
+        for (auto & a : ads) for (auto & x : a.b) x = nb(rng);            // B != 0 so A gets a gradient too
+        upload();
+        double k0;
+        for (auto & a : ads) { a.ga.assign(a.a.size(), 0.0f); a.gb.assign(a.b.size(), 0.0f); }
+        if (!window(0, true, k0)) return 1;
+        const float eps = (float) atof(env("QH_FD_EPS", "1e-2"));
+        std::vector<int> groups = { -1 };
+        for (int t = 0; t <= 10; ++t) if (want_t.count(t)) groups.push_back(t);
+        for (int grp : groups) {
+            // direction: unit-variance noise on the chosen adapters, scaled by each parameter's magnitude scale
+            std::vector<std::vector<float>> da(ads.size()), db(ads.size());
+            double an = 0;
+            for (size_t i = 0; i < ads.size(); ++i) {
+                auto & a = ads[i];
+                const bool on = grp < 0 || a.tid == grp;
+                da[i].assign(a.a.size(), 0.0f); db[i].assign(a.b.size(), 0.0f);
+                if (!on) continue;
+                std::normal_distribution<float> n1(0.0f, 1.0f);
+                for (size_t j = 0; j < a.a.size(); ++j) { da[i][j] = n1(rng) * 0.01f; an += (double) da[i][j] * a.ga[j]; }
+                for (size_t j = 0; j < a.b.size(); ++j) { db[i][j] = n1(rng) * 0.02f; an += (double) db[i][j] * a.gb[j]; }
+            }
+            auto shift = [&](float sgn) {
+                for (size_t i = 0; i < ads.size(); ++i) {
+                    for (size_t j = 0; j < ads[i].a.size(); ++j) ads[i].a[j] += sgn * eps * da[i][j];
+                    for (size_t j = 0; j < ads[i].b.size(); ++j) ads[i].b[j] += sgn * eps * db[i][j];
+                }
+                upload();
+            };
+            double kp, km;
+            shift(+1); if (!window(0, false, kp)) return 1;
+            shift(-2); if (!window(0, false, km)) return 1;
+            shift(+1);
+            const double num = (kp - km) / (2.0 * eps);
+            std::printf("[g3] targets %s: analytic %.6e  numeric %.6e  rel err %.3e  (loss %.6f)\n",
+                        grp < 0 ? "ALL" : std::to_string(grp).c_str(), an, num, std::fabs(an - num) / std::max(1e-12, std::fabs(num)), k0);
+            std::fflush(stdout);
+        }
+        return 0;
+    }
+
+    // ---- train
+    FILE * metf = std::fopen((rdir + "/metrics.jsonl").c_str(), "a");
+    auto mlog = [&](const char * fmt, auto... a) { std::fprintf(metf, fmt, a...); std::fputc('\n', metf); std::fflush(metf); };
+    auto evaluate = [&]() {
+        double s = 0;
+        for (int64_t w = n_train; w < N; ++w) { double k; if (!window(w, false, k)) return -1.0; s += k; }
+        return s / (double) eval_n;
+    };
+    {
+        const double ev = evaluate();
+        std::printf("[train] step 0 held-out KL %.4f\n", ev);
+        mlog("{\"step\":0,\"eval_kl\":%.6f}", ev);
+    }
+    std::vector<int64_t> order((size_t) n_train);
+    for (int64_t i = 0; i < n_train; ++i) order[(size_t) i] = i;
+    std::shuffle(order.begin(), order.end(), rng);
+    for (int step = 1; step <= steps; ++step) {
+        const auto ts = std::chrono::steady_clock::now();
+        for (auto & a : ads) { a.ga.assign(a.a.size(), 0.0f); a.gb.assign(a.b.size(), 0.0f); }
+        double kl = 0;
+        const int64_t w = order[(size_t) ((step - 1) % n_train)];
+        if (!window(w, true, kl)) { std::fprintf(stderr, "step %d failed\n", step); return 1; }
+        double gn = 0;
+        for (auto & a : ads) { for (float v : a.ga) gn += (double) v * v; for (float v : a.gb) gn += (double) v * v; }
+        gn = std::sqrt(gn);
+        const float sc = gn > clip ? (float) (clip / gn) : 1.0f;
+        const float lr = step <= warmup ? lr0 * step / warmup
+                                        : lr0 * 0.5f * (1.0f + std::cos(3.14159265f * (step - warmup) / (float) std::max(1, steps - warmup)));
+        const float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f, wd = 0.0f;
+        const float c1 = 1.0f - std::pow(b1, (float) step), c2 = 1.0f - std::pow(b2, (float) step);
+        auto adam = [&](std::vector<float> & p, std::vector<float> & m, std::vector<float> & v, const std::vector<float> & g) {
+            for (size_t i = 0; i < p.size(); ++i) {
+                const float gi = g[i] * sc;
+                m[i] = b1 * m[i] + (1 - b1) * gi;
+                v[i] = b2 * v[i] + (1 - b2) * gi * gi;
+                p[i] -= lr * ((m[i] / c1) / (std::sqrt(v[i] / c2) + eps) + wd * p[i]);
+            }
+        };
+        for (auto & a : ads) { adam(a.a, a.ma, a.va, a.ga); adam(a.b, a.mb, a.vb, a.gb); }
+        upload();
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
+        std::printf("[train] step %d win %lld KL %.4f gnorm %.3f lr %.2e  %.1f s (%.0f tok/s)\n", step, (long long) w, kl, gn, lr,
+                    dt, (double) T / dt);
+        std::fflush(stdout);
+        mlog("{\"step\":%d,\"kl\":%.6f,\"gnorm\":%.4f,\"lr\":%.3e,\"sec\":%.2f}", step, kl, gn, lr, dt);
+        if (step % eval_every == 0 || step == steps) {
+            const double ev = evaluate();
+            std::printf("[train] step %d held-out KL %.4f\n", step, ev);
+            mlog("{\"step\":%d,\"eval_kl\":%.6f}", step, ev);
+        }
+        if (step % save_every == 0 || step == steps) export_lst(rdir + "/heal.lst");
+    }
+    std::printf("[train] done; adapter %s/heal.lst; peak compute buffer %.2f GiB\n", rdir.c_str(), g_alloc_peak / 1073741824.0);
+    return 0;
+}

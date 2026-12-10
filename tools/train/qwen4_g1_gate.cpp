@@ -42,7 +42,8 @@ int main(int argc, char ** argv) {
     if (argc < 4) { std::fprintf(stderr, "usage: %s <model.gguf> <ref-dir> <layers> [threads]\n", argv[0]); return 2; }
     const std::string ref = std::string(argv[2]) + "/";
     std::vector<int64_t> layers;
-    for (const char * s = argv[3]; *s;) { layers.push_back(strtoll(s, (char **) &s, 10)); if (*s == ',') ++s; }
+    if (std::string(argv[3]) != "all")
+        for (const char * s = argv[3]; *s;) { layers.push_back(strtoll(s, (char **) &s, 10)); if (*s == ',') ++s; else if (*s) break; }
     const int nth = argc > 4 ? atoi(argv[4]) : 12;
 
     Q4File q;
@@ -54,12 +55,27 @@ int main(int argc, char ** argv) {
                 (long long) G.D, (long long) G.hc, (long long) T, (long long) G.E, (long long) G.K, (long long) G.n_head,
                 (long long) G.n_kv, (long long) G.ahd, (long long) G.n_rot, G.eps, G.rope_base);
 
+    const bool chain = std::string(argv[3]) == "all";
+    if (chain) {
+        layers.clear();
+        for (int64_t l = 0; l < G.NL - 1; ++l) layers.push_back(l);          // block_count 41 = 40 + the MTP layer
+    }
+    std::vector<float> carry;                                              // chain mode: our own running h
+    if (chain) {
+        const std::vector<float> want_e = readv<float>(ref + "embed.f32");
+        carry.resize((size_t) (T * row));
+        for (int64_t t = 0; t < T; ++t) {
+            const std::vector<float> r = q.rows_f32("token_embd.weight", ids[(size_t) t], 1);
+            for (int64_t s = 0; s < G.hc; ++s) std::memcpy(&carry[(size_t) (t * row + s * G.D)], r.data(), (size_t) G.D * 4);
+        }
+        std::printf("[g2] embed rel %.3e\n", rel(carry.data(), want_e.data(), carry.size()));
+    }
     for (int64_t l : layers) {
         const auto t0 = std::chrono::steady_clock::now();
         const std::string L = std::to_string((long long) l);
         ggml_context * wc = qwen4_load_layer(q, l);
         const double tload = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::vector<float> in = readv<float>(ref + "in" + L + ".f32");
+        std::vector<float> in = chain ? carry : readv<float>(ref + "in" + L + ".f32");
         const std::vector<float> want_out = readv<float>(ref + "out" + L + ".f32");
         const std::vector<float> want_att = readv<float>(ref + "attn_out" + L + ".f32");
         const std::vector<int32_t> want_rt = readv<int32_t>(ref + "route_ids" + L + ".i32");
@@ -123,7 +139,7 @@ int main(int argc, char ** argv) {
                 miss += !hit;
             }
         // the FFN on the ORACLE's routing (isolates the expert math from a near-tie flip)
-        std::vector<int32_t> use(want_rt.begin(), want_rt.end());
+        std::vector<int32_t> use = chain ? rids : std::vector<int32_t>(want_rt.begin(), want_rt.end());
         std::vector<std::vector<int32_t>> tok_of, pair_of;
         moe_expert_lists(use, G.K, T, G.E, tok_of, pair_of);
         MoeIndex ix = moe_make_index(c, use, G.K, T, G.E, tok_of, pair_of);
@@ -142,9 +158,59 @@ int main(int argc, char ** argv) {
                     (long long) (T * G.K), e_out, std::sqrt(upd_e / upd_r), tload,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         std::fflush(stdout);
+        if (chain) std::memcpy(carry.data(), y->data, carry.size() * 4);
         ggml_free(c);
         ggml_free(wc);
         q.p.t.clear();
+    }
+    if (chain) {                                                           // head + the oracle's top-64
+        size_t bytes = 0;
+        std::vector<std::string> hn = { "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", "output.weight" };
+        for (auto & n : hn) bytes += (size_t) ggml_nelements(q.meta(n)) * 4 + 512;
+        ggml_init_params wp = { bytes + 8 * ggml_tensor_overhead() + (1u << 20), nullptr, false };
+        ggml_context * wc = ggml_init(wp);
+        for (auto & n : hn) {
+            ggml_tensor * m = q.meta(n);
+            ggml_tensor * t = ggml_new_tensor(wc, GGML_TYPE_F32, ggml_n_dims(m), m->ne);
+            const std::vector<float> v = q.all_f32(n);
+            std::memcpy(t->data, v.data(), v.size() * 4);
+            q.p.t[n] = t;
+        }
+        ggml_init_params ip = { (size_t) 2048 << 20, nullptr, false };
+        ggml_context * c = ggml_init(ip);
+        ggml_tensor * x = ggml_new_tensor_3d(c, GGML_TYPE_F32, G.D, G.hc, T);
+        std::memcpy(x->data, carry.data(), carry.size() * 4);
+        ggml_tensor * lg = qfn_head(c, x, q.p, G);
+        ggml_cgraph * g = ggml_new_graph_custom(c, 4096, false);
+        ggml_build_forward_expand(g, lg);
+        ggml_graph_compute_with_ctx(c, g, nth);
+        const std::vector<int32_t> tid = readv<int32_t>(ref + "logit_top_ids.i32");
+        const std::vector<float> tlp = readv<float>(ref + "logit_top_lp.f32");
+        const int64_t V = lg->ne[0];
+        double kl = 0, maxkl = 0;
+        int agree = 0;
+        for (int64_t t = 0; t < T; ++t) {
+            const float * z = (const float *) lg->data + (size_t) (t * V);
+            double m = -1e30;
+            for (int64_t i = 0; i < V; ++i) m = std::fmax(m, (double) z[i]);
+            double s = 0;
+            for (int64_t i = 0; i < V; ++i) s += std::exp((double) z[i] - m);
+            const double lse = m + std::log(s);
+            int64_t am = 0;
+            for (int64_t i = 1; i < V; ++i) if (z[i] > z[am]) am = i;
+            agree += am == tid[(size_t) (t * 64)];
+            double k = 0, pt = 0, po = 0;                                  // top-64 + one remainder bucket
+            for (int j = 0; j < 64; ++j) {
+                const double lr = tlp[(size_t) (t * 64 + j)], lo = (double) z[tid[(size_t) (t * 64 + j)]] - lse;
+                k += std::exp(lr) * (lr - lo); pt += std::exp(lr); po += std::exp(lo);
+            }
+            const double rr = std::fmax(1.0 - pt, 1e-12), ro = std::fmax(1.0 - po, 1e-12);
+            k += rr * std::log(rr / ro);
+            kl += k; maxkl = std::fmax(maxkl, k);
+        }
+        std::printf("[g2] head: KL(oracle top-64 || ours) mean %.3e max %.3e | top-1 agree %d/%lld\n", kl / T, maxkl, agree, (long long) T);
+        ggml_free(c);
+        ggml_free(wc);
     }
     return 0;
 }
