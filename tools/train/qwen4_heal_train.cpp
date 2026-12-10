@@ -1045,13 +1045,31 @@ int main(int argc, char ** argv) {
     // The held-out set is the LAST QH_EVAL_N windows.  At 18 windows (2K) the KL is +-~0.01: enough to tell steep from
     // flat, not enough to separate data sizes.  QH_EVAL_N 100-200 on a 5M-token pool gives ~1 % standard error - the
     // set to judge sections with.  (It also means the last QH_EVAL_N windows are never trained on.)
-    auto evaluate = [&]() {
+    // QH_EVAL_DUMP=<file>: one jsonl line per eval, {"step":S,"w":[per-window KL...]} - two runs on the SAME pool
+    // can then be compared PAIRED (window by window), which is several times tighter than comparing two means.
+    auto evaluate = [&](int step) {
         double s = 0;
-        for (int64_t w = n_train; w < N; ++w) { double k; if (!window(w, false, k)) return -1.0; s += k; }
+        std::vector<double> per;
+        per.reserve((size_t) eval_n);
+        for (int64_t w = n_train; w < N; ++w) {
+            double k;
+            if (!window(w, false, k)) return -1.0;
+            s += k;
+            per.push_back(k);
+        }
+        if (const char * ed = std::getenv("QH_EVAL_DUMP")) {
+            FILE * ef = std::fopen(ed, "a");
+            if (ef) {
+                std::fprintf(ef, "{\"step\":%d,\"w\":[", step);
+                for (size_t i = 0; i < per.size(); ++i) std::fprintf(ef, "%s%.6f", i ? "," : "", per[i]);
+                std::fprintf(ef, "]}\n");
+                std::fclose(ef);
+            }
+        }
         return s / (double) eval_n;
     };
     {
-        const double ev = evaluate();
+        const double ev = evaluate(0);
         std::printf("[train] step 0 held-out KL %.4f\n", ev);
         mlog("{\"step\":0,\"eval_kl\":%.6f}", ev);
     }
@@ -1093,7 +1111,7 @@ int main(int argc, char ** argv) {
         std::fflush(stdout);
         mlog("{\"step\":%d,\"kl\":%.6f,\"gnorm\":%.4f,\"lr\":%.3e,\"sec\":%.2f}", step, kl, gn, lr, dt);
         if (step % eval_every == 0 || step == steps) {
-            const double ev = evaluate();
+            const double ev = evaluate(step);
             std::printf("[train] step %d held-out KL %.4f\n", step, ev);
             mlog("{\"step\":%d,\"eval_kl\":%.6f}", step, ev);
         }
