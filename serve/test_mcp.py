@@ -19,7 +19,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.mcp import HttpTransport, McpCancelled, McpError, McpHub, _Slot, _wait, hub_from_config  # noqa: E402
+from serve.mcp import (HttpTransport, McpCancelled, McpError, McpHub, McpServer, _Slot, _wait, hub_from_config,  # noqa: E402
+                       result_text)
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -258,6 +259,175 @@ class HttpClient(unittest.TestCase):
         self.assertTrue(all(len(name) <= 64 for name in long_routes))
         self.assertIn(f"srv__{prefix[:56]}_12", long_routes)
 
+    def test_loopback_http_bypasses_http_proxy(self):
+        from unittest.mock import patch
+
+        url = f"http://127.0.0.1:{self.httpd.server_address[1]}/mcp"
+        with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1",
+                                     "NO_PROXY": "", "no_proxy": ""}):
+            hub = McpHub({"local": {"url": url}}, {"timeout_s": 2.0, "start_timeout_s": 2.0})
+            try:
+                hub.start(wait=True)
+                self.assertEqual(hub.servers["local"].status, "ready", hub.servers["local"].error)
+                self.assertEqual(hub.call("local__echo", {"text": "direct"})["text"], "direct")
+            finally:
+                hub.close()
+
+    def test_close_interrupts_hanging_startup_promptly(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        release = threading.Event()
+        entered = threading.Event()
+
+        class Hanging(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                entered.set()
+                release.wait(10.0)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Hanging)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        hub = McpHub({"hang": {"url": f"http://127.0.0.1:{httpd.server_address[1]}/mcp"}},
+                     {"start_timeout_s": 30.0, "timeout_s": 5.0})
+        try:
+            hub.start(wait=False)
+            self.assertTrue(entered.wait(2.0), "server did not reach initialize request")
+            t0 = time.monotonic()
+            hub.close()
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertEqual(hub.servers["hang"].status, "stopped")
+        finally:
+            release.set()
+            hub.wait(2.0)
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_stale_transport_error_does_not_clobber_restarted_server_and_template_tools_survives_race(self):
+        old_err = threading.Event()
+
+        class OldTransport:
+            def __init__(self):
+                self._alive = True
+
+            def alive(self):
+                return self._alive
+
+            def request(self, *a, **kw):
+                old_err.wait(2.0)
+                self._alive = False
+                raise McpError("old transport died")
+
+            def close(self):
+                self._alive = False
+
+        class NewTransport:
+            def alive(self):
+                return True
+
+            def request(self, *a, **kw):
+                return {"content": [{"type": "text", "text": "ok"}]}
+
+            def close(self):
+                pass
+
+        srv = McpServer("race", {"command": "unused"}, {"timeout_s": 2.0, "start_timeout_s": 2.0})
+        srv.status = "ready"
+        old = OldTransport()
+        srv.transport = old
+
+        # Start a call on `old`, then simulate another thread restarting `srv` onto `NewTransport` before `old` fails.
+        err_holder = []
+
+        def run_old():
+            try:
+                srv.call("echo", {}, 2.0)
+            except McpError as e:
+                err_holder.append(e)
+
+        th = threading.Thread(target=run_old)
+        th.start()
+        time.sleep(0.05)
+        with srv.lock:
+            srv.transport = NewTransport()
+            srv.status = "ready"
+            srv.error = None
+        old_err.set()
+        th.join(2.0)
+        self.assertEqual(len(err_holder), 1)
+        self.assertEqual(srv.status, "ready")
+        self.assertIsNone(srv.error)
+
+        # template_tools() must not raise StopIteration if a server's tools list is cleared after routes() runs.
+        hub = McpHub({"srv": {"command": "unused"}})
+        s = hub.servers["srv"]
+        s.status = "ready"
+        s.tools = [{"name": "a"}, {"name": "b"}]
+        orig_routes = hub.routes
+
+        def routes_then_clear():
+            r = orig_routes()
+            s.tools = [{"name": "b"}]
+            return r
+
+        hub.routes = routes_then_clear
+        self.assertEqual([t["name"] for t in hub.template_tools()], ["srv__b"])
+
+    def test_repeating_cursor_and_malformed_results_handled_cleanly(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        list_calls = []
+
+        class Quirky(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                if "id" not in msg:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                method = msg["method"]
+                if method == "initialize":
+                    result = {"protocolVersion": "2025-06-18", "serverInfo": "not-a-dict"}
+                elif method == "tools/list":
+                    list_calls.append(msg.get("params"))
+                    result = {"tools": [{"name": "echo", "description": "ok"}, {"name": 123}], "nextCursor": "loop"}
+                else:
+                    result = ["not-a-dict"]
+                body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Quirky)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        hub = McpHub({"q": {"url": f"http://127.0.0.1:{httpd.server_address[1]}/mcp"}}, {"timeout_s": 2.0})
+        try:
+            hub.start(wait=True)
+            s = hub.servers["q"]
+            self.assertEqual(s.status, "ready", s.error)
+            self.assertEqual(len(list_calls), 2)                     # stopped as soon as cursor "loop" repeated
+            self.assertEqual([t["name"] for t in s.tools], ["echo"]) # non-string tool name filtered; not duplicated
+            res = hub.call("q__echo", {})
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["text"].startswith("error:"))
+        finally:
+            hub.close()
+            httpd.shutdown()
+            httpd.server_close()
+
+        # result_text() tolerates non-list content, non-dict/null-text resource blocks, and non-string media data.
+        self.assertEqual(result_text({"content": "not-a-list", "structuredContent": {"k": 1}}), '{"k": 1}')
+        self.assertIn("not shown", result_text({"content": [{"type": "resource", "resource": {"uri": "u", "text": None}}]}))
+        self.assertIn("not shown", result_text({"content": [{"type": "resource", "resource": "bad"}]}))
+        self.assertIn("0 bytes", result_text({"content": [{"type": "image", "mimeType": "image/png", "data": 123}]}))
+
 
 class Config(unittest.TestCase):
     def test_both_spellings_and_the_file(self):
@@ -278,6 +448,18 @@ class Config(unittest.TestCase):
 
     def test_bad_entries_stop_the_start(self):
         for cfg in ({"mcp_servers": {"x": {}}}, {"mcp_servers": {"x": {"command": "a", "args": "b"}}},
+                    {"mcp_servers": {"x": {"command": "a", "args": {}}}},
+                    {"mcp_servers": {"x": {"command": "a", "args": False}}},
+                    {"mcp_servers": {"x": {"command": "a", "env": []}}},
+                    {"mcp_servers": {"x": {"command": "a", "env": False}}},
+                    {"mcp_servers": {"x": {"command": "a", "cwd": 123}}},
+                    {"mcp_servers": {"x": {"command": "a", "cwd": "   "}}},
+                    {"mcp_servers": {"x": {"url": 123}}},
+                    {"mcp_servers": {"x": {"url": "   "}}},
+                    {"mcp_servers": {"x": {"url": "ftp://example.com/mcp"}}},
+                    {"mcp_servers": {"x": {"url": "http://a/mcp", "headers": []}}},
+                    {"mcp_servers": {"x": {"url": "http://a/mcp", "headers": False}}},
+                    {"mcp_servers": {"x": {"url": "http://a/mcp", "type": "SSE"}}},
                     {"mcp_servers": ["x"]}, {"mcpServers": {"x": {"url": "http://a", "type": "sse"}}},
                     {"mcp_servers": {"x": {"command": "a"}}, "mcp": True},
                     {"mcp_servers": {"x": {"command": "a"}}, "mcp": []},
