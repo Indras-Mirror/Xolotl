@@ -10864,7 +10864,7 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
         for role in ("prefill", "decode"):
             rc = sp.role_cfg(cfg, spec, role)
             if arena:
-                rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
+                rc["args"] = list(rc.get("args") or []) + ["--shared-expert-arena", arena]
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc) if "args" in rc else [])
             engines[role] = StrataEngine(exe, engine_args(rc) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),

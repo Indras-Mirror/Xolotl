@@ -64,7 +64,7 @@ def split_spec(cfg: dict) -> dict | None:
     cards = []
     for k in ("prefill_gpu", "decode_gpu"):
         v = raw.get(k)
-        if isinstance(v, str) and v.strip().isdigit():
+        if isinstance(v, str) and v.strip().isascii() and v.strip().isdigit():
             v = int(v.strip())
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise SplitConfigError(f'"split_serve" needs "{k}": the number of a card (0, 1, ...), not {v!r}')
@@ -93,16 +93,34 @@ def split_spec(cfg: dict) -> dict | None:
     return out
 
 
+def _has_flag(args: list[str], flag: str) -> bool:
+    prefix = flag + "="
+    return any(a == flag or a.startswith(prefix) for a in args)
+
+
+def _arg_value(args: list, flag: str):
+    prefix = flag + "="
+    for i, a in enumerate(args):
+        s = str(a)
+        if s == flag and i + 1 < len(args):
+            return str(args[i + 1])
+        if s.startswith(prefix):
+            return s[len(prefix):]
+    return None
+
+
 def check_cfg(cfg: dict, spec: dict) -> None:
     """Refuse (with the reason, in plain words) a config the split cannot run."""
     if cfg.get("replicas") not in (None, False):
         raise SplitConfigError('"split_serve" and "replicas" cannot be used together: both start engines on the cards')
     args = [str(a) for a in cfg.get("args") or []] + spec["prefill_args"] + spec["decode_args"]
     for flag, why in FORBIDDEN_ARGS.items():
-        if flag in args:
+        if _has_flag(args, flag):
             raise SplitConfigError(f'"split_serve" cannot be used with {flag} in the engine arguments: {why}')
     for i, a in enumerate(args):
-        if a == "--prompt-cache" and i + 1 < len(args) and args[i + 1].strip() == "0":
+        val = a.split("=", 1)[1] if a.startswith("--prompt-cache=") else (
+            args[i + 1] if a == "--prompt-cache" and i + 1 < len(args) else None)
+        if val is not None and val.strip() == "0":
             raise SplitConfigError('"split_serve" needs the conversation cache (--prompt-cache 1 or more): the session '
                                    "file is made from it")
     if cfg.get("batch") or cfg.get("parallel"):
@@ -129,22 +147,16 @@ def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], role)
     extra = spec[f"{role}_args"]
     if extra:
-        c["args"] = list(c["args"]) + extra
+        c["args"] = list(c.get("args") or []) + extra
     return c
-
-
-def _arg_value(args: list, flag: str):
-    for i, a in enumerate(args):
-        if a == flag and i + 1 < len(args):
-            return args[i + 1]
-    return None
 
 
 def arena_path(cfg: dict, spec: dict) -> tuple[str | None, str]:
     """(file for --shared-expert-arena or None, a line for the log).  Only Linux can share the arena; the experts
     file must fit /dev/shm (a tmpfs is half of the RAM by default) unless the config names another file."""
     args = [str(a) for a in cfg.get("args") or []]
-    if "--shared-expert-arena" in args:
+    all_args = args + spec["prefill_args"] + spec["decode_args"]
+    if _has_flag(all_args, "--shared-expert-arena"):
         return None, "the config already names a shared expert arena"
     sa = spec["shared_arena"]
     if sa is False:
@@ -175,7 +187,7 @@ def session_dir(spec: dict) -> str:
     d = spec.get("dir")
     if d:
         os.makedirs(d, exist_ok=True)
-        return d
+        return tempfile.mkdtemp(prefix="strata-split-", dir=d)
     shm = "/dev/shm"
     try:
         if os.name != "nt" and os.path.isdir(shm) and os.access(shm, os.W_OK) and shutil.disk_usage(shm).free > (6 << 30):
@@ -330,11 +342,12 @@ class SplitEngine:
     def heal(self) -> None:
         """Start a prefill engine that died again, in the background (the decode engine serves meanwhile)."""
         e = self.prefill
-        now = time.monotonic()
-        if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing or now < self.heal_at:
-            return
-        self.__dict__["heal_at"] = now + HEAL_COOLDOWN_S
-        self.__dict__["healing"] = True
+        with self.lock:
+            now = time.monotonic()
+            if e.alive() or getattr(e, "unloaded", False) or getattr(e, "starting", False) or self.healing or now < self.heal_at:
+                return
+            self.__dict__["heal_at"] = now + HEAL_COOLDOWN_S
+            self.__dict__["healing"] = True
 
         def run():
             try:
@@ -344,7 +357,8 @@ class SplitEngine:
             except BaseException as x:           # noqa: BLE001
                 self.say(f"[strata] split: the prefill engine did not start again: {x}")
             finally:
-                self.__dict__["healing"] = False
+                with self.lock:
+                    self.__dict__["healing"] = False
         threading.Thread(target=run, daemon=True).start()
 
     # ---- the request
@@ -401,13 +415,15 @@ class SplitEngine:
             rec["p_last"] = p_last
             try:
                 saved = yield from self._wait(lambda: P.session_file("save", path))
+                if cancel.is_set():
+                    return
                 self.__dict__["cur"] = D
                 restored = yield from self._wait(lambda: D.session_file("restore", path))
             except SessionRefused as e:
                 self.say(f"[strata] split: the session file was refused ({e}); the decode engine reads the prompt itself")
                 return
             except EngineDied as e:
-                if not D.alive():
+                if self.cur is D or not D.alive():
                     raise
                 self.say(f"[strata] split: the prefill engine failed while saving ({e}); the decode engine reads the prompt "
                          "itself")
@@ -434,10 +450,12 @@ class SplitEngine:
         rec: dict = {}
         use, need = (False, 0) if embeddings is not None else self.wants_handover(ids)
         if not use:
-            st["short"] += 1
-        if use:
-            if not self.prefill.alive():
+            if embeddings is None and need >= max(1, self.min_tokens) and not self.prefill.alive():
+                st["fallbacks"] += 1
                 self.heal()
+            else:
+                st["short"] += 1
+        if use:
             yield from self._hand_over(ids, cancel, rec)
             if cancel.is_set():
                 self.__dict__["held"] = []
@@ -448,7 +466,7 @@ class SplitEngine:
                 st["prefill_ms"] += rec["prefill_ms"]
                 st["save_ms"] += rec["save_ms"]
                 st["restore_ms"] += rec["restore_ms"]
-                self.__dict__["held"] = ids[:len(ids) - 1]
+                self.__dict__["held"] = ids[:min(rec["tokens"], len(ids) - 1)]
             else:
                 st["fallbacks"] += 1
         self.__dict__["cur"] = D
@@ -461,7 +479,7 @@ class SplitEngine:
                 if t is not None:
                     produced.append(t)
                 yield t
-            ok = True
+            ok = not cancel.is_set()
         finally:
             self.__dict__["held"] = (ids + produced) if ok else []
             if rec.get("ok") and ok:
