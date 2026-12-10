@@ -1042,6 +1042,9 @@ int main(int argc, char ** argv) {
     // ---- train
     FILE * metf = std::fopen((rdir + "/metrics.jsonl").c_str(), "a");
     auto mlog = [&](const char * fmt, auto... a) { std::fprintf(metf, fmt, a...); std::fputc('\n', metf); std::fflush(metf); };
+    // The held-out set is the LAST QH_EVAL_N windows.  At 18 windows (2K) the KL is +-~0.01: enough to tell steep from
+    // flat, not enough to separate data sizes.  QH_EVAL_N 100-200 on a 5M-token pool gives ~1 % standard error - the
+    // set to judge sections with.  (It also means the last QH_EVAL_N windows are never trained on.)
     auto evaluate = [&]() {
         double s = 0;
         for (int64_t w = n_train; w < N; ++w) { double k; if (!window(w, false, k)) return -1.0; s += k; }
