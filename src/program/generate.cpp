@@ -29,6 +29,7 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/exl3_model.hpp"
+#include "strata/core/exl3_ops.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -4732,7 +4733,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        exl3_model.set_v_head_maps((int) g.ssm_k_heads, (int) g.ssm_v_heads, (int) g.ssm_state_size, (int) g.ssm_state_size);
         strata::core::set_exl3_active(true);
+        {   // the EXL3 matmul scratch, before any graph capture (the largest k + n: the head, 2048 + vocab)
+            long long max_kn = 0;
+            for (const auto& d : exl3_model.dense()) max_kn = std::max<long long>(max_kn, (long long) d.rec.k + d.rec.n);
+            if (!strata::core::exl3ops::init(max_kn, (int) g.n_embd, (int) g.n_ff, err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+        }
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
         std::fprintf(stderr, "strata generate: EXL3: %zu dense records (%.2f GiB) injected, %zu expert pairs "
@@ -7561,6 +7571,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
+            strata::core::exl3ops::set_model(&exl3_model, (int) g.n_expert);   // the prompt path's expert records
             int64_t resident = 0;
             for (int64_t l = 0; l < g.n_layers; ++l)
                 for (int64_t e = 0; e < g.n_expert; ++e)

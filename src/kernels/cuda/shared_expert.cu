@@ -215,6 +215,30 @@ bool fused_swiglu_q81_enabled() {
 }
 }  // namespace
 
+void shared_expert_gate(int n_tok, const float* x, const uint16_t* x_bf16, const uint16_t* gate_inp_bf16, float* g, float* out,
+                        int64_t n_embd, void* stream) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+        launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
+    } else if (native_bf16 && n_tok == 1) {
+        bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+        launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, cs);
+    } else {
+        for (int t = 0; t < n_tok; ++t) {
+            if (native_bf16) {
+                bf16_gemv_fp32_mmvf(x + (size_t) t * n_embd, gate_inp_bf16, g + t, n_embd, 1, stream);
+                native_scalar_sigmoid_kernel<<<1, 1, 0, cs>>>(g + t);
+            } else {
+                scalar_gate_kernel<<<1, 256, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t, (int) n_embd);
+            }
+        }
+        scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs>>>(
+            out, g, (int) n_embd);
+    }
+}
+
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse, int loop_pass,
@@ -262,25 +286,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (has_down_lora && !ls_down) {
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
     }
-    static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
-        bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
-        launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
-    } else if (native_bf16 && n_tok == 1) {
-        bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
-        launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, cs);
-    } else {
-        for (int t = 0; t < n_tok; ++t) {
-            if (native_bf16) {
-                bf16_gemv_fp32_mmvf(x + (size_t) t * n_embd, gate_inp_bf16, g + t, n_embd, 1, stream);
-                native_scalar_sigmoid_kernel<<<1, 1, 0, cs>>>(g + t);
-            } else {
-                scalar_gate_kernel<<<1, 256, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t, (int) n_embd);
-            }
-        }
-        scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs>>>(
-            out, g, (int) n_embd);
-    }
+    shared_expert_gate(n_tok, x, x_bf16, gate_inp_bf16, g, out, n_embd, stream);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
 }

@@ -86,6 +86,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          int64_t n_ff, void* stream, const void* x_q8_1_ready = nullptr,
                          int lfuse = 0, int loop_pass = -1, int64_t loop_layer = -1);   // S26 STRATA_LFUSE + Looped adapter LoRA
 
+/// The shared expert's sigmoid gate on `n_tok` finished rows: g[t] = sigmoid(gate_inp . x[t]), out[t] *= g[t] - exactly the
+/// tail of shared_expert_multi (same kernels, same values).  For callers that compute gate/up/down themselves (EXL3).
+void shared_expert_gate(int n_tok, const float* x, const uint16_t* x_bf16, const uint16_t* gate_inp_bf16, float* g, float* out,
+                        int64_t n_embd, void* stream);
+
 /// The MoE block's final combination, `ref/moe.py::moe` L156:
 ///
 ///     y = sum over the k routed experts of  w[k] * parts[k]  +  shared

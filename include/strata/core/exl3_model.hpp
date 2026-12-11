@@ -38,6 +38,8 @@ struct Exl3Record {
     int k2 = 0;                          ///< 2*K; an odd k2 is a half rate (mul1 only)
     int cb = 2;                          ///< 0 3INST, 1 MCG, 2 mul1 (the only codebook the converter emits)
     uint64_t bytes = 0;                  ///< the record's padded bytes in its file
+    /// V-head order (checkpoint grouped-by-K -> engine tiled), applied by the kernels on x (in) / y (out); off < 0 = none
+    int in_off = -1, out_off = -1, map_nk = 0, map_r = 0, map_d = 0;
 };
 
 struct Exl3Dense {
@@ -66,6 +68,10 @@ public:
               std::string& err);
     /// cudaMalloc `dense.exl3` and upload it in chunks (progress on stderr).
     bool upload_dense(std::string& err);
+    /// The GDN projections were quantized in the checkpoint's V-head order (grouped by K head); the engine's GDN kernels
+    /// use llama.cpp's tiled order.  Sets the run-time maps: attn_qkv output rows after the q|k part, attn_gate output
+    /// rows, ssm_out input columns.  Call before any matmul (the records are read by pointer).
+    void set_v_head_maps(int n_k, int n_v, int d_k, int d_v);
     /// `WeightTable::add_external` for every dense record.  Call right after `wt.load` and before
     /// `wt.find("output.weight")`, which is the first hard failure without them.
     bool inject_dense(WeightTable& wt, std::string& err) const;

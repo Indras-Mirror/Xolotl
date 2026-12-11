@@ -20,6 +20,16 @@ namespace {
 
 constexpr int kWarpsMain = 4;   // k-slices per tile column (one warp each)
 
+// job sources: a device array, or the jobs by value in the kernel parameters (graph-capture safe: no device copy)
+struct JobsPtr {
+    const Job* p;
+    __device__ __forceinline__ const Job& operator[](int i) const { return p[i]; }
+};
+struct JobsVal {
+    Job j[kMaxJobsByValue];
+    __device__ __forceinline__ const Job& operator[](int i) const { return j[i]; }
+};
+
 // codebook.cuh:69-103 - bit-exact: fp16 add / fma round once, as the host oracle does in double.
 __device__ __forceinline__ float decode_code(uint32_t w, int cb) {
     if (cb == 2) {
@@ -70,21 +80,23 @@ __device__ __forceinline__ float hadamard128_block(float v, float* sm) {
 }
 
 // grid (max_k/128, n_jobs, rows), block 128
-__global__ void pre_kernel(const Job* jobs, int rows, float* scratch) {
+template <class P>
+__global__ void pre_kernel(const __grid_constant__ P jobs, int rows, float* scratch) {
     __shared__ float sm[128];
     const Job j = jobs[blockIdx.y];
     const int kb = blockIdx.x * 128, r = blockIdx.z;
     if (kb >= j.k) return;
     const int i = kb + threadIdx.x;
-    const float xv = j.xf != nullptr ? j.xf[(size_t) r * j.x_stride + i] : __half2float(j.x[(size_t) r * j.x_stride + i]);
+    const int xi = j.in_map(i);
+    const float xv = j.xf != nullptr ? j.xf[(size_t) r * j.x_stride + xi] : __half2float(j.x[(size_t) r * j.x_stride + xi]);
     const float v = xv * __half2float(j.suh[i]);
     const float h = hadamard128_block(v, sm);
     scratch[j.scratch_off + (size_t) r * j.k + i] = h;
 }
 
 // grid (max_n/16, n_jobs), block 32 * kWarpsMain
-template <int R>
-__global__ void main_kernel(const Job* jobs, float* scratch) {
+template <int R, class P>
+__global__ void main_kernel(const __grid_constant__ P jobs, float* scratch) {
     __shared__ float red[kWarpsMain][R][16];
     const Job j = jobs[blockIdx.y];
     const int tn = blockIdx.x;
@@ -135,7 +147,8 @@ __global__ void main_kernel(const Job* jobs, float* scratch) {
 }
 
 // grid (max_n/128, n_jobs, rows), block 128
-__global__ void post_kernel(const Job* jobs, int rows, const float* scratch) {
+template <class P>
+__global__ void post_kernel(const __grid_constant__ P jobs, int rows, const float* scratch) {
     __shared__ float sm[128];
     const Job j = jobs[blockIdx.y];
     const int nb = blockIdx.x * 128, r = blockIdx.z;
@@ -144,8 +157,39 @@ __global__ void post_kernel(const Job* jobs, int rows, const float* scratch) {
     const float v = scratch[j.scratch_off + (size_t) rows * j.k + (size_t) r * j.n + i];
     const float h = hadamard128_block(v, sm);
     const float yv = h * __half2float(j.svh[i]);
-    if (j.yf != nullptr) j.yf[(size_t) r * j.y_stride + i] = yv;
-    else j.y[(size_t) r * j.y_stride + i] = __float2half_rn(yv);
+    const int yi = j.out_map(i);
+    if (j.yf != nullptr) j.yf[(size_t) r * j.y_stride + yi] = yv;
+    else j.y[(size_t) r * j.y_stride + yi] = __float2half_rn(yv);
+}
+
+// h[r][i] = silu(g[r][i]) * u[r][i]
+__global__ void swiglu_kernel(const float* g, const float* u, float* h, int n, long long gs, long long us, long long hs) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= n) return;
+    const float gv = g[(size_t) r * gs + i];
+    h[(size_t) r * hs + i] = gv / (1.0f + __expf(-gv)) * u[(size_t) r * us + i];
+}
+
+// prefill: xr[t][i] = H128(x[t][in_map(i)] * suh[i]) fp16.  grid (k/128, rows), block 128
+__device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
+
+__global__ void rows_in_kernel(const void* xp, int x_kind, const uint16_t* x_lo, long long ldx, const __half* suh, HeadMap m,
+                               __half* xr, long long ldr) {
+    __shared__ float sm[128];
+    const int i = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y;
+    const size_t xi = (size_t) t * ldx + m(i);
+    const uint16_t* x = (const uint16_t*) xp;
+    float xv = x_kind == 2 ? ((const float*) xp)[xi] : x_kind == 1 ? bf16_bits_to_f32(x[xi]) : __half2float(__ushort_as_half(x[xi]));
+    if (x_lo != nullptr) xv += bf16_bits_to_f32(x_lo[xi]);   // the prompt path's split-BF16 activation (hi + lo)
+    const float v = xv * __half2float(suh[i]);
+    xr[(size_t) t * ldr + i] = __float2half_rn(hadamard128_block(v, sm));
+}
+
+// prefill: y[t][out_map(i)] = H128(z[t])[i] * svh[i].  grid (n/128, rows), block 128
+__global__ void rows_out_kernel(const float* z, long long ldz, const __half* svh, HeadMap m, float* y, long long ldy) {
+    __shared__ float sm[128];
+    const int i = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y;
+    y[(size_t) t * ldy + m(i)] = hadamard128_block(z[(size_t) t * ldz + i], sm) * __half2float(svh[i]);
 }
 
 __global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, bool tr) {
@@ -352,8 +396,9 @@ size_t assign_scratch(Job* jobs, int n_jobs, int rows) {
     return off;
 }
 
-cudaError_t grouped_linear(const Job* jobs_host, const Job* jobs_dev, int n_jobs, int rows, float* scratch,
-                           cudaStream_t stream) {
+namespace {
+template <class P>
+cudaError_t launch_linear(const Job* jobs_host, const P& src, int n_jobs, int rows, float* scratch, cudaStream_t stream) {
     if (n_jobs <= 0) return cudaSuccess;
     if (rows < 1 || rows > 8) return cudaErrorInvalidValue;
     int max_k = 0, max_n = 0;
@@ -363,19 +408,55 @@ cudaError_t grouped_linear(const Job* jobs_host, const Job* jobs_dev, int n_jobs
         max_k = std::max(max_k, j.k);
         max_n = std::max(max_n, j.n);
     }
-    pre_kernel<<<dim3(max_k / 128, n_jobs, rows), 128, 0, stream>>>(jobs_dev, rows, scratch);
+    pre_kernel<P><<<dim3(max_k / 128, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch);
     const dim3 g(max_n / 16, n_jobs), b(32 * kWarpsMain);
     switch (rows) {
-        case 1: main_kernel<1><<<g, b, 0, stream>>>(jobs_dev, scratch); break;
-        case 2: main_kernel<2><<<g, b, 0, stream>>>(jobs_dev, scratch); break;
-        case 3: main_kernel<3><<<g, b, 0, stream>>>(jobs_dev, scratch); break;
-        case 4: main_kernel<4><<<g, b, 0, stream>>>(jobs_dev, scratch); break;
-        case 5: main_kernel<5><<<g, b, 0, stream>>>(jobs_dev, scratch); break;
-        case 6: main_kernel<6><<<g, b, 0, stream>>>(jobs_dev, scratch); break;
-        case 7: main_kernel<7><<<g, b, 0, stream>>>(jobs_dev, scratch); break;
-        default: main_kernel<8><<<g, b, 0, stream>>>(jobs_dev, scratch); break;
+        case 1: main_kernel<1, P><<<g, b, 0, stream>>>(src, scratch); break;
+        case 2: main_kernel<2, P><<<g, b, 0, stream>>>(src, scratch); break;
+        case 3: main_kernel<3, P><<<g, b, 0, stream>>>(src, scratch); break;
+        case 4: main_kernel<4, P><<<g, b, 0, stream>>>(src, scratch); break;
+        case 5: main_kernel<5, P><<<g, b, 0, stream>>>(src, scratch); break;
+        case 6: main_kernel<6, P><<<g, b, 0, stream>>>(src, scratch); break;
+        case 7: main_kernel<7, P><<<g, b, 0, stream>>>(src, scratch); break;
+        default: main_kernel<8, P><<<g, b, 0, stream>>>(src, scratch); break;
     }
-    post_kernel<<<dim3(max_n / 128, n_jobs, rows), 128, 0, stream>>>(jobs_dev, rows, scratch);
+    post_kernel<P><<<dim3(max_n / 128, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch);
+    return cudaGetLastError();
+}
+}  // namespace
+
+cudaError_t grouped_linear(const Job* jobs_host, const Job* jobs_dev, int n_jobs, int rows, float* scratch,
+                           cudaStream_t stream) {
+    return launch_linear(jobs_host, JobsPtr{jobs_dev}, n_jobs, rows, scratch, stream);
+}
+
+cudaError_t grouped_linear_v(const Job* jobs_host, int n_jobs, int rows, float* scratch, cudaStream_t stream) {
+    if (n_jobs > kMaxJobsByValue) return cudaErrorInvalidValue;
+    JobsVal v{};
+    for (int i = 0; i < n_jobs; ++i) v.j[i] = jobs_host[i];
+    return launch_linear(jobs_host, v, n_jobs, rows, scratch, stream);
+}
+
+cudaError_t swiglu(const float* g, long long g_stride, const float* u, long long u_stride, float* h, long long h_stride, int n,
+                   int rows, cudaStream_t stream) {
+    if (rows <= 0) return cudaSuccess;
+    swiglu_kernel<<<dim3((n + 255) / 256, rows), 256, 0, stream>>>(g, u, h, n, g_stride, u_stride, h_stride);
+    return cudaGetLastError();
+}
+
+cudaError_t rows_in(const void* x, int x_kind, const uint16_t* x_lo, long long ldx, const __half* suh, HeadMap m, int k,
+                    int rows, __half* xr, long long ldr, cudaStream_t stream) {
+    if (rows <= 0) return cudaSuccess;
+    if (k % 128 || rows > 65535 || x_kind < 0 || x_kind > 2) return cudaErrorInvalidValue;
+    rows_in_kernel<<<dim3(k / 128, rows), 128, 0, stream>>>(x, x_kind, x_lo, ldx, suh, m, xr, ldr);
+    return cudaGetLastError();
+}
+
+cudaError_t rows_out(const float* z, long long ldz, const __half* svh, HeadMap m, int n, int rows, float* y, long long ldy,
+                     cudaStream_t stream) {
+    if (rows <= 0) return cudaSuccess;
+    if (n % 128 || rows > 65535) return cudaErrorInvalidValue;
+    rows_out_kernel<<<dim3(n / 128, rows), 128, 0, stream>>>(z, ldz, svh, m, y, ldy);
     return cudaGetLastError();
 }
 

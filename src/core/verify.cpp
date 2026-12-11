@@ -8,6 +8,8 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/exl3_model.hpp"
+#include "strata/core/exl3_ops.hpp"
+#include "strata/kernels/exl3.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -523,10 +525,7 @@ const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) 
 
 bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     if (w == nullptr) return false;
-    if (w->native_type == kExl3Type) {   // exl3-port M4a: every dense projection of the window funnels here first
-        err = Exl3Model::not_wired("verify mm", name);
-        return false;
-    }
+    if (w->native_type == kExl3Type) return w->exl3 != nullptr;   // EXL3: mm() runs the record (exl3ops::linear)
     if (w->native_data == nullptr) {
         err = "verify: " + name + " is not served natively (run with --native)";
         return false;
@@ -1468,9 +1467,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !g_qfuse() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
-    const int side_mixer_mode = loop_adapter().loaded() ? 0 : g_side_mixer();
+    const int side_mixer_mode = (loop_adapter().loaded() || exl3_active()) ? 0 : g_side_mixer();   // EXL3: everything on cs
     const bool side_mixer = side_mixer_mode >= 1;
-    const bool side_proj = side_mixer_mode >= 2 && !batch_rec_;   // fork b063c13: the GDN gate projection, the QSA queries
+    const bool side_proj = side_mixer_mode >= 2 && !batch_rec_ && !exl3_active();   // EXL3: its projections run on cs only   // fork b063c13: the GDN gate projection, the QSA queries
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
         if (cudaEventRecord(e, from) == cudaSuccess && cudaStreamWaitEvent(to, e, 0) == cudaSuccess) return true;
@@ -1504,7 +1503,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
     // side i: a branch never races with what came before its fork or after its join.  Not in a split or batch window,
     // nor under the stage profiler (whose stamps are on `cs`).
-    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer;   // STRATA_SIDE_MIXER wins
+    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer && !exl3_active();   // STRATA_SIDE_MIXER wins
     auto fork = [&](int i) {
         cudaEventRecord(df_fork_, cs);
         cudaStreamWaitEvent(df_side_[i], df_fork_, 0);
@@ -1764,7 +1763,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             native_quantize_q8_1(x, xq_, n_in, n, cs);
             il_ready = false;
         };
-        auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+        // xf: the projection's fp32 input rows (n of them, stride n_in) - what an EXL3 record reads instead of xq_
+        auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out, const float* xf) {
+            if (const Exl3Record* r = exl3ops::rec_of(w)) {
+                std::string e2;
+                if (!exl3ops::linear(*r, xf, n_in, out, n_out, n, cs, e2)) throw std::runtime_error(e2);
+                return;
+            }
             if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
                     strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
@@ -1820,7 +1825,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         il_ready = true;
                     }
                     if (!branch(pfork_, cs, side2_, "fork")) return false;
-                    mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                    mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C, xm);
                     if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
                                                               (int) N, (int) ZV, n, side2_);
                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
@@ -1836,7 +1841,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 df_side_[1]);
                 }
                 const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;   // the side mixer computes the gates on its branch
-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C, xm);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
                 strata::kernels::lora_stack_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, l, strata::kernels::kLsGdnQkv, n, cs);
                 stamp(l, 2, grp);
@@ -1879,7 +1884,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV, xm);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
                 strata::kernels::lora_stack_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, l, strata::kernels::kLsGdnZ, n, cs);
                 stamp(l, 5, grp);
@@ -1930,7 +1935,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
                 if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
-                mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+                mm(wout, bo_ + tb * N, (int) ZV, (int) N, y_ + (size_t) tb * ZV);
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
                 strata::kernels::lora_stack_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, l, strata::kernels::kLsGdnOut, n, cs);
             } else {
@@ -2014,6 +2019,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     norm_rope_on(data, norm, rows, cols, pos, ns);
                 };
                 auto idx_key = [&](cudaStream_t ns) {
+                    if (const Exl3Record* r = exl3ops::rec_of(wik)) {   // EXL3: the indexer key projection is a record
+                        std::string e2;
+                        if (!exl3ops::linear(*r, mixed_ + tb * N, N, idx_raw + tb * ID, ID, n, ns, e2)) throw std::runtime_error(e2);
+                        return;
+                    }
                     if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, ns);
                     else for (int t = tb; t < te; ++t)
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
@@ -2044,6 +2054,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 };
                 auto idx_query = [&](cudaStream_t ns) {
+                    if (const Exl3Record* r = exl3ops::rec_of(wiq)) {   // EXL3: the indexer query projection is a record
+                        std::string e2;
+                        if (!exl3ops::linear(*r, mixed_ + tb * N, N, qidx_ + tb * IQ * ID, IQ * ID, n, ns, e2))
+                            throw std::runtime_error(e2);
+                        if (qb) norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, ns);
+                        else
+                            for (int t = tb; t < te; ++t)
+                                norm_rope_s(qidx_ + t * IQ * ID, wiqn, (int) IQ, (int) ID, pos_ + t * NH, ns);
+                        return;
+                    }
                     if (qb) {
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
                                                   N, IQ * ID, n, ns);
@@ -2074,7 +2094,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool q_il = side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
-                    if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                    if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), xm);
                     else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -2133,8 +2153,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), xm);
+                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), xm);
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
                                   LoopTarget::kQsaK, n, cs);
@@ -2328,7 +2348,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 14, grp);
                 quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
-                mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N, attn32_ + tb * NH * HD);
                 if (has_qsa_l)
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
@@ -2363,7 +2383,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const char* e = std::getenv("STRATA_SH_FORK_LATE");
             return !e || e[0] != '0';
         }();
-        const bool sh_fork = sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+        // EXL3: in line (exl3ops shares one scratch across its calls, stream-ordered)
+        const bool sh_fork = sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr &&
+                             !exl3_active();
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
         if (sh_fork && !sh_fork_late) {
@@ -2487,10 +2509,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
             if (!wgi || !wsg || !wsu || !wsd) return false;
-            if (wsg->native_type == kExl3Type || wsu->native_type == kExl3Type || wsd->native_type == kExl3Type) {
-                err = Exl3Model::not_wired("shared_expert", v.name("ffn_gate_shexp.weight"));
-                return false;
-            }
+            if (const Exl3Record *rg = exl3ops::rec_of(wsg), *ru = exl3ops::rec_of(wsu), *rd = exl3ops::rec_of(wsd); rg || ru || rd) {
+                // EXL3: gate/up -> SwiGLU -> down from the records, then the shared expert's sigmoid gate (deferred to the
+                // combine when the router already produced it, as shared_expert_multi does)
+                if (!rg || !ru || !rd) { err = v.name("ffn_gate_shexp.weight") + ": EXL3 shared expert needs all three records"; return false; }
+                if (loop_on) { err = "EXL3: loop adapters are not supported"; return false; }
+                if (!shared_expert_native_bf16_enabled()) {
+                    if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);
+                    else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
+                }
+                if (!exl3ops::swiglu_mlp(*rg, *ru, *rd, xm, N, shared_ + tb * N, N, n, sh_stream, err)) return false;
+                if (!sg_ready)
+                    shared_expert_gate(n, xm, sh_bf16_ + tb * N, (const uint16_t*) wgi->data, sh_g_ + tb, shared_ + tb * N, N,
+                                       sh_stream);
+                sg_gated_[grp] = sg_ready;
+                if (!strata::kernels::cpu::expert_layout().native) {   // EXL3 never quantizes the experts' input
+                    stamp(l, 18, grp);
+                    return true;
+                }
+            } else {
             if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
                 !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
                 return false;
@@ -2523,6 +2560,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
+            }   // EXL3 else
         }
         if (strata::kernels::cpu::expert_layout().native) {
             // APR: Hadamard-folded gate/up take H (s * x); xm itself stays as it is (the shared expert above and the
@@ -2567,10 +2605,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int32_t* p_start2 = pl + ptr_off + 4 * capx;
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         float* parts_out = parts_ + (size_t) tb * K * N;
-        if (exl3_active()) {   // exl3-port M4a: the grouped op for EXL3 records is not wired yet
-            err = Exl3Model::not_wired("verify grouped", "routed experts");
+        if (exl3_active() && !ar_on()) {   // EXL3: the slots are the only copy of the experts
+            err = "EXL3: the verify window needs every expert resident (all-resident plan)";
             return false;
         }
+        cudaError_t exl3_e = cudaSuccess;
         const auto& lay = strata::kernels::cpu::expert_layout();
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
@@ -2578,6 +2617,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
                            bool vram) {
+            if (exl3_active()) {   // EXL3: gate/up/SwiGLU/down from the slot's records, fp32 rows of this group's FFN input
+                (void) vram;
+                float* xs = exl3ops::expert_scratch(cap, (int) N, (int) g.n_ff);
+                exl3_e = xs == nullptr ? cudaErrorMemoryAllocation
+                                       : strata::kernels::exl3::expert_grouped(gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                                               mixed_ + (size_t) tb * N, N, (int) N, (int) g.n_ff,
+                                                                               xs, dst_buf, cs);
+                return;
+            }
             if (lay.native) {
                 // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
                 const auto& f = lay.fmt[(size_t) l];
@@ -2601,6 +2649,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (ar_on()) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
+            if (exl3_e != cudaSuccess) { err = std::string("EXL3: expert_grouped: ") + cudaGetErrorString(exl3_e); return false; }
             stamp(l, 20, grp);
         } else {
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
@@ -2820,16 +2869,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         } else {
+            // EXL3: the head is one record read once for the window's T rows (after each row's final mix)
+            const Exl3Record* head_rec = (head_ != nullptr && head_->loaded()) ? nullptr : exl3ops::rec_of(wt.find("output.weight"));
             for (int t = 0; t < T; ++t) {
                 BlockBuffers bb = ss.block;
                 bb.R = Rt(t);
                 bb.mixed = head_mixed_ + t * N;
-                if (head_ != nullptr && head_->loaded()) {
+                if ((head_ != nullptr && head_->loaded()) || head_rec != nullptr) {
                     if (!lm_head_mix(wt, g, bb, cs, err)) return false;
                 } else if (!lm_head(wt, g, bb, head_logits_ + (size_t) t * n_vocab_, cs, err)) {
                     return false;
                 }
             }
+            if (head_rec != nullptr && !exl3ops::linear(*head_rec, head_mixed_, N, head_logits_, n_vocab_, T, cs, err)) return false;
         }
         if (head_ != nullptr && head_->loaded()) {
             try {

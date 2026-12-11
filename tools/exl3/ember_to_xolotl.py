@@ -72,6 +72,10 @@ ROLE_K = {"gate": 2048, "up": 2048, "down": 512}
 CB_MUL1 = 2
 PAD = 256
 
+# GDN V-head geometry: linear_num_key_heads=16, linear_num_value_heads=32, key/value head dims 128.
+N_K, N_V, DK, DV = 16, 32, 128, 128
+R_V = N_V // N_K                                              # 2 V heads per K head
+
 _SHARDS: RawShards | None = None
 
 
@@ -255,6 +259,60 @@ def dense_specs() -> tuple[list[dict], list[tuple]]:
     return recs, direct
 
 
+# ------------------------------------------------------------------ llama.cpp qwen4exp transforms
+def _reorder_v(x: np.ndarray, dim: int, n_k: int, r: int, d: int) -> np.ndarray:
+    """llama.cpp `_LinearAttentionVReorderBase._reorder_v_heads`, forward direction.
+
+    HF stores V heads grouped by K head ([G0_v0, G0_v1, G1_v0, ...]); ggml's tiled broadcast wants them
+    interleaved ([G0_v0, G1_v0, G0_v1, ...]).  Same reshape/permute as conversion/qwen.py."""
+    shape = list(x.shape)
+    dim %= len(shape)
+    y = x.reshape(*shape[:dim], n_k, r, d, *shape[dim + 1:])
+    perm = list(range(y.ndim))
+    perm[dim], perm[dim + 1] = perm[dim + 1], perm[dim]
+    return np.ascontiguousarray(y.transpose(perm)).reshape(shape)
+
+
+def _is_plus_one_norm(src: str) -> bool:
+    """llama.cpp conversion/qwen.py `Qwen3NextModel.modify_tensors`: +1 on every `*norm.weight` except
+    `linear_attn.norm.weight` (ssm_norm), plus conversion/qwen4exp.py's explicit +1 on the PLE
+    norm_key/norm_query/norm_conv and the indexer layernorms (a Gemma-style zero-centred gamma)."""
+    return (src.endswith("norm.weight") and not src.endswith("linear_attn.norm.weight")) or \
+        src.endswith((".ple.norm_key.weight", ".ple.norm_query.weight", ".ple.norm_conv.weight",
+                      ".indexer.q_layernorm.weight", ".indexer.k_layernorm.weight"))
+
+
+def _needs_transform(src: str) -> bool:
+    return _is_plus_one_norm(src) or src.endswith(
+        (".in_proj_a.weight", ".in_proj_b.weight", ".A_log", ".dt_bias", ".linear_attn.conv1d.weight"))
+
+
+def qwen4exp_dense_transform(name: str, src: str, arr: np.ndarray) -> np.ndarray:
+    """Apply llama.cpp's qwen4exp converter transforms (HF checkpoint -> GGUF semantics) to one dense tensor.
+
+    Mirrors conversion/qwen.py:
+      * Qwen3NextModel.modify_tensors: +1 on `*norm.weight` except `linear_attn.norm.weight`,
+        `A_log -> -exp(A_log)`, conv1d squeeze (the reshape below already drops the singleton axis);
+      * _LinearAttentionVReorderBase.modify_tensors (V heads grouped-by-K -> tiled when n_k != n_v):
+        in_proj_a/in_proj_b rows (head_dim 1), A_log/dt_bias (head_dim 1), the conv1d V channels
+        (rows after the first 2*n_k*dk, head_dim dv).
+      * conversion/qwen4exp.py: +1 on the PLE and indexer layernorms.
+    EXL3 records never pass through here: the engine permutes their V rows/cols at run time."""
+    if _is_plus_one_norm(src):
+        arr = arr + np.float32(1.0)
+    if src.endswith((".in_proj_a.weight", ".in_proj_b.weight")):
+        arr = _reorder_v(arr, 0, N_K, R_V, 1)
+    elif src.endswith((".A_log", ".dt_bias")):
+        arr = _reorder_v(arr[:, None], 0, N_K, R_V, 1)[:, 0]
+    if src.endswith(".A_log"):
+        arr = -np.exp(arr)
+    if src.endswith(".linear_attn.conv1d.weight"):
+        ch = arr.reshape(arr.shape[0], -1)                    # HF (C, 1, kernel) squeezed to (C, kernel)
+        qk = 2 * N_K * DK                                     # q and k channels; the rest are the V channels
+        arr = np.concatenate([ch[:qk], _reorder_v(ch[qk:], 0, N_K, R_V, DV)], axis=0)
+    return arr
+
+
 # ------------------------------------------------------------------ stage: dense
 def _encode(type_name: str, data: np.ndarray) -> bytes:
     if type_name == "BF16":
@@ -270,13 +328,6 @@ def stage_dense(out: pathlib.Path) -> dict:
     nice()
     t0 = time.time()
     recs, direct = dense_specs()
-    build = out / ".build"
-    build.mkdir(parents=True, exist_ok=True)
-    tensors_dir = build / "tensors"
-    if tensors_dir.exists():
-        import shutil
-        shutil.rmtree(tensors_dir)
-    tensors_dir.mkdir()
 
     path = out / "dense.exl3"
     part = out / "dense.exl3.tmp"
@@ -299,16 +350,38 @@ def stage_dense(out: pathlib.Path) -> dict:
     tmp.replace(table)
     log("dense.exl3: %d EXL3 records, %.2f GiB" % (len(recs), off / 2**30))
 
+    result = {"dense_exl3": str(path), "dense_exl3_bytes": off, "dense_records": len(recs)}
+    result.update(stage_gguf(out))
+    result["seconds"] = round(time.time() - t0, 1)
+    return result
+
+
+def stage_gguf(out: pathlib.Path) -> dict:
+    """The non-EXL3 GGUF only, with llama.cpp's qwen4exp converter transforms applied (qx_weights.py lists the
+    inverse).  Separate from `dense` so the file can be rebuilt without touching dense.exl3 / experts.exl3."""
+    nice()
+    t0 = time.time()
+    _recs, direct = dense_specs()
+    build = out / ".build"
+    build.mkdir(parents=True, exist_ok=True)
+    tensors_dir = build / "tensors"
+    if tensors_dir.exists():
+        import shutil
+        shutil.rmtree(tensors_dir)
+    tensors_dir.mkdir()
+
     # ---- the GGUF: non-EXL3 tensors only
     entries = []
     for name, type_name, shape, src in direct:
         dst = tensors_dir / (name.replace(".", "_") + ".bin")
-        if type_name == _SHARDS.dtype(src):
+        if type_name == _SHARDS.dtype(src) and not _needs_transform(src):
             # same encoding (the BF16 embedding, the F16 PLE conv): copy the payload, no rounding
             _SHARDS.raw(src).tofile(dst)
         else:
             data_shape = tuple(reversed(shape)) if len(shape) > 1 else (shape[0],)
             arr = _SHARDS.f32(src).reshape(data_shape)
+            if _needs_transform(src):
+                arr = qwen4exp_dense_transform(name, src, arr)
             with open(dst, "wb") as fo:
                 fo.write(_encode(type_name, arr))
         entries.append({"name": name, "type": type_name, "shape": list(shape), "path": str(dst)})
@@ -327,7 +400,7 @@ def stage_dense(out: pathlib.Path) -> dict:
                                      [l not in QSA for l in range(N_LAYERS)]),
         },
     )
-    log("dense: %d non-EXL3 tensors, assembling %s" % (len(entries), out / "ember4-dense.gguf"))
+    log("gguf: %d non-EXL3 tensors, assembling %s" % (len(entries), out / "ember4-dense.gguf"))
     gguf_x.write_gguf(out / "ember4-dense.gguf", meta, entries)
     import shutil
     shutil.rmtree(tensors_dir, ignore_errors=True)
@@ -335,11 +408,10 @@ def stage_dense(out: pathlib.Path) -> dict:
         build.rmdir()
     except OSError:
         pass
-    log("ember4-dense.gguf: %.2f GiB, dense stage %.0fs"
+    log("ember4-dense.gguf: %.2f GiB, gguf stage %.0fs"
         % ((out / "ember4-dense.gguf").stat().st_size / 2**30, time.time() - t0))
-    return {"dense_exl3": str(path), "dense_exl3_bytes": off, "dense_records": len(recs),
-            "gguf": str(out / "ember4-dense.gguf"), "gguf_bytes": (out / "ember4-dense.gguf").stat().st_size,
-            "gguf_tensors": len(entries), "seconds": time.time() - t0}
+    return {"gguf": str(out / "ember4-dense.gguf"), "gguf_bytes": (out / "ember4-dense.gguf").stat().st_size,
+            "gguf_tensors": len(entries), "gguf_seconds": round(time.time() - t0, 1)}
 
 
 # ------------------------------------------------------------------ stage: pack
@@ -577,7 +649,8 @@ def main() -> int:
     ap.add_argument("--lib", default="/media/mal/NVME1TB/build-exl3/libexl3_ref.so",
                     help="only with --build-so: the ctypes oracle (not used by the converter)")
     ap.add_argument("--stages", default="all",
-                    help="comma list of experts,dense,pack,validate or 'all'")
+                    help="comma list of experts,dense,gguf,pack,validate or 'all' "
+                         "(dense = dense.exl3 + gguf; gguf = ember4-dense.gguf only)")
     ap.add_argument("--build-so", action="store_true", help="rebuild the M1 ctypes oracle first (unused here)")
     ap.add_argument("--report", default=str(pathlib.Path.home() / ".quetza-data/conductor/reports/exl3-m2.json"))
     a = ap.parse_args()
@@ -597,6 +670,8 @@ def main() -> int:
         result["experts"] = stage_experts(out)
     if "dense" in stages:
         result["dense"] = stage_dense(out)
+    if "gguf" in stages:
+        result["gguf"] = stage_gguf(out)
     if "pack" in stages:
         result["pack_rc"] = stage_pack(out)
     if "validate" in stages:

@@ -13,6 +13,20 @@
 
 namespace strata::kernels::exl3 {
 
+/// Head-order map between a checkpoint layout and the engine's: inside [off, off + nk*r*d) index (k*r + j)*d + e (V heads
+/// grouped by K head, the HF order EXL3 records were quantized in) maps to (j*nk + k)*d + e (tiled, llama.cpp's
+/// _reorder_v_heads order the engine uses); identity elsewhere and when off < 0.
+struct HeadMap {
+    int off = -1, nk = 0, r = 0, d = 0;
+    __host__ __device__ __forceinline__ int operator()(int i) const {
+        if (off < 0 || i < off) return i;
+        const int t = i - off;
+        if (t >= nk * r * d) return i;
+        const int e = t % d, h = t / d, k = h / r, j = h % r;
+        return off + (j * nk + k) * d + e;
+    }
+};
+
 /// One linear application: rows (1..8) input vectors x[rows][k] -> y[rows][n].
 struct Job {
     const uint16_t* trellis = nullptr;
@@ -27,6 +41,7 @@ struct Job {
     const float* xf = nullptr;   // fp32 input instead of x (same stride rule), when set
     float* yf = nullptr;         // fp32 output instead of y, when set
     long long scratch_off = 0;   // set by assign_scratch()
+    HeadMap in_map, out_map;     // x is read / y is written through these (identity unless off >= 0)
 };
 
 /// Sets every job's scratch_off and returns the fp32 scratch the grouped linear needs (rows * sum of (k + n)).
@@ -39,10 +54,28 @@ size_t assign_scratch(Job* jobs_host, int n_jobs, int rows);
 cudaError_t grouped_linear(const Job* jobs_host, const Job* jobs_dev, int n_jobs, int rows, float* scratch,
                            cudaStream_t stream);
 
+/// The same with the jobs passed BY VALUE in the kernel parameters (n_jobs <= kMaxJobsByValue): no device job array,
+/// so it can be recorded inside a CUDA graph capture with jobs built on the host at record time.
+inline constexpr int kMaxJobsByValue = 8;
+cudaError_t grouped_linear_v(const Job* jobs_host, int n_jobs, int rows, float* scratch, cudaStream_t stream);
+
+/// h[r][i] = silu(g[r][i]) * u[r][i], i < n, r < rows (fp32, strides in floats).
+cudaError_t swiglu(const float* g, long long g_stride, const float* u, long long u_stride, float* h, long long h_stride, int n,
+                   int rows, cudaStream_t stream);
+
 /// Decode a whole matrix to fp16 W_hat (no Hadamard, no scales): row-major [k][n], or [n][k] when `transposed`
 /// (output-major, what an fp16 GEMM y = W x over many rows wants).
 cudaError_t decode_matrix(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, cudaStream_t stream,
                           bool transposed = false);
+
+/// Prefill (many rows, a dense fp16 GEMM over decode_matrix's W_hat in between):
+///   rows_in : xr[t][i] = H128(x[t][in_map(i)] * suh[i])  x_kind 0 fp16, 1 bf16 bits, 2 fp32 (+ an optional bf16 lo part
+///             added to x) -> fp16   (k % 128 == 0)
+///   rows_out: y[t][out_map(i)] = H128(z[t])[i] * svh[i]    fp32 -> fp32   (n % 128 == 0; y must not alias z)
+cudaError_t rows_in(const void* x, int x_kind, const uint16_t* x_lo, long long ldx, const __half* suh, HeadMap m, int k,
+                    int rows, __half* xr, long long ldr, cudaStream_t stream);
+cudaError_t rows_out(const float* z, long long ldz, const __half* svh, HeadMap m, int n, int rows, float* y, long long ldy,
+                     cudaStream_t stream);
 
 /// One EXL3 record in a converter blob (tools/exl3/ember_to_xolotl.py): 16-byte header {"EXL3", u16 k2, u16 cb, u32 k,
 /// u32 n}, suh f16[k], svh f16[n], trellis, padded to 256 bytes.  An expert blob = gate | up | down records.

@@ -1,6 +1,8 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/core/geometry.hpp"
 #include "strata/core/exl3_model.hpp"
+#include "strata/core/exl3_ops.hpp"
+#include "strata/kernels/exl3.hpp"
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>   // _mkdir: MSVC's sys/stat.h declares no POSIX mkdir
@@ -1386,7 +1388,8 @@ const MmqPlan& mmq_plan() {
         MmqPlan p;
         const auto& lay = strata::kernels::cpu::expert_layout();
         const char* env = std::getenv("STRATA_PREFILL_MMQ");
-        const bool on = mmq::built() && (env == nullptr || std::atoi(env) != 0);
+        // EXL3: no MMQ (the slots hold EXL3 records): every layer takes the FP16 path, which exl3_expert serves
+        const bool on = !core::exl3_active() && mmq::built() && (env == nullptr || std::atoi(env) != 0);
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fo.assign(p.layer.size(), 0);
@@ -2818,12 +2821,85 @@ static void dbg_route_lm(int l, int32_t* ids, float* w, int64_t T, int64_t K, cu
     }
 }
 
-bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
-    if (w->native_type == core::kExl3Type) {   // exl3-port M4a: refuse rather than GEMM EXL3 bytes
-        err = core::Exl3Model::not_wired("prefill", name);
+// EXL3 dense projection on the prompt path: Y = H128(W_hat^T H128(X * suh)) * svh with the record's head maps -
+// rows_in into fp16, decode_matrix (transposed, [n][k]) into scratch, the fp16 GEMM, rows_out into Y.  512-row blocks.
+bool exl3_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, bool x_bf16, const uint16_t* X_lo, float* Y, int64_t T,
+               const std::string& name, std::string& err, int64_t ldy, int64_t ldx) {
+    namespace gk = strata::kernels::exl3;
+    const auto* r = static_cast<const core::Exl3Record*>(w->exl3);
+    if (r == nullptr || !core::exl3ops::ready()) { err = "prefill: " + name + ": EXL3 record / scratch missing"; return false; }
+    const core::exl3ops::PrefillBufs b = core::exl3ops::prefill_bufs();
+    if ((long long) r->n * r->k > b.w_halfs || r->k > 16384 || r->n > 16384) {
+        err = "prefill: " + name + ": EXL3 matrix too large for the prefill scratch";
         return false;
     }
+    cudaStream_t cs = (cudaStream_t) gm.stream();
+    if (ldy <= 0) ldy = r->n;
+    if (ldx <= 0) ldx = r->k;
+    gk::HeadMap mi, mo;
+    if (r->in_off >= 0) mi = gk::HeadMap{r->in_off, r->map_nk, r->map_r, r->map_d};
+    if (r->out_off >= 0) mo = gk::HeadMap{r->out_off, r->map_nk, r->map_r, r->map_d};
+    __half* wd = (__half*) b.w;
+    __half* xr = (__half*) b.xr;
+    cudaError_t e = gk::decode_matrix(r->trellis, r->k, r->n, r->k2, r->cb, wd, cs, true);
+    for (int64_t t0 = 0; e == cudaSuccess && t0 < T; t0 += core::exl3ops::kPrefillRows) {
+        const int rows = (int) std::min<int64_t>(core::exl3ops::kPrefillRows, T - t0);
+        e = gk::rows_in(X + (size_t) t0 * ldx, x_bf16 ? 1 : 0, X_lo ? X_lo + (size_t) t0 * ldx : nullptr, ldx,
+                        (const __half*) r->suh, mi, r->k, rows, xr, r->k, cs);
+        if (e != cudaSuccess) break;
+        gm.f16((const uint16_t*) xr, (const uint16_t*) wd, b.z, rows, r->n, r->k, r->n, 0.0f);
+        e = gk::rows_out(b.z, r->n, (const __half*) r->svh, mo, r->n, rows, Y + (size_t) t0 * ldy, ldy, cs);
+    }
+    if (e != cudaSuccess) { err = "prefill: " + name + ": EXL3 " + cudaGetErrorString(e); return false; }
+    return true;
+}
+
+// EXL3 routed expert on the prompt path: Dm[t] = down(silu(gate Xs[t]) * up Xs[t]) for the expert's ne gathered rows (fp16 Xs,
+// row stride N; fp32 Dm, row stride N).  W_hat decoded once per call, the rows in 512-row blocks.
+bool exl3_expert(Gemm& gm, int64_t l, int32_t e, const uint16_t* Xs, int64_t ne, float* Dm, int64_t N, std::string& err) {
+    namespace gk = strata::kernels::exl3;
+    const core::Exl3ExpertPair* p = core::exl3ops::pair((int) l, e);
+    if (p == nullptr || !core::exl3ops::ready()) { err = "prefill: EXL3 expert record missing"; return false; }
+    const core::exl3ops::PrefillBufs b = core::exl3ops::prefill_bufs();
+    const int ff = p->gate.n;
+    if (p->gate.k != N || p->up.n != ff || p->down.k != ff || p->down.n != N || ff > 4096 ||
+        (long long) 3 * ff * N > b.w_halfs) { err = "prefill: EXL3 expert shape"; return false; }
+    cudaStream_t cs = (cudaStream_t) gm.stream();
+    __half* wg = (__half*) b.w;
+    __half* wu = wg + (size_t) ff * N;
+    __half* wdn = wu + (size_t) ff * N;
+    __half* xr = (__half*) b.xr;
+    const gk::HeadMap id;
+    cudaError_t c = gk::decode_matrix(p->gate.trellis, p->gate.k, p->gate.n, p->gate.k2, p->gate.cb, wg, cs, true);
+    if (c == cudaSuccess) c = gk::decode_matrix(p->up.trellis, p->up.k, p->up.n, p->up.k2, p->up.cb, wu, cs, true);
+    if (c == cudaSuccess) c = gk::decode_matrix(p->down.trellis, p->down.k, p->down.n, p->down.k2, p->down.cb, wdn, cs, true);
+    for (int64_t t0 = 0; c == cudaSuccess && t0 < ne; t0 += core::exl3ops::kPrefillRows) {
+        const int rows = (int) std::min<int64_t>(core::exl3ops::kPrefillRows, ne - t0);
+        float* G = b.mid;
+        float* U = G + (size_t) core::exl3ops::kPrefillRows * 4096;
+        float* H = U + (size_t) core::exl3ops::kPrefillRows * 4096;
+        const core::Exl3Record* rr[2] = {&p->gate, &p->up};
+        const __half* ww[2] = {wg, wu};
+        float* oo[2] = {G, U};
+        for (int q = 0; q < 2 && c == cudaSuccess; ++q) {
+            c = gk::rows_in(Xs + (size_t) t0 * N, 0, nullptr, N, (const __half*) rr[q]->suh, id, (int) N, rows, xr, N, cs);
+            if (c != cudaSuccess) break;
+            gm.f16((const uint16_t*) xr, (const uint16_t*) ww[q], b.z, rows, ff, N, ff, 0.0f);
+            c = gk::rows_out(b.z, ff, (const __half*) rr[q]->svh, id, ff, rows, oo[q], ff, cs);
+        }
+        if (c == cudaSuccess) c = gk::swiglu(G, ff, U, ff, H, ff, ff, rows, cs);
+        if (c == cudaSuccess) c = gk::rows_in(H, 2, nullptr, ff, (const __half*) p->down.suh, id, ff, rows, xr, ff, cs);
+        if (c != cudaSuccess) break;
+        gm.f16((const uint16_t*) xr, (const uint16_t*) wdn, b.z, rows, N, ff, N, 0.0f);
+        c = gk::rows_out(b.z, N, (const __half*) p->down.svh, id, (int) N, rows, Dm + (size_t) t0 * N, N, cs);
+    }
+    if (c != cudaSuccess) { err = std::string("prefill: EXL3 expert: ") + cudaGetErrorString(c); return false; }
+    return true;
+}
+
+bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+    if (w->native_type == core::kExl3Type) return exl3_proj(gm, w, X, false, nullptr, Y, T, name, err, ldy, ldx);
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
@@ -2833,6 +2909,8 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
+    if (w->native_type == core::kExl3Type)   // Ember's indexer projections are EXL3 records (X: BF16 hi [+ lo], or FP16)
+        return exl3_proj(gm, w, X, !x_f16, x_f16 ? nullptr : X_lo, Y, T, name, err, ldy, ldx);
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
     if (w->q8_scale != nullptr) {
@@ -5472,6 +5550,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // a ring slot or the peer's), which STRATA_MMQ_DIRECT reads in place
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
+                            if (core::exl3_active()) {   // EXL3: the expert's records from the pair table (all resident)
+                                (void) blob_dev; (void) cslot;
+                                const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+                                pt.mark(kPfGemmGU, cs);
+                                if (!exl3_expert(m.gemm, l, e, m.Xs + o0 * N, ne, m.Dm + o0 * N, N, err)) return false;
+                                if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                return true;
+                            }
 #if STRATA_EXPERT_NIBBLE_BUILT
                             if (nib_l.on && (!use_mmq || direct || wmma_l || cslot < 0 || !lay.native ||
                                              mmq_gub != (size_t) core::nibble::kRows * nib_l.raw_gu_row ||
@@ -5618,10 +5704,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return true;
                             }
                             const int q = (int) (j % DQ);
-                            if (core::exl3_active()) {   // exl3-port M4a: the EXL3 expert decode is not wired yet
-                                err = core::Exl3Model::not_wired("prefill", "routed experts");
-                                return false;
-                            } else if (lay.native) {
+                            if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
@@ -6773,9 +6856,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             if (fp16_l) {
                 if (j == 0 || ents[j - 1].e != e) {   // the expert's FP16 matrices, once (run_impl's dequant)
                     dq = (dq + 1) % DQ;
-                    if (core::exl3_active()) {   // exl3-port M4a: the EXL3 expert decode is not wired yet
-                        err = core::Exl3Model::not_wired("prefill", "routed experts");
-                        return false;
+                    if (core::exl3_active()) {
+                        // EXL3: nothing to dequantize here; exl3_expert decodes the records per entry below
                     } else if (lay.native) {
                         const auto& f = lay.fmt[(size_t) l];
                         strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
@@ -6794,10 +6876,14 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 const int64_t o = ents[j].r0 - gp.r0, nr = ents[j].nr;
                 gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
                 pt.mark(kPfGemmGU, cs);
+                if (core::exl3_active()) {
+                    if (!exl3_expert(m.gemm, l, e, m.Xs + o * N, nr, m.Dm + o * N, N, err)) return false;
+                } else {
                 m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * (2 * kFF), nr, (2 * kFF), N);
                 swiglu_interleaved(m.GU + o * (2 * kFF), m.Hh + o * kFF, nr, cs);
                 pt.mark(kPfGemmD, cs);
                 m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
+                }
                 if (j + 1 < gp.j1) continue;
                 pt.mark(kPfCombine, cs);
                 moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,

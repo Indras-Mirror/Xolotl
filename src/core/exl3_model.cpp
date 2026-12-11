@@ -436,4 +436,20 @@ bool Exl3Model::upload_experts(ExpertCache& cache, std::string& err) {
     return true;
 }
 
+void Exl3Model::set_v_head_maps(int n_k, int n_v, int d_k, int d_v) {
+    if (n_k <= 0 || n_v == n_k || n_v % n_k) return;   // no reorder when every K head has one V head
+    const int r = n_v / n_k;
+    auto ends = [](const std::string& a, const char* b) {
+        const size_t n = std::strlen(b);
+        return a.size() >= n && a.compare(a.size() - n, n, b) == 0;
+    };
+    for (auto& d : dense_) {
+        Exl3Record& rec = d.rec;
+        rec.map_nk = n_k; rec.map_r = r; rec.map_d = d_v;
+        if (ends(d.name, ".attn_qkv.weight")) rec.out_off = 2 * n_k * d_k;
+        else if (ends(d.name, ".attn_gate.weight")) rec.out_off = 0;
+        else if (ends(d.name, ".ssm_out.weight")) rec.in_off = 0;
+    }
+}
+
 }  // namespace strata::core

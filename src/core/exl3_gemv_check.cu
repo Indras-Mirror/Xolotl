@@ -79,6 +79,15 @@ static bool one(const std::string& dir) {
         const double e = rel_l1(y.data(), yr.data(), y.size());
         std::printf("  linear rows=%d: rel L1 %.3e %s\n", rows, e, e < 1e-3 ? "PASS" : "FAIL");
         ok = ok && e < 1e-3;
+        {   // by-value jobs (graph-capture path): must equal the device-array path bit for bit
+            std::vector<uint16_t> yv(y.size());
+            CK(cudaMemset(d_y, 0, y.size() * 2));
+            CK(gk::grouped_linear_v(&j, 1, rows, d_s, 0)); CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(yv.data(), d_y, yv.size() * 2, cudaMemcpyDeviceToHost));
+            size_t dv = 0; for (size_t i = 0; i < yv.size(); ++i) dv += yv[i] != y[i];
+            std::printf("  linear_v rows=%d: %s (%zu differ)\n", rows, dv ? "FAIL" : "PASS", dv);
+            ok = ok && dv == 0;
+        }
         cudaFree(d_x); cudaFree(d_y); cudaFree(d_s); cudaFree(d_j);
     }
     // timing: 16 jobs (8 experts x gate+up) of this matrix, rows 1 and 8
