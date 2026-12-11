@@ -65,6 +65,7 @@ inline void moe_expert_lists(const std::vector<int32_t> & ids, int64_t K, int64_
 // Index tensors the graph reads: all constant (selection is not differentiated).
 struct MoeIndex {
     ggml_tensor * wsel = nullptr;                 // I32 [K*T]: flat index t*E + expert, for get_rows on probs
+    ggml_tensor * ids = nullptr;                  // I32 [K, T]: the experts themselves (moe_ffn_mmid)
     std::vector<ggml_tensor *> tok, pair;         // per expert: I32 [ne]; empty experts have nullptr
     // the same lists concatenated in expert order (one gather / one scatter for the whole layer)
     ggml_tensor * tok_all = nullptr, * pair_all = nullptr;   // I32 [K*T]
@@ -113,12 +114,13 @@ inline MoeIndex moe_make_index(ggml_context * c, const std::vector<int32_t> & id
 // -> [n_embd, T]
 inline ggml_tensor * moe_ffn(ggml_context * c, ggml_tensor * cur, ggml_tensor * gate_inp,
                              ggml_tensor * up_exps, ggml_tensor * gate_exps, ggml_tensor * down_exps,
-                             const MoeIndex & ix, bool norm_w, float w_scale) {
+                             const MoeIndex & ix, bool norm_w, float w_scale, ggml_tensor * logits = nullptr) {
     const int64_t n_embd = cur->ne[0], T = cur->ne[1];
     const int64_t E = gate_inp->ne[1], K = ix.wsel->ne[0] / T;
     const int64_t n_ff = up_exps->ne[1];
 
-    ggml_tensor * probs = ggml_soft_max(c, ggml_mul_mat(c, gate_inp, cur));      // [E, T]
+    // logits: the router output when the caller adds to it (a router LoRA, Qwen4 heal); default gate_inp^T cur
+    ggml_tensor * probs = ggml_soft_max(c, logits ? logits : ggml_mul_mat(c, gate_inp, cur));      // [E, T]
     ggml_tensor * w = ggml_get_rows(c, ggml_reshape_2d(c, probs, 1, E * T), ix.wsel);
     w = ggml_reshape_2d(c, w, K, T);
     if (norm_w) w = ggml_div(c, w, ggml_clamp(c, ggml_sum_rows(c, w), 6.103515625e-5f, INFINITY));
@@ -168,6 +170,28 @@ inline ggml_tensor * moe_ffn(ggml_context * c, ggml_tensor * cur, ggml_tensor * 
         routed = routed ? ggml_add(c, routed, sc) : sc;
     }
     return routed;
+}
+
+// The same routed FFN with expert-batched kernels: three GGML_OP_MUL_MAT_ID (+ MUL_MAT_ID_BACK in the backward, CUDA
+// kernel ggml-cuda/mmid-back.cu) instead of 3 matmuls per expert and a concat tree - ~20 graph nodes instead of
+// ~4 * E.  ids: I32 [K, T] (expert per (k, t)): host routing or ggml_top_k in the graph (no gradient through the
+// selection, as before).  Experts frozen (no grad to *_exps).
+inline ggml_tensor * moe_ffn_mmid(ggml_context * c, ggml_tensor * cur, ggml_tensor * gate_inp,
+                                  ggml_tensor * up_exps, ggml_tensor * gate_exps, ggml_tensor * down_exps,
+                                  ggml_tensor * ids, bool norm_w, float w_scale, ggml_tensor * logits = nullptr) {
+    const int64_t n_embd = cur->ne[0], T = cur->ne[1];
+    const int64_t E = gate_inp->ne[1], K = ids->ne[0];
+    ggml_tensor * probs = ggml_soft_max(c, logits ? logits : ggml_mul_mat(c, gate_inp, cur));      // [E, T]
+    ggml_tensor * w = ggml_reshape_2d(c, ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, E, T), ids), K, T);   // batched gather
+    if (norm_w) w = ggml_div(c, w, ggml_clamp(c, ggml_sum_rows(c, w), 6.103515625e-5f, INFINITY));
+    if (w_scale != 0.0f && w_scale != 1.0f) w = ggml_scale(c, w, w_scale);
+    ggml_tensor * x3 = ggml_reshape_3d(c, cur, n_embd, 1, T);
+    ggml_tensor * g = ggml_mul_mat_id(c, gate_exps, x3, ids);                                     // [ff, K, T]
+    ggml_tensor * u = ggml_mul_mat_id(c, up_exps, x3, ids);
+    ggml_tensor * d = ggml_mul_mat_id(c, down_exps, ggml_mul(c, ggml_silu(c, g), u), ids);       // [D, K, T]
+    d = ggml_mul(c, d, ggml_repeat_4d(c, ggml_reshape_3d(c, ggml_cont(c, w), 1, K, T), n_embd, K, T, 1));
+    ggml_tensor * s = ggml_sum_rows(c, ggml_cont(c, ggml_permute(c, d, 1, 0, 2, 3)));            // [1, D, T]
+    return ggml_reshape_2d(c, s, n_embd, T);
 }
 
 }  // namespace xolotl::train

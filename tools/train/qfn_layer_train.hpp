@@ -18,6 +18,7 @@
 #include "gdn_train.hpp"
 
 #include <cmath>
+#include <unordered_map>
 
 namespace xolotl::train {
 
@@ -43,9 +44,25 @@ struct QfnLayer {
 };
 
 // y = W^T x (+ adapter): the adapter is applied to a frozen base, exactly as llama.cpp's --lora does.
+// Frozen LoRA stack (QH_FROZEN_LST, 11 Dec): deltas added to every projection whose weight tensor is registered, no
+// gradients; B already carries the scale (LST1 export convention).  The teacher with an add-on (Sparkle+Unbound) and a
+// student whose add-on stays frozen beside the trainable heal adapters both go through here.
+struct FrozenLora { ggml_tensor * a = nullptr; ggml_tensor * b = nullptr; };
+inline std::unordered_map<const ggml_tensor *, FrozenLora> & g_frozen() {
+    static std::unordered_map<const ggml_tensor *, FrozenLora> m;
+    return m;
+}
+inline ggml_tensor * frozen_add(ggml_context * c, const ggml_tensor * W, ggml_tensor * x, ggml_tensor * y) {
+    auto & m = g_frozen();
+    if (m.empty()) return y;
+    auto it = m.find(W);
+    if (it == m.end()) return y;
+    return ggml_add(c, y, ggml_mul_mat(c, it->second.b, ggml_mul_mat(c, it->second.a, x)));
+}
+
 inline ggml_tensor * qfn_linear(ggml_context * c, ggml_tensor * W, ggml_tensor * x,
                                 ggml_tensor * A, ggml_tensor * B, float alpha, int64_t rank) {
-    ggml_tensor * y = ggml_mul_mat(c, W, x);
+    ggml_tensor * y = frozen_add(c, W, x, ggml_mul_mat(c, W, x));
     if (A && B) y = ggml_add(c, y, ggml_scale(c, ggml_mul_mat(c, B, ggml_mul_mat(c, A, x)), alpha / (float) rank));
     return y;
 }
