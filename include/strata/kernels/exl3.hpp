@@ -77,6 +77,12 @@ cudaError_t rows_in(const void* x, int x_kind, const uint16_t* x_lo, long long l
 cudaError_t rows_out(const float* z, long long ldz, const __half* svh, HeadMap m, int n, int rows, float* y, long long ldy,
                      cudaStream_t stream);
 
+/// The record's EFFECTIVE weight rows n0..n1 (multiples of 128) as GGUF Q8_0 blocks: W_eff[o][i] with y = W_eff x exactly the
+/// linear's map (Hadamards and scales folded in), written to q8_out at row n0 (row = k/32 blocks of 34 bytes).  scratch: (n1-n0)*k
+/// halfs.  For a draft head that needs GGUF rows (DFlash2) from an EXL3 lm_head.
+cudaError_t effective_rows_q8_0(const uint16_t* trellis, const __half* suh, const __half* svh, int k, int n, int k2, int cb,
+                                int n0, int n1, __half* scratch, uint8_t* q8_out, cudaStream_t stream);
+
 /// One EXL3 record in a converter blob (tools/exl3/ember_to_xolotl.py): 16-byte header {"EXL3", u16 k2, u16 cb, u32 k,
 /// u32 n}, suh f16[k], svh f16[n], trellis, padded to 256 bytes.  An expert blob = gate | up | down records.
 __host__ __device__ inline size_t record_bytes(int k, int n, int k2) {

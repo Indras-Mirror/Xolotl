@@ -245,8 +245,43 @@ __global__ void rows_out_kernel(const float* z, long long ldz, const __half* svh
     y[(size_t) t * ldy + m(i)] = hadamard128_block(z[(size_t) t * ldz + i], sm) * __half2float(svh[i]);
 }
 
-__global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, bool tr) {
-    const int tk = blockIdx.y, tn = blockIdx.x, lane = threadIdx.x;
+// effective weight rows (head shim): w[o][i] = H128(w[o][chunk])[i] * suh[i], in place.  grid (k/128, rows), block 128
+__global__ void eff_rows_kernel(__half* w, int k, const __half* suh) {
+    __shared__ float sm[128];
+    const int i = blockIdx.x * 128 + threadIdx.x;
+    __half* row = w + (size_t) blockIdx.y * k;
+    row[i] = __float2half_rn(hadamard128_block(__half2float(row[i]), sm) * __half2float(suh[i]));
+}
+
+// effective weight columns: within each 128-row block, w[o][c] = svh[n0 + o] * sum_o' H[o][o'] w[o'][c].  grid (k/32, rows/128)
+__global__ void eff_cols_kernel(__half* w, int k, const __half* svh, int n0) {
+    __shared__ float sm[128];
+    const int o = blockIdx.y * 128 + threadIdx.x;
+    const float sv = __half2float(svh[n0 + o]);
+    for (int c = blockIdx.x * 32; c < blockIdx.x * 32 + 32; ++c) {
+        const float v = hadamard128_block(__half2float(w[(size_t) o * k + c]), sm);
+        __syncthreads();
+        w[(size_t) o * k + c] = __float2half_rn(v * sv);
+    }
+}
+
+// fp16 rows -> GGUF Q8_0 blocks (f16 d, 32 x int8), one warp per block of 32
+__global__ void rows_q8_0_kernel(const __half* w, long long n_blocks, uint8_t* out) {
+    const long long b = (long long) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (b >= n_blocks) return;
+    const float v = __half2float(w[b * 32 + lane]);
+    float m = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
+    const float d = m / 127.0f;
+    const int q = d > 0.0f ? __float2int_rn(v / d) : 0;
+    uint8_t* blk = out + b * 34;
+    if (lane == 0) *(__half*) blk = __float2half_rn(d);
+    blk[2 + lane] = (uint8_t) (int8_t) q;
+}
+
+__global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, bool tr, int tn0 = 0) {
+    const int tk = blockIdx.y, tn = blockIdx.x + tn0, lane = threadIdx.x;
     const int tns = n >> 4, tw = tile_u16(k2);
     const uint16_t* t = trellis + ((size_t) tk * tns + tn) * tw;
 #pragma unroll
@@ -255,7 +290,7 @@ __global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int
         const int r = 2 * (lane & 3) + (q & 1) + ((q & 2) ? 8 : 0);
         const int c = (lane >> 2) + ((q & 4) ? 8 : 0);
         const __half v = __float2half_rn(decode_code(window(t, tw >> 1, ring_end(i, k2)), cb));
-        if (tr) w[(size_t) (tn * 16 + c) * k + tk * 16 + r] = v;
+        if (tr) w[(size_t) ((tn - tn0) * 16 + c) * k + tk * 16 + r] = v;
         else w[(size_t) (tk * 16 + r) * n + tn * 16 + c] = v;
     }
 }
@@ -517,6 +552,18 @@ cudaError_t rows_out(const float* z, long long ldz, const __half* svh, HeadMap m
     if (rows <= 0) return cudaSuccess;
     if (n % 128 || rows > 65535) return cudaErrorInvalidValue;
     rows_out_kernel<<<dim3(n / 128, rows), 128, 0, stream>>>(z, ldz, svh, m, y, ldy);
+    return cudaGetLastError();
+}
+
+cudaError_t effective_rows_q8_0(const uint16_t* trellis, const __half* suh, const __half* svh, int k, int n, int k2, int cb,
+                                int n0, int n1, __half* scratch, uint8_t* q8_out, cudaStream_t stream) {
+    if (k % 128 || n % 128 || n0 % 128 || n1 % 128 || n0 < 0 || n1 > n || n1 <= n0 || (n1 - n0) > 65535) return cudaErrorInvalidValue;
+    const int rows = n1 - n0;
+    decode_kernel<<<dim3(rows / 16, k / 16), 32, 0, stream>>>(trellis, k, n, k2, cb, scratch, true, n0 / 16);
+    eff_rows_kernel<<<dim3(k / 128, rows), 128, 0, stream>>>(scratch, k, suh);
+    eff_cols_kernel<<<dim3(k / 32, rows / 128), 128, 0, stream>>>(scratch, k, svh, n0);
+    const long long nb = (long long) rows * k / 32;
+    rows_q8_0_kernel<<<(unsigned) ((nb + 7) / 8), 256, 0, stream>>>(scratch, nb, q8_out + (size_t) n0 * (k / 32) * 34);
     return cudaGetLastError();
 }
 

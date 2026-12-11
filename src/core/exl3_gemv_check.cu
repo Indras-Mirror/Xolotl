@@ -90,6 +90,40 @@ static bool one(const std::string& dir) {
         }
         cudaFree(d_x); cudaFree(d_y); cudaFree(d_s); cudaFree(d_j);
     }
+    if (k % 128 == 0 && n % 128 == 0) {   // effective_rows_q8_0 (DFlash2 head shim): y = W_eff x vs the linear
+        std::vector<float> xf(k), yl(n);
+        unsigned s = 777u;
+        for (auto& v : xf) { s = s * 1664525u + 1013904223u; v = (float) (((s >> 8) / 16777216.0 - 0.5) * 2.0); }
+        float *d_xf, *d_yl, *d_sc; uint8_t* d_q; __half* d_h;
+        const int chunk = std::min(n, 4096);
+        CK(cudaMalloc(&d_xf, k * 4)); CK(cudaMalloc(&d_yl, n * 4)); CK(cudaMalloc(&d_q, (size_t) n * (k / 32) * 34));
+        CK(cudaMalloc(&d_h, (size_t) chunk * k * 2)); CK(cudaMalloc(&d_sc, (size_t) (k + n) * 4));
+        CK(cudaMemcpy(d_xf, xf.data(), k * 4, cudaMemcpyHostToDevice));
+        gk::Job j; j.trellis = d_tr; j.suh = (const __half*) d_suh; j.svh = (const __half*) d_svh; j.xf = d_xf; j.yf = d_yl;
+        j.k = k; j.n = n; j.k2 = k2; j.cb = cb; j.x_stride = k; j.y_stride = n;
+        gk::assign_scratch(&j, 1, 1);
+        CK(gk::grouped_linear_v(&j, 1, 1, d_sc, 0));
+        for (int n0 = 0; n0 < n; n0 += chunk)
+            CK(gk::effective_rows_q8_0(d_tr, (const __half*) d_suh, (const __half*) d_svh, k, n, k2, cb, n0, std::min(n, n0 + chunk), d_h, d_q, 0));
+        CK(cudaDeviceSynchronize());
+        std::vector<uint8_t> q((size_t) n * (k / 32) * 34);
+        CK(cudaMemcpy(yl.data(), d_yl, n * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(q.data(), d_q, q.size(), cudaMemcpyDeviceToHost));
+        double num = 0, den = 0;
+        for (int o = 0; o < n; ++o) {
+            double acc = 0;
+            for (int b = 0; b < k / 32; ++b) {
+                const uint8_t* blk = q.data() + ((size_t) o * (k / 32) + b) * 34;
+                uint16_t dh; std::memcpy(&dh, blk, 2);
+                const double d = ref::f16_to_double(dh);
+                for (int i = 0; i < 32; ++i) acc += d * (int8_t) blk[2 + i] * xf[b * 32 + i];
+            }
+            num += std::fabs(acc - yl[o]); den += std::fabs(yl[o]);
+        }
+        const double e = den > 0 ? num / den : 0;
+        std::printf("  effective Q8_0 rows vs linear: rel L1 %.3e %s\n", e, e < 1e-2 ? "PASS" : "FAIL");
+        ok = ok && e < 1e-2;
+        cudaFree(d_xf); cudaFree(d_yl); cudaFree(d_q); cudaFree(d_h); cudaFree(d_sc);
+    }
     // timing: 16 jobs (8 experts x gate+up) of this matrix, rows 1 and 8
     if (k == 2048 && n == 512) {
         for (int rows : {1, 8}) {
