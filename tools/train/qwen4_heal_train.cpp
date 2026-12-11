@@ -155,6 +155,11 @@ struct GpuModel {
     std::vector<Exp> exps;                     // packed per layer (device)
     ggml_tensor * sg = nullptr, * su = nullptr, * sd = nullptr;   // F16 scratch [D, ff, E] / [ff, D, E]
     int64_t loaded_layer = -1;
+    // s10 (11 Dec): host-staged experts are copied for the NEXT layer visit on a copy stream while this layer computes
+    // (double-buffered staging; QH_EXP_PREFETCH=0 = the old synchronous copy).  Direction follows the visit order
+    // (forward l+1, recompute/backward l-1).
+    bool exp_pf = false; void * st2[3] = { nullptr, nullptr, nullptr }; void * st1[3] = { nullptr, nullptr, nullptr };
+    int64_t pf_layer[2] = { -1, -1 }; int pf_set_of_loaded = 0; cudaStream_t pf_cs = nullptr; cudaEvent_t pf_ev[2] = {};
     const uint8_t * map = nullptr;            // mmap of the GGUF (embedding + PLE rows)
     size_t map_len = 0;
 
@@ -299,6 +304,16 @@ struct GpuModel {
             if (cudaMalloc(&stg, mx) != cudaSuccess || cudaMalloc(&stu, mx) != cudaSuccess || cudaMalloc(&std_, mx) != cudaSuccess) {
                 std::fprintf(stderr, "expert staging alloc failed\n"); return false;
             }
+            exp_pf = !std::getenv("QH_EXP_PREFETCH") || atoi(std::getenv("QH_EXP_PREFETCH"));
+            if (exp_pf && (cudaMalloc(&st2[0], mx) != cudaSuccess || cudaMalloc(&st2[1], mx) != cudaSuccess || cudaMalloc(&st2[2], mx) != cudaSuccess ||
+                           cudaStreamCreateWithFlags(&pf_cs, cudaStreamNonBlocking) != cudaSuccess ||
+                           cudaEventCreateWithFlags(&pf_ev[0], cudaEventDisableTiming) != cudaSuccess ||
+                           cudaEventCreateWithFlags(&pf_ev[1], cudaEventDisableTiming) != cudaSuccess)) {
+                std::fprintf(stderr, "[model] expert prefetch: no VRAM for a 2nd staging set - synchronous staging\n");
+                exp_pf = false;
+            }
+            st1[0] = stg; st1[1] = stu; st1[2] = std_;
+            if (exp_pf) std::printf("[model] expert prefetch ON: 2 x %.2f GiB staging, next layer copied during compute\n", 3.0 * mx / 1073741824.0);
         }
         ggml_init_params sp = { 4 * ggml_tensor_overhead(), nullptr, true };
         sctx = ggml_init(sp);
@@ -319,6 +334,7 @@ struct GpuModel {
             if (!ggml_backend_alloc_ctx_tensors(bctx, be)) { std::fprintf(stderr, "BF16 staging: VRAM\n"); return false; }
             cudaFree(stg); cudaFree(stu); cudaFree(std_);
             stg = bg->data; stu = bu->data; std_ = bd->data;
+            exp_pf = false;
             bbe = be;
         }
         std::printf("[model] dense %.2f GiB + experts packed %.2f GiB (%s) + F16 scratch %.2f GiB on the GPU\n",
@@ -337,7 +353,22 @@ struct GpuModel {
         const Exp & e = exps[(size_t) l];
         cudaDeviceSynchronize();
         const void * pg = e.gate, * pu = e.up, * pd = e.down;
-        if (host_exp) {
+        int set_used = -1;
+        if (host_exp && exp_pf) {
+            for (int k = 0; k < 2; ++k) if (pf_layer[k] == l) set_used = k;
+            if (set_used >= 0) {
+                cudaEventSynchronize(pf_ev[set_used]);
+            } else {                                   // not prefetched (first visit / turnaround): copy now, into set 0
+                set_used = 0;
+                void ** d = set_used ? st2 : st1;
+                cudaMemcpy(d[0], e.hg, e.bg, cudaMemcpyHostToDevice);
+                cudaMemcpy(d[1], e.hu, e.bu, cudaMemcpyHostToDevice);
+                cudaMemcpy(d[2], e.hd, e.bd, cudaMemcpyHostToDevice);
+                pf_layer[0] = l;
+            }
+            void ** d = set_used ? st2 : st1;
+            pg = d[0]; pu = d[1]; pd = d[2];
+        } else if (host_exp) {
             cudaMemcpy(stg, e.hg, e.bg, cudaMemcpyHostToDevice);
             cudaMemcpy(stu, e.hu, e.bu, cudaMemcpyHostToDevice);
             cudaMemcpy(std_, e.hd, e.bd, cudaMemcpyHostToDevice);
@@ -359,7 +390,23 @@ struct GpuModel {
         strata::kernels::iq_dequant_f16(e.td, pd, e.nd, (uint16_t *) sd->data, nullptr);
         }
         cudaDeviceSynchronize();
+        const int64_t prev = loaded_layer;
         loaded_layer = l;
+        if (host_exp && exp_pf && set_used >= 0) {     // the other set is free now: copy the predicted next layer into it
+            const int64_t nl = (int64_t) exps.size();
+            const int64_t nx = (prev < 0 || l > prev) ? (l + 1 < nl ? l + 1 : l - 1) : (l > 0 ? l - 1 : l + 1);
+            const int k = 1 - set_used;
+            if (nx >= 0 && nx < nl && nx != l) {
+                const Exp & x = exps[(size_t) nx];
+                void ** d = k ? st2 : st1;
+                cudaMemcpyAsync(d[0], x.hg, x.bg, cudaMemcpyHostToDevice, pf_cs);
+                cudaMemcpyAsync(d[1], x.hu, x.bu, cudaMemcpyHostToDevice, pf_cs);
+                cudaMemcpyAsync(d[2], x.hd, x.bd, cudaMemcpyHostToDevice, pf_cs);
+                cudaEventRecord(pf_ev[k], pf_cs);
+                pf_layer[k] = nx;
+            } else pf_layer[k] = -1;
+            pf_layer[set_used] = l;
+        }
     }
     // rows of a host tensor via the mmap, dequantized
     // host tensors held in RAM (QH_EMB_RAM): PLE n-gram rows are random 136-B reads into a 21.7 GB table - on the
