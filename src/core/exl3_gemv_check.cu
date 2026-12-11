@@ -219,7 +219,59 @@ static bool expert_test(const std::string& dir, int L) {
     return e < 1e-2 && extra == 0;
 }
 
+// --bench: the Ember dense shapes as the engine groups them (6 bpw mul1), random trellis, rows 1/4/8 -> us/call + GB/s
+static bool bench_dense() {
+    struct Sh { const char* name; int k, n, nj, per_layer; };
+    const Sh shs[] = {{"attn_qkv 2048->8192", 2048, 8192, 1, 1}, {"attn_gate 2048->4096", 2048, 4096, 1, 1},
+                      {"ssm_out 4096->2048", 4096, 2048, 1, 1}, {"shexp g+u 2048->512 x2", 2048, 512, 2, 1},
+                      {"shexp down 512->2048", 512, 2048, 1, 1}, {"attn_k/v 2048->512", 2048, 512, 1, 1},
+                      {"indexer k 2048->128", 2048, 128, 1, 1}};
+    const int k2 = 12, cb = 2;
+    for (const auto& sh : shs) {
+        const size_t trw = (size_t) (sh.k / 16) * (sh.n / 16) * 8 * k2;
+        std::vector<uint16_t> tr(trw * sh.nj), sv((size_t) sh.k + sh.n);
+        unsigned s = 99u;
+        for (auto& v : tr) { s = s * 1664525u + 1013904223u; v = (uint16_t) (s >> 16); }
+        for (auto& v : sv) v = ref::double_to_f16(0.01);
+        uint16_t *d_tr, *d_sv; float *d_x, *d_y, *d_s;
+        CK(cudaMalloc(&d_tr, tr.size() * 2)); CK(cudaMalloc(&d_sv, sv.size() * 2));
+        CK(cudaMemcpy(d_tr, tr.data(), tr.size() * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(d_sv, sv.data(), sv.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_x, (size_t) 8 * sh.k * 4)); CK(cudaMemset(d_x, 0, (size_t) 8 * sh.k * 4));
+        CK(cudaMalloc(&d_y, (size_t) 8 * sh.n * sh.nj * 4));
+        CK(cudaMalloc(&d_s, (size_t) 8 * sh.nj * (sh.k + 32 * (size_t) sh.n) * 4));
+        std::printf("%-26s", sh.name);
+        for (int rows : {1, 4, 8}) {
+            gk::Job js[8];
+            for (int i = 0; i < sh.nj; ++i) {
+                auto& j = js[i]; j = gk::Job{};
+                j.trellis = d_tr + (size_t) i * trw; j.suh = (const __half*) d_sv; j.svh = (const __half*) d_sv + sh.k;
+                j.xf = d_x; j.yf = d_y + (size_t) i * 8 * sh.n; j.k = sh.k; j.n = sh.n; j.k2 = k2; j.cb = cb; j.x_stride = sh.k; j.y_stride = sh.n;
+            }
+            gk::assign_scratch(js, sh.nj, rows);
+            // timed as the engine runs it: inside a CUDA graph (100 calls per graph, 10 launches)
+            cudaStream_t st; CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+            cudaGraph_t gr; cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            for (int it = 0; it < 100; ++it) gk::grouped_linear_v(js, sh.nj, rows, d_s, st);
+            CK(cudaStreamEndCapture(st, &gr)); CK(cudaGraphInstantiate(&ge, gr, 0));
+            CK(cudaGraphLaunch(ge, st)); CK(cudaStreamSynchronize(st));
+            cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+            cudaEventRecord(a, st);
+            for (int it = 0; it < 10; ++it) cudaGraphLaunch(ge, st);
+            cudaEventRecord(b, st); CK(cudaEventSynchronize(b));
+            float ms = 0; cudaEventElapsedTime(&ms, a, b);
+            const double us = ms * 1000.0 / 1000;
+            cudaGraphExecDestroy(ge); cudaGraphDestroy(gr); cudaStreamDestroy(st);
+            std::printf(" | r%d %6.1f us %4.0f GB/s S=%d", rows, us, tr.size() * 2 / us / 1e3, gk::split_k(js, sh.nj));
+        }
+        std::printf("\n");
+        cudaFree(d_tr); cudaFree(d_sv); cudaFree(d_x); cudaFree(d_y); cudaFree(d_s);
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--bench") return bench_dense() ? 0 : 1;
     if (argc >= 3) { bool ok = true; for (int L : {0, 20, 39}) ok = expert_test(argv[2], L) && ok; if (argc == 3 && std::string(argv[1]) == "-") return ok ? 0 : 1; }
     if (argc < 2) { std::fprintf(stderr, "usage: exl3_gemv_check <dump dir>\n"); return 2; }
     DIR* d = opendir(argv[1]); if (!d) return 2;

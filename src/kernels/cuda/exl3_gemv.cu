@@ -14,11 +14,14 @@
 #include "strata/kernels/exl3.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace strata::kernels::exl3 {
 namespace {
 
 constexpr int kWarpsMain = 4;   // k-slices per tile column (one warp each); 16 measured slower per window (16.5 vs 15.3 ms @16K)
+constexpr int kTargetBlocks = 1024;   // split-K target: ~8 blocks of 4 warps per SM on the 4090 (128 SMs)
+constexpr int kSplitMax = 32;
 
 // job sources: a device array, or the jobs by value in the kernel parameters (graph-capture safe: no device copy)
 struct JobsPtr {
@@ -31,19 +34,18 @@ struct JobsVal {
 };
 
 // codebook.cuh:69-103 - bit-exact: fp16 add / fma round once, as the host oracle does in double.
-__device__ __forceinline__ float decode_code(uint32_t w, int cb) {
+__device__ __forceinline__ __half decode_code_h(uint32_t w, int cb) {
     if (cb == 2) {
         w *= 0x83DCD12Du;
         const uint32_t bsum = __dp4a(w, 0x01010101u, 0u);
         const __half h = __ushort_as_half((unsigned short) (0x6400u + bsum));
-        const __half v = __hfma(h, __ushort_as_half((unsigned short) 0x1EEEu), __ushort_as_half((unsigned short) 0xC931u));
-        return __half2float(v);
+        return __hfma(h, __ushort_as_half((unsigned short) 0x1EEEu), __ushort_as_half((unsigned short) 0xC931u));
     }
     w = cb == 0 ? w * 89226354u + 64248484u : w * 0xCBAC1FEDu;
     w = (w & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    const __half v = __hadd(__ushort_as_half((unsigned short) (w & 0xFFFFu)), __ushort_as_half((unsigned short) (w >> 16)));
-    return __half2float(v);
+    return __hadd(__ushort_as_half((unsigned short) (w & 0xFFFFu)), __ushort_as_half((unsigned short) (w >> 16)));
 }
+__device__ __forceinline__ float decode_code(uint32_t w, int cb) { return __half2float(decode_code_h(w, cb)); }
 
 // end bit (exclusive) of ring position i: K*(i+1) for integer K, KA*(i+1) + (i+1)/2 for the half rates
 // (step_bits: KA + 1 on odd positions, exl3_dq.cuh:267-294)
@@ -104,10 +106,28 @@ __device__ __forceinline__ void lane_decode_words(const LaneWords& W, const Lane
     }
 }
 
-// the 8 decoded weights of this lane in tile t (positions 8*lane + q)
-__device__ __forceinline__ void lane_decode(const uint16_t* t, const LaneWin& L, int cb, float w[8]) {
-    lane_decode_words(lane_load(t, L), L, cb, w);
+__device__ __forceinline__ void lane_decode_words_h(const LaneWords& W, const LaneWin& L, int cb, __half w[8]) {
+    const uint64_t hi = ((uint64_t) W.a << 32) | W.b;
+    const uint64_t lo = ((uint64_t) W.c << 32) | W.d;
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int sh = L.s[q];
+        const uint64_t v = sh >= 64 ? hi >> (sh - 64) : (lo >> sh) | (hi << (64 - sh));
+        w[q] = decode_code_h((uint32_t) v & 0xFFFFu, cb);
+    }
 }
+
+__device__ __forceinline__ uint32_t h2u(__half a, __half b) {
+    return (uint32_t) __half_as_ushort(a) | ((uint32_t) __half_as_ushort(b) << 16);
+}
+
+// d += A(16x16 f16, row-major) * B(16x8 f16, col-major), fp32 accumulate
+__device__ __forceinline__ void mma_16816(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 
 constexpr int kUnroll = 4;   // tiles whose words a lane has in flight at once (the loop is load-latency bound otherwise)
 
@@ -137,77 +157,75 @@ __global__ void pre_kernel(const __grid_constant__ P jobs, int rows, float* scra
     const float xv = j.xf != nullptr ? j.xf[(size_t) r * j.x_stride + xi] : __half2float(j.x[(size_t) r * j.x_stride + xi]);
     const float v = xv * __half2float(j.suh[i]);
     const float h = hadamard128_block(v, sm);
-    scratch[j.scratch_off + (size_t) r * j.k + i] = h;
+    reinterpret_cast<__half*>(scratch + j.scratch_off)[(size_t) r * j.k + i] = __float2half_rn(h);   // fp16 xr (the MMA's B)
 }
 
-// grid (max_n/16, n_jobs), block 32 * kWarpsMain
-template <int R, class P>
-__global__ __launch_bounds__(32 * kWarpsMain) void main_kernel(const __grid_constant__ P jobs, float* scratch) {
-    __shared__ float red[kWarpsMain][R][16];
-    const Job j = jobs[blockIdx.y];
-    const int tn = blockIdx.x;
+// grid (max_n/16, S, n_jobs), block 32 * kWarpsMain.  Split-K: block (tn, s) sums k-tiles [s*ts, (s+1)*ts) of tile column tn
+// into its own partial z_s[r][n] (z = S partials of rows*n after xr); post_kernel adds the S partials (deterministic, no atomics).
+// v3: one m16n8k16 MMA per tile.  A lane's 8 decoded ring positions are exactly its A fragment of W_hat^T (m = tile column
+// lane/4 (+8), k = tile row 2(lane%4) + {0,1} (+8); reconstruct.cu's tensor-core order), B = 16 k x 8 batch rows of fp16 xr
+// (lane loads row lane/4), so rows 1..8 cost one MMA instead of 16 FMAs + 4 loads per row.
+template <class P>
+__global__ __launch_bounds__(32 * kWarpsMain) void main_kernel_t(const __grid_constant__ P jobs, int rows, float* scratch, int S) {
+    __shared__ float red[kWarpsMain][8][16];
+    const Job j = jobs[blockIdx.z];
+    const int tn = blockIdx.x, s = blockIdx.y;
     if (tn * 16 >= j.n) return;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int tks = j.k >> 4, tns = j.n >> 4, tw = tile_u16(j.k2), words = tw >> 1;
-    const float* xr = scratch + j.scratch_off;
-    // this lane's 8 ring positions -> (row, col) inside the tile
-    (void) words;
+    const int g = lane >> 2, c = lane & 3;
+    const int tks = j.k >> 4, tns = j.n >> 4, tw = tile_u16(j.k2);
+    const int ts = (tks + S - 1) / S, tk_lo = s * ts, tk_hi = min(tks, tk_lo + ts);
+    const __half* xh = reinterpret_cast<const __half*>(scratch + j.scratch_off);
+    const bool live = g < rows;
+    const uint32_t* xg = reinterpret_cast<const uint32_t*>(xh + (size_t) (live ? g : 0) * j.k + 2 * c);   // (x[2c], x[2c+1])
     const LaneWin L = lane_win(lane, j.k2);
-    const int r0 = 2 * (lane & 3);   // this lane's tile rows: r0, r0 + 1, r0 + 8, r0 + 9 (q & 3), columns lane/4 (+8 for q & 4)
-    float acc[R][2];
-#pragma unroll
-    for (int r = 0; r < R; ++r) acc[r][0] = acc[r][1] = 0.0f;
-    for (int tk0 = warp; tk0 < tks; tk0 += kWarpsMain * kUnroll) {
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int tk0 = tk_lo + warp; tk0 < tk_hi; tk0 += kWarpsMain * kUnroll) {
         LaneWords W[kUnroll];
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             const int tk = tk0 + u * kWarpsMain;
-            if (tk < tks) W[u] = lane_load(j.trellis + ((size_t) tk * tns + tn) * tw, L);
+            if (tk < tk_hi) W[u] = lane_load(j.trellis + ((size_t) tk * tns + tn) * tw, L);
         }
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             const int tk = tk0 + u * kWarpsMain;
-            if (tk >= tks) break;
-            float w[8];
-            lane_decode_words(W[u], L, j.cb, w);
-            const float* xk = xr + tk * 16 + r0;
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                const float* xx = xk + (size_t) r * j.k;
-                const float x0 = xx[0], x1 = xx[1], x8 = xx[8], x9 = xx[9];
-                acc[r][0] += w[0] * x0 + w[1] * x1 + w[2] * x8 + w[3] * x9;
-                acc[r][1] += w[4] * x0 + w[5] * x1 + w[6] * x8 + w[7] * x9;
-            }
+            if (tk >= tk_hi) break;
+            __half w[8];
+            lane_decode_words_h(W[u], L, j.cb, w);
+            // q: bit0 -> k+1, bit1 -> k+8, bit2 -> m+8.  A regs: (m g, k 2c..) (m g+8, k 2c..) (m g, k 2c+8..) (m g+8, k 2c+8..)
+            const uint32_t A[4] = {h2u(w[0], w[1]), h2u(w[4], w[5]), h2u(w[2], w[3]), h2u(w[6], w[7])};
+            const uint32_t b0 = live ? xg[tk * 8] : 0u, b1 = live ? xg[tk * 8 + 4] : 0u;   // k 2c.. and 2c+8.. (u32 = 2 halfs)
+            mma_16816(d, A, b0, b1);
         }
     }
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int c = 0; c < 2; ++c) {
-            float v = acc[r][c];
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-            if ((lane & 3) == 0) red[warp][r][(lane >> 2) + 8 * c] = v;
-        }
+    // C: d0,d1 = (m g, batch rows 2c, 2c+1), d2,d3 = (m g+8, rows 2c, 2c+1)
+    red[warp][2 * c][g] = d[0];
+    red[warp][2 * c + 1][g] = d[1];
+    red[warp][2 * c][g + 8] = d[2];
+    red[warp][2 * c + 1][g + 8] = d[3];
     __syncthreads();
-    if (threadIdx.x < 16 * R) {
-        const int r = threadIdx.x >> 4, c = threadIdx.x & 15;
-        float s = 0.0f;
+    if (threadIdx.x < 16 * rows) {
+        const int r = threadIdx.x >> 4, cc = threadIdx.x & 15;
+        float v = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWarpsMain; ++w) s += red[w][r][c];
-        scratch[j.scratch_off + (size_t) R * j.k + (size_t) r * j.n + tn * 16 + c] = s;   // z follows xr (rows*k)
+        for (int w = 0; w < kWarpsMain; ++w) v += red[w][r][cc];
+        // partial s follows xr (rows*k floats reserved): z_s = scratch_off + rows*k + (s*rows + r)*n
+        scratch[j.scratch_off + (size_t) rows * j.k + ((size_t) s * rows + r) * j.n + tn * 16 + cc] = v;
     }
 }
 
 // grid (max_n/128, n_jobs, rows), block 128
 template <class P>
-__global__ void post_kernel(const __grid_constant__ P jobs, int rows, const float* scratch) {
+__global__ void post_kernel(const __grid_constant__ P jobs, int rows, const float* scratch, int S) {
     __shared__ float sm[128];
     const Job j = jobs[blockIdx.y];
     const int nb = blockIdx.x * 128, r = blockIdx.z;
     if (nb >= j.n) return;
     const int i = nb + threadIdx.x;
-    const float v = scratch[j.scratch_off + (size_t) rows * j.k + (size_t) r * j.n + i];
+    const float* z = scratch + j.scratch_off + (size_t) rows * j.k + (size_t) r * j.n + i;
+    float v = 0.0f;
+    for (int s = 0; s < S; ++s) v += z[(size_t) s * rows * j.n];   // fixed order: deterministic
     const float h = hadamard128_block(v, sm);
     const float yv = h * __half2float(j.svh[i]);
     const int yi = j.out_map(i);
@@ -482,11 +500,30 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
     return cudaGetLastError();
 }
 
+int split_k(const Job* jobs, int n_jobs) {
+    if (n_jobs <= 0) return 1;
+    int max_n = 0, min_tks = 1 << 30;
+    for (int i = 0; i < n_jobs; ++i) { max_n = std::max(max_n, jobs[i].n); min_tks = std::min(min_tks, jobs[i].k >> 4); }
+    static const int cap = [] {   // XOLOTL_EXL3_SPLIT=N caps S (1 = the v2 one-block-per-column kernel), for A/B
+        const char* e = std::getenv("XOLOTL_EXL3_SPLIT");
+        return e != nullptr && std::atoi(e) > 0 ? std::min(kSplitMax, std::atoi(e)) : kSplitMax;
+    }();
+    static const long long target = [] {   // XOLOTL_EXL3_TARGET=N blocks (tuning)
+        const char* e = std::getenv("XOLOTL_EXL3_TARGET");
+        return e != nullptr && std::atoll(e) > 0 ? std::atoll(e) : (long long) kTargetBlocks;
+    }();
+    const long long base = (long long) (max_n / 16) * n_jobs;
+    int S = (int) std::min<long long>(cap, (target + base - 1) / std::max<long long>(1, base));
+    S = std::min(S, std::max(1, min_tks / kWarpsMain));   // every warp keeps >= 1 k-tile
+    return std::max(1, S);
+}
+
 size_t assign_scratch(Job* jobs, int n_jobs, int rows) {
+    const int S = split_k(jobs, n_jobs);
     size_t off = 0;
     for (int i = 0; i < n_jobs; ++i) {
         jobs[i].scratch_off = (long long) off;
-        off += (size_t) rows * (size_t) (jobs[i].k + jobs[i].n);
+        off += (size_t) rows * (size_t) (jobs[i].k + (size_t) S * jobs[i].n);
     }
     return off;
 }
@@ -503,19 +540,11 @@ cudaError_t launch_linear(const Job* jobs_host, const P& src, int n_jobs, int ro
         max_k = std::max(max_k, j.k);
         max_n = std::max(max_n, j.n);
     }
+    const int S = split_k(jobs_host, n_jobs);
     pre_kernel<P><<<dim3(max_k / 128, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch);
-    const dim3 g(max_n / 16, n_jobs), b(32 * kWarpsMain);
-    switch (rows) {
-        case 1: main_kernel<1, P><<<g, b, 0, stream>>>(src, scratch); break;
-        case 2: main_kernel<2, P><<<g, b, 0, stream>>>(src, scratch); break;
-        case 3: main_kernel<3, P><<<g, b, 0, stream>>>(src, scratch); break;
-        case 4: main_kernel<4, P><<<g, b, 0, stream>>>(src, scratch); break;
-        case 5: main_kernel<5, P><<<g, b, 0, stream>>>(src, scratch); break;
-        case 6: main_kernel<6, P><<<g, b, 0, stream>>>(src, scratch); break;
-        case 7: main_kernel<7, P><<<g, b, 0, stream>>>(src, scratch); break;
-        default: main_kernel<8, P><<<g, b, 0, stream>>>(src, scratch); break;
-    }
-    post_kernel<P><<<dim3(max_n / 128, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch);
+    const dim3 g(max_n / 16, S, n_jobs), b(32 * kWarpsMain);
+    main_kernel_t<P><<<g, b, 0, stream>>>(src, rows, scratch, S);
+    post_kernel<P><<<dim3(max_n / 128, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch, S);
     return cudaGetLastError();
 }
 }  // namespace

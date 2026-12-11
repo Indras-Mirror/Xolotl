@@ -44,7 +44,10 @@ struct Job {
     HeadMap in_map, out_map;     // x is read / y is written through these (identity unless off >= 0)
 };
 
-/// Sets every job's scratch_off and returns the fp32 scratch the grouped linear needs (rows * sum of (k + n)).
+/// Split-K factor the grouped linear uses for this job set (1..32; same jobs -> same S).
+int split_k(const Job* jobs_host, int n_jobs);
+
+/// Sets every job's scratch_off and returns the fp32 scratch the grouped linear needs (rows * sum of (k + S*n), S = split_k).
 /// Call before copying the jobs to the device.
 size_t assign_scratch(Job* jobs_host, int n_jobs, int rows);
 
