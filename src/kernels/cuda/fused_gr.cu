@@ -892,22 +892,34 @@ __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const floa
 }
 // ================================ hc read v4 down (Xolotl, STRATA_GR_V4=1 opt-in) ====================================
 // v3's down puts each (8-row group, stream) block over a WHOLE stream: 33 blocks a stream, each re-staging T x N activations
-// (R' * w_norm, 64 KB of shared memory at T 8: one block per SM) before its weight loads.  v4 tiles (256-column chunk,
-// V4_ROWS-row tile, stream): a block stages T x 256 (one column per thread, 8 KB), so many blocks share an SM and one block's
+// (R' * w_norm, 64 KB of shared memory at T 8: one block per SM) before its weight loads.  v4 tiles (512-column chunk,
+// V4_ROWS-row tile, stream): a block stages T x 512 (two columns per thread), so several blocks share an SM and one block's
 // staging overlaps another's weight reads; the last block of each (row tile, stream) adds the chunks' partials into v3's
 // S = 1 layout (part / ssg), so gr_up_v3_kernel<1> runs unchanged.  Same maths in another summation order (chunks).
-constexpr int V4_COLS = 256;
+// 12 Dec (v4b): NO global state.  The first v4 kept its chunk partials in __device__ arrays shared by every call, so two
+// reads in flight at once (verify + the MTP head's read, side streams) overwrote each other: the 29 GB's eval16 KL went
+// 0.077 -> 0.105.  Now the partials live in the call's own scratch (after v3's part / ssg; 512-column chunks so that
+// everything fits the T x D floats every caller provides) and the arrival counters in a per-scratch slot of a zeroed pool
+// (keyed host-side by (device, scratch pointer); each counter is reset by its last block, so a slot is always 0 between
+// calls).  No free slot -> v3 (deterministically per scratch pointer).
+constexpr int V4_COLS = 512;
+constexpr int V4_CPT = V4_COLS / THREADS;     // columns per thread (2)
 constexpr int V4_J = N / V4_COLS;             // chunks per stream
 constexpr int V4_RPW = 2;                     // rows per warp
 constexpr int V4_ROWS = WARPS * V4_RPW;       // rows per tile
 constexpr int V4_RT = LR / V4_ROWS;           // row tiles; tile V4_RT = the inject rows
-constexpr bool kV4Shape = THREADS == 256 && N % V4_COLS == 0 && LR % V4_ROWS == 0 && HC <= WARPS;
-__device__ float g_v4_part[HC * V4_J * kFusedGrMaxT * PR];
-__device__ float g_v4_ss[HC * V4_J * kFusedGrMaxT];
-__device__ unsigned int g_v4_cnt[HC * (V4_RT + 1)];
+constexpr int V4_CNT = HC * (V4_RT + 1);      // arrival counters per call
+constexpr int V4_SLOTS = 128;
+// scratch per token (floats): v3's part (2 halves' room) + ssg, then the chunk partials + chunk sums of squares
+constexpr int V4_SCRATCH_PER_T = HC * 2 * PR + HC * 2 + HC * V4_J * PR + HC * V4_J;
+constexpr bool kV4Shape = THREADS == 256 && V4_COLS % THREADS == 0 && V4_COLS / 8 == 2 * 32 && N % V4_COLS == 0 &&
+                          LR % V4_ROWS == 0 && HC <= WARPS && V4_SCRATCH_PER_T <= D;
+__device__ unsigned int g_v4_cnt_pool[V4_SLOTS * V4_CNT];
 
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
-__global__ void __launch_bounds__(THREADS) gr_down_v4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+__global__ void __launch_bounds__(THREADS) gr_down_v4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg,
+                                                            float* __restrict__ vpart, float* __restrict__ vss,
+                                                            unsigned int* __restrict__ vcnt) {
     __shared__ __align__(16) float xs[MAX_T][V4_COLS];
     __shared__ float red[WARPS][MAX_T];
     __shared__ int last;
@@ -919,11 +931,13 @@ __global__ void __launch_bounds__(THREADS) gr_down_v4_kernel(GrMulti m, float* _
     const size_t col0 = (size_t) c * N + (size_t) j * V4_COLS;
     const int nrows = inject ? (warp < HC ? 1 : 0) : V4_RPW;
     const uint16_t* wbase = inject ? m.a[0].w_inject : m.a[0].w_down;
-    uint4 wr[V4_RPW];
+    uint4 wr[V4_RPW][2];
 #pragma unroll
     for (int q = 0; q < V4_RPW; ++q) {
         const int row = inject ? warp : rt * V4_ROWS + warp * V4_RPW + q;
-        wr[q] = q < nrows ? __ldg(reinterpret_cast<const uint4*>(wbase + (size_t) row * D + col0) + lane) : make_uint4(0, 0, 0, 0);
+        const uint4* w4 = reinterpret_cast<const uint4*>(wbase + (size_t) row * D + col0);
+        wr[q][0] = q < nrows ? __ldg(w4 + lane) : make_uint4(0, 0, 0, 0);
+        wr[q][1] = q < nrows ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
     }
     float ss[MAX_T];
 #pragma unroll
@@ -931,10 +945,15 @@ __global__ void __launch_bounds__(THREADS) gr_down_v4_kernel(GrMulti m, float* _
         ss[k] = 0.0f;
         if (!EXACT_T && k >= T) continue;
         const FusedGrArgs& a = m.a[k];
-        float r = a.R[col0 + t];
-        if (a.apply) r = fmaf(a.bo_prev[(size_t) j * V4_COLS + t], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), r);
-        ss[k] = r * r;
-        xs[k][t] = r * a.w_norm[col0 + t];
+        const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+#pragma unroll
+        for (int u = 0; u < V4_CPT; ++u) {
+            const int col = t + u * THREADS;
+            float r = a.R[col0 + col];
+            if (a.apply) r = fmaf(a.bo_prev[(size_t) j * V4_COLS + col], gw, r);
+            ss[k] += r * r;
+            xs[k][col] = r * a.w_norm[col0 + col];
+        }
     }
     if (rt == 0) {
 #pragma unroll
@@ -948,24 +967,24 @@ __global__ void __launch_bounds__(THREADS) gr_down_v4_kernel(GrMulti m, float* _
     if (rt == 0 && t < T) {
         float sum = 0.0f;
         for (int w = 0; w < WARPS; ++w) sum += red[w][t];
-        g_v4_ss[((size_t) c * V4_J + j) * kFusedGrMaxT + t] = sum;
+        vss[((size_t) c * V4_J + j) * T + t] = sum;
     }
 #pragma unroll
     for (int q = 0; q < V4_RPW; ++q) {
         if (q >= nrows) break;
-        const Bf16x8 wv = unpack8(wr[q]);
+        const Bf16x8 wa = unpack8(wr[q][0]), wb = unpack8(wr[q][1]);
         const int prow = inject ? LR + warp : rt * V4_ROWS + warp * V4_RPW + q;
 #pragma unroll
         for (int k = 0; k < MAX_T; ++k) {
             if (!EXACT_T && k >= T) break;
-            const float v = warp_sum(dot8u_ptr(wv, &xs[k][lane * 8]));
-            if (lane == 0) g_v4_part[(((size_t) c * V4_J + j) * kFusedGrMaxT + k) * PR + prow] = v;
+            const float v = warp_sum(dot8u_ptr(wa, &xs[k][lane * 8]) + dot8u_ptr(wb, &xs[k][256 + lane * 8]));
+            if (lane == 0) vpart[(((size_t) c * V4_J + j) * T + k) * PR + prow] = v;
         }
     }
     __threadfence();
     __syncthreads();
     if (t == 0) {
-        unsigned int* cnt = g_v4_cnt + c * (V4_RT + 1) + rt;
+        unsigned int* cnt = vcnt + c * (V4_RT + 1) + rt;
         last = atomicAdd(cnt, 1u) == (unsigned) (V4_J - 1);
         if (last) atomicExch(cnt, 0u);
     }
@@ -978,15 +997,44 @@ __global__ void __launch_bounds__(THREADS) gr_down_v4_kernel(GrMulti m, float* _
         const int prow = inject ? LR + rr : rt * V4_ROWS + rr;
         float sum = 0.0f;
 #pragma unroll
-        for (int jj = 0; jj < V4_J; ++jj) sum += __ldcg(&g_v4_part[(((size_t) c * V4_J + jj) * kFusedGrMaxT + k) * PR + prow]);
+        for (int jj = 0; jj < V4_J; ++jj) sum += __ldcg(&vpart[(((size_t) c * V4_J + jj) * T + k) * PR + prow]);
         part[((size_t) k * HC + c) * PR + prow] = sum;
     }
     if (rt == 0 && t < T) {
         float sum = 0.0f;
 #pragma unroll
-        for (int jj = 0; jj < V4_J; ++jj) sum += __ldcg(&g_v4_ss[((size_t) c * V4_J + jj) * kFusedGrMaxT + t]);
+        for (int jj = 0; jj < V4_J; ++jj) sum += __ldcg(&vss[((size_t) c * V4_J + jj) * T + t]);
         ssg[t * HC + c] = sum;
     }
+}
+
+// the counter slot of one scratch pointer on the current device (-1: the pool is full -> v3)
+static int v4_slot(const void* scratch) {
+    struct Key { int dev; const void* p; };
+    static Key keys[V4_SLOTS];
+    static int used = 0;
+    static std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return -1; }
+    while (lock.test_and_set(std::memory_order_acquire)) {}
+    int slot = -1;
+    for (int i = 0; i < used; ++i)
+        if (keys[i].dev == dev && keys[i].p == scratch) { slot = i; break; }
+    if (slot < 0 && used < V4_SLOTS) { keys[used] = {dev, scratch}; slot = used++; }
+    lock.clear(std::memory_order_release);
+    return slot;
+}
+// slot's counters on the current device (g_v4_cnt_pool's address, looked up once per device); nullptr -> use v3
+static unsigned int* v4_counters(int slot) {
+    static unsigned int* pool[64] = {};
+    static bool failed[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
+    if (pool[dev] == nullptr && !failed[dev] &&
+        cudaGetSymbolAddress(reinterpret_cast<void**>(&pool[dev]), g_v4_cnt_pool) != cudaSuccess) {
+        cudaGetLastError(); pool[dev] = nullptr; failed[dev] = true;
+    }
+    return pool[dev] != nullptr ? pool[dev] + (size_t) slot * V4_CNT : nullptr;
 }
 
 // ================================ #315: split / staged - the same arithmetic, split differently ==================
@@ -2535,14 +2583,18 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
         static const bool v4_on = [] { const char* v = std::getenv("STRATA_GR_V4"); return v != nullptr && std::atoi(v) != 0; }();
         const dim3 g4(V4_J, V4_RT + 1, HC);
-        if (kV4Shape && v4_on && split == 1) {
-            if (n_tok == 1) gr_down_v4_kernel<1, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 2) gr_down_v4_kernel<2, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 3) gr_down_v4_kernel<3, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 4) gr_down_v4_kernel<4, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 5) gr_down_v4_kernel<5, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 6) gr_down_v4_kernel<6, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else gr_down_v4_kernel<kFusedGrMaxT, false><<<g4, THREADS, 0, st>>>(m, part, ssg);
+        const int slot = kV4Shape && v4_on && split == 1 ? v4_slot(xn_scratch) : -1;
+        if (slot >= 0 && v4_counters(slot) != nullptr) {
+            float* vpart = xn_scratch + (size_t) n_tok * (HC * 2 * PR + HC * 2);
+            float* vss = vpart + (size_t) n_tok * HC * V4_J * PR;
+            unsigned int* vcnt = v4_counters(slot);
+            if (n_tok == 1) gr_down_v4_kernel<1, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
+            else if (n_tok == 2) gr_down_v4_kernel<2, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
+            else if (n_tok == 3) gr_down_v4_kernel<3, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
+            else if (n_tok == 4) gr_down_v4_kernel<4, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
+            else if (n_tok == 5) gr_down_v4_kernel<5, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
+            else if (n_tok == 6) gr_down_v4_kernel<6, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
+            else gr_down_v4_kernel<kFusedGrMaxT, false><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
         } else if (split == 2) gr_down_v3_kernel<2><<<dim3(LR / WARPS + 1, HC * 2), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 1) gr_down_v3_kernel<1, 1, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 2) gr_down_v3_kernel<1, 2, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
