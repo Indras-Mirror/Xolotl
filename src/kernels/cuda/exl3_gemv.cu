@@ -171,10 +171,14 @@ __global__ __launch_bounds__(32 * kWarpsMain) void main_kernel_t(const __grid_co
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int tk0 = tk_lo + warp; tk0 < tk_hi; tk0 += kWarpsMain * kUnroll) {
         LaneWords W[kUnroll];
+        uint32_t B[kUnroll][2];   // issued with the weights (k 2c.. and 2c+8..; u32 = 2 halfs)
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             const int tk = tk0 + u * kWarpsMain;
             if (tk < tk_hi) W[u] = lane_load(j.trellis + ((size_t) tk * tns + tn) * tw, L);
+            const bool ok = live && tk < tk_hi;
+            B[u][0] = ok ? xg[tk * 8] : 0u;
+            B[u][1] = ok ? xg[tk * 8 + 4] : 0u;
         }
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
@@ -184,8 +188,7 @@ __global__ __launch_bounds__(32 * kWarpsMain) void main_kernel_t(const __grid_co
             lane_decode_words_h(W[u], L, j.cb, w);
             // q: bit0 -> k+1, bit1 -> k+8, bit2 -> m+8.  A regs: (m g, k 2c..) (m g+8, k 2c..) (m g, k 2c+8..) (m g+8, k 2c+8..)
             const uint32_t A[4] = {h2u(w[0], w[1]), h2u(w[4], w[5]), h2u(w[2], w[3]), h2u(w[6], w[7])};
-            const uint32_t b0 = live ? xg[tk * 8] : 0u, b1 = live ? xg[tk * 8 + 4] : 0u;   // k 2c.. and 2c+8.. (u32 = 2 halfs)
-            mma_16816(d, A, b0, b1);
+            mma_16816(d, A, B[u][0], B[u][1]);
         }
     }
     // C: d0,d1 = (m g, batch rows 2c, 2c+1), d2,d3 = (m g+8, rows 2c, 2c+1)
