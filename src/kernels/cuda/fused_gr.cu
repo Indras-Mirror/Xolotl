@@ -2583,18 +2583,13 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
         static const bool v4_on = [] { const char* v = std::getenv("STRATA_GR_V4"); return v != nullptr && std::atoi(v) != 0; }();
         const dim3 g4(V4_J, V4_RT + 1, HC);
-        const int slot = kV4Shape && v4_on && split == 1 ? v4_slot(xn_scratch) : -1;
+        // v4b only pays at 7-8 tokens (nsys, Ember DF2 windows: T 8 down 23.2 -> 15.2 us; T <= 6 it is 0.2-0.8 us SLOWER than v3)
+        const int slot = kV4Shape && v4_on && split == 1 && n_tok > 6 ? v4_slot(xn_scratch) : -1;
         if (slot >= 0 && v4_counters(slot) != nullptr) {
             float* vpart = xn_scratch + (size_t) n_tok * (HC * 2 * PR + HC * 2);
             float* vss = vpart + (size_t) n_tok * HC * V4_J * PR;
             unsigned int* vcnt = v4_counters(slot);
-            if (n_tok == 1) gr_down_v4_kernel<1, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
-            else if (n_tok == 2) gr_down_v4_kernel<2, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
-            else if (n_tok == 3) gr_down_v4_kernel<3, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
-            else if (n_tok == 4) gr_down_v4_kernel<4, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
-            else if (n_tok == 5) gr_down_v4_kernel<5, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
-            else if (n_tok == 6) gr_down_v4_kernel<6, true><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
-            else gr_down_v4_kernel<kFusedGrMaxT, false><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
+            gr_down_v4_kernel<kFusedGrMaxT, false><<<g4, THREADS, 0, st>>>(m, part, ssg, vpart, vss, vcnt);
         } else if (split == 2) gr_down_v3_kernel<2><<<dim3(LR / WARPS + 1, HC * 2), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 1) gr_down_v3_kernel<1, 1, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 2) gr_down_v3_kernel<1, 2, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
