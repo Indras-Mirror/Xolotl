@@ -233,6 +233,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
 endif()
 
+# EXL3 CPU reference (host-only, no CUDA): the trellis decoder and linear forward checked bit-exactly against
+# exllamav3 on real Ember tensors.  Build explicitly: cmake --build <dir> --target exl3_ref_check
+# (the same EXCLUDE_FROM_ALL pattern as dflash2_q4_check).  Gate: exl3_ref_check <dump dir>.
+add_executable(exl3_ref_check EXCLUDE_FROM_ALL src/core/exl3_ref_check.cpp src/core/exl3_ref.cpp)
+target_include_directories(exl3_ref_check PRIVATE include)
+
 if(STRATA_HIP_GFX906)
   if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
     set(CMAKE_HIP_ARCHITECTURES gfx906 CACHE STRING "HIP architectures" FORCE)
