@@ -10,6 +10,10 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
+#ifdef STRATA_NATIVE_EXPERTS
+#include "ggml.h"   // --draft-q4: the head rows dequantized and requantized to Q4_0 at bind
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -49,7 +53,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (int l = 0; l < 8; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
-    fr(dvocab_); fr(dhead_);
+    fr(dvocab_); fr(dhead_); fr(cb_rowmap_);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
     if (cs_) cudaStreamDestroy(cs_);
@@ -194,8 +198,35 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
+        } else if (t.dtype == "q4_0") {   // --q4 packs: GGUF Q4_0 blocks -> the tiled 4-bit plane, then the d plane (same total bytes)
+            if (t.cols % 512 != 0 || t.bytes != (uint64_t) t.rows * (uint64_t) t.cols / 32 * 18) { err = "dflash2: " + t.name + ": a q4_0 tensor of the wrong size"; return false; }
+            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
+            kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
         } else if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: weight upload failed";
+            return false;
+        }
+    }
+    // --draft-vocab packs: int8 codebooks of the draft vocabulary only, and the token -> row map the selector reads them through
+    for (const Tensor& t : tensors_) {
+        if (t.name != "candidate_selector.vocab") continue;
+        if (t.dtype != "i32" || vocab_ <= 0) { err = "dflash2: candidate_selector.vocab must be i32 with the cfg vocab set"; return false; }
+        std::vector<int32_t> ids((size_t) t.rows), rowmap((size_t) vocab_, -1);
+        if (cudaMemcpy(ids.data(), blob_ + t.off, ids.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "dflash2: reading the codebook vocabulary"; return false; }
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (ids[i] >= 0 && ids[i] < vocab_) rowmap[(size_t) ids[i]] = (int32_t) i;
+        if (cudaMalloc((void**) &cb_rowmap_, rowmap.size() * 4) != cudaSuccess) { err = "dflash2: the codebook row map does not fit"; return false; }
+        cudaMemcpy(cb_rowmap_, rowmap.data(), rowmap.size() * 4, cudaMemcpyHostToDevice);
+        vram_ += rowmap.size() * 4;
+        cb_rows_ = t.rows;
+    }
+    for (const char* n : {"candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"}) {
+        const Tensor& t = find(n);
+        const bool i8 = t.dtype == "i8row";
+        if (i8 != (cb_rowmap_ != nullptr) || (i8 && (t.rows != cb_rows_ || t.bytes != (uint64_t) t.rows * (uint64_t) t.cols + (uint64_t) t.rows * 4)) ||
+            (!i8 && t.dtype != "bf16")) {
+            err = std::string("dflash2: ") + n + ": an i8row codebook needs candidate_selector.vocab (and the other way round)";
             return false;
         }
     }
@@ -285,6 +316,35 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     return true;
 }
 
+// --draft-q4: the gathered draft head rows (the target head's format, in dhead_) -> Q4_0 rows in a new, smaller buffer.
+// The same host round trip as MtpDrafter::make_q4_head: ggml's to_float, then its reference Q4_0 quantizer.
+bool Dflash2Drafter::head_to_q4(int head_type, int64_t row_bytes, int64_t rows, uint64_t& bytes, std::string& err) {
+#ifdef STRATA_NATIVE_EXPERTS
+    const int64_t N = N_;
+    const auto* tt = ggml_get_type_traits((ggml_type) head_type);
+    if (tt == nullptr || tt->to_float == nullptr || N % 32 != 0) { err = "dflash2: --draft-q4 cannot read the head's format"; return false; }
+    const size_t in_row = (size_t) row_bytes, out_row = (size_t) (N / 32) * 18;
+    std::vector<uint8_t> src((size_t) rows * in_row), dst((size_t) rows * out_row);
+    if (cudaMemcpy(src.data(), dhead_, src.size(), cudaMemcpyDeviceToHost) != cudaSuccess) { err = "dflash2: reading the draft head"; return false; }
+    std::vector<float> row((size_t) N);
+    for (int64_t r = 0; r < rows; ++r) {
+        tt->to_float(src.data() + (size_t) r * in_row, row.data(), N);
+        ggml_quantize_chunk(GGML_TYPE_Q4_0, row.data(), dst.data() + (size_t) r * out_row, 0, 1, N, nullptr);
+    }
+    uint8_t* q4 = nullptr;
+    if (cudaMalloc((void**) &q4, dst.size()) != cudaSuccess) { err = "dflash2: the Q4_0 draft head does not fit"; return false; }
+    if (cudaMemcpy(q4, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(q4); err = "dflash2: writing the draft head"; return false; }
+    cudaFree(dhead_);
+    dhead_ = q4;
+    bytes = dst.size();
+    return true;
+#else
+    (void) head_type; (void) row_bytes; (void) rows; (void) bytes;
+    err = "dflash2: --draft-q4 needs a build with native experts (ggml)";
+    return false;
+#endif
+}
+
 bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err) {
     const OnDevice on_device(device_);
     if (head == nullptr || !head->loaded()) { err = "dflash2: the drafter needs the native head (--native)"; return false; }
@@ -328,13 +388,17 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), dhead_, nullptr);
         cudaDeviceSynchronize();
         cudaFree(dv);
-        vram_ += (uint64_t) ((int64_t) vocab.size() * row_bytes);
+        uint64_t dhead_bytes = (uint64_t) ((int64_t) vocab.size() * row_bytes);
+        if (head_q4_ && !head_to_q4(head->type(), row_bytes, (int64_t) vocab.size(), dhead_bytes, err)) return false;
+        vram_ += dhead_bytes;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }
-    if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
-    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0);
+    if (!bind_raw(embed, hw, head_q4_ && dhead_ != nullptr ? 2 /* GGML_TYPE_Q4_0 */ : head->type(), head_rows, vocab, err)) return false;
+    const double head_mib = (double) (head_q4_ && dhead_ != nullptr ? (uint64_t) n_dvocab_ * (uint64_t) (N_ / 32) * 18
+                                                                     : (uint64_t) n_dvocab_ * (uint64_t) row_bytes) / 1048576.0;
+    std::fprintf(stderr, "strata dflash2: %lld-token draft head%s (%.1f MiB), drafter %.0f MiB of VRAM (ring %d rows)\n", (long long) n_dvocab_,
+                 head_q4_ && dhead_ != nullptr ? " as Q4_0" : "", head_mib, (double) vram_ / 1048576.0, ring_slots_);
     return true;
 }
 
@@ -344,7 +408,7 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
     auto o = outs.begin();
     for (const char* name : names) {
         const Tensor& t = find(name);
-        mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, (int) t.rows};
+        mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, (int) t.rows, t.dtype == "q4_0" ? 4 : 8};
         if (n == 0) n_in = (int) t.cols;
         ++n;
     }
@@ -435,9 +499,18 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
         stamp("df2_topk");
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, cs, xqp_, xdp_);
         stamp("gemm:candidate_selector.hidden_projection");
-        df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
-                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, kDrafts, d_meta_ + 16, out_tok_,
-                   out_prob_, cs);
+        if (cb_rowmap_ != nullptr) {   // --draft-vocab pack: int8 rows, then the rows' float scales
+            const Tensor& pt = find("candidate_selector.predecessor_codebook");
+            const Tensor& st = find("candidate_selector.successor_codebook");
+            const uint64_t qb = (uint64_t) cb_rows_ * (uint64_t) rank_;
+            df2_select_i8(hsel_, topval_, toptok_, reinterpret_cast<const int8_t*>(blob_ + pt.off), reinterpret_cast<const float*>(blob_ + pt.off + qb),
+                          reinterpret_cast<const int8_t*>(blob_ + st.off), reinterpret_cast<const float*>(blob_ + st.off + qb), cb_rowmap_, rank_, kDrafts,
+                          d_meta_ + 16, out_tok_, out_prob_, cs);
+        } else {
+            df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
+                       reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, kDrafts, d_meta_ + 16, out_tok_,
+                       out_prob_, cs);
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;

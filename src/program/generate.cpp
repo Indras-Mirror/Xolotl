@@ -911,6 +911,7 @@ struct Options {
     std::string draft, draft_model;
     double draft_conf = 0.0;   ///< --draft-conf P: with --draft dflash2 the window ends where the product of the selector's probabilities falls below P (replaces --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
+    std::string draft_q4;   ///< --draft-q4 head|all (opt-in): the DFlash2 draft head (head) as Q4_0; "" = off
     bool draft_tap_block = false;   ///< Xolotl --draft-tap block-input: the pack reads each target layer's NEXT attention input (core/tap_plan.hpp)
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
@@ -1087,6 +1088,7 @@ void usage() {
                  "                       and keeps the MTP layer loaded as the fallback (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0 = --spec-min-p)\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 5 on Strix Halo / iGPU, --spec as given elsewhere)\n"
+                 "  --draft-q4 head|all  opt-in: the DFlash2 draft head as Q4_0 (about half its VRAM and of its reads per round)\n"
                  "  --draft-tap output|block-input  which tensor of each target layer the DFlash2 pack reads (default output: the layer's\n"
                  "                       completed output, the Flash-Next packs; block-input: the next layer's attention input, the Qwen4 RadixArk pack)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
@@ -3328,6 +3330,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
+        else if (a == "--draft-q4") {
+            o.draft_q4 = next("--draft-q4");
+            if (o.draft_q4 == "off") o.draft_q4.clear();
+            else if (o.draft_q4 != "head" && o.draft_q4 != "all") { std::fprintf(stderr, "xolotl: --draft-q4 takes head, all or off\n"); return 2; }
+        }
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -6499,6 +6506,7 @@ int main(int argc, char** argv) {
                 }
                 // Xolotl layer split: the drafter sits on the LAST stage's card (the head rows and the draft layer's embedding
                 // path are there); the earlier stages' taps cross to it after each window, a few KB per row
+                df2.set_head_q4(!o.draft_q4.empty());   // --draft-q4: before bind
                 if (df2.load(o.draft_model, multi_gpu && last_st != nullptr ? last_st->dev : 0, err)) {
                     use_df2 = true;
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
@@ -6885,7 +6893,7 @@ int main(int argc, char** argv) {
                         int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                        if (use_df2 && native_head.loaded()) mtp_b += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits
+                        if (use_df2 && native_head.loaded()) mtp_b += ((int64_t) mtp.bind_bytes(o.draft_q4.empty() ? native_head.row_bytes() : (uint64_t) (df2.n_embd() / 32) * 18, n_vocab) + (48 << 20));   // DFlash2's own draft head and logits
 #endif
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -7132,7 +7140,7 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
+        if (use_df2 && native_head.loaded()) mtp_bind += ((int64_t) mtp.bind_bytes(o.draft_q4.empty() ? native_head.row_bytes() : (uint64_t) (df2.n_embd() / 32) * 18, n_vocab) + (48 << 20));   // DFlash2's own draft head and logits, bound after this
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
