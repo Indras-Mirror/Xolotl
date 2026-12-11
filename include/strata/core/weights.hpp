@@ -90,6 +90,10 @@ struct WeightRef {
     const void* native_data = nullptr;
     void* native_q8_1 = nullptr;
     int native_type = -1;
+    /// EXL3 (`native_type == 200`): the record this tensor is served from, inside the VRAM `dense.exl3` upload
+    /// (`strata/core/exl3_model.hpp`).  Non-null ONLY on the injected dense records; every matmul that is not
+    /// wired for EXL3 yet refuses on it rather than running another kernel over EXL3 bytes.
+    const void* exl3 = nullptr;
     /// S23 experiment (STRATA_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
     /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
     const void* hc_q8 = nullptr;
@@ -139,6 +143,10 @@ public:
     bool read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const;
 
     const WeightRef* find(const std::string& name) const;
+
+    /// EXL3: install a tensor the pack index does not carry (the 271 dense EXL3 records).  Refused when a
+    /// RESIDENT tensor of that name already exists - two sources for one byte offset is two answers.
+    bool add_external(const std::string& name, const WeightRef& ref);
     /// STRATA_HC_Q8: the hyper-connection projections (`blk.*.hc_{attn,ffn}_{down,up}.weight`) the loader SKIPPED
     /// are read from the pack, quantized to int8 + one fp32 scale per 32 values, and uploaded to their own device
     /// allocation (`q8_scale` set).  Returns the bytes uploaded in `bytes`.

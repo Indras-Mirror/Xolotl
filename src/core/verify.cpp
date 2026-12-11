@@ -7,6 +7,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/exl3_model.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -522,6 +523,10 @@ const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) 
 
 bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     if (w == nullptr) return false;
+    if (w->native_type == kExl3Type) {   // exl3-port M4a: every dense projection of the window funnels here first
+        err = Exl3Model::not_wired("verify mm", name);
+        return false;
+    }
     if (w->native_data == nullptr) {
         err = "verify: " + name + " is not served natively (run with --native)";
         return false;
@@ -2482,6 +2487,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                             *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
             if (!wgi || !wsg || !wsu || !wsd) return false;
+            if (wsg->native_type == kExl3Type || wsu->native_type == kExl3Type || wsd->native_type == kExl3Type) {
+                err = Exl3Model::not_wired("shared_expert", v.name("ffn_gate_shexp.weight"));
+                return false;
+            }
             if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
                 !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
                 return false;
@@ -2558,6 +2567,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int32_t* p_start2 = pl + ptr_off + 4 * capx;
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         float* parts_out = parts_ + (size_t) tb * K * N;
+        if (exl3_active()) {   // exl3-port M4a: the grouped op for EXL3 records is not wired yet
+            err = Exl3Model::not_wired("verify grouped", "routed experts");
+            return false;
+        }
         const auto& lay = strata::kernels::cpu::expert_layout();
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).

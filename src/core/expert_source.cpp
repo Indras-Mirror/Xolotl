@@ -5298,6 +5298,12 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     if (phase == HitPhase::Launch) {
         d.decided = false;
         d.hit_pending = false;
+        if (d.exl3) {   // exl3-port M4a: the slots hold EXL3 records; the GGUF-block hit kernel would read them wrong
+            d.failed = true;
+            d.fail = "EXL3: expert_hit_run not wired yet (T=1 resident hit path)";
+            d.fail_layer = d.layers;
+            return;
+        }
         if (!d.hits_ready() || ids == nullptr || k <= 0) return;
         if ((int64_t) d.is_hit.size() < k) d.is_hit.resize((size_t) k);
         // STRATA_EXPERT_NIBBLE=1: this split computes a resident expert with the GGUF-block kernels and admits + fills

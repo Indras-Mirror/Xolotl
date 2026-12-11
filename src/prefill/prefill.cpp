@@ -1,5 +1,6 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/core/geometry.hpp"
+#include "strata/core/exl3_model.hpp"
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>   // _mkdir: MSVC's sys/stat.h declares no POSIX mkdir
@@ -2819,6 +2820,10 @@ static void dbg_route_lm(int l, int32_t* ids, float* w, int64_t T, int64_t K, cu
 
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+    if (w->native_type == core::kExl3Type) {   // exl3-port M4a: refuse rather than GEMM EXL3 bytes
+        err = core::Exl3Model::not_wired("prefill", name);
+        return false;
+    }
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
@@ -5613,7 +5618,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return true;
                             }
                             const int q = (int) (j % DQ);
-                            if (lay.native) {
+                            if (core::exl3_active()) {   // exl3-port M4a: the EXL3 expert decode is not wired yet
+                                err = core::Exl3Model::not_wired("prefill", "routed experts");
+                                return false;
+                            } else if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
@@ -6765,7 +6773,10 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             if (fp16_l) {
                 if (j == 0 || ents[j - 1].e != e) {   // the expert's FP16 matrices, once (run_impl's dequant)
                     dq = (dq + 1) % DQ;
-                    if (lay.native) {
+                    if (core::exl3_active()) {   // exl3-port M4a: the EXL3 expert decode is not wired yet
+                        err = core::Exl3Model::not_wired("prefill", "routed experts");
+                        return false;
+                    } else if (lay.native) {
                         const auto& f = lay.fmt[(size_t) l];
                         strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                            m.dq_gu[dq], cs, nullptr);

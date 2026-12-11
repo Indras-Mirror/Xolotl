@@ -28,6 +28,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/exl3_model.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -564,6 +565,10 @@ struct Options {
     bool cpu_oracle_q8_0 = false;      // pinned x86 activation scales/codes at both expert stages
     std::string native_head_gguf;      // native output.weight experiment; same model shard as the pack
     std::vector<std::string> native_dense_gguf; // repeat for native GDN/QSA projection shards
+    /// --exl3 DIR (exl3-port M4a): the Ember-4 artifact beside the pack - dense.exl3 + exl3_dense.txt (the dense
+    /// EXL3 records injected into the WeightTable) and experts.exl3 + exl3_experts.txt (every (layer,expert) blob,
+    /// all resident).  Requires --native + --ple-gguf + --spec>=2; the matmuls not wired for EXL3 yet refuse.
+    std::string exl3_dir;
     /// Every shard of --native's model (strata::gguf_split_paths: the metadata shard first; a missing shard is an
     /// error) and of --native-head-gguf's (the same list unless that names another model).
     std::vector<std::string> native_shards, native_head_shards;
@@ -988,6 +993,9 @@ void usage() {
                  "  --embd-gguf PATH     the token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py:\n"
                  "                       BF16 as the checkpoint ships it; mapped host memory, no VRAM)\n"
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
+                 "  --exl3 DIR           EXL3 artifact beside the pack (dense.exl3/exl3_dense.txt + experts.exl3/\n"
+                 "                       exl3_experts.txt): the dense records are injected and every expert pair is\n"
+                 "                       VRAM-resident.  Requires --native, --ple-gguf and --spec >= 2\n"
                  "  --expert-cache-cpu-order  experimental GPU expert reduction matching CPU order\n"
                  "  --max-new N          tokens to generate (default 16)\n"
                  "  --max-context N      KV/state capacity (default 4096)\n"
@@ -3119,6 +3127,7 @@ int main(int argc, char** argv) {
         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
         else if (a == "--embd-gguf") o.embd_gguf = next("--embd-gguf");
         else if (a == "--native-dense-gguf") o.native_dense_gguf.push_back(next("--native-dense-gguf"));
+        else if (a == "--exl3") o.exl3_dir = next("--exl3");
         else if (a == "--no-capture") o.no_capture = true;
         else if (a == "--no-pool") o.no_pool = true;
         else if (a == "--sync-every-layer") o.sync_every_layer = true;
@@ -3954,6 +3963,55 @@ int main(int argc, char** argv) {
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
     }
+    // ---- EXL3 (exl3-port M4a): every expert resident in VRAM, every dense EXL3 record injected.  The compute
+    // paths are NOT wired in this slice - each one that is reached refuses with "EXL3: <site> not wired yet".
+    const bool exl3_mode = !o.exl3_dir.empty();
+    if (exl3_mode) {
+        auto refuse = [&](const char* what) {
+            std::fprintf(stderr, "strata generate: --exl3 refuses %s\n", what);
+            return 2;
+        };
+        if (o.native_preset.empty())
+            return refuse("a run without --native (the EXL3 artifact is read beside the model file)");
+        if (o.no_ple || o.ple_gguf.empty()) return refuse("a run without --ple-gguf");
+        if (o.spec < 2) return refuse("--spec below 2 (the verify window is the decode path)");
+        if (o.batch > 0) return refuse("--batch");
+        if (o.pipeline_windows > 0) return refuse("--pipeline-windows");
+        if (!o.layer_split.empty()) return refuse("--layer-split");
+        if (o.peer_device >= 0) return refuse("--peer-device");
+        if (std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; }))
+            return refuse("--expert-cache-remote (helper caches)");
+        if (o.mmap_experts) return refuse("--mmap-experts (experts are uploaded to VRAM)");
+        if (o.resident_cpu_experts || o.resident_budget > 0) return refuse("--resident-cpu-experts / --resident-budget-gib");
+        if (o.vram_elastic) return refuse("--vram-elastic");
+        if (o.prefill_head_alias) return refuse("--prefill-head-alias");
+        if (o.keep_canonical) return refuse("--keep-canonical (the pack has no canonical rows for these names)");
+        if (const char* nb = std::getenv("STRATA_EXPERT_NIBBLE"); nb != nullptr && nb[0] != '\0' && nb[0] != '0')
+            return refuse("STRATA_EXPERT_NIBBLE");
+        if (!o.native_head_gguf.empty() && o.native_head_gguf != o.native_preset)
+            return refuse("--native-head-gguf (the EXL3 output.weight serves the head)");
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(std::filesystem::path(o.pack) / "native_experts.txt", ec))
+                return refuse("a pack carrying native_experts.txt (its layout is the GGUF-expert layout)");
+        }
+        // Ember's dense GGUF has no output.weight: the injected EXL3 record is the only head.
+        o.native_head_gguf.clear();
+        // Every projection the native-dense loader serves is EXL3 here; the GGUF beside the pack holds only the
+        // non-EXL3 tensors, which the PACK carries canonically (747 MiB loaded above).  NativeDense would refuse
+        // with "no supported GDN/QSA matrices", and the PLE key is the pack's BF16 one, not a GGUF projection.
+        o.native_dense_gguf.clear();
+        o.native_ple_key = false;
+        // all resident: no admission policy, no profile fill, no per-layer ranges
+        o.expert_cache_per_layer = false;
+        if (!o.expert_profile.empty()) {
+            std::fprintf(stderr, "strata generate: EXL3: --expert-profile is ignored (every expert is resident)\n");
+            o.expert_profile.clear();
+        }
+        o.expert_cache = 0;   // sized from the pair table below (10,240 slots)
+        std::fprintf(stderr, "strata generate: EXL3 mode: dense + expert records from %s; matmuls not wired yet "
+                             "will refuse with \"EXL3: <site> not wired yet\"\n", o.exl3_dir.c_str());
+    }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
         return 2;
@@ -4187,7 +4245,9 @@ int main(int argc, char** argv) {
 #endif
         }
     }
-    const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    // EXL3 mode is "native" for the embedding / spec / prefill / native-contract gates, but its expert layout is
+    // the pair table (no native_experts.txt, no canonical experts.bin).
+    const bool native_pack = strata::kernels::cpu::expert_layout().native || exl3_mode;
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -4654,6 +4714,33 @@ int main(int argc, char** argv) {
                          "skipped: served natively)\n",
                  (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
     mem_mark("the pack weights");
+
+    // ---- EXL3: parse + validate both tables, upload dense.exl3 and inject its 271 records.  This MUST happen
+    // before wt.find("output.weight") (~1,900 lines below): Ember's pack has no such row, and the missing-head
+    // message is the first hard failure without the injection.
+    strata::core::Exl3Model exl3_model;
+    if (exl3_mode) {
+        if (!exl3_model.load(o.exl3_dir, g.n_layers, g.n_expert, g.n_embd, g.n_ff, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (!exl3_model.upload_dense(err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (!exl3_model.inject_dense(wt, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        strata::core::set_exl3_active(true);
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        std::fprintf(stderr, "strata generate: EXL3: %zu dense records (%.2f GiB) injected, %zu expert pairs "
+                             "(%.2f GiB) in the table; VRAM after the dense upload: %.2f GiB free of %.2f GiB\n",
+                     exl3_model.dense_records(), (double) exl3_model.dense_bytes() / 1073741824.0,
+                     exl3_model.expert_pairs(), (double) exl3_model.expert_bytes() / 1073741824.0,
+                     (double) fb / 1073741824.0, (double) tb / 1073741824.0);
+    }
 
     strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
@@ -6730,7 +6817,13 @@ int main(int argc, char** argv) {
     }
     strata::core::ArenaExpertSource arena_src;
     strata::core::ExpertSource* srcp = nullptr;
-    if (o.mmap_experts) {
+    if (exl3_mode) {
+        // No FileExpertSource / ArenaExpertSource: the pack has no experts.bin and no native_experts.txt, and the
+        // experts live in experts.exl3, uploaded straight into the ExpertCache below.  srcp stays null; every site
+        // that needs it is refused or guarded (see the EXL3 validation block above).
+        std::fprintf(stderr, "strata generate: EXL3: experts come from %s/experts.exl3, no expert source is opened\n",
+                     o.exl3_dir.c_str());
+    } else if (o.mmap_experts) {
         // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
         // built with `tools/iq_pack.py --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
         // mode: the experts come from the file through the OS cache instead of a pinned copy in RAM, for a PC whose
@@ -7260,7 +7353,17 @@ int main(int argc, char** argv) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
-    if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
+    if (exl3_mode) {
+        // All 10,240 (layer, expert) pairs resident: one slot per pair, in table order, each the blob's own size
+        // (the table's `bytes`: the gate/up/down records padded to 256 B).  Pair i is admitted into slot i, so
+        // slot_of(l, e) is that pair's index and the verify plan's per-slot offsets line up.
+        exl3_model.expert_slot_sizes(sized_slots);
+        o.expert_cache = (int) sized_slots.size();
+        uint64_t total = 0;
+        for (const int64_t s : sized_slots) total += strata::core::ExpertCache::slot_stride(s, slot_guard);
+        std::fprintf(stderr, "strata generate: EXL3: %d expert slots, one per pair, %.2f GiB of VRAM\n", o.expert_cache,
+                     (double) total / 1073741824.0);
+    } else if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
@@ -7450,6 +7553,26 @@ int main(int argc, char** argv) {
                      (long long) xcache.slots(), xcache.gib());
         mem_mark("opening the expert cache");
         xcache.set_per_layer_admission(o.expert_cache_per_layer);
+        if (exl3_mode) {
+            // The one VRAM copy of experts.exl3: admit every pair (slot i <- pair i), read each blob chunked and
+            // fill its slot, then publish the per-record device pointers into that slot.
+            const auto fill_t0 = std::chrono::steady_clock::now();
+            if (!exl3_model.upload_experts(xcache, err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+            int64_t resident = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    resident += xcache.slot_of(l, e) >= 0 ? 1 : 0;
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            std::fprintf(stderr, "strata generate: EXL3: %lld / %lld expert pairs resident in %.1f s; VRAM %.2f GiB "
+                                 "free of %.2f GiB after the upload\n", (long long) resident,
+                         (long long) (g.n_layers * g.n_expert),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count(),
+                         (double) fb / 1073741824.0, (double) tb / 1073741824.0);
+        }
         // Round 328 warned here that the GPU hit path was wrong (tokens diverged from a cache-off run from
         // token 0). That fault was fixed long since (native_expert_parity, expert_parity, the grouped kernels'
         // tests), and the warning outlived it (issue #23). What remains is rounding: a GPU expert and the CPU's
@@ -7997,6 +8120,7 @@ int main(int argc, char** argv) {
         drive.d.cache_base = (const uint8_t*) xcache.device_slot(0);
         drive.d.cache_blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         drive.d.cache_slot_off = xcache.slot_offsets();
+        drive.d.exl3 = exl3_mode;
         drive.d.hit_scratch = hit_scratch;
         drive.d.parts_out = d_parts;
         drive.d.hit_out = d_hit_out;
@@ -8549,7 +8673,8 @@ int main(int argc, char** argv) {
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
-    const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
+    // EXL3: every pair is resident, so the static residency table is built even without a profile.
+    const bool graph_hits = hit_fn != nullptr && (!profile.empty() || exl3_mode) && !o.no_pool;
     if (graph_hits && !o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
         int64_t resident = 0;
@@ -8576,7 +8701,7 @@ int main(int argc, char** argv) {
             static const bool keep = std::getenv("STRATA_ARENA_RELEASE") && std::getenv("STRATA_ARENA_RELEASE")[0] == '0';
             rss_probe("before the release");
             uint64_t released = 0;
-            if (!keep)
+            if (!keep && srcp != nullptr)   // EXL3: no source (the experts are only in VRAM)
                 for (size_t i = 0; i < host_res.size(); ++i)
                     if (host_res[i] != strata::core::kNotResident)
                         released += srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);

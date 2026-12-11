@@ -515,6 +515,13 @@ const WeightRef* WeightTable::find(const std::string& name) const {
     return it == table_.end() ? nullptr : &it->second;
 }
 
+bool WeightTable::add_external(const std::string& name, const WeightRef& ref) {
+    const auto it = table_.find(name);
+    if (it != table_.end() && it->second.data != nullptr) return false;
+    table_[name] = ref;
+    return true;
+}
+
 void WeightTable::hc_q8_names(int64_t n_layers, std::set<std::string>& out) {
     for (int64_t l = 0; l < n_layers; ++l)
         for (const char* h : {"hc_attn_", "hc_ffn_"})
