@@ -1653,6 +1653,12 @@ int main(int argc, char ** argv) {
     // never end inside the enc-skip replay window (either would run layers 20-39 for an extra batch).  Same kernels and
     // sums per token: the last logits are the narrow batch's bits.
     const bool wide = std::getenv("STRATA_WIDE_PROMPT") && std::atoi(std::getenv("STRATA_WIDE_PROMPT")) != 0;
+    // TEST HOOK (S4a): STRATA_EXL3_PROMPT_VERIFY=1 runs prompt rows through the verify window (run_multi_to_dev) - the
+    // EXL3-capable expert kernel - because the prompt GEMM refuses an EXL3 expert until S4b lands.  Off = unchanged.
+    static const bool x3_prompt_verify = [] {
+        const char* v = std::getenv("STRATA_EXL3_PROMPT_VERIFY");
+        return v && v[0] != '0';
+    }();
     if (wide && (routed_host || mc.cpu_only || pipe.enabled() || !tier.chunk_xdev_ok())) {
         // the dense half no longer copies the MoE input to the host, so a host-row tier call would read stale rows
         std::fprintf(stderr, "ds41_generate: STRATA_WIDE_PROMPT needs one GPU stage with a GPU tier, no remote helper "
@@ -2070,10 +2076,24 @@ int main(int argc, char ** argv) {
                     if (l < 2) vram_log("pre-tier", l);
                     for (int s = d0; s < B; s += piece) {   // the experts for the dense rows (in pieces if the buffers cap)
                         const int pn = std::min(piece, B - s);
-                        const bool ok = wide ? cur_tier->run_chunk_xdev(l, pn, cur_dense->batch_ids() + (size_t) s * top_k,
-                                                                        cur_dense->batch_wts() + (size_t) s * top_k,
-                                                                        cur_dense->batch_fn_dev() + (size_t) s * n_embd,
-                                                                        rdev + (size_t) s * n_embd)
+                        bool ok;
+                        if (x3_prompt_verify && rdev && !wide) {
+                            // TEST HOOK (STRATA_EXL3_PROMPT_VERIFY=1): prompt rows through the VERIFY window
+                            // (run_multi_to_dev, the EXL3-capable kernel) instead of the prompt GEMM, which refuses an
+                            // EXL3 expert (S4a).  The real prompt GEMM is S4b; this exists for the S4a end-to-end gate.
+                            ok = true;
+                            for (int q = s; q < s + pn && ok; q += (int) Ds41MoeTier::kMaxMulti) {
+                                const int nq = std::min<int>(Ds41MoeTier::kMaxMulti, s + pn - q);
+                                ok = cur_tier->run_multi_to_dev(l, nq, cur_dense->batch_ids() + (size_t) q * top_k,
+                                                                cur_dense->batch_wts() + (size_t) q * top_k,
+                                                                cur_dense->batch_fn() + (size_t) q * n_embd,
+                                                                rdev + (size_t) q * n_embd);
+                            }
+                        } else {
+                            ok = wide ? cur_tier->run_chunk_xdev(l, pn, cur_dense->batch_ids() + (size_t) s * top_k,
+                                                                 cur_dense->batch_wts() + (size_t) s * top_k,
+                                                                 cur_dense->batch_fn_dev() + (size_t) s * n_embd,
+                                                                 rdev + (size_t) s * n_embd)
                                       : rdev ? cur_tier->run_chunk_dev(l, pn, cur_dense->batch_ids() + (size_t) s * top_k,
                                                                   cur_dense->batch_wts() + (size_t) s * top_k,
                                                                   cur_dense->batch_fn() + (size_t) s * n_embd,
@@ -2082,6 +2102,7 @@ int main(int argc, char ** argv) {
                                                               cur_dense->batch_wts() + (size_t) s * top_k,
                                                               cur_dense->batch_fn() + (size_t) s * n_embd,
                                                               brouted.data() + (size_t) s * n_embd);
+                        }
                         if (!ok) { ferr = "tier run refused"; return false; }
                     }
                     t0 = now_ms();
