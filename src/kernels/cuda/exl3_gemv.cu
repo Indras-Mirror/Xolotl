@@ -406,7 +406,8 @@ __global__ void exp_pre_gu(ExpArgs a) {
 // (the rows that routed to this expert).  Each decoded tile feeds up to kGrpB m16n8k16 B operands (8 rows each), so the expert's
 // weights are decoded once per 8*kGrpB rows (once per verify window; ~once per prompt chunk).  xr_e = fp16 at ent_scratch(e) +
 // x_off floats, z_e = fp32 at ent_scratch(e) + z_off floats.
-template <int kGrpB>   // 1 for verify windows (<= 8 rows; more B operands cost registers), 4 for the prompt path
+// kGrpB B operands per decoded tile (1 for verify windows, where more cost registers; more on the prompt path), kUn tiles in flight
+template <int kGrpB, int kUn = kUnroll>
 __device__ __forceinline__ void tile_col_grp(const Rec& r, int tn, const ExpArgs& a, int e0, int e1, size_t x_off, size_t z_off,
                                              float (*red)[8][16]) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -427,11 +428,11 @@ __device__ __forceinline__ void tile_col_grp(const Rec& r, int tn, const ExpArgs
         float d[kGrpB][4];
 #pragma unroll
         for (int b = 0; b < kGrpB; ++b) d[b][0] = d[b][1] = d[b][2] = d[b][3] = 0.0f;
-        for (int tk0 = warp; tk0 < tks; tk0 += kWarpsMain * kUnroll) {
-            LaneWords W[kUnroll];
-            uint32_t B[kUnroll][kGrpB][2];   // every B fragment of the step issued with the weights (no load before each MMA)
+        for (int tk0 = warp; tk0 < tks; tk0 += kWarpsMain * kUn) {
+            LaneWords W[kUn];
+            uint32_t B[kUn][kGrpB][2];   // every B fragment of the step issued with the weights (no load before each MMA)
 #pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
+            for (int u = 0; u < kUn; ++u) {
                 const int tk = tk0 + u * kWarpsMain;
                 if (tk < tks) W[u] = lane_load(r.tr + ((size_t) tk * tns + tn) * tw, L);
 #pragma unroll
@@ -442,7 +443,7 @@ __device__ __forceinline__ void tile_col_grp(const Rec& r, int tn, const ExpArgs
                 }
             }
 #pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
+            for (int u = 0; u < kUn; ++u) {
                 const int tk = tk0 + u * kWarpsMain;
                 if (tk >= tks) break;
                 __half w[8];
@@ -491,14 +492,14 @@ __device__ __forceinline__ bool group_range(const ExpArgs& a, int g, int* e0, in
 }
 
 // 2: zg/zu.  grid (n_ff/16, cap_groups, 2), block 32*kWarpsMain
-template <int GB>
+template <int GB, int UN = kUnroll>
 __global__ __launch_bounds__(32 * kWarpsMain) void exp_main_gu(ExpArgs a) {
     __shared__ float red[kWarpsMain][8][16];
     const int g = blockIdx.y, role = blockIdx.z;
     int e0, e1;
     if (!group_range(a, g, &e0, &e1)) return;
     const Rec r = blob_rec(grp_blob(a, g), role);
-    tile_col_grp<GB>(r, blockIdx.x, a, e0, e1, (size_t) role * a.n_embd, 2 * (size_t) a.n_embd + (size_t) role * a.n_ff, red);
+    tile_col_grp<GB, UN>(r, blockIdx.x, a, e0, e1, (size_t) role * a.n_embd, 2 * (size_t) a.n_embd + (size_t) role * a.n_ff, red);
 }
 
 // 3: g = H128(zg)*svh_g, u = H128(zu)*svh_u, h = silu(g)*u, xd = H128(h * suh_d).  grid (n_ff/128, cap_entries), block 128
@@ -523,13 +524,13 @@ __global__ void exp_mid(ExpArgs a) {
 }
 
 // 4: zd.  grid (n_embd/16, cap_groups), block 32*kWarpsMain
-template <int GB>
+template <int GB, int UN = kUnroll>
 __global__ __launch_bounds__(32 * kWarpsMain) void exp_main_d(ExpArgs a) {
     __shared__ float red[kWarpsMain][8][16];
     int e0, e1;
     if (!group_range(a, blockIdx.y, &e0, &e1)) return;
     const Rec r = blob_rec(grp_blob(a, blockIdx.y), 2);
-    tile_col_grp<GB>(r, blockIdx.x, a, e0, e1, 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff, 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff, red);
+    tile_col_grp<GB, UN>(r, blockIdx.x, a, e0, e1, 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff, 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff, red);
 }
 
 // 5: out[dst] = H128(zd) * svh_d.  grid (n_embd/128, cap_entries), block 128
@@ -578,9 +579,12 @@ cudaError_t expert_rows(const RowGroups& rg, const __half* x, long long x_stride
     for (int g = 0; g <= rg.n; ++g) a.rg_start[g] = rg.start[g];
     const unsigned ce = (unsigned) rows, cg = (unsigned) rg.n;
     exp_pre_gu<<<dim3(n_embd / 128, ce, 2), 128, 0, stream>>>(a);
-    exp_main_gu<4><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    static const int pf_gb = [] { const char* v = std::getenv("XOLOTL_EXL3_PF_GB"); return v != nullptr ? std::atoi(v) : 8; }();   // 8: 4K random-token prompt 1,355 -> 1,317 ms vs 4
+    if (pf_gb == 8) exp_main_gu<8, 2><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    else exp_main_gu<4><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
     exp_mid<<<dim3(n_ff / 128, ce), 128, 0, stream>>>(a);
-    exp_main_d<4><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
+    if (pf_gb == 8) exp_main_d<8, 2><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
+    else exp_main_d<4><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
     exp_post_d<<<dim3(n_embd / 128, ce), 128, 0, stream>>>(a);
     return cudaGetLastError();
 }
