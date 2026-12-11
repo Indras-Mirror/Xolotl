@@ -365,6 +365,7 @@ struct ExpArgs {
     // row-groups mode (expert_rows, the prompt path): rg_n >= 0 groups by value, group g = blob rg_blob[g] over entries
     // [rg_start[g], rg_start[g+1]); entry e = row e of the fp16 input xh and of out (ent_tok / ent_dst unused)
     int rg_n;
+    float swiglu_limit;   // DeepSeek-V4 SwiGLU clamp (+inf: none)
     const uint8_t* rg_blob[kRowGroupsMax];
     int rg_start[kRowGroupsMax + 1];
     const __half* xh;
@@ -519,7 +520,9 @@ __global__ void exp_mid(ExpArgs a) {
     __syncthreads();
     const float uv = hadamard128_block(zu[i], sm) * __half2float(ru.svh[i]);
     __syncthreads();
-    const float hv = gv / (1.0f + __expf(-gv)) * uv;
+    const float L = a.swiglu_limit;   // +inf: fminf / fmaxf leave the values unchanged
+    const float gc = fminf(gv, L), uc = fminf(fmaxf(uv, -L), L);
+    const float hv = gc / (1.0f + __expf(-gc)) * uc;
     reinterpret_cast<__half*>(xd)[i] = __float2half_rn(hadamard128_block(hv * __half2float(rd.suh[i]), sm));
 }
 
@@ -550,13 +553,14 @@ __global__ void exp_post_d(ExpArgs a) {
 cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                            const int32_t* ent_dst, const int32_t* ent_tok, long long cap_groups, long long cap_entries,
                            const float* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, float swiglu_limit) {
     if (cap_entries <= 0) return cudaSuccess;
     if (n_embd % 128 || n_ff % 128 || cap_entries > 65535 || cap_groups <= 0 || cap_groups > 65535) return cudaErrorInvalidValue;
     ExpArgs a{};
     a.grp_ptr = grp_ptr; a.grp_start = grp_start; a.n_groups = n_groups; a.ent_dst = ent_dst; a.ent_tok = ent_tok;
     a.cap_groups = cap_groups; a.x = x; a.x_stride = x_stride; a.n_embd = n_embd; a.n_ff = n_ff; a.scratch = scratch; a.out = out;
     a.rg_n = -1;
+    a.swiglu_limit = swiglu_limit;
     const unsigned ce = (unsigned) cap_entries;
     exp_pre_gu<<<dim3(n_embd / 128, ce, 2), 128, 0, stream>>>(a);
     const unsigned cg = (unsigned) cap_groups;
@@ -568,13 +572,14 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
 }
 
 cudaError_t expert_rows(const RowGroups& rg, const __half* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
-                        cudaStream_t stream) {
+                        cudaStream_t stream, float swiglu_limit) {
     if (rg.n <= 0) return cudaSuccess;
     const int rows = rg.start[rg.n];
     if (rg.n > kRowGroupsMax || rows <= 0 || rows > 65535 || n_embd % 128 || n_ff % 128) return cudaErrorInvalidValue;
     ExpArgs a{};
     a.cap_groups = rg.n; a.x_stride = x_stride; a.n_embd = n_embd; a.n_ff = n_ff; a.scratch = scratch; a.out = out;
     a.rg_n = rg.n; a.xh = x;
+    a.swiglu_limit = swiglu_limit;
     for (int g = 0; g < rg.n; ++g) a.rg_blob[g] = rg.blob[g];
     for (int g = 0; g <= rg.n; ++g) a.rg_start[g] = rg.start[g];
     const unsigned ce = (unsigned) rows, cg = (unsigned) rg.n;
