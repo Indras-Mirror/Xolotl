@@ -10609,13 +10609,23 @@ int main(int argc, char** argv) {
             ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         }
 #endif
+        // EXL3: the MTP layer's draft head from the lm_head record (Q8_0 effective rows; its draft-vocabulary rows are gathered at
+        // bind, then the full table is released - the object stays alive for the subset's bookkeeping)
+        strata::core::NativeHead exl3_mhead;
+        const bool exl3_mtp = use_mtp && exl3_mode && !native_head.loaded() && !prefill_head_alias_bound && last_st == nullptr;
+        if (exl3_mtp && !exl3_draft_head(wt, exl3_mhead, err)) {
+            std::fprintf(stderr, "strata serve: --mtp: %s\n", err.c_str());
+            return 1;
+        }
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
-            (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+            (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt,
+                                  exl3_mtp ? &exl3_mhead : last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        if (exl3_mtp) exl3_mhead.unload();
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
 #if defined(STRATA_HAVE_DFLASH2)
