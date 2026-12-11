@@ -426,10 +426,17 @@ __device__ __forceinline__ void tile_col_grp(const Rec& r, int tn, const ExpArgs
         for (int b = 0; b < kGrpB; ++b) d[b][0] = d[b][1] = d[b][2] = d[b][3] = 0.0f;
         for (int tk0 = warp; tk0 < tks; tk0 += kWarpsMain * kUnroll) {
             LaneWords W[kUnroll];
+            uint32_t B[kUnroll][kGrpB][2];   // every B fragment of the step issued with the weights (no load before each MMA)
 #pragma unroll
             for (int u = 0; u < kUnroll; ++u) {
                 const int tk = tk0 + u * kWarpsMain;
                 if (tk < tks) W[u] = lane_load(r.tr + ((size_t) tk * tns + tn) * tw, L);
+#pragma unroll
+                for (int b = 0; b < kGrpB; ++b) {
+                    const bool ok = tk < tks && live[b];
+                    B[u][b][0] = ok ? __ldg(xg[b] + tk * 8) : 0u;
+                    B[u][b][1] = ok ? __ldg(xg[b] + tk * 8 + 4) : 0u;
+                }
             }
 #pragma unroll
             for (int u = 0; u < kUnroll; ++u) {
@@ -439,11 +446,8 @@ __device__ __forceinline__ void tile_col_grp(const Rec& r, int tn, const ExpArgs
                 lane_decode_words_h(W[u], L, r.cb, w);
                 const uint32_t A[4] = {h2u(w[0], w[1]), h2u(w[4], w[5]), h2u(w[2], w[3]), h2u(w[6], w[7])};
 #pragma unroll
-                for (int b = 0; b < kGrpB; ++b) {
-                    if (b >= nb) break;   // uniform across the warp
-                    const uint32_t b0 = live[b] ? xg[b][tk * 8] : 0u, b1 = live[b] ? xg[b][tk * 8 + 4] : 0u;
-                    mma_16816(d[b], A, b0, b1);
-                }
+                for (int b = 0; b < kGrpB; ++b)
+                    if (b < nb) mma_16816(d[b], A, B[u][b][0], B[u][b][1]);   // nb uniform across the warp
             }
         }
 #pragma unroll
