@@ -3281,3 +3281,9 @@ if(STRATA_DENSE AND TARGET ggml-cuda AND TARGET strata_kernels)
   target_include_directories(xolotl-inkling-dspark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(xolotl-inkling-dspark PRIVATE strata_kernels ggml ggml-cuda ggml-cpu ggml-base ${_strata_gpu_runtime_target})
 endif()
+
+if(CMAKE_CUDA_COMPILER_LOADED)
+  # EXL3 GPU kernels (src/kernels/cuda/exl3_gemv.cu) vs the host oracle on the same dumps: exl3_gemv_check <dump dir>
+  add_executable(exl3_gemv_check EXCLUDE_FROM_ALL src/core/exl3_gemv_check.cu src/kernels/cuda/exl3_gemv.cu src/core/exl3_ref.cpp)
+  target_include_directories(exl3_gemv_check PRIVATE include)
+endif()
