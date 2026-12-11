@@ -2518,7 +2518,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);
                     else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
                 }
-                if (!exl3ops::swiglu_mlp(*rg, *ru, *rd, xm, N, shared_ + tb * N, N, n, sh_stream, err)) return false;
+                if (!exl3ops::swiglu_mlp(*rg, *ru, *rd, xm, N, shared_ + tb * N, N, n, sh_stream, err, l)) return false;
                 if (!sg_ready)
                     shared_expert_gate(n, xm, sh_bf16_ + tb * N, (const uint16_t*) wgi->data, sh_g_ + tb, shared_ + tb * N, N,
                                        sh_stream);

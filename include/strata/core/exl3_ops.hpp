@@ -32,8 +32,9 @@ struct Out {
 bool linear_multi(const Out* outs, int n, const float* x, long long x_stride, int rows, cudaStream_t s, std::string& err);
 
 /// out[r] = down(silu(gate x[r]) * up x[r]), unweighted (the caller applies any gate / shared weight).
+/// ls_layer >= 0: also apply XOLOTL_LORA_STACK's shared-expert deltas of that layer (gate/up after their linears, down into out).
 bool swiglu_mlp(const Exl3Record& gate, const Exl3Record& up, const Exl3Record& down, const float* x, long long x_stride,
-                float* out, long long out_stride, int rows, cudaStream_t s, std::string& err);
+                float* out, long long out_stride, int rows, cudaStream_t s, std::string& err, long long ls_layer = -1);
 
 /// fp32 scratch for strata::kernels::exl3::expert_grouped with up to cap_entries entries; allocated by init() for
 /// kExpertCapEntries entries; nullptr when the request is larger.

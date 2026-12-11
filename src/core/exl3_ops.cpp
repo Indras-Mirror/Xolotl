@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "strata/kernels/exl3.hpp"
+#include "strata/kernels/lora_stack.hpp"
 
 namespace strata::core::exl3ops {
 namespace gk = strata::kernels::exl3;
@@ -131,7 +132,7 @@ bool linear(const Exl3Record& w, const float* x, long long x_stride, float* y, l
 }
 
 bool swiglu_mlp(const Exl3Record& gate, const Exl3Record& up, const Exl3Record& down, const float* x, long long x_stride,
-                float* out, long long out_stride, int rows, cudaStream_t s, std::string& err) {
+                float* out, long long out_stride, int rows, cudaStream_t s, std::string& err, long long ls_layer) {
     if (!ready()) { err = "EXL3: exl3ops::init was not called"; return false; }
     const int ff = gate.n;
     if (up.n != ff || down.k != ff || ff > kMaxFf || gate.k != up.k) { err = "EXL3: swiglu_mlp shape mismatch"; return false; }
@@ -143,9 +144,15 @@ bool swiglu_mlp(const Exl3Record& gate, const Exl3Record& up, const Exl3Record& 
         const float* xr = x + (size_t) r0 * x_stride;
         const Out gu[2] = {{&gate, g, ff}, {&up, u, ff}};
         if (!linear_multi(gu, 2, xr, x_stride, rr, s, err)) return false;
+        if (ls_layer >= 0) {   // XOLOTL_LORA_STACK's shared-expert deltas, where shared_expert_multi applies them (no-op unset)
+            strata::kernels::lora_stack_add(xr, (int) x_stride, g, ff, ls_layer, strata::kernels::kLsShGate, rr, s);
+            strata::kernels::lora_stack_add(xr, (int) x_stride, u, ff, ls_layer, strata::kernels::kLsShUp, rr, s);
+        }
         const cudaError_t e = gk::swiglu(g, ff, u, ff, h, ff, ff, rr, s);
         if (e != cudaSuccess) { err = std::string("EXL3: swiglu failed: ") + cudaGetErrorString(e); return false; }
         if (!linear(down, h, ff, out + (size_t) r0 * out_stride, out_stride, rr, s, err)) return false;
+        if (ls_layer >= 0)   // before the caller's gate scale, as shared_expert_multi
+            strata::kernels::lora_stack_add(h, ff, out + (size_t) r0 * out_stride, (int) out_stride, ls_layer, strata::kernels::kLsShDown, rr, s);
     }
     return true;
 }
