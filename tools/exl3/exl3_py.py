@@ -4,7 +4,7 @@ GGML Q8_0 / BF16 encoders the converter writes.
 The oracle is built as a shared object, no CUDA and no ggml:
 
     g++ -O3 -std=c++17 -shared -fPIC -I include tools/exl3/exl3_ref_py.cpp src/core/exl3_ref.cpp \\
-        -o /media/mal/NVME1TB/build-exl3/libexl3_ref.so
+        -o build/libexl3_ref.so
 
 `build_oracle()` runs that command.  The encoder functions are bit-compatible with ggml:
   * Q8_0: 32 values per block, fp16 d = amax/127, q = roundf(v/d) (half away from zero), block = d | int8 q[32].
@@ -20,7 +20,7 @@ import numpy as np
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-DEFAULT_LIB = pathlib.Path("/media/mal/NVME1TB/build-exl3/libexl3_ref.so")
+DEFAULT_LIB = pathlib.Path("build/libexl3_ref.so")
 
 CB_MUL1 = 2
 

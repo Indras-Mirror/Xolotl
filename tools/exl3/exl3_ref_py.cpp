@@ -2,7 +2,7 @@
 //
 // Build (no CUDA, no ggml):
 //   g++ -O3 -std=c++17 -shared -fPIC -I include tools/exl3/exl3_ref_py.cpp src/core/exl3_ref.cpp \
-//       -o /media/mal/NVME1TB/build-exl3/libexl3_ref.so
+//       -o build/libexl3_ref.so
 //
 // Every entry point returns 0; no exception is allowed to cross the ABI boundary.
 

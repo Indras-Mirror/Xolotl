@@ -1,6 +1,6 @@
 // src/kernels/cuda/exl3_gemv.cu - EXL3 trellis decode + grouped small-batch linear (rows 1..8) for Xolotl.
 //
-// Format and arithmetic ported from exllamav3 (MIT, turboderp): codebook.cuh (3INST / MCG / mul1), exl3_dq.cuh
+// Format and arithmetic ported from exllamav3 (MIT, turboderp; third_party/exllamav3/NOTICE.md + LICENSE): codebook.cuh (3INST / MCG / mul1), exl3_dq.cuh
 // (circular window), reconstruct.cu (in-tile tensor-core order), hadamard*.cuh (Sylvester 128).  Host oracle:
 // src/core/exl3_ref.cpp (bit-exact vs exllamav3 on Ember-4 tensors).
 //

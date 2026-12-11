@@ -13,7 +13,7 @@ the reference merges ssm_beta_alpha and hc_*_down_inject, so those source-side n
 The pack is checked as well: one norm row is read back from pack/dense.bin and compared with the GGUF tensor and with
 the HF safetensor it came from, so a pack that missed the llama.cpp +1 fails even if the GGUF is right.
 
-Run with the gguf-py venv:  /home/mal/.venvs/qwen4x/bin/python tools/exl3/compare_ref_gguf.py
+Run with a Python that has gguf-py:  python tools/exl3/compare_ref_gguf.py --ours OUT/ember4-dense.gguf --ref <Qwen4 GGUF>
 """
 from __future__ import annotations
 
@@ -36,8 +36,8 @@ from gguf.quants import dequantize  # noqa: E402
 import ember_to_xolotl as conv  # noqa: E402
 from ember_safetensors import RawShards  # noqa: E402
 
-OURS = pathlib.Path("/media/mal/Team CX2/qwen4-35b/ember4-xolotl/ember4-dense.gguf")
-REF = pathlib.Path("/media/mal/NVME1TB/Xolotl/qwen4/xq/out-v4c/Qwen4-35B-A3B-XQ-29GB.gguf")
+OURS = pathlib.Path("ember4-xolotl/ember4-dense.gguf")
+REF = pathlib.Path("Qwen4-35B-A3B-Q8_0.gguf")
 REL_L1_MAX = 0.03
 CHUNK = 1 << 22                                                # elements per float64 metric chunk
 

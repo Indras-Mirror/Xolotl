@@ -2,7 +2,7 @@
 """tools/exl3/ember_to_xolotl.py - Kryzern/Ember-4-35B-A3B (EXL3 safetensors) -> Xolotl Qwen4 model files.
 
 Slice exl3-m2 (conductor course correction 11 Dec: do NOT decode the dense EXL3 matrices; every EXL3 linear
-stays EXL3).  Output (default OUT=/media/mal/Team CX2/qwen4-35b/ember4-xolotl):
+stays EXL3).  Output (--out, default ./ember4-xolotl):
 
     experts.exl3        routed experts: per (layer, expert) a [gate|up|down] blob.  Each matrix record is
                         16-byte header {char[4] "EXL3", u16 k2=2K, u16 cb=2, u32 k, u32 n} + suh f16[k] +
@@ -57,9 +57,9 @@ import gguf_x  # noqa: E402
 from ember_safetensors import RawShards  # noqa: E402
 from exl3_py import bf16_bytes, build_oracle, f16_bytes, f32_bytes  # noqa: E402
 
-EMBER = pathlib.Path("/media/mal/NVME1TB/Xolotl/qwen4/ember4")
-OUT = pathlib.Path("/media/mal/Team CX2/qwen4-35b/ember4-xolotl")
-TEMPLATE = pathlib.Path("/media/mal/NVME1TB/Xolotl/qwen4/xq/out-v4c/Qwen4-35B-A3B-XQ-29GB.gguf")
+EMBER = pathlib.Path("ember4")   # the Ember-4-35B-A3B EXL3 download (--ember-dir)
+OUT = pathlib.Path("ember4-xolotl")
+TEMPLATE = pathlib.Path("Qwen4-35B-A3B-Q8_0.gguf")   # any qwen4exp GGUF of the same model (--template-gguf): metadata + tokenizer
 
 N_EMBD, N_LAYERS, N_EXPERTS, N_FF, N_SHEXP = 2048, 40, 256, 512, 512
 QSA = [l for l in range(N_LAYERS) if (l + 1) % 4 == 0]      # full_attention_interval 4
@@ -646,13 +646,13 @@ def main() -> int:
     ap.add_argument("--ember-dir", default=str(EMBER))
     ap.add_argument("--out", default=str(OUT))
     ap.add_argument("--template-gguf", default=str(TEMPLATE))
-    ap.add_argument("--lib", default="/media/mal/NVME1TB/build-exl3/libexl3_ref.so",
+    ap.add_argument("--lib", default="build/libexl3_ref.so",
                     help="only with --build-so: the ctypes oracle (not used by the converter)")
     ap.add_argument("--stages", default="all",
                     help="comma list of experts,dense,gguf,pack,validate or 'all' "
                          "(dense = dense.exl3 + gguf; gguf = ember4-dense.gguf only)")
     ap.add_argument("--build-so", action="store_true", help="rebuild the M1 ctypes oracle first (unused here)")
-    ap.add_argument("--report", default=str(pathlib.Path.home() / ".quetza-data/conductor/reports/exl3-m2.json"))
+    ap.add_argument("--report", default="exl3-convert-report.json")
     a = ap.parse_args()
 
     TEMPLATE = pathlib.Path(a.template_gguf)

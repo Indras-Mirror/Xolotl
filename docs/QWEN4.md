@@ -1,5 +1,27 @@
 # Qwen 4
 
+## 11 Dec 2026: EXL3 models run on Xolotl (Ember-4-35B-A3B)
+
+Xolotl now reads EXL3, the trellis format of exllamav3 (MIT, `third_party/exllamav3/`), natively on the GPU: experts
+and dense projections stay EXL3 (no conversion to GGUF quants), decoded in the matmul kernels.  First model: Ember-4-35B-A3B
+(an EXL3 encode of Qwen4-35B-A3B, ~16.6 GB of weights: experts 2.5-4 bits, dense 6 bits).
+
+| Ember-4 on Xolotl, RTX 4090, small DFlash2 | 16K | 32K |
+|---|---|---|
+| decode, tok/s | 285 | 264 |
+| prompt, tok/s | 4,726 | 4,770 |
+| recall of 8 facts in the prompt | 8/8 | 8/8 |
+
+Quality: KL vs the Q8_0 model 0.181 (top-1 88.8 %; exllamav3 itself 0.184 / 88.75 % on the same tokens).  Gauntlet v3-small
+(6 tasks, sampled, 3 seeds, Sparkle+Unbound + abl-proj): 5.34, the 29 GB file 5.51 - equal within seed noise.
+
+How: `tools/exl3/ember_to_xolotl.py <ember dir> <out dir>` writes `experts.exl3` + `exl3_experts.txt`, `dense.exl3` +
+`exl3_dense.txt` and a GGUF of the non-EXL3 tensors; serve with `--exl3 <out dir>` beside `--pack`/`--native` from that
+folder (every expert stays resident on the GPU; there is no CPU expert path for EXL3).  Checks: `exl3_ref_check` (host
+decode, bit-exact vs exllamav3), `exl3_gemv_check` (GPU kernels vs the host oracle; `--bench` times the dense shapes).
+The kernels: one m16n8k16 MMA per 16x16 tile (a lane's decoded weights are exactly its A fragment), split-K for small
+outputs, routed experts weight-once per expert in a verify window and on the prompt path (up to 64 rows per decode).
+
 ## 11 Dec 2026: Sparkle + Unbound, and the heal LoRA
 
 **Sparkle + Unbound** (`Qwen4-35B-A3B-Sparkle-Unbound-r64.lst` on
