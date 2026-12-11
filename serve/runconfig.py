@@ -9,9 +9,13 @@ used from the next start on.
 """
 from __future__ import annotations
 
+import contextlib
+import copy
 import json
+import math
 import os
 import shutil
+import tempfile
 from pathlib import Path
 
 from strata_control import user_args
@@ -45,12 +49,61 @@ EDITABLE = [
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 
 
+def _effective_args(cfg: dict) -> list[str]:
+    a = [str(x) for x in cfg["args"]] if isinstance(cfg.get("args"), list) else []
+    user = cfg.get(user_args.USER_KEY)
+    if isinstance(user, list) and user:
+        return user_args.merge(a, user)
+    return a
+
+
 def _arg(cfg: dict, flag: str):
-    a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
-    if flag in a[:-1]:
-        v = str(a[a.index(flag) + 1])
-        return int(v) if v.isdigit() else v
-    return None
+    a = _effective_args(cfg)
+    found = None
+    prefix = flag + "="
+    i = 0
+    while i < len(a):
+        tok = a[i]
+        if tok == flag:
+            if i + 1 < len(a) and not a[i + 1].startswith("--"):
+                found = a[i + 1]
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith(prefix):
+            found = tok[len(prefix):]
+        i += 1
+    if found is None:
+        return None
+    return int(found) if found.isascii() and found.isdigit() else found
+
+
+def _replace_arg(args: list[str], flag: str, value) -> list[str]:
+    out: list[str] = []
+    prefix = flag + "="
+    placed = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok != flag and not tok.startswith(prefix):
+            out.append(tok)
+            i += 1
+            continue
+        if tok == flag and i + 1 < len(args) and not args[i + 1].startswith("--"):
+            i += 2
+        else:
+            i += 1
+        if value is not None and not placed:
+            out += [flag, str(value)]
+            placed = True
+    if value is not None and not placed:
+        out += [flag, str(value)]
+    return out
+
+
+def _same_value(a, b) -> bool:
+    return (isinstance(a, bool) == isinstance(b, bool)) and a == b
 
 
 def value_of(cfg: dict, key: str):
@@ -76,8 +129,8 @@ def view(cfg: dict, path: str | Path) -> dict:
 
 
 def _number(key, v, whole=False, lo=0.0, hi=None, lo_open=False):
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or (whole and v != int(v)) or \
-            (v <= lo if lo_open else v < lo) or (hi is not None and v > hi):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or \
+            (whole and v != int(v)) or (v <= lo if lo_open else v < lo) or (hi is not None and v > hi):
         rng = f"{'more than' if lo_open else 'at least'} {lo:g}" + (f" and at most {hi:g}" if hi is not None else "")
         raise ValueError(f"{key}: expected a {'whole ' if whole else ''}number, {rng}, not {v!r}")
     return int(v) if whole else v
@@ -104,7 +157,13 @@ def check(key: str, v, cfg: dict):
     if k == "names":
         if isinstance(v, str):
             v = [x.strip() for x in v.split(",") if x.strip()]
-        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() and len(x) <= 128 for x in v):
+        elif isinstance(v, list):
+            if not all(isinstance(x, str) for x in v):
+                raise ValueError(f"{key}: expected a list of model names, not {v!r}")
+            v = [x.strip() for x in v]
+        else:
+            raise ValueError(f"{key}: expected a list of model names, not {v!r}")
+        if not all(x and len(x) <= 128 and not any(ord(c) < 32 for c in x) for x in v):
             raise ValueError(f"{key}: expected a list of model names, not {v!r}")
         return v or None
     if k == "int>=0":
@@ -129,10 +188,10 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
     if not isinstance(changes, dict) or not changes:
         raise ValueError('send {"set": {"<key>": <value or null>, ...}}')
     checked = {k: check(k, v, cfg) for k, v in changes.items()}
-    new = json.loads(json.dumps(cfg))                  # a deep copy: the caller's dict is left alone
+    new = copy.deepcopy(cfg)                           # a deep copy: the caller's dict is left alone
     changed = []
     for key, v in checked.items():
-        if value_of(new, key) == v:
+        if _same_value(value_of(new, key), v):
             continue
         kind = SPEC[key]
         if isinstance(kind, tuple) and kind[0] == "sampling":
@@ -147,18 +206,12 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
             else:
                 new.pop("sampling", None)
         elif isinstance(kind, tuple) and kind[0] == "arg":
-            a = list(new.get("args") or [])
             flag = kind[1]
-            if flag in a[:-1]:
-                i = a.index(flag)
-                if v is None:
-                    del a[i:i + 2]
-                else:
-                    a[i + 1] = str(v)
-            elif v is not None:
-                a += [flag, str(v)]
+            prev_mine = user_args.capture(new)
+            raw_args = [str(x) for x in new["args"]] if isinstance(new.get("args"), list) else []
+            a = _replace_arg(raw_args, flag, v)
             new["args"] = a
-            mine = user_args.set_flag(user_args.capture(new), flag, v)   # a value set here is the person's: it survives setup and the app
+            mine = user_args.set_flag(prev_mine, flag, v)   # a value set here is the person's: it survives setup and the app
             if mine:
                 new[user_args.USER_KEY] = mine
             else:
@@ -176,11 +229,20 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
 def save(path: str | Path, cfg: dict) -> Path:
     """The config written whole (a temporary file moved over the old one), the earlier one kept as <name>.bak."""
     path = Path(path)
+    payload = json.dumps(cfg, indent=1, allow_nan=False)
     bak = path.with_name(path.name + ".bak")
-    shutil.copyfile(path, bak)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-    _atomic_mod.replace(tmp, path)
+    if path.exists():
+        shutil.copyfile(path, bak)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        _atomic_mod.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     return bak
 
 

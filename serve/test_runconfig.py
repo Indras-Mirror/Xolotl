@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from serve import runconfig
 from serve.frontend import ChatTemplate
@@ -64,6 +65,93 @@ class Apply(unittest.TestCase):
             runconfig.apply(CFG, {"fit_max_tokens": True, "sampling.top_k": 0})
         with self.assertRaises(ValueError):
             runconfig.apply({**CFG, "vision": {"gpu": True}}, {"lazy_load": True})
+
+    def test_non_finite_numbers_refused(self):
+        for key in ("sampling.temperature", "sampling.top_p", "sampling.min_p", "sampling.top_k",
+                    "reasoning_budget_tokens", "idle_unload_s", "engine_silence_s", "vram_reserve_mib"):
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    runconfig.apply(CFG, {key: bad})
+
+    def test_arg_equals_duplicates_dangling_unicode_and_user_args(self):
+        eq_cfg = {**CFG, "args": ["--pack", "p", "--vram-reserve-mib=1500", "--kv", "int8"]}
+        self.assertEqual(runconfig.value_of(eq_cfg, "vram_reserve_mib"), 1500)
+        upd, changed = runconfig.apply(eq_cfg, {"vram_reserve_mib": 2048})
+        self.assertEqual(changed, ["vram_reserve_mib"])
+        self.assertEqual(upd["args"], ["--pack", "p", "--vram-reserve-mib", "2048", "--kv", "int8"])
+        cleared, changed = runconfig.apply(eq_cfg, {"vram_reserve_mib": None})
+        self.assertEqual(changed, ["vram_reserve_mib"])
+        self.assertEqual(cleared["args"], ["--pack", "p", "--kv", "int8"])
+
+        dup_cfg = {**CFG, "args": ["--pack", "p", "--vram-reserve-mib", "700", "--kv", "int8", "--vram-reserve-mib=1500"]}
+        self.assertEqual(runconfig.value_of(dup_cfg, "vram_reserve_mib"), 1500)
+        upd, changed = runconfig.apply(dup_cfg, {"vram_reserve_mib": 2048})
+        self.assertEqual(changed, ["vram_reserve_mib"])
+        self.assertEqual(upd["args"], ["--pack", "p", "--vram-reserve-mib", "2048", "--kv", "int8"])
+        cleared, changed = runconfig.apply(dup_cfg, {"vram_reserve_mib": None})
+        self.assertEqual(changed, ["vram_reserve_mib"])
+        self.assertEqual(cleared["args"], ["--pack", "p", "--kv", "int8"])
+
+        dangling_cfg = {**CFG, "args": ["--pack", "p", "--vram-reserve-mib", "--kv", "int8"]}
+        self.assertIsNone(runconfig.value_of(dangling_cfg, "vram_reserve_mib"))
+        upd, changed = runconfig.apply(dangling_cfg, {"vram_reserve_mib": 512})
+        self.assertEqual(changed, ["vram_reserve_mib"])
+        self.assertEqual(upd["args"], ["--pack", "p", "--vram-reserve-mib", "512", "--kv", "int8"])
+
+        unicode_cfg = {**CFG, "args": ["--pack", "p", "--vram-reserve-mib", "²"]}
+        self.assertEqual(runconfig.value_of(unicode_cfg, "vram_reserve_mib"), "²")
+
+        non_list_cfg = {**CFG, "args": "--pack p"}
+        upd, changed = runconfig.apply(non_list_cfg, {"vram_reserve_mib": 512})
+        self.assertEqual(changed, ["vram_reserve_mib"])
+        self.assertEqual(upd["args"], ["--vram-reserve-mib", "512"])
+
+        # user_args overrides args at start (engine_args), so view/apply must see and clear it too
+        ua_cfg = {**CFG, "args": ["--pack", "p", "--vram-reserve-mib", "1536"], "user_args": ["--vram-reserve-mib", "0"]}
+        self.assertEqual(runconfig.value_of(ua_cfg, "vram_reserve_mib"), 0)
+        restored, changed = runconfig.apply(ua_cfg, {"vram_reserve_mib": 1536})
+        self.assertEqual(changed, ["vram_reserve_mib"])
+        self.assertEqual(restored["user_args"], ["--vram-reserve-mib", "1536"])
+        self.assertEqual(runconfig.value_of(restored, "vram_reserve_mib"), 1536)
+
+        ua_only = {**CFG, "args": ["--pack", "p"], "user_args": ["--vram-reserve-mib=0"]}
+        self.assertEqual(runconfig.value_of(ua_only, "vram_reserve_mib"), 0)
+        cleared, changed = runconfig.apply(ua_only, {"vram_reserve_mib": None})
+        self.assertEqual(changed, ["vram_reserve_mib"])
+        self.assertNotIn("user_args", cleared)
+        self.assertIsNone(runconfig.value_of(cleared, "vram_reserve_mib"))
+
+    def test_bool_int_distinction_and_alias_normalization(self):
+        new, changed = runconfig.apply({**CFG, "fit_max_tokens": 1}, {"fit_max_tokens": True})
+        self.assertEqual(changed, ["fit_max_tokens"])
+        self.assertIs(new["fit_max_tokens"], True)
+        new, changed = runconfig.apply({**CFG, "reasoning_budget_tokens": False}, {"reasoning_budget_tokens": 0})
+        self.assertEqual(changed, ["reasoning_budget_tokens"])
+        self.assertIs(type(new["reasoning_budget_tokens"]), int)
+        self.assertEqual(new["reasoning_budget_tokens"], 0)
+
+        new, changed = runconfig.apply(CFG, {"aliases": [" qwen ", " local "]})
+        self.assertEqual(changed, ["aliases"])
+        self.assertEqual(new["aliases"], ["qwen", "local"])
+        for bad in (["ok", "bad\nname"], "ok,bad\x00name"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                runconfig.apply(CFG, {"aliases": bad})
+
+    def test_save_validates_before_backup_and_cleans_tmp_on_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "strata-m.json"
+            bak = Path(d) / "strata-m.json.bak"
+            p.write_text(json.dumps(CFG), encoding="utf-8")
+            bak.write_text('{"previous": true}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                runconfig.save(p, {**CFG, "sampling": {"temperature": float("nan")}})
+            self.assertEqual(json.loads(bak.read_text(encoding="utf-8")), {"previous": True})
+            self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["strata-m.json", "strata-m.json.bak"])
+
+            with mock.patch.object(runconfig._atomic_mod, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    runconfig.save(p, {**CFG, "open_browser": True})
+            self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["strata-m.json", "strata-m.json.bak"])
 
     def test_view(self):
         v = runconfig.view({**CFG, "args": CFG["args"] + ["--vram-reserve-mib", "1500"]}, "x/strata-q2_0.json")
@@ -133,7 +221,10 @@ class Http(unittest.TestCase):
         status, _ = self.call("POST", b'{"set": {"fit_max_tokens": true}}', {"Content-Type": "text/plain"})
         self.assertEqual(status, 415)
         for body in ({"set": {"api_key": ""}}, {"set": {"mcp_servers": {"x": {"command": "calc"}}}},
-                     {"set": {"sampling.top_k": 0}}, {"nothing": 1}, b"not json"):
+                     {"set": {"sampling.top_k": 0}}, {"nothing": 1}, b"not json",
+                     b'{"set": {"sampling.temperature": NaN}}',
+                     b'{"set": {"idle_unload_s": Infinity}}',
+                     b'{"set": {"vram_reserve_mib": Infinity}}'):
             status, b = self.call("POST", body, {"Origin": f"http://{self.host}"})
             self.assertEqual(status, 400, (body, b))
         self.assertEqual(self.path.read_bytes(), before)                 # nothing was written
