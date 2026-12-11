@@ -148,7 +148,8 @@ struct GpuModel {
     ggml_context * wctx = nullptr, * vctx = nullptr, * sctx = nullptr;
     ggml_backend_buffer_t wbuf = nullptr, sbuf = nullptr;
     struct Exp { void * gate = nullptr, * up = nullptr, * down = nullptr; int tg = 0, tu = 0, td = 0; int64_t n = 0, nd = 0;
-                 const uint8_t * hg = nullptr, * hu = nullptr, * hd = nullptr; size_t bg = 0, bu = 0, bd = 0; };
+                 const uint8_t * hg = nullptr, * hu = nullptr, * hd = nullptr; size_t bg = 0, bu = 0, bd = 0;
+                 bool res = false; };   // res: host-staged model, but this layer's packed experts kept on the GPU (QH_RESIDENT_GB)
     bool host_exp = false;                     // QH_HOST_EXPERTS=1 (the Q8 teacher: 34 GB of experts > VRAM): experts
     void * stg = nullptr, * stu = nullptr, * std_ = nullptr;
     ggml_context * bctx = nullptr; ggml_tensor * bg = nullptr, * bu = nullptr, * bd = nullptr; ggml_backend_t bbe = nullptr;   // stay in the page cache (mmap), one layer staged per visit
@@ -313,6 +314,27 @@ struct GpuModel {
                 exp_pf = false;
             }
             st1[0] = stg; st1[1] = stu; st1[2] = std_;
+            // QH_RESIDENT_GB=<GiB>: keep the packed experts of the first layers on the GPU (no per-visit copy at all), as many
+            // as fit in the budget while leaving QH_RESIDENT_KEEP_GB (default 8) free for activations + compute buffers.
+            if (const char * rg = std::getenv("QH_RESIDENT_GB")) {
+                const double keep = std::getenv("QH_RESIDENT_KEEP_GB") ? atof(std::getenv("QH_RESIDENT_KEEP_GB")) : 8.0;
+                size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+                double budget = std::min(atof(rg), fr / 1073741824.0 - keep);
+                int nres = 0; double used = 0;
+                for (auto & e : exps) {
+                    const double need = (e.bg + e.bu + e.bd) / 1073741824.0;
+                    if (used + need > budget) break;
+                    if (cudaMalloc(&e.gate, e.bg) != cudaSuccess || cudaMalloc(&e.up, e.bu) != cudaSuccess || cudaMalloc(&e.down, e.bd) != cudaSuccess) {
+                        cudaFree(e.gate); cudaFree(e.up); cudaFree(e.down); e.gate = e.up = e.down = nullptr; break;
+                    }
+                    cudaMemcpy(e.gate, e.hg, e.bg, cudaMemcpyHostToDevice);
+                    cudaMemcpy(e.up, e.hu, e.bu, cudaMemcpyHostToDevice);
+                    cudaMemcpy(e.down, e.hd, e.bd, cudaMemcpyHostToDevice);
+                    e.res = true; used += need; ++nres;
+                }
+                std::printf("[model] resident experts: %d of %zu layers on the GPU (%.2f GiB, budget %.2f, keep %.1f GiB free)\n",
+                            nres, exps.size(), used, budget, keep);
+            }
             if (exp_pf) std::printf("[model] expert prefetch ON: 2 x %.2f GiB staging, next layer copied during compute\n", 3.0 * mx / 1073741824.0);
         }
         ggml_init_params sp = { 4 * ggml_tensor_overhead(), nullptr, true };
@@ -354,7 +376,9 @@ struct GpuModel {
         cudaDeviceSynchronize();
         const void * pg = e.gate, * pu = e.up, * pd = e.down;
         int set_used = -1;
-        if (host_exp && exp_pf) {
+        if (host_exp && e.res && e.tg != GGML_TYPE_BF16) {   // (BF16 stages through bg/bu/bd: no resident path)
+            pg = e.gate; pu = e.up; pd = e.down;
+        } else if (host_exp && exp_pf) {
             for (int k = 0; k < 2; ++k) if (pf_layer[k] == l) set_used = k;
             if (set_used >= 0) {
                 cudaEventSynchronize(pf_ev[set_used]);
@@ -392,11 +416,23 @@ struct GpuModel {
         cudaDeviceSynchronize();
         const int64_t prev = loaded_layer;
         loaded_layer = l;
+        if (host_exp && exp_pf && set_used < 0 && e.res) {   // resident visit: both staging sets are free, prefetch into set 0
+            const int64_t nl = (int64_t) exps.size();
+            const int64_t nx = (prev < 0 || l > prev) ? (l + 1 < nl ? l + 1 : l - 1) : (l > 0 ? l - 1 : l + 1);
+            if (nx >= 0 && nx < nl && nx != l && !exps[(size_t) nx].res && pf_layer[0] != nx && pf_layer[1] != nx) {
+                const Exp & x = exps[(size_t) nx];
+                cudaMemcpyAsync(st1[0], x.hg, x.bg, cudaMemcpyHostToDevice, pf_cs);
+                cudaMemcpyAsync(st1[1], x.hu, x.bu, cudaMemcpyHostToDevice, pf_cs);
+                cudaMemcpyAsync(st1[2], x.hd, x.bd, cudaMemcpyHostToDevice, pf_cs);
+                cudaEventRecord(pf_ev[0], pf_cs);
+                pf_layer[0] = nx; pf_layer[1] = -1;
+            }
+        }
         if (host_exp && exp_pf && set_used >= 0) {     // the other set is free now: copy the predicted next layer into it
             const int64_t nl = (int64_t) exps.size();
             const int64_t nx = (prev < 0 || l > prev) ? (l + 1 < nl ? l + 1 : l - 1) : (l > 0 ? l - 1 : l + 1);
             const int k = 1 - set_used;
-            if (nx >= 0 && nx < nl && nx != l) {
+            if (nx >= 0 && nx < nl && nx != l && !exps[(size_t) nx].res) {
                 const Exp & x = exps[(size_t) nx];
                 void ** d = k ? st2 : st1;
                 cudaMemcpyAsync(d[0], x.hg, x.bg, cudaMemcpyHostToDevice, pf_cs);
