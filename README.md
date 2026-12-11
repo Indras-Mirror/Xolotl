@@ -25,6 +25,7 @@
 
 Every item with its numbers, PR links and credits: [docs/xolotl/CHANGELOG.md](docs/xolotl/CHANGELOG.md).
 
+- **11-12 Dec** - **EXL3 models run on Xolotl**: the trellis format of [exllamav3](https://github.com/turboderp-org/exllamav3) (MIT) is read natively on the GPU, experts and dense projections stay EXL3. First model: [Ember-4-35B-A3B](docs/QWEN4.md#11-dec-2026-exl3-models-run-on-xolotl-ember-4-35b-a3b) (Kryzern's ~16.6 GB EXL3 encode of Qwen4-35B-A3B): **285 / 264 tok/s** decode at 16K / 32K and ~4,750 tok/s prefill on one 4090, 127K prompt with 8/8 recall at 228 tok/s, KL to Q8_0 0.181 (exllamav3 itself: 0.184). Gauntlet v3-small, 6 sampled seeds: Ember 4.91 vs our 29 GB XQ file 5.48 - the 29 GB stays the quality pick, Ember the speed / VRAM pick. Serve with `--exl3 <dir>` (`tools/exl3/ember_to_xolotl.py` converts).
 - **11 Dec** - **Sparkle + Unbound** replaces Sparkle-2.1 as our Qwen4-35B-A3B run-time add-on: one in-situ LoRA (Egzakta's Kvark-Sparkle-2.1 + the v1.2 update of Qwen4-35B-A3B-Unbound by [nokeep](https://nokeep.ai)), Gauntlet v3-small sampled on the 29 GB file 5.51 over 3 seeds at 101K tokens vs Sparkle alone 5.09 at 143K, [on Hugging Face](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored). **Heal LoRA, trained in the engine**: the Qwen4 trainer now runs inside Xolotl (~17x the PyTorch one per token); on Rayn, our experimental ~1.6-bit-expert XQ + XQT file, an 83 MB rank-16 heal LoRA on ~6M tokens takes held-out KL to Q8_0 from 0.476 to 0.246 (59 % of the gap; harmful flips 8.45 % -> 5.31 %), [experimental release](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQT-EXP-TrellisMix-1.6bit). Engine LoRA rank cap 64 -> 256. [Notes](docs/QWEN4.md#11-dec-2026-sparkle--unbound-and-the-heal-lora).
 - **10 Dec** - **Qwen4-35B-A3B XQ 29 GB**: the 24 GB file with layers 0-11 experts and the PLE table at Q8_0 removes ~70 % of its remaining gap to Q8_0 (held-out KL 0.129 -> 0.0996; Q8_0 vs Q8_0 across two cards = 0.087), on [Hugging Face](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) with the **Sparkle-2.1** think-less LoRA (Egzakta AI Lab) as a run-time add-on. [Notes](docs/QWEN4.md#10-dec-2026-the-29-gb-file-and-sparkle-21).
 - **8-9 Dec** - **Trellis TQP4 / TQP3** (2.125 / 1.625 bpw) join TQP5/6/7: mixed XQ + XQT files down to ~2 bpw of experts (first one: Qwen4-35B at ~10 GB core, PPL 6.464 vs 6.376). **Why Qwen4 compresses badly**: its top-8 routing sits on a knife edge; route dump/replay hooks (`XOLOTL_ROUTE_DUMP` / `_REPLAY`, off by default) measure it: Q8_0's routes forced on the 24 GB file cut KL 0.075 -> 0.015, and the same Q8_0 on two GPUs already differs by KL 0.10 at equal perplexity. Load time 38 -> 18 s. [CHANGELOG](docs/xolotl/CHANGELOG.md)
@@ -83,6 +84,7 @@ served. Decode is the generation speed during those tasks.
 | **[Muse Glimmer 30B](docs/GLIMMER.md)** (heretic IQ4_NL)                                                          | 30B dense |     4.89     |      148       |   3,330-3,410   |   512K  |     -     |
 | **[Ternary Bonsai 2.5 27B](docs/bonsai/README.md)** (PrismML Q2_0 + AtomicChat uncensor LoRA x1.25) | 27B dense | 4.50 | 107 | 2,050 | 262K | - |
 | **[Qwen3.8-Flash-Next XQ 45 GB](https://huggingface.co/IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored)** | 125B MoE  |     4.49     |      157       |   3,800-4,070   |   200K  |    3.90   |
+| **Ember-4-35B-A3B EXL3 16.6 GB** (Kryzern's encode, read natively with `--exl3`, Sparkle + Unbound + `--abl-proj`, [notes](docs/QWEN4.md#11-dec-2026-exl3-models-run-on-xolotl-ember-4-35b-a3b)) | 35B MoE, 3B active | 4.91\*\* | ~250 | 4,770 | 128K | - |
 | **[Qwen4-35B-A3B XQ 29 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) + [Sparkle-2.1](#opt-in-extras)** (ours, layers 0-11 at Q8, no Loop add-on, [notes](docs/QWEN4.md#10-dec-2026-the-29-gb-file-and-sparkle-21)) | 35B MoE, 3B active | 4.44 | 247 | 4,765 | 1M | - |
 | **[Inkling-2-Mini XQ Unbound 13.9 GB](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQ-Uncensored)** (ours, uncensored, [engine](docs/INKLING.md)) | 26B looped MoE, 3B active | 4.42 | 116.5 | 3,500-4,190 | 512K | - |
 | **[Qwen4-35B-A3B XQT EXP TrellisMix 1.6-bit ("Rayn", ~10 GB core)](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQT-EXP-TrellisMix-1.6bit) + heal LoRA** (ours, experimental: how far an 83 MB heal LoRA repairs a heavily quantised file, [notes](docs/QWEN4.md#11-dec-2026-sparkle--unbound-and-the-heal-lora)) | 35B MoE, 3B active | 3.82* | 346 | - | 128K | - |
@@ -92,7 +94,7 @@ served. Decode is the generation speed during those tasks.
 progress summed (1 per solve, partial credit from the hidden tests). API score = the model's own full-precision API
 through OpenRouter, same tasks and turns (8 Nov). ERNIE runs on two cards (4090 + 3060 expert tier; one 4090 decodes
 ~15 tok/s). Qwen4 rows: prefill of a fresh 32K prompt (inside the agent tasks, where each turn adds a few
-hundred tokens to a cached context, both Qwen4 files run ~1,000-1,350 tok/s). Qwen4-Max's API scores 5.50/6 on the same tasks, the bar a local Qwen 4 quant will be read against. \*Rayn row: the published heal LoRA (rank 16, ~6M tokens), mean of 2 sampled runs (3.43 / 4.21), not a greedy run; the same file without the heal scores 1.00 greedy at 846K tokens. Decode = Rayn + a rank-16 heal, greedy. Per-model
+hundred tokens to a cached context, both Qwen4 files run ~1,000-1,350 tok/s). Qwen4-Max's API scores 5.50/6 on the same tasks, the bar a local Qwen 4 quant will be read against. \*Rayn row: the published heal LoRA (rank 16, ~6M tokens), mean of 2 sampled runs (3.43 / 4.21), not a greedy run; the same file without the heal scores 1.00 greedy at 846K tokens. Decode = Rayn + a rank-16 heal, greedy. \*\*Ember row: mean of 6 sampled runs (4.80 / 5.21 / 6.00 / 4.76 / 3.89 / 4.79), the 29 GB file with the same add-on and sampling 5.48 over 6. Per-model
 notes, dates, token counts and the Q8_0 references: [docs/xolotl/BENCHMARKS.md](docs/xolotl/BENCHMARKS.md#gauntlet-v3-small-notes-the-readme-table).</sub>
 
 **Smaller cards.** The engine fits the work to the card, and what doesn't fit lives in RAM and on the SSD, so RAM
@@ -184,10 +186,11 @@ pruning; the Qwen models get MTP speculative decoding, and Qwen4-35B-A3B streams
 <img src="docs/brand/assets/logo-circle-400.png" alt="Xolotl" width="110" align="right">
 
 Built on **[Strata](https://github.com/Niko1221/Strata)** by Niko1221 and [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp),
+the EXL3 kernels ported from [exllamav3](https://github.com/turboderp-org/exllamav3) by turboderp (MIT),
 with the Qwen3.8-27B dense port by [perronemirko](https://github.com/perronemirko/Strata), and the looped adapters by
 Alexey Fateev (alesha-pro) and Jason Titus (sliderforthewin). Model weights by DeepSeek,
 Zhipu AI, Baidu, Qwen, Liquid AI, Meta and Thinking Machines, with quants, fine-tunes and refusal edits by peasantsmith, ukisai,
-d0xin, gcsa-abliterix, nokeep and unsloth. Thanks to
+d0xin, gcsa-abliterix, nokeep, unsloth and Kryzern (Ember-4). Thanks to
 every contributor: Pybsama, NektoDron, Xiaomi2008, ElXreno, AlexeyMatskevich, paul123637-lab, kelheor, exye137, penink-WH, cpacsm75,
 jesdga95 (Basalt) and Ryan Flavell (PROMETHEVS). Who did what: **[CREDITS.md](CREDITS.md)**.
 

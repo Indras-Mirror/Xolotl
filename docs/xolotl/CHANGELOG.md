@@ -4,6 +4,24 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **12 Dec** - Hyper-connection read v4b (opt-in `STRATA_GR_V4=1`, 7-8 token windows only): the down read tiled in 512-column
+  chunks with per-call scratch (no global state); T = 8 23.2 -> 15.2 us per call (nsys, Ember DF2 decode), slower than v3 at
+  T <= 6 so it stays off there; gr_parity 0 failures, eval16 PPL 7.108 vs v3 7.137 (Q8_0 7.127).  Note: on Qwen4 a KL jump
+  0.077 -> 0.105 from a summation-order change is route chaos (equal PPL), not a defect
+- **11-12 Dec** - EXL3 models run natively (`--exl3 <dir>`, kernels ported from exllamav3, MIT, `third_party/exllamav3/`) :
+  Ember-4-35B-A3B (Kryzern's EXL3 encode of Qwen4-35B-A3B, ~16.6 GB) at 285 / 264 tok/s decode @16K/32K, ~4,750 tok/s
+  prefill, 127K prompt 8/8 recall at 228 tok/s; KL to Q8_0 0.181 (exllamav3 0.184); Gauntlet v3-small 6 sampled seeds 4.91
+  vs the 29 GB XQ file 5.48.  Dense GEMV = one m16n8k16 MMA per tile + split-K; experts weight-once per expert group (decode and
+  prompt); DFlash2 and `--mtp` under EXL3; `XOLOTL_LORA_STACK` shared-expert deltas on the EXL3 path; `xol-ember` wrapper.
+  Checks: `exl3_ref_check` (host decode bit-exact vs exllamav3), `exl3_gemv_check` (GPU vs host oracle, `--bench`)
+- **11 Dec** - Sparkle + Unbound (one rank-64 in-situ LoRA, Egzakta Kvark-Sparkle-2.1 + nokeep's Qwen4-35B-A3B-Unbound v1.2):
+  Gauntlet v3-small on the 29 GB file 5.51 / 101K tokens (3 seeds) vs Sparkle alone 5.09 / 143K; LoRA rank cap 64 -> 256
+- **11 Dec** - Heal LoRA trained inside the engine : the Qwen4 trainer on Xolotl's own kernels (~17x the PyTorch trainer per
+  token, per-layer parity ~1e-6, finite-difference-checked gradients); Rayn (~1.6-bit experts) + an 83 MB rank-16 heal: held-out
+  KL to Q8_0 0.476 -> 0.246, harmful flips 8.45 % -> 5.31 %, experimental release.  A heal on the 29 GB file gains nothing (it
+  already sits at the Q8_0-vs-Q8_0 floor)
+- **10 Dec** - Qwen4-35B-A3B XQ 29 GB : the 24 GB file with layers 0-11 experts and the PLE table at Q8_0, held-out KL 0.129 ->
+  0.0996 (Q8_0 vs Q8_0 across two cards 0.087); the default `xol-qwen4` file
 - **8-9 Dec** - Trellis TQP4 (ggml 150, 2.125 bpw) and TQP3 (151, 1.625 bpw) : the pair trellis at K = 4 / 3 next to
   TQP5/6/7, CUDA decode + mmvq, parity tests pass; `gguf_reader` / `iq_pack` know both. First file: a mixed XQ + XQT
   Qwen4-35B at 7 GB of experts (~10 GB core): clean24 PPL 6.464 vs Q8_0 6.376

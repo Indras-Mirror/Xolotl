@@ -13,7 +13,10 @@ and dense projections stay EXL3 (no conversion to GGUF quants), decoded in the m
 | recall of 8 facts in the prompt | 8/8 | 8/8 |
 
 Quality: KL vs the Q8_0 model 0.181 (top-1 88.8 %; exllamav3 itself 0.184 / 88.75 % on the same tokens).  Gauntlet v3-small
-(6 tasks, sampled, 3 seeds, Sparkle+Unbound + abl-proj): 5.34, the 29 GB file 5.51 - equal within seed noise.
+(6 tasks, sampled, Sparkle+Unbound + abl-proj): over 6 seeds Ember scores **4.91** (20/36 tasks solved; 4.80 / 5.21 / 6.00 /
+4.76 / 3.89 / 4.79) and the 29 GB file **5.48** (25/36; 5.55 / 5.04 / 5.94 / 5.91 / 4.69 / 5.75) - the 29 GB file wins 4 of
+6 paired seeds (+0.57 on average; the first 3 seeds alone looked equal).  Ember is the speed / VRAM pick, the 29 GB file
+the quality pick.  Long context: a 127K-token prompt reads at 2,289 tok/s, 8/8 facts recalled, then decodes at 228 tok/s.
 
 How: `tools/exl3/ember_to_xolotl.py <ember dir> <out dir>` writes `experts.exl3` + `exl3_experts.txt`, `dense.exl3` +
 `exl3_dense.txt` and a GGUF of the non-EXL3 tensors; serve with `--exl3 <out dir>` beside `--pack`/`--native` from that

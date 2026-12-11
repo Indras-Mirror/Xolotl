@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(HERE))   # tools/v41: dsv41_encoding.py
 import dsv41_encoding as E  # noqa: E402
 
 FIX = os.path.expanduser('~/AI/ds4-ref/gguf-tools/quality-testing/deepseek-v4.1-flash-20260919-router')
-TOK = '/media/Crucial1TB/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json'
+TOK = os.environ.get('V41_TOKENIZER', '/media/Crucial1TB/models/DeepSeek-V4.1-Flash-1017/tokenizer.json')
 
 
 def byte_decoder():

@@ -11,6 +11,8 @@
   Niko1221/the Strata contributors: the **Hy4 flash engine** vendored at `src/hy4f` (dense CUDA-graph decode, NVMe
   Engram, DFly2 drafter, vision tower, the StrataEngine serve protocol), as the DeepSeek-V4.1 engine came from the
   same authors (`third_party/project-maya`). Xolotl and Maya share the Strata lineage.
+- **[exllamav3](https://github.com/turboderp-org/exllamav3)** by turboderp (MIT, `third_party/exllamav3/`): the EXL3 trellis
+  format; Xolotl's EXL3 decode kernels and the host reference are ported from it.
 - The **Qwen3.8-27B dense port** is [perronemirko](https://github.com/perronemirko/Strata)'s.
 - The **DeepSeek-V4.1 and GLM-5.3-Flash engines**, the **GSQ quant**, **Xolotl Direct**, **fast mode** and the
   unification are Indras Mirror's.
@@ -18,6 +20,7 @@
 ## Models
 
 - Weights: DeepSeek, Zhipu AI and Qwen, with quants and fine-tunes by peasantsmith, ukisai, d0xin and gcsa-abliterix.
+- Ember-4-35B-A3B, the EXL3 encode of Qwen4-35B-A3B Xolotl serves with `--exl3`, is Kryzern's.
 - SenseNova-Loop-9B by SenseTime; the dense engine's loop and mHC follow their reference `modeling_sensenova_loop.py`.
 - LFM3-Omni by [Liquid AI](https://huggingface.co/LiquidAI); its engine follows llama.cpp's LFM3 and libmtmd work.
 - Inkling-2-Mini by [Thinking Machines Lab](https://thinkingmachines.ai) (Apache 2.0); its engine's graph and image
