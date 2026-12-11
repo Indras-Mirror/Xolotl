@@ -34,6 +34,8 @@ class Rule(unittest.TestCase):
     def test_groups_and_merge(self):
         self.assertEqual(user_args.groups(["--a", "1", "--b", "--c", "x", "y"]), [["--a", "1"], ["--b"], ["--c", "x", "y"]])
         self.assertEqual(user_args.merge(["--a", "1", "--b", "2", "--a", "3"], ["--a", "9", "--z"]), ["--b", "2", "--a", "9", "--z"])
+        self.assertEqual(user_args.merge(["--a=1", "--b", "2"], ["--a", "9"]), ["--b", "2", "--a", "9"])
+        self.assertEqual(user_args.set_flag(["--a=1", "--b", "2"], "--a", None), ["--b", "2"])
         self.assertEqual(user_args.merge(["--a", "1"], []), ["--a", "1"])
 
     def test_capture_tells_hand_edits_from_what_was_written(self):

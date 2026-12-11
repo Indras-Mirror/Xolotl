@@ -62,7 +62,9 @@ def flat(gs: list[list[str]]) -> list[str]:
 
 
 def flag_of(group: list[str]) -> str:
-    return group[0] if group and group[0].startswith("--") else ""
+    if group and group[0].startswith("--"):
+        return group[0].partition("=")[0]
+    return ""
 
 
 def merge(args: Any, user: Any) -> list[str]:
