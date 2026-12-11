@@ -10337,6 +10337,30 @@ bool shadow_read(ShadowFile& sf, uint64_t src_size, int64_t NL, int64_t NE, int6
         if (x.l < 0 || x.l >= NL || x.e < 0 || x.e >= NE || (x.off & 4095) || x.off < H.data || x.off + b > (uint64_t) st.st_size ||
             seen[(size_t) (x.l * NE + x.e)]++) { why = "bad index entry in " + sf.path; return false; }
     }
+    // STRATA_SHADOW_USE_LAYERS=a-b[,c-d...] (12 Dec 2026, Kintsugi bands): apply only those layers' entries, so ONE full
+    // parent sidecar serves every band restore.  Unset = every entry.
+    if (const char* ls = std::getenv("STRATA_SHADOW_USE_LAYERS"); ls && *ls) {
+        std::vector<char> use((size_t) NL, 0);
+        std::string spec(ls);
+        size_t pos = 0;
+        while (true) {
+            const size_t c = spec.find(',', pos);
+            const std::string tok = spec.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+            long a = -1, z = -1;
+            const int k = std::sscanf(tok.c_str(), "%ld-%ld", &a, &z);
+            if (k == 1) z = a;
+            if (k < 1 || a < 0 || z < a || z >= NL) { why = "STRATA_SHADOW_USE_LAYERS: bad range " + tok; return false; }
+            for (long l = a; l <= z; ++l) use[(size_t) l] = 1;
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
+        std::vector<ShadowEnt> kept;
+        for (const ShadowEnt& x : sf.ent) if (use[(size_t) x.l]) kept.push_back(x);
+        std::fprintf(stderr, "strata ds41: sidecar %s - %zu of %zu experts used (STRATA_SHADOW_USE_LAYERS=%s)\n", sf.path.c_str(),
+                     kept.size(), sf.ent.size(), ls);
+        if (kept.empty()) { why = "STRATA_SHADOW_USE_LAYERS leaves no expert of " + sf.path; return false; }
+        sf.ent.swap(kept);
+    }
     sf.dfd = ds41_sys::open(sf.path.c_str(), O_RDONLY | O_DIRECT);   // -1 = this filesystem refuses O_DIRECT
     ds41_sys::posix_fadvise(sf.fd, 0, 0, POSIX_FADV_RANDOM);
     return true;
@@ -10848,6 +10872,27 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
     struct PMat { int64_t rows = 0, cols = 0; int wf = -1, sf = -1; int64_t wo = 0, so = 0; };
     std::vector<PMat> pm;
     std::vector<int> pfd;
+    // STRATA_SHADOW_LAYERS=a-b[,c-d...] (12 Dec 2026, Kintsugi band restores): only those layers' experts go into the
+    // sidecar (parent mode: only their matrices must be in the index / their shards present).  Unset = every layer.
+    std::vector<char> lsel((size_t) NL, 1);
+    if (const char* ls = std::getenv("STRATA_SHADOW_LAYERS"); ls && *ls) {
+        std::fill(lsel.begin(), lsel.end(), 0);
+        std::string spec(ls);
+        size_t pos = 0;
+        while (pos <= spec.size()) {
+            const size_t c = spec.find(',', pos);
+            const std::string tok = spec.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+            long a = -1, b = -1;
+            if (std::sscanf(tok.c_str(), "%ld-%ld", &a, &b) == 2 || (std::sscanf(tok.c_str(), "%ld", &a) == 1 && (b = a) >= 0)) {
+                if (a < 0 || b < a || b >= NL) { err = "STRATA_SHADOW_LAYERS: bad range " + tok; return false; }
+                for (long l = a; l <= b; ++l) lsel[(size_t) l] = 1;
+            } else { err = "STRATA_SHADOW_LAYERS: bad range " + tok; return false; }
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
+    }
+    int64_t n_sel = 0;
+    for (char c : lsel) n_sel += c;
     const char* pidx = std::getenv("STRATA_SHADOW_PARENT");
     const bool parent = pidx && *pidx;
     if (parent) {
@@ -10867,7 +10912,7 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
         char wf[4096], sf[4096];
         size_t got = 0;
         while (std::fscanf(f, "%ld %ld %ld %ld %ld %4095s %ld %4095s %ld", &l, &e, &r, &R, &C, wf, &wo, sf, &so) == 9) {
-            if (l < 0 || l >= NL || e < 0 || e >= NE || r < 0 || r > 2) continue;
+            if (l < 0 || l >= NL || e < 0 || e >= NE || r < 0 || r > 2 || !lsel[(size_t) l]) continue;
             const bool ok = r < 2 ? (R == FF && C == D) : (R == D && C == FF);
             if (!ok || C % 32) { std::fclose(f); err = "parent index: matrix shape does not match this model"; return false; }
             PMat& m = pm[(size_t) ((l * NE + e) * 3 + r)];
@@ -10876,7 +10921,7 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
         }
         std::fclose(f);
         for (int fd : pfd) if (fd < 0) { err = "parent index: a shard does not open"; return false; }
-        if (got != (size_t) (NL * NE * 3)) { err = "parent index: " + std::to_string(got) + " of " + std::to_string(NL * NE * 3) + " matrices"; return false; }
+        if (got != (size_t) (n_sel * NE * 3)) { err = "parent index: " + std::to_string(got) + " of " + std::to_string(n_sel * NE * 3) + " matrices"; return false; }
         std::fprintf(stderr, "build-shadow: every expert from the parent FP4 (%s, %zu shards)\n", pidx, pfd.size());
     }
     struct Grp { int gu, d; std::string path; uint64_t stride = 0, data = 0; int fd = -1; std::vector<ShadowEnt> ent; };
@@ -10885,6 +10930,7 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
     std::vector<Job> jobs;
     for (int64_t l = 0; l < NL; ++l)
         for (int64_t e = 0; e < NE; ++e) {
+            if (!lsel[(size_t) l]) continue;
             const int c = g_.cls(l, e), sg = g_.cls_gu[(size_t) c], sd = g_.cls_d[(size_t) c];
             if (!parent && !in_from(sg) && !in_from(sd)) continue;
             if (!parent && skip && (size_t) (l * NE + e) < skip->size() && (*skip)[(size_t) (l * NE + e)]) continue;   // stays exact
