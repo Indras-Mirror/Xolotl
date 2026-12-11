@@ -17,6 +17,18 @@ NativeHead::~NativeHead() {
     unload();
 }
 
+bool NativeHead::adopt(void* weights, uint64_t bytes, int64_t n_in, int64_t n_out, int type, std::string& err) {
+    unload();
+    if (weights == nullptr || bytes == 0 || n_in <= 0 || n_out <= 0) { err = "native head: nothing to adopt"; return false; }
+    weights_ = weights;
+    bytes_ = bytes;
+    n_in_ = (int) n_in;
+    n_out_ = (int) n_out;
+    type_ = type;
+    cudaGetDevice(&device_);
+    return true;
+}
+
 void NativeHead::unload() {
     if (weights_) strata::kernels::native_q6_k_unpack(weights_);
     if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);

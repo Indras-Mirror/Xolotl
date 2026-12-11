@@ -20,6 +20,8 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err);
+    /// Take ownership of device-resident GGUF blocks (EXL3: the lm_head's effective rows as Q8_0, for the DFlash2 draft head).
+    bool adopt(void* weights, uint64_t bytes, int64_t n_in, int64_t n_out, int type, std::string& err);
     void unload();
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }

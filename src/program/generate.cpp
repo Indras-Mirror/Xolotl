@@ -30,6 +30,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/exl3_model.hpp"
 #include "strata/core/exl3_ops.hpp"
+#include "strata/kernels/exl3.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
@@ -2923,6 +2924,32 @@ static bool prepare_gated_window(strata::core::gated::Packet& packet,
         return false;
     }
     return true;
+}
+
+// EXL3: the lm_head record's effective rows as GGUF Q8_0 in a NativeHead (DFlash2 gathers its draft-vocabulary rows from it at
+// bind, then the full table is released).  ~0.54 GiB transient for Qwen4's 248,320 x 2048 head.
+static bool exl3_draft_head(const strata::core::WeightTable& wt, strata::core::NativeHead& head, std::string& err) {
+    const auto* r = strata::core::exl3ops::rec_of(wt.find("output.weight"));
+    if (r == nullptr) { err = "EXL3: output.weight is not an EXL3 record"; return false; }
+    const uint64_t bytes = (uint64_t) r->n * (uint64_t) (r->k / 32) * 34;
+    const int chunk = 8192;
+    uint8_t* q8 = nullptr;
+    __half* scratch = nullptr;
+    if (cudaMalloc((void**) &q8, bytes) != cudaSuccess || cudaMalloc((void**) &scratch, (size_t) chunk * r->k * 2) != cudaSuccess) {
+        if (q8) cudaFree(q8);
+        err = "EXL3: the draft head's Q8_0 rows do not fit";
+        return false;
+    }
+    cudaError_t e = cudaSuccess;
+    for (int n0 = 0; e == cudaSuccess && n0 < r->n; n0 += chunk)
+        e = strata::kernels::exl3::effective_rows_q8_0(r->trellis, (const __half*) r->suh, (const __half*) r->svh, r->k, r->n, r->k2,
+                                                      r->cb, n0, std::min(r->n, n0 + chunk), scratch, q8, nullptr);
+    if (e == cudaSuccess) e = cudaDeviceSynchronize();
+    cudaFree(scratch);
+    if (e != cudaSuccess) { cudaFree(q8); err = std::string("EXL3: draft head: ") + cudaGetErrorString(e); return false; }
+    std::fprintf(stderr, "strata generate: EXL3: lm_head effective rows -> Q8_0 draft-head source (%.2f GiB, transient)\n",
+                 (double) bytes / 1073741824.0);
+    return head.adopt(q8, bytes, r->k, r->n, 8, err);
 }
 
 int main(int argc, char** argv) {
@@ -10602,7 +10629,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "xolotl serve: --draft dflash2: the verifier keeps no taps here; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n");
             use_df2 = false;
         }
-        if (use_df2 && (!df2.bind(last_st != nullptr ? last_st->wt : wt, last_st != nullptr ? &last_st->head : &native_head,
+        strata::core::NativeHead exl3_dhead;   // EXL3: the draft head's source rows, released after the bind
+        if (use_df2 && exl3_mode && !exl3_draft_head(wt, exl3_dhead, err)) {
+            std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2 && (!df2.bind(last_st != nullptr ? last_st->wt : wt,
+                                  exl3_mode ? &exl3_dhead : last_st != nullptr ? &last_st->head : &native_head,
                                   o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err) ||
                         !df2.prepare(df2_split ? df2.landing() : ver.tap_dev(), err))) {
             std::fprintf(stderr, "xolotl serve: --draft dflash2: %s; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n", err.c_str());
@@ -19335,7 +19368,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; no drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it)\n");
             use_df2 = false;
         }
-        if (use_df2 && !df2.bind(wt, &native_head, o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
+        strata::core::NativeHead exl3_dhead;   // EXL3: the draft head's source rows, released after the bind
+        if (use_df2 && exl3_mode && !exl3_draft_head(wt, exl3_dhead, err)) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: %s; the MTP drafts instead\n", err.c_str());
+            use_df2 = false;
+        }
+        if (use_df2 && !df2.bind(wt, exl3_mode ? &exl3_dhead : &native_head,
+                                 o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
                                  "to the CPU). No drafter runs (the MTP layer is not loaded beside DFlash2; start without --draft dflash2 to draft with it).\n", err.c_str());
