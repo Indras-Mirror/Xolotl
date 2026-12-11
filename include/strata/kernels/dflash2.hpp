@@ -52,7 +52,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 void df2_gemm_variant(int v);
 /// Bench only: attention variants (bit 0 skips Q K^T, bit 1 skips P V).
 void df2_attention_variant(int v);
-struct Df2Mat { const void* w; float* y; int n_out; };
+struct Df2Mat { const void* w; float* y; int n_out; int bits = 8; };   ///< bits 4: a df2_q4_tile matrix (all of one launch alike)
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
@@ -64,6 +64,8 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream);
 /// GGUF Q8_0 blocks (34 bytes) of a matrix with rows of n_in -> the tiled qs plane and the tiled d plane (count = rows * n_in / 32 blocks).
 void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
+/// GGUF Q4_0 blocks (18 bytes) -> the tiled 4-bit plane (rows * n_in / 2 bytes) and the tiled d plane (the Q4 GEMM's layout).
+void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).
@@ -85,6 +87,10 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream);
+/// df2_select with compact codebooks (--draft-vocab packs): int8 rows + float scales of the draft vocabulary only; rowmap[token] -> row or -1.
+void df2_select_i8(const float* hp, const float* unary, const int32_t* tok, const int8_t* pred_q, const float* pred_s, const int8_t* succ_q,
+                   const float* succ_s, const int32_t* rowmap, int rank, int rows, const int32_t* anchor_tok, int32_t* out_tok, float* out_prob,
+                   void* stream);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows

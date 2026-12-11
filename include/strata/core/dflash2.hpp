@@ -56,6 +56,14 @@ public:
     /// Xolotl serve: K/V ring slots per layer (before load; default kRing = the window + 16). A ring wider than the window
     /// keeps a conversation's rows across a rollback of up to (slots - window) positions, so the next request drafts on.
     void set_ring_slots(int slots) { ring_slots_ = slots; }
+    /// --draft-q4 head|all (before bind): the draft vocabulary's head rows as Q4_0 (requantized from the target head's format,
+    /// as --mtp-q4 does for the MTP head): about half the head's VRAM and of the bytes it reads per round.  Needs a draft
+    /// vocabulary (the subset); the whole head stays as it is.
+    void set_head_q4(bool on) { head_q4_ = on; }
+    /// The draft head's bytes for `rows` rows of `row_bytes` in the target's format (what bind allocates; Q4_0 under set_head_q4)
+    uint64_t head_bytes(uint64_t row_bytes, int64_t rows, int64_t n_embd) const {
+        return head_q4_ ? (uint64_t) rows * (uint64_t) (n_embd / 32) * 18 : (uint64_t) rows * row_bytes;
+    }
     int ring_slots() const { return ring_slots_; }
     /// Xolotl serve: a request resumes the session at `resume`; the ring's rows match the new token history below `match`
     /// (the common prefix of the new tokens and the ones fed before). Rows that cannot be trusted (another history, a gap, or
@@ -124,6 +132,10 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+    bool head_q4_ = false;          ///< set_head_q4: dhead_ holds Q4_0 rows
+    int32_t* cb_rowmap_ = nullptr;  ///< --draft-vocab packs: token -> codebook row (-1 outside the draft vocabulary), [vocab_]
+    int64_t cb_rows_ = 0;
+    bool head_to_q4(int head_type, int64_t row_bytes, int64_t rows, uint64_t& bytes, std::string& err);
     bool bound_ = false;
 
     // device buffers
