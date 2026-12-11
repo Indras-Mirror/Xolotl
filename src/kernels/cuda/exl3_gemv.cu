@@ -65,6 +65,52 @@ __device__ __forceinline__ uint32_t window(const uint16_t* t, int words, int end
 
 __device__ __forceinline__ int tile_u16(int k2) { return 8 * k2; }   // 16K u16 = 16*KA + 8 for the half rates too
 
+// v2 decode: lane t's 8 ring positions 8t..8t+7 span bits [ring_end(8t) - 16, ring_end(8t+7)) - at most 7K + 31 + 16 bits from
+// a word boundary, so 4 consecutive (circular) 32-bit words hold every window.  The 4 word indices and the 8 window offsets
+// are per-lane constants for a given K: computed once, then each tile is 4 loads + 8 funnel extracts + 8 code decodes
+// (v1 read 2 words = 4 u16 loads per value).
+struct LaneWin {
+    int w[4];     // word indices (mod words)
+    int s[8];     // right-shift of the 128-bit word window w0:w1:w2:w3 that leaves window q in the low 16 bits (16..112)
+};
+
+__device__ __forceinline__ LaneWin lane_win(int lane, int k2) {
+    LaneWin L;
+    const int words = 4 * k2;
+    const int b0 = ring_end(8 * lane, k2) - 16;               // may be negative (lane 0 wraps to the ring's end)
+    const int base = b0 >= 0 ? b0 >> 5 : -((-b0 + 31) >> 5);   // floor(b0 / 32)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) L.w[i] = ((base + i) % words + words) % words;
+#pragma unroll
+    for (int q = 0; q < 8; ++q) L.s[q] = 112 - (ring_end(8 * lane + q, k2) - 16 - base * 32);
+    return L;
+}
+
+struct LaneWords { uint32_t a, b, c, d; };
+
+__device__ __forceinline__ LaneWords lane_load(const uint16_t* t, const LaneWin& L) {
+    const uint32_t* tw = reinterpret_cast<const uint32_t*>(t);
+    return LaneWords{__ldg(tw + L.w[0]), __ldg(tw + L.w[1]), __ldg(tw + L.w[2]), __ldg(tw + L.w[3])};
+}
+
+__device__ __forceinline__ void lane_decode_words(const LaneWords& W, const LaneWin& L, int cb, float w[8]) {
+    const uint64_t hi = ((uint64_t) W.a << 32) | W.b;
+    const uint64_t lo = ((uint64_t) W.c << 32) | W.d;
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int sh = L.s[q];
+        const uint64_t v = sh >= 64 ? hi >> (sh - 64) : (lo >> sh) | (hi << (64 - sh));
+        w[q] = decode_code((uint32_t) v & 0xFFFFu, cb);
+    }
+}
+
+// the 8 decoded weights of this lane in tile t (positions 8*lane + q)
+__device__ __forceinline__ void lane_decode(const uint16_t* t, const LaneWin& L, int cb, float w[8]) {
+    lane_decode_words(lane_load(t, L), L, cb, w);
+}
+
+constexpr int kUnroll = 4;   // tiles whose words a lane has in flight at once (the loop is load-latency bound otherwise)
+
 // 128-point Sylvester Hadamard over 128 threads in shared memory, orthonormal (hadamard.cu:147)
 __device__ __forceinline__ float hadamard128_block(float v, float* sm) {
     const int i = threadIdx.x;
@@ -105,26 +151,33 @@ __global__ void main_kernel(const __grid_constant__ P jobs, float* scratch) {
     const int tks = j.k >> 4, tns = j.n >> 4, tw = tile_u16(j.k2), words = tw >> 1;
     const float* xr = scratch + j.scratch_off;
     // this lane's 8 ring positions -> (row, col) inside the tile
-    int ends[8], rr[8];
-    bool hi_col[8];
-#pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        const int i = lane * 8 + q;
-        ends[q] = ring_end(i, j.k2);
-        rr[q] = 2 * (lane & 3) + (q & 1) + ((q & 2) ? 8 : 0);
-        hi_col[q] = (q & 4) != 0;
-    }
+    (void) words;
+    const LaneWin L = lane_win(lane, j.k2);
+    const int r0 = 2 * (lane & 3);   // this lane's tile rows: r0, r0 + 1, r0 + 8, r0 + 9 (q & 3), columns lane/4 (+8 for q & 4)
     float acc[R][2];
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r][0] = acc[r][1] = 0.0f;
-    for (int tk = warp; tk < tks; tk += kWarpsMain) {
-        const uint16_t* t = j.trellis + ((size_t) tk * tns + tn) * tw;
+    for (int tk0 = warp; tk0 < tks; tk0 += kWarpsMain * kUnroll) {
+        LaneWords W[kUnroll];
 #pragma unroll
-        for (int q = 0; q < 8; ++q) {
-            const float w = decode_code(window(t, words, ends[q]), j.cb);
-            const int krow = tk * 16 + rr[q];
+        for (int u = 0; u < kUnroll; ++u) {
+            const int tk = tk0 + u * kWarpsMain;
+            if (tk < tks) W[u] = lane_load(j.trellis + ((size_t) tk * tns + tn) * tw, L);
+        }
 #pragma unroll
-            for (int r = 0; r < R; ++r) acc[r][hi_col[q] ? 1 : 0] += w * xr[(size_t) r * j.k + krow];
+        for (int u = 0; u < kUnroll; ++u) {
+            const int tk = tk0 + u * kWarpsMain;
+            if (tk >= tks) break;
+            float w[8];
+            lane_decode_words(W[u], L, j.cb, w);
+            const float* xk = xr + tk * 16 + r0;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float* xx = xk + (size_t) r * j.k;
+                const float x0 = xx[0], x1 = xx[1], x8 = xx[8], x9 = xx[9];
+                acc[r][0] += w[0] * x0 + w[1] * x1 + w[2] * x8 + w[3] * x9;
+                acc[r][1] += w[4] * x0 + w[5] * x1 + w[6] * x8 + w[7] * x9;
+            }
         }
     }
 #pragma unroll
@@ -288,20 +341,27 @@ __device__ __forceinline__ void tile_col_r1(const Rec& r, int tn, const float* x
     __shared__ float red[kWarpsMain][16];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int tks = r.k >> 4, tns = r.n >> 4, tw = tile_u16(r.k2), words = tw >> 1;
-    int ends[8], rr[8];
-#pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        ends[q] = ring_end(lane * 8 + q, r.k2);
-        rr[q] = 2 * (lane & 3) + (q & 1) + ((q & 2) ? 8 : 0);
-    }
+    (void) words;
+    const LaneWin L = lane_win(lane, r.k2);
+    const int r0 = 2 * (lane & 3);
     float a0 = 0.0f, a1 = 0.0f;
-    for (int tk = warp; tk < tks; tk += kWarpsMain) {
-        const uint16_t* t = r.tr + ((size_t) tk * tns + tn) * tw;
-        const float* xk = xr + tk * 16;
+    for (int tk0 = warp; tk0 < tks; tk0 += kWarpsMain * kUnroll) {
+        LaneWords W[kUnroll];
 #pragma unroll
-        for (int q = 0; q < 8; ++q) {
-            const float w = decode_code(window(t, words, ends[q]), r.cb) * xk[rr[q]];
-            if (q & 4) a1 += w; else a0 += w;
+        for (int u = 0; u < kUnroll; ++u) {
+            const int tk = tk0 + u * kWarpsMain;
+            if (tk < tks) W[u] = lane_load(r.tr + ((size_t) tk * tns + tn) * tw, L);
+        }
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            const int tk = tk0 + u * kWarpsMain;
+            if (tk >= tks) break;
+            float w[8];
+            lane_decode_words(W[u], L, r.cb, w);
+            const float* xk = xr + tk * 16 + r0;
+            const float x0 = xk[0], x1 = xk[1], x8 = xk[8], x9 = xk[9];
+            a0 += w[0] * x0 + w[1] * x1 + w[2] * x8 + w[3] * x9;
+            a1 += w[4] * x0 + w[5] * x1 + w[6] * x8 + w[7] * x9;
         }
     }
     a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, 1); a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, 2);
