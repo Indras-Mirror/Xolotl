@@ -136,7 +136,7 @@ struct Args {
     bool ppl = false, serve = false, quiet = false, vram_lru = true, arena_adapt = false, chunk_mmq = true;
     bool act_quant = true, chunk_prefetch = true, kv_fp4 = false;
     std::string loop_adapter;     // --loop-adapter FILE (tools/v41/loop/dsv41_loop_to_gguf.py): the looped core (opt-in)
-    int   loop_passes = 2;        // --loop-passes T
+    int   loop_passes = 2;        // --loop-passes T (1 = Gear 1: anchor-only single pass, the core once with its LoRA)
     float loop_cd_omega = 0.0f;   // --loop-cd-omega W: LoopCD-Hidden before the coda (0 = off)
     int  kv_type = -1;            // --kv-q8 / --kv-type N: the compressed KV + indexer keys' ggml type (-1 = BF16 with act_quant, else F32)
     int  enc_skip = -1;           // -1 = default (on for one-shot layer-major runs), 1 = --enc-skip, 0 = --no-enc-skip; only run the tokens before the replay window through layers 21-39
@@ -1213,7 +1213,7 @@ int main(int argc, char ** argv) {
             if (!tok_ok) { ferr = "tier.run failed"; return false; }
             if (dprof) { const double t1 = dp_now(); dp[3] += t1 - ta; ta = t1; }
             const float * rsum = rdev ? nullptr : routed1.data();
-            const bool loop_edge = d.loop_on() && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // the next layer is not l + 1
+            const bool loop_edge = d.loop_passes() > 1 && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // the next layer is not l + 1
             if (fuse_predict && mc.pf_b > 0 && !mc.cpu_only && l + 1 < stage_end && !loop_edge) {
                 int t16[16];
                 if (spec_top > 0 && spec_ahead > 0) {
@@ -1594,7 +1594,7 @@ int main(int argc, char ** argv) {
                 }
             }
             lap(1);
-            const bool pv_loop_edge = d.loop_on() && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // next != l + 1
+            const bool pv_loop_edge = d.loop_passes() > 1 && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // next != l + 1
             if (passv_fpred && pf_now && l + 1 < stage_end && !pv_loop_edge) {
                 pv_pred.resize((size_t) m * 16);
                 if (!d.finish_predict_multi(l, rdev ? nullptr : crouted_m.data(), l + 1, pv_pred.data())) { ferr = d.last_error(); return false; }
