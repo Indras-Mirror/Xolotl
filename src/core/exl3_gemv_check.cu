@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ref = strata::core::exl3;
@@ -104,7 +105,79 @@ static bool one(const std::string& dir) {
     return ok;
 }
 
+// expert_grouped vs the host oracle on real converted Ember blobs: 2 experts of layer L, 3 entries (expert A twice)
+static bool expert_test(const std::string& dir, int L) {
+    std::ifstream tf(dir + "/exl3_experts.txt");
+    std::string line; long long off[256] = {0}, bytes[256] = {0}; int found = 0;
+    while (std::getline(tf, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        int l, e; long long o, b; if (std::sscanf(line.c_str(), "%d %d %lld %lld", &l, &e, &o, &b) != 4) continue;
+        if (l == L && e < 256) { off[e] = o; bytes[e] = b; ++found; }
+    }
+    if (found < 2) { std::fprintf(stderr, "expert table: layer %d not found\n", L); return false; }
+    const int EA = 3, EB = 200;
+    std::vector<std::vector<uint8_t>> blobs(2);
+    std::ifstream bf(dir + "/experts.exl3", std::ios::binary);
+    for (int i = 0; i < 2; ++i) { const int e = i ? EB : EA; blobs[i].resize(bytes[e]); bf.seekg(off[e]); bf.read((char*) blobs[i].data(), bytes[e]); }
+    const int n_embd = 2048, n_ff = 512;
+    // host oracle per expert: parse records
+    auto rec = [](const std::vector<uint8_t>& b, int role, size_t* o) {
+        size_t p = 0;
+        for (int r = 0;; ++r) {
+            const int k2 = *(const uint16_t*) &b[p + 4], k = *(const uint32_t*) &b[p + 8], n = *(const uint32_t*) &b[p + 12];
+            if (r == role) { *o = p; return std::make_tuple(k, n, k2); }
+            p += gk::record_bytes(k, n, k2);
+        }
+    };
+    const int T = 2;   // token rows
+    std::vector<float> x((size_t) T * n_embd);
+    unsigned sd = 777u; for (auto& v : x) { sd = sd * 1664525u + 1013904223u; v = (float) (((sd >> 8) / 16777216.0 - 0.5) * 2.0); }
+    // entries: e0 = (tok0, A), e1 = (tok1, A), e2 = (tok0, B); groups A:[0,2) B:[2,3)
+    const int ent_tok_h[3] = {0, 1, 0}, ent_dst_h[3] = {0, 1, 2}, grp_start_h[3] = {0, 2, 3}, ng_h = 2;
+    std::vector<double> ref_out((size_t) 3 * n_embd);
+    for (int ent = 0; ent < 3; ++ent) {
+        const auto& b = blobs[ent < 2 ? 0 : 1];
+        std::vector<uint16_t> xh(n_embd); for (int i = 0; i < n_embd; ++i) xh[i] = ref::double_to_f16(x[(size_t) ent_tok_h[ent] * n_embd + i]);
+        std::vector<uint16_t> yg(n_ff), yu(n_ff), hd(n_ff), yd(n_embd);
+        for (int role = 0; role < 2; ++role) {
+            size_t o; auto [k, n, k2] = rec(b, role, &o);
+            const uint16_t* suh = (const uint16_t*) &b[o + 16]; const uint16_t* svh = suh + k; const uint16_t* tr = svh + n;
+            ref::linear_forward(tr, suh, svh, k, n, k2 / 2.0, ref::Codebook::Mul1, xh.data(), 1, role ? yu.data() : yg.data());
+        }
+        for (int i = 0; i < n_ff; ++i) { const double gv = ref::f16_to_double(yg[i]), uv = ref::f16_to_double(yu[i]); hd[i] = ref::double_to_f16(gv / (1 + std::exp(-gv)) * uv); }
+        size_t o; auto [k, n, k2] = rec(b, 2, &o);
+        const uint16_t* suh = (const uint16_t*) &b[o + 16]; const uint16_t* svh = suh + k; const uint16_t* tr = svh + n;
+        ref::linear_forward(tr, suh, svh, k, n, k2 / 2.0, ref::Codebook::Mul1, hd.data(), 1, yd.data());
+        for (int i = 0; i < n_embd; ++i) ref_out[(size_t) ent * n_embd + i] = ref::f16_to_double(yd[i]);
+    }
+    uint8_t* d_b[2]; unsigned long long ptr_h[2];
+    for (int i = 0; i < 2; ++i) { CK(cudaMalloc(&d_b[i], blobs[i].size())); CK(cudaMemcpy(d_b[i], blobs[i].data(), blobs[i].size(), cudaMemcpyHostToDevice)); ptr_h[i] = (unsigned long long) d_b[i]; }
+    unsigned long long* d_ptr; int32_t *d_gs, *d_ng, *d_dst, *d_tok; float *d_x, *d_s, *d_out;
+    CK(cudaMalloc(&d_ptr, sizeof ptr_h)); CK(cudaMemcpy(d_ptr, ptr_h, sizeof ptr_h, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_gs, sizeof grp_start_h)); CK(cudaMemcpy(d_gs, grp_start_h, sizeof grp_start_h, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_ng, 4)); CK(cudaMemcpy(d_ng, &ng_h, 4, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_dst, 12)); CK(cudaMemcpy(d_dst, ent_dst_h, 12, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_tok, 12)); CK(cudaMemcpy(d_tok, ent_tok_h, 12, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_x, x.size() * 4)); CK(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+    const long long cap = 8;   // more than the 3 live entries: the extra blocks must exit on the device count
+    CK(cudaMalloc(&d_s, gk::expert_scratch_floats(cap, n_embd, n_ff) * 4)); CK(cudaMalloc(&d_out, (size_t) cap * n_embd * 4));
+    CK(cudaMemset(d_out, 0, (size_t) cap * n_embd * 4));
+    CK(gk::expert_grouped(d_ptr, d_gs, d_ng, d_dst, d_tok, 4, cap, d_x, n_embd, n_embd, n_ff, d_s, d_out, 0));
+    CK(cudaDeviceSynchronize());
+    std::vector<float> out((size_t) cap * n_embd);
+    CK(cudaMemcpy(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost));
+    double num = 0, den = 0, extra = 0;
+    for (size_t i = 0; i < (size_t) 3 * n_embd; ++i) { num += std::fabs(out[i] - ref_out[i]); den += std::fabs(ref_out[i]); }
+    for (size_t i = (size_t) 3 * n_embd; i < out.size(); ++i) extra += std::fabs(out[i]);
+    const double e = num / den;
+    std::printf("expert_grouped layer %d (experts %d,%d, 3 entries, cap %lld): rel L1 %.3e vs oracle, untouched rows %s -> %s\n",
+                L, EA, EB, cap, e, extra == 0 ? "clean" : "WRITTEN", e < 1e-2 && extra == 0 ? "PASS" : "FAIL");
+    // timing: 8 entries of distinct... reuse the 2 experts, cap 8, 8 live entries
+    return e < 1e-2 && extra == 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 3) { bool ok = true; for (int L : {0, 20, 39}) ok = expert_test(argv[2], L) && ok; if (argc == 3 && std::string(argv[1]) == "-") return ok ? 0 : 1; }
     if (argc < 2) { std::fprintf(stderr, "usage: exl3_gemv_check <dump dir>\n"); return 2; }
     DIR* d = opendir(argv[1]); if (!d) return 2;
     std::vector<std::string> subs; while (dirent* e = readdir(d)) if (e->d_name[0] != '.') subs.push_back(std::string(argv[1]) + "/" + e->d_name);

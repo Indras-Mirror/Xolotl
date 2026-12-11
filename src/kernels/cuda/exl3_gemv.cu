@@ -76,7 +76,8 @@ __global__ void pre_kernel(const Job* jobs, int rows, float* scratch) {
     const int kb = blockIdx.x * 128, r = blockIdx.z;
     if (kb >= j.k) return;
     const int i = kb + threadIdx.x;
-    const float v = __half2float(j.x[(size_t) r * j.x_stride + i]) * __half2float(j.suh[i]);
+    const float xv = j.xf != nullptr ? j.xf[(size_t) r * j.x_stride + i] : __half2float(j.x[(size_t) r * j.x_stride + i]);
+    const float v = xv * __half2float(j.suh[i]);
     const float h = hadamard128_block(v, sm);
     scratch[j.scratch_off + (size_t) r * j.k + i] = h;
 }
@@ -142,10 +143,12 @@ __global__ void post_kernel(const Job* jobs, int rows, const float* scratch) {
     const int i = nb + threadIdx.x;
     const float v = scratch[j.scratch_off + (size_t) rows * j.k + (size_t) r * j.n + i];
     const float h = hadamard128_block(v, sm);
-    j.y[(size_t) r * j.y_stride + i] = __float2half_rn(h * __half2float(j.svh[i]));
+    const float yv = h * __half2float(j.svh[i]);
+    if (j.yf != nullptr) j.yf[(size_t) r * j.y_stride + i] = yv;
+    else j.y[(size_t) r * j.y_stride + i] = __float2half_rn(yv);
 }
 
-__global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w) {
+__global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, bool tr) {
     const int tk = blockIdx.y, tn = blockIdx.x, lane = threadIdx.x;
     const int tns = n >> 4, tw = tile_u16(k2);
     const uint16_t* t = trellis + ((size_t) tk * tns + tn) * tw;
@@ -154,11 +157,191 @@ __global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int
         const int i = lane * 8 + q;
         const int r = 2 * (lane & 3) + (q & 1) + ((q & 2) ? 8 : 0);
         const int c = (lane >> 2) + ((q & 4) ? 8 : 0);
-        w[(size_t) (tk * 16 + r) * n + tn * 16 + c] = __float2half_rn(decode_code(window(t, tw >> 1, ring_end(i, k2)), cb));
+        const __half v = __float2half_rn(decode_code(window(t, tw >> 1, ring_end(i, k2)), cb));
+        if (tr) w[(size_t) (tn * 16 + c) * k + tk * 16 + r] = v;
+        else w[(size_t) (tk * 16 + r) * n + tn * 16 + c] = v;
     }
 }
 
+// ---------------------------------------------------------------- device-driven routed experts (expert_grouped)
+struct Rec {
+    const uint16_t* tr;
+    const __half* suh;
+    const __half* svh;
+    int k, n, k2, cb;
+};
+
+__device__ __forceinline__ Rec parse_rec(const uint8_t* p, const uint8_t** next) {
+    Rec r;
+    r.k2 = *(const uint16_t*) (p + 4);
+    r.cb = *(const uint16_t*) (p + 6);
+    r.k = (int) *(const uint32_t*) (p + 8);
+    r.n = (int) *(const uint32_t*) (p + 12);
+    r.suh = (const __half*) (p + 16);
+    r.svh = (const __half*) (p + 16 + 2 * (size_t) r.k);
+    r.tr = (const uint16_t*) (p + 16 + 2 * (size_t) r.k + 2 * (size_t) r.n);
+    if (next) *next = p + record_bytes(r.k, r.n, r.k2);
+    return r;
+}
+
+// role 0 gate, 1 up, 2 down of the expert blob at `blob`
+__device__ __forceinline__ Rec blob_rec(const uint8_t* blob, int role) {
+    const uint8_t* p = blob;
+    Rec r = parse_rec(p, &p);
+    if (role == 0) return r;
+    r = parse_rec(p, &p);
+    if (role == 1) return r;
+    return parse_rec(p, nullptr);
+}
+
+// entry e -> its group (expert); false when e is past the device count
+__device__ __forceinline__ bool entry_group(const int32_t* grp_start, const int32_t* n_groups, long long cap_groups, int e,
+                                            int* g_out) {
+    const int ng = min((long long) *n_groups, cap_groups);
+    if (ng <= 0 || e >= grp_start[ng]) return false;
+    int lo = 0, hi = ng - 1;   // largest g with grp_start[g] <= e
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (grp_start[mid] <= e) lo = mid; else hi = mid - 1;
+    }
+    *g_out = lo;
+    return true;
+}
+
+struct ExpArgs {
+    const unsigned long long* grp_ptr;
+    const int32_t* grp_start;
+    const int32_t* n_groups;
+    const int32_t* ent_dst;
+    const int32_t* ent_tok;
+    long long cap_groups;
+    const float* x;
+    long long x_stride;
+    int n_embd, n_ff;
+    float* scratch;   // per entry: xg xu [2 n_embd] | zg zu [2 n_ff] | xd [n_ff] | zd [n_embd]
+    float* out;
+};
+
+__device__ __forceinline__ float* ent_scratch(const ExpArgs& a, int e) {
+    return a.scratch + (size_t) e * (size_t) (3 * a.n_embd + 3 * a.n_ff);
+}
+
+// 1: xg/xu = H128(x * suh) for gate and up.  grid (n_embd/128, cap_entries, 2), block 128
+__global__ void exp_pre_gu(ExpArgs a) {
+    __shared__ float sm[128];
+    const int e = blockIdx.y, role = blockIdx.z;
+    int g;
+    if (!entry_group(a.grp_start, a.n_groups, a.cap_groups, e, &g)) return;
+    const Rec r = blob_rec((const uint8_t*) a.grp_ptr[g], role);
+    const int i = blockIdx.x * 128 + threadIdx.x;
+    const float v = a.x[(size_t) a.ent_tok[e] * a.x_stride + i] * __half2float(r.suh[i]);
+    const float h = hadamard128_block(v, sm);
+    ent_scratch(a, e)[(size_t) role * a.n_embd + i] = h;
+}
+
+// one warp-column tile GEMV for a single activation row: z[tn*16 .. +16] = xr . W_hat[:, tn*16 .. +16]
+__device__ __forceinline__ void tile_col_r1(const Rec& r, int tn, const float* xr, float* z) {
+    __shared__ float red[kWarpsMain][16];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int tks = r.k >> 4, tns = r.n >> 4, tw = tile_u16(r.k2), words = tw >> 1;
+    int ends[8], rr[8];
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        ends[q] = ring_end(lane * 8 + q, r.k2);
+        rr[q] = 2 * (lane & 3) + (q & 1) + ((q & 2) ? 8 : 0);
+    }
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int tk = warp; tk < tks; tk += kWarpsMain) {
+        const uint16_t* t = r.tr + ((size_t) tk * tns + tn) * tw;
+        const float* xk = xr + tk * 16;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const float w = decode_code(window(t, words, ends[q]), r.cb) * xk[rr[q]];
+            if (q & 4) a1 += w; else a0 += w;
+        }
+    }
+    a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, 1); a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, 2);
+    a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, 1); a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, 2);
+    if ((lane & 3) == 0) { red[warp][lane >> 2] = a0; red[warp][(lane >> 2) + 8] = a1; }
+    __syncthreads();
+    if (threadIdx.x < 16) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWarpsMain; ++w) s += red[w][threadIdx.x];
+        z[tn * 16 + threadIdx.x] = s;
+    }
+}
+
+// 2: zg/zu.  grid (n_ff/16, cap_entries, 2), block 32*kWarpsMain
+__global__ void exp_main_gu(ExpArgs a) {
+    const int e = blockIdx.y, role = blockIdx.z;
+    int g;
+    if (!entry_group(a.grp_start, a.n_groups, a.cap_groups, e, &g)) return;
+    const Rec r = blob_rec((const uint8_t*) a.grp_ptr[g], role);
+    float* s = ent_scratch(a, e);
+    tile_col_r1(r, blockIdx.x, s + (size_t) role * a.n_embd, s + 2 * (size_t) a.n_embd + (size_t) role * a.n_ff);
+}
+
+// 3: g = H128(zg)*svh_g, u = H128(zu)*svh_u, h = silu(g)*u, xd = H128(h * suh_d).  grid (n_ff/128, cap_entries), block 128
+__global__ void exp_mid(ExpArgs a) {
+    __shared__ float sm[128];
+    const int e = blockIdx.y;
+    int g;
+    if (!entry_group(a.grp_start, a.n_groups, a.cap_groups, e, &g)) return;
+    const uint8_t* blob = (const uint8_t*) a.grp_ptr[g];
+    const Rec rg = blob_rec(blob, 0), ru = blob_rec(blob, 1), rd = blob_rec(blob, 2);
+    float* s = ent_scratch(a, e);
+    const float* zg = s + 2 * (size_t) a.n_embd;
+    const float* zu = zg + a.n_ff;
+    float* xd = s + 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff;
+    const int i = blockIdx.x * 128 + threadIdx.x;
+    const float gv = hadamard128_block(zg[i], sm) * __half2float(rg.svh[i]);
+    __syncthreads();
+    const float uv = hadamard128_block(zu[i], sm) * __half2float(ru.svh[i]);
+    __syncthreads();
+    const float hv = gv / (1.0f + __expf(-gv)) * uv;
+    xd[i] = hadamard128_block(hv * __half2float(rd.suh[i]), sm);
+}
+
+// 4: zd.  grid (n_embd/16, cap_entries), block 32*kWarpsMain
+__global__ void exp_main_d(ExpArgs a) {
+    const int e = blockIdx.y;
+    int g;
+    if (!entry_group(a.grp_start, a.n_groups, a.cap_groups, e, &g)) return;
+    const Rec r = blob_rec((const uint8_t*) a.grp_ptr[g], 2);
+    float* s = ent_scratch(a, e);
+    tile_col_r1(r, blockIdx.x, s + 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff, s + 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff);
+}
+
+// 5: out[dst] = H128(zd) * svh_d.  grid (n_embd/128, cap_entries), block 128
+__global__ void exp_post_d(ExpArgs a) {
+    __shared__ float sm[128];
+    const int e = blockIdx.y;
+    int g;
+    if (!entry_group(a.grp_start, a.n_groups, a.cap_groups, e, &g)) return;
+    const Rec r = blob_rec((const uint8_t*) a.grp_ptr[g], 2);
+    const float* zd = ent_scratch(a, e) + 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff;
+    const int i = blockIdx.x * 128 + threadIdx.x;
+    a.out[(size_t) a.ent_dst[e] * a.n_embd + i] = hadamard128_block(zd[i], sm) * __half2float(r.svh[i]);
+}
+
 }  // namespace
+
+cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                           const int32_t* ent_dst, const int32_t* ent_tok, long long cap_groups, long long cap_entries,
+                           const float* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
+                           cudaStream_t stream) {
+    if (cap_entries <= 0) return cudaSuccess;
+    if (n_embd % 128 || n_ff % 128 || cap_entries > 65535) return cudaErrorInvalidValue;
+    const ExpArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, x, x_stride, n_embd, n_ff, scratch, out};
+    const unsigned ce = (unsigned) cap_entries;
+    exp_pre_gu<<<dim3(n_embd / 128, ce, 2), 128, 0, stream>>>(a);
+    exp_main_gu<<<dim3(n_ff / 16, ce, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    exp_mid<<<dim3(n_ff / 128, ce), 128, 0, stream>>>(a);
+    exp_main_d<<<dim3(n_embd / 16, ce), 32 * kWarpsMain, 0, stream>>>(a);
+    exp_post_d<<<dim3(n_embd / 128, ce), 128, 0, stream>>>(a);
+    return cudaGetLastError();
+}
 
 size_t assign_scratch(Job* jobs, int n_jobs, int rows) {
     size_t off = 0;
@@ -196,9 +379,10 @@ cudaError_t grouped_linear(const Job* jobs_host, const Job* jobs_dev, int n_jobs
     return cudaGetLastError();
 }
 
-cudaError_t decode_matrix(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, cudaStream_t stream) {
+cudaError_t decode_matrix(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, cudaStream_t stream,
+                          bool transposed) {
     if (k % 16 || n % 16 || k2 < 2 || k2 > 16) return cudaErrorInvalidValue;
-    decode_kernel<<<dim3(n / 16, k / 16), 32, 0, stream>>>(trellis, k, n, k2, cb, w);
+    decode_kernel<<<dim3(n / 16, k / 16), 32, 0, stream>>>(trellis, k, n, k2, cb, w, transposed);
     return cudaGetLastError();
 }
 
