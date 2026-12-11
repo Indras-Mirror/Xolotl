@@ -5548,13 +5548,41 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // one expert's products from its blob on the device; `slot` (a ring slot, or -1 for a resident
                         // expert) is released once the blob is read; `cslot`: the expert-cache slot the blob is in (-1:
                         // a ring slot or the peer's), which STRATA_MMQ_DIRECT reads in place
+                        // EXL3: consecutive experts (contiguous rows) batched into one device-driven expert_rows call of up to
+                        // 16 groups (weights decoded once per 32 rows, no FP16 matrices); STRATA_EXL3_PF_GROUPED=0 = per expert
+                        static const bool x3_grouped = [] { const char* v = std::getenv("STRATA_EXL3_PF_GROUPED"); return !v || v[0] != '0'; }();
+                        strata::kernels::exl3::RowGroups x3_rg;
+                        int64_t x3_base = 0, x3_end = 0;
+                        int x3_ff = 0;
+                        auto x3_flush = [&]() -> bool {
+                            if (x3_rg.n == 0) return true;
+                            x3_rg.start[x3_rg.n] = (int) (x3_end - x3_base);
+                            float* xs = core::exl3ops::expert_rows_scratch(x3_end - x3_base, (int) N, x3_ff);
+                            const cudaError_t ce = xs == nullptr ? cudaErrorMemoryAllocation
+                                                                 : strata::kernels::exl3::expert_rows(x3_rg, (const __half*) (m.Xs + x3_base * N), N, (int) N,
+                                                                                                      x3_ff, xs, m.Dm + x3_base * N, cs);
+                            x3_rg.n = 0;
+                            if (ce != cudaSuccess) { err = std::string("prefill: EXL3 expert_rows: ") + cudaGetErrorString(ce); return false; }
+                            return true;
+                        };
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
                             if (core::exl3_active()) {   // EXL3: the expert's records from the pair table (all resident)
                                 (void) blob_dev; (void) cslot;
                                 const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                                 pt.mark(kPfGemmGU, cs);
-                                if (!exl3_expert(m.gemm, l, e, m.Xs + o0 * N, ne, m.Dm + o0 * N, N, err)) return false;
+                                if (x3_grouped) {
+                                    const core::Exl3ExpertPair* pr = core::exl3ops::pair((int) l, e);
+                                    if (pr == nullptr) { err = "prefill: EXL3 expert record missing"; return false; }
+                                    if (x3_rg.n > 0 && (o0 != x3_end || x3_rg.n == strata::kernels::exl3::kRowGroupsMax || x3_end - x3_base + ne > 65535) &&
+                                        !x3_flush()) return false;
+                                    if (x3_rg.n == 0) x3_base = x3_end = o0;
+                                    x3_ff = pr->gate.n;
+                                    x3_rg.blob[x3_rg.n] = reinterpret_cast<const uint8_t*>(pr->gate.suh) - 16;   // record header: gate | up | down
+                                    x3_rg.start[x3_rg.n] = (int) (o0 - x3_base);
+                                    ++x3_rg.n;
+                                    x3_end = o0 + ne;
+                                } else if (!exl3_expert(m.gemm, l, e, m.Xs + o0 * N, ne, m.Dm + o0 * N, N, err)) return false;
                                 if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
                                 return true;
                             }
@@ -5815,6 +5843,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             release_to(m.g->n_expert);
                         }
+                        if (!x3_flush()) return false;   // EXL3: the last batch of experts
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
@@ -6877,7 +6906,29 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
                 pt.mark(kPfGemmGU, cs);
                 if (core::exl3_active()) {
-                    if (!exl3_expert(m.gemm, l, e, m.Xs + o * N, nr, m.Dm + o * N, N, err)) return false;
+                    // EXL3: the group's entries in ONE device-driven call at its last entry (each expert's weights decoded
+                    // once per 32 rows, no FP16 matrices); STRATA_EXL3_PF_GROUPED=0 = the per-entry decode + GEMM path
+                    static const bool pf_grouped = [] { const char* v = std::getenv("STRATA_EXL3_PF_GROUPED"); return !v || v[0] != '0'; }();
+                    if (!pf_grouped) {
+                        if (!exl3_expert(m.gemm, l, e, m.Xs + o * N, nr, m.Dm + o * N, N, err)) return false;
+                    } else if (j + 1 == gp.j1) {
+                        namespace gk = strata::kernels::exl3;
+                        gk::RowGroups rg;
+                        int ff = 0;
+                        for (size_t jj = gp.j0; jj < gp.j1; ++jj) {
+                            const core::Exl3ExpertPair* pr = core::exl3ops::pair((int) l, ents[jj].e);
+                            if (pr == nullptr || rg.n >= gk::kRowGroupsMax) { err = "prefill: EXL3 expert record missing"; return false; }
+                            ff = pr->gate.n;
+                            rg.blob[rg.n] = reinterpret_cast<const uint8_t*>(pr->gate.suh) - 16;   // the record header (gate | up | down)
+                            rg.start[rg.n] = ents[jj].r0 - gp.r0;
+                            ++rg.n;
+                        }
+                        rg.start[rg.n] = (int) gp.nr;
+                        float* xs = core::exl3ops::expert_rows_scratch(gp.nr, (int) N, ff);
+                        const cudaError_t ce = xs == nullptr ? cudaErrorMemoryAllocation
+                                                             : gk::expert_rows(rg, (const __half*) m.Xs, N, (int) N, ff, xs, m.Dm, cs);
+                        if (ce != cudaSuccess) { err = std::string("prefill: EXL3 expert_rows: ") + cudaGetErrorString(ce); return false; }
+                    }
                 } else {
                 m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * (2 * kFF), nr, (2 * kFF), N);
                 swiglu_interleaved(m.GU + o * (2 * kFF), m.Hh + o * kFF, nr, cs);

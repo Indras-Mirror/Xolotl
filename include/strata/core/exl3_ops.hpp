@@ -39,6 +39,9 @@ bool swiglu_mlp(const Exl3Record& gate, const Exl3Record& up, const Exl3Record& 
 /// kExpertCapEntries entries; nullptr when the request is larger.
 inline constexpr long long kExpertCapEntries = 256;
 float* expert_scratch(long long cap_entries, int n_embd, int n_ff);
+/// The prompt path's strata::kernels::exl3::expert_rows scratch for `rows` rows (grown on demand, outside any capture; the
+/// stream is synchronised before a regrow frees the old buffer); nullptr when it does not fit.
+float* expert_rows_scratch(long long rows, int n_embd, int n_ff);
 
 /// Prefill scratch (allocated by init()): xr = kPrefillRows x 16384 halfs, w = 24 Mi halfs (a decoded W_hat, n x k),
 /// z = kPrefillRows x 16384 floats.  Callers split their rows into kPrefillRows blocks.

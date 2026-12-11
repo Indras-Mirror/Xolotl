@@ -107,4 +107,17 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
                            const float* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
                            cudaStream_t stream);
 
+/// Routed experts over contiguous fp16 rows (the prompt path): group g = the expert blob rg.blob[g] (gate | up | down records)
+/// over rows [rg.start[g], rg.start[g+1]) of x ([rows][x_stride] fp16, n_embd used) -> out rows ([rows][n_embd] fp32,
+/// unweighted).  Groups by value (no device tables); weights decoded once per 32 rows of a group.  scratch:
+/// expert_scratch_floats(rows, n_embd, n_ff).
+inline constexpr int kRowGroupsMax = 16;
+struct RowGroups {
+    int n = 0;
+    const uint8_t* blob[kRowGroupsMax] = {};
+    int start[kRowGroupsMax + 1] = {};
+};
+cudaError_t expert_rows(const RowGroups& rg, const __half* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
+                        cudaStream_t stream);
+
 }  // namespace strata::kernels::exl3

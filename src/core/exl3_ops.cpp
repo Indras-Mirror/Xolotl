@@ -91,6 +91,19 @@ const Exl3ExpertPair* pair(int layer, int expert) {
     return &g_model->experts()[(size_t) g_pair_ix[k]];
 }
 
+float* expert_rows_scratch(long long rows, int n_embd, int n_ff) {
+    static float* buf = nullptr;
+    static size_t have = 0;
+    const size_t need = gk::expert_scratch_floats(rows, n_embd, n_ff);
+    if (need > have) {
+        if (buf != nullptr) { cudaDeviceSynchronize(); cudaFree(buf); }
+        buf = nullptr; have = 0;
+        if (cudaMalloc(&buf, need * sizeof(float)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        have = need;
+    }
+    return buf;
+}
+
 float* expert_scratch(long long cap_entries, int n_embd, int n_ff) {
     return gk::expert_scratch_floats(cap_entries, n_embd, n_ff) <= g_xs_floats ? g_xs : nullptr;
 }

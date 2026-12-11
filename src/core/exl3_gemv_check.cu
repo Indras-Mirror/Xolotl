@@ -215,8 +215,46 @@ static bool expert_test(const std::string& dir, int L) {
     const double e = num / den;
     std::printf("expert_grouped layer %d (experts %d,%d, 3 entries, cap %lld): rel L1 %.3e vs oracle, untouched rows %s -> %s\n",
                 L, EA, EB, cap, e, extra == 0 ? "clean" : "WRITTEN", e < 1e-2 && extra == 0 ? "PASS" : "FAIL");
-    // timing: 8 entries of distinct... reuse the 2 experts, cap 8, 8 live entries
-    return e < 1e-2 && extra == 0;
+    bool ok = e < 1e-2 && extra == 0;
+    {   // expert_rows (prompt path): expert A over rows [0, 37), expert B over [37, 42); fp16 x rows, vs the host oracle
+        const int RA = 37, RB = 5, R = RA + RB;
+        std::vector<uint16_t> xh((size_t) R * n_embd);
+        unsigned s2 = 4242u;
+        for (auto& v : xh) { s2 = s2 * 1664525u + 1013904223u; v = ref::double_to_f16(((s2 >> 8) / 16777216.0 - 0.5) * 2.0); }
+        std::vector<double> want((size_t) R * n_embd);
+        for (int row = 0; row < R; ++row) {
+            const auto& b = blobs[row < RA ? 0 : 1];
+            const uint16_t* xr = xh.data() + (size_t) row * n_embd;
+            std::vector<uint16_t> yg(n_ff), yu(n_ff), hd(n_ff), yd(n_embd);
+            for (int role = 0; role < 2; ++role) {
+                size_t o; auto [k, n, k2] = rec(b, role, &o);
+                const uint16_t* suh = (const uint16_t*) &b[o + 16]; const uint16_t* svh = suh + k; const uint16_t* tr = svh + n;
+                ref::linear_forward(tr, suh, svh, k, n, k2 / 2.0, ref::Codebook::Mul1, xr, 1, role ? yu.data() : yg.data());
+            }
+            for (int i = 0; i < n_ff; ++i) { const double gv = ref::f16_to_double(yg[i]), uv = ref::f16_to_double(yu[i]); hd[i] = ref::double_to_f16(gv / (1 + std::exp(-gv)) * uv); }
+            size_t o; auto [k, n, k2] = rec(b, 2, &o);
+            const uint16_t* suh = (const uint16_t*) &b[o + 16]; const uint16_t* svh = suh + k; const uint16_t* tr = svh + n;
+            ref::linear_forward(tr, suh, svh, k, n, k2 / 2.0, ref::Codebook::Mul1, hd.data(), 1, yd.data());
+            for (int i = 0; i < n_embd; ++i) want[(size_t) row * n_embd + i] = ref::f16_to_double(yd[i]);
+        }
+        __half* d_xh; float *d_rs, *d_ro;
+        CK(cudaMalloc(&d_xh, xh.size() * 2)); CK(cudaMemcpy(d_xh, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_rs, gk::expert_scratch_floats(R, n_embd, n_ff) * 4)); CK(cudaMalloc(&d_ro, (size_t) R * n_embd * 4));
+        gk::RowGroups rg; rg.n = 2; rg.blob[0] = d_b[0]; rg.blob[1] = d_b[1]; rg.start[0] = 0; rg.start[1] = RA; rg.start[2] = R;
+        CK(gk::expert_rows(rg, d_xh, n_embd, n_embd, n_ff, d_rs, d_ro, 0)); CK(cudaDeviceSynchronize());
+        std::vector<float> got((size_t) R * n_embd);
+        CK(cudaMemcpy(got.data(), d_ro, got.size() * 4, cudaMemcpyDeviceToHost));
+        double worst = 0;
+        for (int row = 0; row < R; ++row) {
+            double nm = 0, dn = 0;
+            for (int i = 0; i < n_embd; ++i) { nm += std::fabs(got[(size_t) row * n_embd + i] - want[(size_t) row * n_embd + i]); dn += std::fabs(want[(size_t) row * n_embd + i]); }
+            worst = std::max(worst, dn > 0 ? nm / dn : 0);
+        }
+        std::printf("expert_rows layer %d (A x %d rows, B x %d rows): worst row rel L1 %.3e -> %s\n", L, RA, RB, worst, worst < 1e-2 ? "PASS" : "FAIL");
+        ok = ok && worst < 1e-2;
+        cudaFree(d_xh); cudaFree(d_rs); cudaFree(d_ro);
+    }
+    return ok;
 }
 
 // --bench: the Ember dense shapes as the engine groups them (6 bpw mul1), random trellis, rows 1/4/8 -> us/call + GB/s
