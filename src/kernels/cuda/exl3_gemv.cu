@@ -95,17 +95,6 @@ __device__ __forceinline__ LaneWords lane_load(const uint16_t* t, const LaneWin&
     return LaneWords{__ldg(tw + L.w[0]), __ldg(tw + L.w[1]), __ldg(tw + L.w[2]), __ldg(tw + L.w[3])};
 }
 
-__device__ __forceinline__ void lane_decode_words(const LaneWords& W, const LaneWin& L, int cb, float w[8]) {
-    const uint64_t hi = ((uint64_t) W.a << 32) | W.b;
-    const uint64_t lo = ((uint64_t) W.c << 32) | W.d;
-#pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        const int sh = L.s[q];
-        const uint64_t v = sh >= 64 ? hi >> (sh - 64) : (lo >> sh) | (hi << (64 - sh));
-        w[q] = decode_code((uint32_t) v & 0xFFFFu, cb);
-    }
-}
-
 __device__ __forceinline__ void lane_decode_words_h(const LaneWords& W, const LaneWin& L, int cb, __half w[8]) {
     const uint64_t hi = ((uint64_t) W.a << 32) | W.b;
     const uint64_t lo = ((uint64_t) W.c << 32) | W.d;
@@ -386,57 +375,75 @@ __global__ void exp_pre_gu(ExpArgs a) {
     const int i = blockIdx.x * 128 + threadIdx.x;
     const float v = a.x[(size_t) a.ent_tok[e] * a.x_stride + i] * __half2float(r.suh[i]);
     const float h = hadamard128_block(v, sm);
-    ent_scratch(a, e)[(size_t) role * a.n_embd + i] = h;
+    reinterpret_cast<__half*>(ent_scratch(a, e) + (size_t) role * a.n_embd)[i] = __float2half_rn(h);   // fp16 (MMA B)
 }
 
-// one warp-column tile GEMV for a single activation row: z[tn*16 .. +16] = xr . W_hat[:, tn*16 .. +16]
-__device__ __forceinline__ void tile_col_r1(const Rec& r, int tn, const float* xr, float* z) {
-    __shared__ float red[kWarpsMain][16];
+// Weight-once tile column for one expert group: z_e[tn*16 .. +16] = xr_e . W_hat[:, tn*16 .. +16] for every entry e in [e0, e1)
+// (the tokens that routed to this expert), 8 entries per m16n8k16 B operand - the expert's weights are read once per window
+// instead of once per entry.  xr_e = fp16 at ent_scratch(e) + x_off floats, z_e = fp32 at ent_scratch(e) + z_off floats.
+__device__ __forceinline__ void tile_col_grp(const Rec& r, int tn, const ExpArgs& a, int e0, int e1, size_t x_off, size_t z_off,
+                                             float (*red)[8][16]) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int tks = r.k >> 4, tns = r.n >> 4, tw = tile_u16(r.k2), words = tw >> 1;
-    (void) words;
+    const int g = lane >> 2, c = lane & 3;
+    const int tks = r.k >> 4, tns = r.n >> 4, tw = tile_u16(r.k2);
     const LaneWin L = lane_win(lane, r.k2);
-    const int r0 = 2 * (lane & 3);
-    float a0 = 0.0f, a1 = 0.0f;
-    for (int tk0 = warp; tk0 < tks; tk0 += kWarpsMain * kUnroll) {
-        LaneWords W[kUnroll];
+    for (int c0 = e0; c0 < e1; c0 += 8) {
+        const int nrow = min(8, e1 - c0);
+        const bool live = g < nrow;
+        const uint32_t* xg =
+            reinterpret_cast<const uint32_t*>(reinterpret_cast<const __half*>(ent_scratch(a, live ? c0 + g : c0) + x_off) + 2 * c);
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int tk0 = warp; tk0 < tks; tk0 += kWarpsMain * kUnroll) {
+            LaneWords W[kUnroll];
 #pragma unroll
-        for (int u = 0; u < kUnroll; ++u) {
-            const int tk = tk0 + u * kWarpsMain;
-            if (tk < tks) W[u] = lane_load(r.tr + ((size_t) tk * tns + tn) * tw, L);
+            for (int u = 0; u < kUnroll; ++u) {
+                const int tk = tk0 + u * kWarpsMain;
+                if (tk < tks) W[u] = lane_load(r.tr + ((size_t) tk * tns + tn) * tw, L);
+            }
+#pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                const int tk = tk0 + u * kWarpsMain;
+                if (tk >= tks) break;
+                __half w[8];
+                lane_decode_words_h(W[u], L, r.cb, w);
+                const uint32_t A[4] = {h2u(w[0], w[1]), h2u(w[4], w[5]), h2u(w[2], w[3]), h2u(w[6], w[7])};
+                const uint32_t b0 = live ? xg[tk * 8] : 0u, b1 = live ? xg[tk * 8 + 4] : 0u;
+                mma_16816(d, A, b0, b1);
+            }
         }
+        if (c0 > e0) __syncthreads();   // the previous chunk's reduce has read red
+        red[warp][2 * c][g] = d[0];
+        red[warp][2 * c + 1][g] = d[1];
+        red[warp][2 * c][g + 8] = d[2];
+        red[warp][2 * c + 1][g + 8] = d[3];
+        __syncthreads();
+        if (threadIdx.x < 16 * nrow) {
+            const int rr = threadIdx.x >> 4, cc = threadIdx.x & 15;
+            float v = 0.0f;
 #pragma unroll
-        for (int u = 0; u < kUnroll; ++u) {
-            const int tk = tk0 + u * kWarpsMain;
-            if (tk >= tks) break;
-            float w[8];
-            lane_decode_words(W[u], L, r.cb, w);
-            const float* xk = xr + tk * 16 + r0;
-            const float x0 = xk[0], x1 = xk[1], x8 = xk[8], x9 = xk[9];
-            a0 += w[0] * x0 + w[1] * x1 + w[2] * x8 + w[3] * x9;
-            a1 += w[4] * x0 + w[5] * x1 + w[6] * x8 + w[7] * x9;
+            for (int w = 0; w < kWarpsMain; ++w) v += red[w][rr][cc];
+            (ent_scratch(a, c0 + rr) + z_off)[tn * 16 + cc] = v;
         }
-    }
-    a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, 1); a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, 2);
-    a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, 1); a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, 2);
-    if ((lane & 3) == 0) { red[warp][lane >> 2] = a0; red[warp][(lane >> 2) + 8] = a1; }
-    __syncthreads();
-    if (threadIdx.x < 16) {
-        float s = 0.0f;
-#pragma unroll
-        for (int w = 0; w < kWarpsMain; ++w) s += red[w][threadIdx.x];
-        z[tn * 16 + threadIdx.x] = s;
     }
 }
 
-// 2: zg/zu.  grid (n_ff/16, cap_entries, 2), block 32*kWarpsMain
+// group g of the launch: false when g is past the device group count
+__device__ __forceinline__ bool group_range(const ExpArgs& a, int g, int* e0, int* e1) {
+    const int ng = min((long long) *a.n_groups, a.cap_groups);
+    if (g >= ng) return false;
+    *e0 = a.grp_start[g];
+    *e1 = a.grp_start[g + 1];
+    return *e1 > *e0;
+}
+
+// 2: zg/zu.  grid (n_ff/16, cap_groups, 2), block 32*kWarpsMain
 __global__ __launch_bounds__(32 * kWarpsMain) void exp_main_gu(ExpArgs a) {
-    const int e = blockIdx.y, role = blockIdx.z;
-    int g;
-    if (!entry_group(a.grp_start, a.n_groups, a.cap_groups, e, &g)) return;
+    __shared__ float red[kWarpsMain][8][16];
+    const int g = blockIdx.y, role = blockIdx.z;
+    int e0, e1;
+    if (!group_range(a, g, &e0, &e1)) return;
     const Rec r = blob_rec((const uint8_t*) a.grp_ptr[g], role);
-    float* s = ent_scratch(a, e);
-    tile_col_r1(r, blockIdx.x, s + (size_t) role * a.n_embd, s + 2 * (size_t) a.n_embd + (size_t) role * a.n_ff);
+    tile_col_grp(r, blockIdx.x, a, e0, e1, (size_t) role * a.n_embd, 2 * (size_t) a.n_embd + (size_t) role * a.n_ff, red);
 }
 
 // 3: g = H128(zg)*svh_g, u = H128(zu)*svh_u, h = silu(g)*u, xd = H128(h * suh_d).  grid (n_ff/128, cap_entries), block 128
@@ -457,17 +464,16 @@ __global__ void exp_mid(ExpArgs a) {
     const float uv = hadamard128_block(zu[i], sm) * __half2float(ru.svh[i]);
     __syncthreads();
     const float hv = gv / (1.0f + __expf(-gv)) * uv;
-    xd[i] = hadamard128_block(hv * __half2float(rd.suh[i]), sm);
+    reinterpret_cast<__half*>(xd)[i] = __float2half_rn(hadamard128_block(hv * __half2float(rd.suh[i]), sm));
 }
 
-// 4: zd.  grid (n_embd/16, cap_entries), block 32*kWarpsMain
+// 4: zd.  grid (n_embd/16, cap_groups), block 32*kWarpsMain
 __global__ __launch_bounds__(32 * kWarpsMain) void exp_main_d(ExpArgs a) {
-    const int e = blockIdx.y;
-    int g;
-    if (!entry_group(a.grp_start, a.n_groups, a.cap_groups, e, &g)) return;
-    const Rec r = blob_rec((const uint8_t*) a.grp_ptr[g], 2);
-    float* s = ent_scratch(a, e);
-    tile_col_r1(r, blockIdx.x, s + 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff, s + 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff);
+    __shared__ float red[kWarpsMain][8][16];
+    int e0, e1;
+    if (!group_range(a, blockIdx.y, &e0, &e1)) return;
+    const Rec r = blob_rec((const uint8_t*) a.grp_ptr[blockIdx.y], 2);
+    tile_col_grp(r, blockIdx.x, a, e0, e1, 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff, 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff, red);
 }
 
 // 5: out[dst] = H128(zd) * svh_d.  grid (n_embd/128, cap_entries), block 128
@@ -489,13 +495,14 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
                            const float* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
                            cudaStream_t stream) {
     if (cap_entries <= 0) return cudaSuccess;
-    if (n_embd % 128 || n_ff % 128 || cap_entries > 65535) return cudaErrorInvalidValue;
+    if (n_embd % 128 || n_ff % 128 || cap_entries > 65535 || cap_groups <= 0 || cap_groups > 65535) return cudaErrorInvalidValue;
     const ExpArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, x, x_stride, n_embd, n_ff, scratch, out};
     const unsigned ce = (unsigned) cap_entries;
     exp_pre_gu<<<dim3(n_embd / 128, ce, 2), 128, 0, stream>>>(a);
-    exp_main_gu<<<dim3(n_ff / 16, ce, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    const unsigned cg = (unsigned) cap_groups;
+    exp_main_gu<<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
     exp_mid<<<dim3(n_ff / 128, ce), 128, 0, stream>>>(a);
-    exp_main_d<<<dim3(n_embd / 16, ce), 32 * kWarpsMain, 0, stream>>>(a);
+    exp_main_d<<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
     exp_post_d<<<dim3(n_embd / 128, ce), 128, 0, stream>>>(a);
     return cudaGetLastError();
 }
