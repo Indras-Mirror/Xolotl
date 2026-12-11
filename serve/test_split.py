@@ -26,6 +26,7 @@ class Config(unittest.TestCase):
     def test_mistakes_are_said(self):
         bad = [{"split_serve": 1}, {"split_serve": {"prefill_gpu": 0}}, {"split_serve": {"prefill_gpu": 1, "decode_gpu": 1}},
                {"split_serve": {"prefill_gpu": 0, "decode_gpu": -1}}, {"split_serve": {"prefill_gpu": True, "decode_gpu": 1}},
+               {"split_serve": {"prefill_gpu": "²", "decode_gpu": 1}},
                {"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "x": 1}},
                {"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "min_prompt_tokens": "9"}},
                {"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "prefill_args": "--x"}},
@@ -37,7 +38,10 @@ class Config(unittest.TestCase):
     def test_check_cfg_refuses_what_cannot_run(self):
         spec = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1}})
         check_cfg({"args": ["--serve", "--prompt-cache", "3"]}, spec)
-        for cfg in ({"args": ["--layer-split", "24"]}, {"args": ["--batch", "2"]}, {"args": ["--prompt-cache", "0"]},
+        for cfg in ({"args": ["--layer-split", "24"]}, {"args": ["--layer-split=24"]},
+                    {"args": ["--batch", "2"]}, {"args": ["--batch=2"]},
+                    {"args": ["--slots=4"]}, {"args": ["--peer-device=1"]},
+                    {"args": ["--prompt-cache", "0"]}, {"args": ["--prompt-cache=0"]},
                     {"args": [], "replicas": 2}, {"args": [], "parallel": 2}, {"args": ["--peer-device", "1"]}):
             with self.assertRaises(SplitConfigError, msg=cfg):
                 check_cfg(cfg, spec)
@@ -61,18 +65,48 @@ class Config(unittest.TestCase):
             self.assertNotIn("hip_ordinal", c)
             self.assertNotIn("gpu_roles", c)
         self.assertEqual(cfg["args"], ["--x"])                       # the original is untouched
+        # Base config without "args" (or args=None) must still accept role-specific args cleanly.
+        d_no_args = role_cfg({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "decode_args": ["--y"]}},
+                             split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "decode_args": ["--y"]}}),
+                             "decode")
+        self.assertEqual(d_no_args["args"], ["--y"])
 
     def test_arena_choice(self):
         spec = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1}})
         off = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "shared_arena": False}})
         named = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "shared_arena": "/data/a.bin"}})
-        self.assertIsNone(sp.arena_path({"args": ["--shared-expert-arena", "/x"]}, spec)[0])
+        self.assertIsNone(sp.arena_path({"args": ["--shared-expert-arena", "/x"]}, named)[0])
+        self.assertEqual(sp.arena_path({"args": ["--shared-expert-arena=/x"]}, named),
+                         (None, "the config already names a shared expert arena"))
+        spec_role_arena = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1,
+                                                      "shared_arena": "/data/a.bin",
+                                                      "prefill_args": ["--shared-expert-arena=/y"]}})
+        self.assertEqual(sp.arena_path({"args": []}, spec_role_arena),
+                         (None, "the config already names a shared expert arena"))
+        self.assertEqual(sp._arg_value(["--pack=/tmp/p"], "--pack"), "/tmp/p")
         self.assertIsNone(sp.arena_path({"args": []}, off)[0])
         if os.name != "nt":
             self.assertEqual(sp.arena_path({"args": []}, named)[0], os.path.abspath("/data/a.bin"))
             path, note = sp.arena_path({"args": ["--pack", "/no/such/pack"]}, spec)      # nothing to size it from
             self.assertIsNone(path)
             self.assertIn("experts.bin", note)
+            path2, note2 = sp.arena_path({"args": ["--pack=/no/such/pack"]}, spec)
+            self.assertIsNone(path2)
+            self.assertIn("experts.bin", note2)
+
+    def test_session_dir_keeps_user_dir_intact_on_close(self):
+        with tempfile.TemporaryDirectory(prefix="split-user-") as user_dir:
+            sentinel = os.path.join(user_dir, "keep.txt")
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write("keep")
+            spec = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "dir": user_dir}})
+            work = sp.session_dir(spec)
+            self.assertNotEqual(os.path.realpath(work), os.path.realpath(user_dir))
+            self.assertEqual(os.path.realpath(os.path.dirname(work)), os.path.realpath(user_dir))
+            e = SplitEngine(FakeEngine("p"), FakeEngine("d"), work_dir=work, say=lambda *_: None)
+            e.close()
+            self.assertFalse(os.path.exists(work))
+            self.assertTrue(os.path.isfile(sentinel))
 
     def test_common_prefix(self):
         self.assertEqual(common_prefix([1, 2, 3], [1, 2, 9, 4]), 2)
@@ -265,6 +299,89 @@ class Handover(unittest.TestCase):
         self.e.close()
         self.assertFalse(os.path.exists(self.dir))
         self.assertFalse(self.p.up or self.d.up)
+
+    def test_dead_prefill_on_long_prompt_triggers_heal_and_counts_fallback(self):
+        self.p.up = False
+        healed = []
+        self.e.heal = lambda: healed.append(True)
+        out = self.run_one(list(range(500)))
+        self.assertEqual(out, [100, 101, 102])
+        self.assertEqual(healed, [True])
+        self.assertEqual(self.e.stats["fallbacks"], 1)
+        self.assertEqual(self.e.stats["short"], 0)
+
+    def test_concurrent_heal_spawns_only_one_restart(self):
+        self.p.up = False
+        restarts = []
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def slow_restart(tries=3):
+            restarts.append(True)
+            entered.set()
+            gate.wait(2.0)
+            self.p.up = True
+
+        self.p.restart = slow_restart
+        barrier = threading.Barrier(8)
+        threads = [threading.Thread(target=lambda: (barrier.wait(), self.e.heal())) for _ in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(2.0)
+        self.assertTrue(entered.wait(2.0))
+        gate.set()
+        # Wait for the single background heal thread to finish.
+        deadline = threading.Event()
+        for _ in range(40):
+            if not self.e.healing:
+                break
+            deadline.wait(0.02)
+        self.assertEqual(len(restarts), 1)
+        self.assertTrue(self.p.up)
+
+    def test_cancel_during_save_skips_restore_and_cancel_during_decode_clears_held(self):
+        orig_save = self.p.session_file
+        restore_calls = []
+
+        def save_and_cancel(action, path):
+            res = orig_save(action, path)
+            self.cancel.set()
+            return res
+
+        self.p.session_file = save_and_cancel
+        orig_restore = self.d.session_file
+        self.d.session_file = lambda action, path: (restore_calls.append(action), orig_restore(action, path))[1]
+        out = self.run_one(list(range(500)))
+        self.assertEqual(out, [])
+        self.assertEqual(restore_calls, [])
+        self.assertEqual(self.e.held, [])
+        self.assertEqual(os.listdir(self.dir), [])
+
+        # Cancellation while decode is generating must not leave unconfirmed tokens in `held`.
+        self.cancel.clear()
+        self.p.session_file = orig_save
+        self.d.session_file = orig_restore
+        orig_d_gen = self.d.generate
+
+        def gen_and_cancel(ids, max_new, sampling, cancel, embeddings=None):
+            for i, tok in enumerate(orig_d_gen(ids, max_new, sampling, cancel, embeddings=embeddings)):
+                yield tok
+                if i == 0:
+                    cancel.set()
+                    return
+
+        self.d.generate = gen_and_cancel
+        out2 = self.run_one(list(range(50)))
+        self.assertEqual(out2, [100])
+        self.assertEqual(self.e.held, [])
+
+    def test_decode_engine_died_during_restore_raises_even_if_alive_flag_lags(self):
+        # Even if `d.alive()` has not flipped to False yet, EngineDied during restore belongs to decode, not prefill.
+        self.d.session_file = lambda action, path: (_ for _ in ()).throw(EngineDied("decode restore crashed"))
+        with self.assertRaises(EngineDied):
+            self.run_one(list(range(500)))
+        self.assertEqual(os.listdir(self.dir), [])
 
 
 if __name__ == "__main__":
