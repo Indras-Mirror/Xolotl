@@ -890,105 +890,6 @@ __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const floa
         m.a[k].mixed[d0 + col] = sum / (float) HC;
     }
 }
-// ================================ hc read v4 down (Xolotl, STRATA_GR_V4=1 opt-in) ====================================
-// v3's down puts each (8-row group, stream) block over a WHOLE stream: 33 blocks a stream, each re-staging T x N activations
-// (R' * w_norm, 64 KB of shared memory at T 8: one block per SM) before its weight loads.  v4 tiles (256-column chunk,
-// V4_ROWS-row tile, stream): a block stages T x 256 (one column per thread, 8 KB), so many blocks share an SM and one block's
-// staging overlaps another's weight reads; the last block of each (row tile, stream) adds the chunks' partials into v3's
-// S = 1 layout (part / ssg), so gr_up_v3_kernel<1> runs unchanged.  Same maths in another summation order (chunks).
-constexpr int V4_COLS = 256;
-constexpr int V4_J = N / V4_COLS;             // chunks per stream
-constexpr int V4_RPW = 2;                     // rows per warp
-constexpr int V4_ROWS = WARPS * V4_RPW;       // rows per tile
-constexpr int V4_RT = LR / V4_ROWS;           // row tiles; tile V4_RT = the inject rows
-constexpr bool kV4Shape = THREADS == 256 && N % V4_COLS == 0 && LR % V4_ROWS == 0 && HC <= WARPS;
-__device__ float g_v4_part[HC * V4_J * kFusedGrMaxT * PR];
-__device__ float g_v4_ss[HC * V4_J * kFusedGrMaxT];
-__device__ unsigned int g_v4_cnt[HC * (V4_RT + 1)];
-
-template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
-__global__ void __launch_bounds__(THREADS) gr_down_v4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
-    __shared__ __align__(16) float xs[MAX_T][V4_COLS];
-    __shared__ float red[WARPS][MAX_T];
-    __shared__ int last;
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int T = EXACT_T ? MAX_T : m.T;
-    const int j = blockIdx.x, rt = blockIdx.y, c = blockIdx.z;
-    const bool inject = rt == V4_RT;
-    if (inject && m.a[0].w_inject == nullptr) return;          // every inject block returns: its counter is never touched
-    const size_t col0 = (size_t) c * N + (size_t) j * V4_COLS;
-    const int nrows = inject ? (warp < HC ? 1 : 0) : V4_RPW;
-    const uint16_t* wbase = inject ? m.a[0].w_inject : m.a[0].w_down;
-    uint4 wr[V4_RPW];
-#pragma unroll
-    for (int q = 0; q < V4_RPW; ++q) {
-        const int row = inject ? warp : rt * V4_ROWS + warp * V4_RPW + q;
-        wr[q] = q < nrows ? __ldg(reinterpret_cast<const uint4*>(wbase + (size_t) row * D + col0) + lane) : make_uint4(0, 0, 0, 0);
-    }
-    float ss[MAX_T];
-#pragma unroll
-    for (int k = 0; k < MAX_T; ++k) {
-        ss[k] = 0.0f;
-        if (!EXACT_T && k >= T) continue;
-        const FusedGrArgs& a = m.a[k];
-        float r = a.R[col0 + t];
-        if (a.apply) r = fmaf(a.bo_prev[(size_t) j * V4_COLS + t], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), r);
-        ss[k] = r * r;
-        xs[k][t] = r * a.w_norm[col0 + t];
-    }
-    if (rt == 0) {
-#pragma unroll
-        for (int k = 0; k < MAX_T; ++k) {
-            if (!EXACT_T && k >= T) break;
-            const float v = warp_sum(ss[k]);
-            if (lane == 0) red[warp][k] = v;
-        }
-    }
-    __syncthreads();
-    if (rt == 0 && t < T) {
-        float sum = 0.0f;
-        for (int w = 0; w < WARPS; ++w) sum += red[w][t];
-        g_v4_ss[((size_t) c * V4_J + j) * kFusedGrMaxT + t] = sum;
-    }
-#pragma unroll
-    for (int q = 0; q < V4_RPW; ++q) {
-        if (q >= nrows) break;
-        const Bf16x8 wv = unpack8(wr[q]);
-        const int prow = inject ? LR + warp : rt * V4_ROWS + warp * V4_RPW + q;
-#pragma unroll
-        for (int k = 0; k < MAX_T; ++k) {
-            if (!EXACT_T && k >= T) break;
-            const float v = warp_sum(dot8u_ptr(wv, &xs[k][lane * 8]));
-            if (lane == 0) g_v4_part[(((size_t) c * V4_J + j) * kFusedGrMaxT + k) * PR + prow] = v;
-        }
-    }
-    __threadfence();
-    __syncthreads();
-    if (t == 0) {
-        unsigned int* cnt = g_v4_cnt + c * (V4_RT + 1) + rt;
-        last = atomicAdd(cnt, 1u) == (unsigned) (V4_J - 1);
-        if (last) atomicExch(cnt, 0u);
-    }
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    const int nr = inject ? HC : V4_ROWS;
-    for (int i = t; i < T * nr; i += THREADS) {
-        const int k = i / nr, rr = i - k * nr;
-        const int prow = inject ? LR + rr : rt * V4_ROWS + rr;
-        float sum = 0.0f;
-#pragma unroll
-        for (int jj = 0; jj < V4_J; ++jj) sum += __ldcg(&g_v4_part[(((size_t) c * V4_J + jj) * kFusedGrMaxT + k) * PR + prow]);
-        part[((size_t) k * HC + c) * PR + prow] = sum;
-    }
-    if (rt == 0 && t < T) {
-        float sum = 0.0f;
-#pragma unroll
-        for (int jj = 0; jj < V4_J; ++jj) sum += __ldcg(&g_v4_ss[((size_t) c * V4_J + jj) * kFusedGrMaxT + t]);
-        ssg[t * HC + c] = sum;
-    }
-}
-
 // ================================ #315: split / staged - the same arithmetic, split differently ==================
 // The multi read's variants beside the plain read (0.1.31's default; not main's opt-in STRATA_GR_V3 read, which sums
 // in another order).  Every variant computes each output with exactly the plain read's operations in its order (so
@@ -2533,17 +2434,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         float* ssg = xn_scratch + (size_t) n_tok * HC * 2 * PR;   // room for S = 2
         const size_t sm = (size_t) n_tok * (N / split) * sizeof(float);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
-        static const bool v4_on = [] { const char* v = std::getenv("STRATA_GR_V4"); return v != nullptr && std::atoi(v) != 0; }();
-        const dim3 g4(V4_J, V4_RT + 1, HC);
-        if (kV4Shape && v4_on && split == 1) {
-            if (n_tok == 1) gr_down_v4_kernel<1, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 2) gr_down_v4_kernel<2, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 3) gr_down_v4_kernel<3, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 4) gr_down_v4_kernel<4, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 5) gr_down_v4_kernel<5, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else if (n_tok == 6) gr_down_v4_kernel<6, true><<<g4, THREADS, 0, st>>>(m, part, ssg);
-            else gr_down_v4_kernel<kFusedGrMaxT, false><<<g4, THREADS, 0, st>>>(m, part, ssg);
-        } else if (split == 2) gr_down_v3_kernel<2><<<dim3(LR / WARPS + 1, HC * 2), THREADS, sm, st>>>(m, part, ssg);
+        if (split == 2) gr_down_v3_kernel<2><<<dim3(LR / WARPS + 1, HC * 2), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 1) gr_down_v3_kernel<1, 1, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 2) gr_down_v3_kernel<1, 2, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
         else if (n_tok == 3) gr_down_v3_kernel<1, 3, true><<<dim3(LR / WARPS + 1, HC), THREADS, sm, st>>>(m, part, ssg);
