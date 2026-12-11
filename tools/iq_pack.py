@@ -619,6 +619,10 @@ def main() -> int:
     ap.add_argument("--base", help="optional: a Q2_0 canonical pack whose dense.bin holds the shared float tensors")
     ap.add_argument("--out", required=True)
     ap.add_argument("--skip-experts", action="store_true", help="rewrite the index only")
+    ap.add_argument("--no-experts", action="store_true",
+                    help="dense-only pack: the routed experts are NOT in this GGUF (they live in a side file such "
+                         "as an EXL3 pack). Writes index.txt/dense.bin/tokenizer but no native_experts.txt, so the "
+                         "pack is explicitly incomplete until the expert path is wired in.")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="dequantize small non-native projections to BF16 for ordinary Qwen4Exp GGUFs "
                          "(rounds weights; leaves experts and the PLE table unchanged)")
@@ -627,6 +631,8 @@ def main() -> int:
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
+    if a.no_experts and a.experts_bin:
+        ap.error("--no-experts has no experts to write to experts.bin")
     # HF snapshot files are symlinks to hash-named blobs. Keep the shard filename for discovery: .absolute(), not
     # .resolve(), which would follow the link to the blob and lose the -0000N-of-0000M name.
     src = pathlib.Path(a.gguf).absolute()
@@ -639,6 +645,19 @@ def main() -> int:
     model = Model(src)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
+    if a.no_experts:
+        # Dense-only pack: an EXL3 expert side file (experts.exl3 + exl3_experts.txt) is written by the converter,
+        # not by this tool. There is no expert table to write, so the pack's completion marker
+        # native_experts.txt stays absent on purpose - the engine sees the pack as unfinished until M4 wires it.
+        rc = index_standalone(src, out, model, a.compat_bf16)
+        if rc:
+            return rc
+        if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():
+            subprocess.run([sys.executable, str(HERE / "strata_tokenizer.py"), "--gguf", str(src), "--out", str(out)],
+                           check=True)
+        print("--no-experts: dense-only pack; native_experts.txt is not written (the routed experts are a side "
+              "file, not this GGUF)")
+        return 0
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
     got = expert_layout(model, src)
     if isinstance(got, str):
