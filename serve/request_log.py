@@ -14,6 +14,7 @@ once in the server window and never fails a request.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -28,6 +29,10 @@ PREFILL_SAMPLES_MAX = 64          # detail: the prompt read's progress, at most 
 API_OF = {"/v1/chat/completions": "openai", "/v1/messages": "anthropic", "/v1/responses": "responses"}
 
 
+def _finite(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def utc_iso(t: float) -> str:
     """Seconds since the epoch as UTC ISO 8601 with milliseconds: 2026-10-29T11:56:22.123Z."""
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -40,16 +45,17 @@ class RequestLog:
                  detail: bool = False):
         if not isinstance(path, str) or not path.strip() or any(ord(c) < 32 for c in path):
             raise ValueError("request_log must be a file path")
-        if isinstance(max_mb, bool) or not isinstance(max_mb, (int, float)) or max_mb < 0:
-            raise ValueError("request_log_max_mb must be a number of MB (0 or more; 0 = no rotation)")
+        if isinstance(max_mb, bool) or not isinstance(max_mb, (int, float)) or not math.isfinite(max_mb) or max_mb < 0:
+            raise ValueError("request_log_max_mb must be a finite number of MB (0 or more; 0 = no rotation)")
         if isinstance(backups, bool) or not isinstance(backups, int) or backups < 1:
             raise ValueError("request_log_backups must be a whole number (1 or more)")
         self.path = os.path.abspath(path)
-        self.max_bytes = int(max_mb * 1024 * 1024)
+        self.max_bytes = 0 if max_mb == 0 else max(1, int(max_mb * 1024 * 1024))
         self.backups = backups
         self.detail = bool(detail)
         self.lock = threading.Lock()
         self.failed = False
+        self.closed = False
         parent = os.path.dirname(self.path)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -58,30 +64,50 @@ class RequestLog:
     def _open(self):
         return open(self.path, "a", encoding="utf-8", newline="\n")
 
-    def _rotate(self) -> None:
+    def _note_failure(self, e: Exception) -> None:
+        if not self.failed:
+            self.failed = True
+            print(f"[strata] the request log could not be written ({e}); requests are not affected",
+                  flush=True)
+
+    def _rotate(self, st: os.stat_result | None = None) -> None:
+        same_file = True
+        if st is not None:
+            try:
+                pstat = os.stat(self.path)
+                same_file = ((pstat.st_dev, pstat.st_ino) == (st.st_dev, st.st_ino)
+                             if st.st_ino and pstat.st_ino else True)
+            except FileNotFoundError:
+                same_file = False
         self.f.close()
-        for i in range(self.backups - 1, 0, -1):
-            src = f"{self.path}.{i}"
-            if os.path.exists(src):
-                os.replace(src, f"{self.path}.{i + 1}")
-        os.replace(self.path, self.path + ".1")
+        if same_file and os.path.exists(self.path):
+            for i in range(self.backups - 1, 0, -1):
+                src = f"{self.path}.{i}"
+                if os.path.exists(src):
+                    os.replace(src, f"{self.path}.{i + 1}")
+            os.replace(self.path, self.path + ".1")
         self.f = self._open()
 
     def write(self, entry: dict) -> None:
-        line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+        try:
+            line = json.dumps(entry, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+        except (ValueError, TypeError) as e:
+            with self.lock:
+                if not self.closed:
+                    self._note_failure(e)
+            return
         with self.lock:
+            if self.closed:
+                return
             try:
                 if self.max_bytes:
-                    size = self.f.tell()
-                    if size and size + len(line.encode("utf-8")) > self.max_bytes:
-                        self._rotate()
+                    st = os.fstat(self.f.fileno())
+                    if st.st_size and st.st_size + len(line.encode("utf-8")) > self.max_bytes:
+                        self._rotate(st)
                 self.f.write(line)
                 self.f.flush()
             except (OSError, ValueError) as e:            # a full disk, a removed folder: said once, never raised
-                if not self.failed:
-                    self.failed = True
-                    print(f"[strata] the request log could not be written ({e}); requests are not affected",
-                          flush=True)
+                self._note_failure(e)
                 try:
                     self.f.close()
                     self.f = self._open()
@@ -90,6 +116,7 @@ class RequestLog:
 
     def close(self) -> None:
         with self.lock:
+            self.closed = True
             try:
                 self.f.close()
             except OSError:
@@ -122,8 +149,9 @@ def add_run(stats: dict, *, prompt_tokens: int, max_tokens, thinking: bool, gene
     if timings is not None:
         stats["read_tokens"] = stats.get("read_tokens", 0) + int(timings.get("prompt_n") or 0)
     for key in ("prompt_ms", "decode_ms", "drafts_offered", "drafts_accepted"):
-        if last.get(key) is not None:
-            stats[key] = stats.get(key, 0) + last[key]
+        val = last.get(key)
+        if _finite(val):
+            stats[key] = stats.get(key, 0) + val
     if last.get("generated") is not None:
         stats["engine_generated"] = stats.get("engine_generated", 0) + int(last["generated"])
     if "segments" in stats:
@@ -144,16 +172,20 @@ def entry(record: dict, stats: dict, detail: bool = False) -> dict:
     if isinstance(err, dict):
         out["error_type"] = err.get("type") or err.get("code")
         out["error"] = str(err.get("message") or "")[:ERROR_MAX]
-    if total is not None:
-        out["end"] = utc_iso(start + total)
+    if _finite(total):
+        if _finite(start) and math.isfinite(start + total):
+            out["end"] = utc_iso(start + total)
         out["total_s"] = total
-    out["queue_s"] = record.get("queue_s")
-    if record.get("load_s"):
-        out["load_s"] = record["load_s"]
+    queue_s = record.get("queue_s")
+    out["queue_s"] = queue_s if _finite(queue_s) else None
+    load_s = record.get("load_s")
+    if _finite(load_s) and load_s:
+        out["load_s"] = load_s
     for key in ("image_wait_s", "image_encode_s", "start_s"):
-        if stats.get(key) is not None:
-            out[key] = round(stats[key], 3)
-    if record.get("first_token_s") is not None:
+        val = stats.get(key)
+        if _finite(val):
+            out[key] = round(val, 3)
+    if _finite(record.get("first_token_s")):
         out["ttft_s"] = record["first_token_s"]
     for key in ("finish", "max_tokens", "thinking", "prompt_tokens", "cached_tokens", "read_tokens",
                 "output_tokens", "reasoning_tokens", "tool_calls", "stop_sequence", "drafts_offered",
@@ -163,15 +195,22 @@ def entry(record: dict, stats: dict, detail: bool = False) -> dict:
     if stats.get("runs", 0) > 1:
         out["runs"] = stats["runs"]
     out["cancelled"] = bool(stats.get("cancelled")) or record.get("state") == "disconnected"
-    if stats.get("prompt_ms") is not None:
-        out["prefill_ms"] = round(stats["prompt_ms"], 1)
-        if stats.get("read_tokens") and stats["prompt_ms"] > 0:
-            out["prefill_tok_s"] = round(stats["read_tokens"] / (stats["prompt_ms"] / 1000), 1)
-    if stats.get("decode_ms") is not None:
-        out["decode_ms"] = round(stats["decode_ms"], 1)
+    prompt_ms = stats.get("prompt_ms")
+    if _finite(prompt_ms):
+        out["prefill_ms"] = round(prompt_ms, 1)
+        read_tokens = stats.get("read_tokens")
+        if _finite(read_tokens) and read_tokens > 0 and prompt_ms > 0:
+            rate = round(read_tokens / (prompt_ms / 1000), 1)
+            if math.isfinite(rate):
+                out["prefill_tok_s"] = rate
+    decode_ms = stats.get("decode_ms")
+    if _finite(decode_ms):
+        out["decode_ms"] = round(decode_ms, 1)
         made = stats.get("engine_generated") or stats.get("output_tokens")
-        if made and stats["decode_ms"] > 0:
-            out["decode_tok_s"] = round(made / (stats["decode_ms"] / 1000), 1)
+        if _finite(made) and made > 0 and decode_ms > 0:
+            rate = round(made / (decode_ms / 1000), 1)
+            if math.isfinite(rate):
+                out["decode_tok_s"] = rate
     if stats.get("images"):
         out["images"] = stats["images"]
         for key in ("images_encoded", "images_from_encoder_cache", "images_by_reference"):
@@ -182,7 +221,7 @@ def entry(record: dict, stats: dict, detail: bool = False) -> dict:
             out["images_in_cached_prefix"] = sum(1 for e in ends if e <= reused)
     if detail:
         out["segments"] = stats.get("segments") or []
-        if stats.get("expert_hit_rate") is not None:
+        if _finite(stats.get("expert_hit_rate")):
             out["expert_hit_rate"] = stats["expert_hit_rate"]
         if stats.get("prefill_progress"):
             out["prefill_progress"] = stats["prefill_progress"]
