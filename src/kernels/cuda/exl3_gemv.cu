@@ -18,7 +18,7 @@
 namespace strata::kernels::exl3 {
 namespace {
 
-constexpr int kWarpsMain = 4;   // k-slices per tile column (one warp each)
+constexpr int kWarpsMain = 4;   // k-slices per tile column (one warp each); 16 measured slower per window (16.5 vs 15.3 ms @16K)
 
 // job sources: a device array, or the jobs by value in the kernel parameters (graph-capture safe: no device copy)
 struct JobsPtr {
@@ -142,7 +142,7 @@ __global__ void pre_kernel(const __grid_constant__ P jobs, int rows, float* scra
 
 // grid (max_n/16, n_jobs), block 32 * kWarpsMain
 template <int R, class P>
-__global__ void main_kernel(const __grid_constant__ P jobs, float* scratch) {
+__global__ __launch_bounds__(32 * kWarpsMain) void main_kernel(const __grid_constant__ P jobs, float* scratch) {
     __shared__ float red[kWarpsMain][R][16];
     const Job j = jobs[blockIdx.y];
     const int tn = blockIdx.x;
@@ -412,7 +412,7 @@ __device__ __forceinline__ void tile_col_r1(const Rec& r, int tn, const float* x
 }
 
 // 2: zg/zu.  grid (n_ff/16, cap_entries, 2), block 32*kWarpsMain
-__global__ void exp_main_gu(ExpArgs a) {
+__global__ __launch_bounds__(32 * kWarpsMain) void exp_main_gu(ExpArgs a) {
     const int e = blockIdx.y, role = blockIdx.z;
     int g;
     if (!entry_group(a.grp_start, a.n_groups, a.cap_groups, e, &g)) return;
@@ -443,7 +443,7 @@ __global__ void exp_mid(ExpArgs a) {
 }
 
 // 4: zd.  grid (n_embd/16, cap_entries), block 32*kWarpsMain
-__global__ void exp_main_d(ExpArgs a) {
+__global__ __launch_bounds__(32 * kWarpsMain) void exp_main_d(ExpArgs a) {
     const int e = blockIdx.y;
     int g;
     if (!entry_group(a.grp_start, a.n_groups, a.cap_groups, e, &g)) return;
