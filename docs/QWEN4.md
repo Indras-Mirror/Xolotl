@@ -187,8 +187,23 @@ then add to the serve command
 --draft dflash2 --draft-model qwen4-dflash2.pack --draft-tap block-input --spec 8 --draft-conf 0.35
 ```
 
-(`--mtp` stays: it is the fallback drafter, and DFlash2 is off without it - the engine says so). Drafts only propose
-tokens and the model checks every one, so output quality is unchanged. One RTX 4090, `--abl-proj` on (measured on the
+(`--mtp` stays: it is DFlash2's draft vocabulary and the fallback drafter, and DFlash2 is off without it - the engine says
+so). Since 11 Dec the MTP layer is **not loaded** while DFlash2 drafts (it never drafts beside it): about 0.5 GiB of VRAM
+goes back to the expert cache, and the MTP layer loads only when DFlash2 cannot run (batch slots, pipelined windows, no
+pack, a load failure). Drafts only propose tokens and the model checks every one, so output quality is unchanged.
+
+**Small drafter** (12 GB cards first, a free speed-up everywhere): pack the same drafter with Q4 matrices and int8
+draft-vocabulary codebooks, then serve it with a Q4 draft head and a short ring:
+
+```
+python tools/dflash2_pack.py model.safetensors config.json qwen4-dflash2-small.pack --q4 --draft-vocab <mtp dir>/draft_vocab.bin
+--draft-model qwen4-dflash2-small.pack --draft-q4 head      # and XOLOTL_DF2_RING=2064 in the environment
+```
+
+Drafter VRAM 922 -> 347 MiB, acceptance unchanged (exact verify). Measured: 29 GB file on one 4090 (no Loop), 16K / 32K
+prompt, decode 213 / 220 tok/s with the full drafter + MTP layer, **228 / 259 tok/s** small drafter without the MTP layer;
+the 12 GB file on an RTX 3060 (PCIe 3.0 x4): +849 expert-cache slots, decode 48.9 -> 81.3 tok/s at 16K, a 480K-token
+prompt read at 535 tok/s with recall 8/8 and 60.9 tok/s decode. One RTX 4090, `--abl-proj` on (measured on the
 previous main file, same core size and layout):
 
 | setup | decode |
