@@ -7409,11 +7409,44 @@ int main(int argc, char** argv) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
+    std::vector<char> exl3_vram;            // RAM tier: pair index -> in VRAM
+    bool exl3_tiered = false;
+    std::vector<uint64_t> exl3_host_ptr;    // RAM tier: pair index -> device address of its host blob (0 = VRAM)
+    std::vector<uint64_t> exl3_slot_off;    // the cache's slot offsets + one virtual slot per RAM-tier pair
+    std::vector<int32_t> exl3_virt;         // RAM tier: (l * n_expert + e) -> virtual slot (kNotResident = none)
     if (exl3_mode) {
         // All 10,240 (layer, expert) pairs resident: one slot per pair, in table order, each the blob's own size
         // (the table's `bytes`: the gate/up/down records padded to 256 B).  Pair i is admitted into slot i, so
         // slot_of(l, e) is that pair's index and the verify plan's per-slot offsets line up.
-        exl3_model.expert_slot_sizes(sized_slots);
+        // RAM tier (12 Dec 2026): XOLOTL_EXL3_EXPERT_GIB=<GiB> keeps only that much of the experts in VRAM, hottest first
+        // by --expert-profile (then table order); the rest stay in pinned host RAM, read by the kernels over PCIe.
+        exl3_vram.assign(exl3_model.expert_pairs(), 1);
+        if (const char* v = std::getenv("XOLOTL_EXL3_EXPERT_GIB"); v != nullptr && std::atof(v) > 0.0) {
+            const uint64_t budget = (uint64_t) (std::atof(v) * 1073741824.0);
+            const auto& pairs = exl3_model.experts();
+            std::vector<int64_t> pidx((size_t) (g.n_layers * g.n_expert), -1);
+            for (size_t i = 0; i < pairs.size(); ++i) pidx[(size_t) (pairs[i].layer * g.n_expert + pairs[i].expert)] = (int64_t) i;
+            std::vector<int64_t> order;
+            std::vector<char> seen(pairs.size(), 0);
+            for (const auto& pr : profile) {
+                const int64_t i = pidx[(size_t) ((int64_t) pr.first * g.n_expert + pr.second)];
+                if (i >= 0 && !seen[(size_t) i]) { seen[(size_t) i] = 1; order.push_back(i); }
+            }
+            for (size_t i = 0; i < pairs.size(); ++i) if (!seen[i]) order.push_back((int64_t) i);
+            std::fill(exl3_vram.begin(), exl3_vram.end(), 0);
+            uint64_t used = 0;
+            for (const int64_t i : order) {
+                const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) pairs[(size_t) i].bytes, slot_guard);
+                if (used + b > budget) continue;
+                used += b;
+                exl3_vram[(size_t) i] = 1;
+            }
+            exl3_tiered = true;
+            std::fprintf(stderr, "strata generate: EXL3 RAM tier: %.2f GiB of experts in VRAM (%s), the rest in pinned RAM over PCIe\n",
+                         (double) used / 1073741824.0, profile.empty() ? "table order: no --expert-profile" : "hottest first");
+        }
+        if (exl3_tiered) exl3_model.expert_slot_sizes(sized_slots, exl3_vram);
+        else exl3_model.expert_slot_sizes(sized_slots);
         o.expert_cache = (int) sized_slots.size();
         uint64_t total = 0;
         for (const int64_t s : sized_slots) total += strata::core::ExpertCache::slot_stride(s, slot_guard);
@@ -7613,9 +7646,27 @@ int main(int argc, char** argv) {
             // The one VRAM copy of experts.exl3: admit every pair (slot i <- pair i), read each blob chunked and
             // fill its slot, then publish the per-record device pointers into that slot.
             const auto fill_t0 = std::chrono::steady_clock::now();
-            if (!exl3_model.upload_experts(xcache, err)) {
+            if (!(exl3_tiered ? exl3_model.upload_experts_tiered(xcache, exl3_vram, exl3_host_ptr, err)
+                              : exl3_model.upload_experts(xcache, err))) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
+            }
+            if (exl3_tiered) {
+                // virtual slots: slot id xcache.slots() + k for the k-th RAM-tier pair; its offset is taken against the cache
+                // base modulo 2^64, so the plan kernels' cache_base + slot_off[slot] lands on the mapped host blob
+                const int64_t ns = xcache.slots();
+                const uint64_t* so = xcache.slot_offsets();
+                const uint64_t base = (uint64_t) (uintptr_t) xcache.device_slot(0);
+                exl3_slot_off.assign((size_t) ns, 0);
+                for (int64_t i = 0; i < ns; ++i) exl3_slot_off[(size_t) i] = so != nullptr ? so[i] : 0;
+                exl3_virt.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
+                const auto& pairs = exl3_model.experts();
+                for (size_t i = 0; i < pairs.size(); ++i) {
+                    if (exl3_host_ptr[i] == 0) continue;
+                    exl3_virt[(size_t) (pairs[i].layer * g.n_expert + pairs[i].expert)] = (int32_t) exl3_slot_off.size();
+                    exl3_slot_off.push_back(exl3_host_ptr[i] - base);
+                }
+                exl3_slot_off.push_back(0);   // one past the end, as slot_offsets() has
             }
             strata::core::exl3ops::set_model(&exl3_model, (int) g.n_expert);   // the prompt path's expert records
             int64_t resident = 0;
@@ -8176,7 +8227,7 @@ int main(int argc, char** argv) {
         drive.d.cache_stream = main_cs;
         drive.d.cache_base = (const uint8_t*) xcache.device_slot(0);
         drive.d.cache_blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
-        drive.d.cache_slot_off = xcache.slot_offsets();
+        drive.d.cache_slot_off = exl3_tiered ? exl3_slot_off.data() : xcache.slot_offsets();
         drive.d.exl3 = exl3_mode;
         drive.d.hit_scratch = hit_scratch;
         drive.d.parts_out = d_parts;
@@ -8738,7 +8789,8 @@ int main(int argc, char** argv) {
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const int st = multi_gpu ? stage_of(l) : 0;
-                const int32_t slot = st > 0 ? stages[(size_t) st - 1]->cache.slot_of(l, e) : xcache.slot_of(l, e);
+                int32_t slot = st > 0 ? stages[(size_t) st - 1]->cache.slot_of(l, e) : xcache.slot_of(l, e);
+                if (slot == strata::core::kNotResident && exl3_tiered) slot = exl3_virt[(size_t) (l * g.n_expert + e)];
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != strata::core::kNotResident) ++resident;
             }
@@ -10382,8 +10434,8 @@ int main(int argc, char** argv) {
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
-        vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
-        vh.n_slots = xcache.slots();
+        vh.slot_off = exl3_tiered ? exl3_slot_off.data() : xcache.slot_offsets();   // E-6: the device plan's pointers
+        vh.n_slots = exl3_tiered ? (int64_t) exl3_slot_off.size() - 1 : xcache.slots();
         // Layer split: `ver` runs layers [0, K1) and hands its residual to the next stage's verifier, and so on; the
         // last runs the head.  The hand-offs are mapped pinned memory, portable: a stage on another GPU reads it.
         // (--split-device 0: the second stage on this GPU, sharing its weights, session and cache - the A/B.)

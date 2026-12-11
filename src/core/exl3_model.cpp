@@ -126,6 +126,8 @@ void set_exl3_active(bool on) { g_exl3_active = on; }
 Exl3Model::~Exl3Model() {
     if (dense_dev_ != nullptr) cudaFree(dense_dev_);
     dense_dev_ = nullptr;
+    if (host_arena_ != nullptr) cudaFreeHost(host_arena_);
+    host_arena_ = nullptr;
 }
 
 bool Exl3Model::load(const std::string& dir, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff,
@@ -384,6 +386,75 @@ void Exl3Model::expert_slot_sizes(std::vector<int64_t>& out) const {
     out.clear();
     out.reserve(experts_.size());
     for (const auto& p : experts_) out.push_back((int64_t) p.bytes);
+}
+
+void Exl3Model::expert_slot_sizes(std::vector<int64_t>& out, const std::vector<char>& in_vram) const {
+    out.clear();
+    for (size_t i = 0; i < experts_.size(); ++i)
+        if (i < in_vram.size() && in_vram[i]) out.push_back((int64_t) experts_[i].bytes);
+}
+
+bool Exl3Model::upload_experts_tiered(ExpertCache& cache, const std::vector<char>& in_vram, std::vector<uint64_t>& host_dev_ptr,
+                                      std::string& err) {
+    if (in_vram.size() != experts_.size()) { err = "EXL3: the VRAM pick has the wrong length"; return false; }
+    std::ifstream f((std::filesystem::path(dir_) / "experts.exl3").string(), std::ios::binary);
+    if (!f) { err = "EXL3: cannot open experts.exl3"; return false; }
+    host_dev_ptr.assign(experts_.size(), 0);
+    // the host arena: every RAM-tier pair at a 256-byte boundary (the records inside a blob are already 256-aligned)
+    std::vector<uint64_t> hoff(experts_.size(), 0);
+    uint64_t hb = 0;
+    for (size_t i = 0; i < experts_.size(); ++i)
+        if (!in_vram[i]) { hoff[i] = hb; hb += (experts_[i].bytes + 255) & ~(uint64_t) 255; }
+    uint8_t* hdev = nullptr;
+    if (hb > 0) {
+        if (cudaHostAlloc((void**) &host_arena_, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &hdev, host_arena_, 0) != cudaSuccess) {
+            cudaGetLastError();
+            err = "EXL3: the pinned RAM tier (" + std::to_string(hb >> 20) + " MiB) could not be allocated";
+            return false;
+        }
+        host_bytes_ = hb;
+    }
+    uint64_t max_blob = 0;
+    for (const auto& p : experts_) max_blob = std::max(max_blob, p.bytes);
+    std::vector<uint8_t> buf((size_t) max_blob);
+    int32_t next_slot = 0;
+    uint64_t done = 0;
+    for (size_t i = 0; i < experts_.size(); ++i) {
+        auto& p = experts_[i];
+        const uint8_t* base = nullptr;
+        if (in_vram[i]) {
+            const int32_t slot = cache.admit(p.layer, p.expert);
+            if (slot != next_slot) {
+                err = "EXL3: the expert cache admitted VRAM pair " + std::to_string(i) + " into slot " + std::to_string(slot) +
+                      " (expected " + std::to_string(next_slot) + ")";
+                return false;
+            }
+            ++next_slot;
+            if (!read_at(f, p.offset, buf.data(), (size_t) p.bytes)) { err = "EXL3: short read of experts.exl3"; return false; }
+            if (!cache.fill_slot_blocking(slot, buf.data(), err, (int64_t) p.bytes)) return false;
+            base = cache.device_slot(slot);
+        } else {
+            if (!read_at(f, p.offset, host_arena_ + hoff[i], (size_t) p.bytes)) { err = "EXL3: short read of experts.exl3"; return false; }
+            base = hdev + hoff[i];
+            host_dev_ptr[i] = (uint64_t) (uintptr_t) base;
+        }
+        uint64_t at = 0;
+        auto attach = [&](Exl3Record& r) {
+            r.suh = (const uint16_t*) (base + at + kRecordHeader);
+            r.svh = (const uint16_t*) (base + at + kRecordHeader + 2ull * (uint64_t) r.k);
+            r.trellis = (const uint16_t*) (base + at + kRecordHeader + 2ull * (uint64_t) r.k + 2ull * (uint64_t) r.n);
+            at += r.bytes;
+        };
+        attach(p.gate);
+        attach(p.up);
+        attach(p.down);
+        done += p.bytes;
+        if ((i & 2047) == 2047 || i + 1 == experts_.size())
+            std::fprintf(stderr, "strata generate: EXL3 experts: %zu / %zu pairs (%.2f GiB; %d in VRAM, RAM tier %.2f GiB)\n", i + 1,
+                         experts_.size(), (double) done / 1073741824.0, next_slot, (double) host_bytes_ / 1073741824.0);
+    }
+    return true;
 }
 
 bool Exl3Model::upload_experts(ExpertCache& cache, std::string& err) {
