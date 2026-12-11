@@ -4,6 +4,7 @@ over HTTP with a stand-in sd-cli (serve/fixtures/fake_sd_cli.py) and the mock en
     python -m serve.test_images
 """
 import base64
+import gc
 import json
 import os
 import sys
@@ -13,6 +14,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -66,6 +68,23 @@ class Request(unittest.TestCase):
             with self.subTest(req=req), self.assertRaises(images_api.ImageRequestError):
                 images_api.parse_request(req, self.CFG)
 
+    def test_default_and_auto_size_respect_max_side(self):
+        for req in ({"prompt": "cat"}, {"prompt": "cat", "size": "auto"}):
+            with self.subTest(req=req):
+                j = images_api.parse_request(req, {"max_side": 512})
+                self.assertEqual((j["width"], j["height"]), (512, 512))
+                j2 = images_api.parse_request(req, {"max_side": 700})
+                self.assertEqual((j2["width"], j2["height"]), (672, 672))
+        with self.assertRaises(images_api.ImageRequestError):
+            images_api.parse_request({"prompt": "cat"}, {"max_side": 128})
+
+    def test_falsy_response_format_is_refused(self):
+        self.assertEqual(images_api.parse_request({"prompt": "x", "response_format": None}, self.CFG)["response_format"],
+                         "b64_json")
+        for fmt in ("", False, 0, []):
+            with self.subTest(fmt=fmt), self.assertRaises(images_api.ImageRequestError):
+                images_api.parse_request({"prompt": "x", "response_format": fmt}, self.CFG)
+
 
 class Command(unittest.TestCase):
     def test_the_model_cards_command(self):
@@ -109,6 +128,22 @@ class Command(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):
                 images_api.ImageGen(image_cfg(d, gpu_policy="sometimes"))
+            bad_cfgs = [
+                {"gpu_policy": ""}, {"reload": ""},
+                {"keep_files": 0}, {"keep_files": -1}, {"keep_files": True}, {"keep_files": "3"},
+                {"max_n": 0}, {"max_n": -2}, {"max_n": True},
+                {"max_side": 128}, {"max_side": True},
+                {"steps": 0}, {"steps": 101}, {"steps": True},
+                {"timeout_s": 0}, {"timeout_s": -5}, {"timeout_s": True},
+                {"timeout_s": float("nan")}, {"timeout_s": float("inf")},
+                {"need_mib": 0}, {"need_mib": -10}, {"need_mib": True},
+            ]
+            for overrides in bad_cfgs:
+                with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                    images_api.ImageGen(image_cfg(d, **overrides))
+            ok = images_api.ImageGen(image_cfg(d, keep_files=None, max_n=None, max_side=None,
+                                               steps=None, timeout_s=None, need_mib=None))
+            self.assertEqual(ok.keep_files, 64)
 
 
 class FakeEngine:
@@ -229,6 +264,217 @@ class Policy(unittest.TestCase):
             with images_api.gpu_turn(svc, gen, {"width": 1024, "height": 1024}):
                 pass
             self.assertEqual(eng.calls, [])
+
+    def test_parallel_gpu_turn_does_not_deadlock_on_ctl_or_fifo(self):
+        for need_lock in ("ctl", "fifo"):
+            with self.subTest(need_lock=need_lock), tempfile.TemporaryDirectory() as d:
+                gen = images_api.ImageGen(image_cfg(d, gpu_policy="keep"))
+                eng = FakeEngine()
+                eng.batch = 2
+                eng.ctl = threading.Lock()
+                eng.slot_busy = [False, False]
+                svc = self.svc(eng)
+                req_key = 1
+                with svc.status_lock:
+                    svc.live_reqs[req_key] = ({}, [])
+                entered = threading.Event()
+                worker_ok = threading.Event()
+                cancel = threading.Event()
+                turn_errors = []
+
+                def run_turn():
+                    try:
+                        with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}, cancel=cancel):
+                            entered.set()
+                    except BaseException as e:
+                        turn_errors.append(e)
+
+                def run_parallel_req():
+                    time.sleep(0.1)
+                    lock = eng.ctl if need_lock == "ctl" else svc.fifo
+                    if lock.acquire(timeout=2.0):
+                        try:
+                            worker_ok.set()
+                        finally:
+                            lock.release()
+                            with svc.status_lock:
+                                svc.live_reqs.pop(req_key, None)
+
+                t_img = threading.Thread(target=run_turn)
+                t_req = threading.Thread(target=run_parallel_req)
+                t_img.start()
+                t_req.start()
+                t_req.join(timeout=3.0)
+                if not entered.wait(timeout=3.0):
+                    cancel.set()
+                t_img.join(timeout=3.0)
+                self.assertTrue(worker_ok.is_set(), f"parallel request deadlocked waiting for {need_lock}")
+                self.assertTrue(entered.is_set(), "gpu_turn did not enter after parallel request finished")
+                self.assertEqual(turn_errors, [])
+                self.assertEqual(svc.status["queued"], 0)
+                self.assertFalse(svc.status["busy"])
+                self.assertFalse(svc.fifo.locked())
+                self.assertFalse(eng.ctl.locked())
+
+    def test_parallel_gpu_turn_waits_for_slot_busy(self):
+        with tempfile.TemporaryDirectory() as d:
+            gen = images_api.ImageGen(image_cfg(d, gpu_policy="keep"))
+            eng = FakeEngine()
+            eng.batch = 2
+            eng.ctl = threading.Lock()
+            eng.slot_busy = [False, True]
+            svc = self.svc(eng)
+            entered = threading.Event()
+
+            def run_turn():
+                with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}):
+                    entered.set()
+
+            t = threading.Thread(target=run_turn)
+            t.start()
+            time.sleep(0.15)
+            self.assertFalse(entered.is_set())
+            eng.slot_busy[1] = False
+            self.assertTrue(entered.wait(timeout=2.0))
+            t.join(timeout=2.0)
+
+    def test_asleep_engine_is_not_woken_and_resolves_to_keep(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = FakeEngine(elastic=True)
+            eng.sleeping = True
+            eng.wake = mock.Mock(side_effect=AssertionError("sleeping engine must not be woken"))
+            eng.restart = mock.Mock(side_effect=AssertionError("sleeping engine must not be restarted"))
+            eng.vram = mock.Mock(side_effect=AssertionError("VRAM must not reach a sleeping engine"))
+            eng.unload = mock.Mock(side_effect=AssertionError("sleeping engine must not be unloaded"))
+            svc = self.svc(eng)
+            for pol in ("auto", "shrink", "unload"):
+                with self.subTest(policy=pol):
+                    gen = images_api.ImageGen(image_cfg(d, gpu_policy=pol))
+                    with mock.patch.object(svc, "free_vram_mib", return_value=100):
+                        self.assertEqual(images_api.resolve_policy(svc, gen, 15000), "keep")
+                        with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}) as used:
+                            self.assertEqual(used, "keep")
+                    self.assertTrue(eng.sleeping)
+            self.assertEqual(eng.calls, [])
+
+    def test_make_room_failure_clears_busy_and_handles_session_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            gen = images_api.ImageGen(image_cfg(d, gpu_policy="unload"))
+            eng = FakeEngine()
+            eng.unload = mock.Mock(side_effect=RuntimeError("unload boom"))
+            svc = self.svc(eng)
+            with self.assertRaisesRegex(RuntimeError, "unload boom"):
+                with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}):
+                    pass
+            self.assertFalse(svc.status["busy"])
+            self.assertEqual(svc.status["queued"], 0)
+            self.assertFalse(svc.fifo.locked())
+            self.assertIsNone(svc.restore_after_load)
+            self.assertEqual(list(Path(gen.dir).glob("llm-session-*")), [])
+
+        with tempfile.TemporaryDirectory() as d:
+            gen = images_api.ImageGen(image_cfg(d, gpu_policy="unload"))
+            eng = FakeEngine()
+            svc = self.svc(eng)
+            svc.vision = mock.Mock()
+            svc.vision.unload.side_effect = RuntimeError("vision boom")
+            with self.assertRaisesRegex(RuntimeError, "vision boom"):
+                with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}):
+                    pass
+            self.assertFalse(svc.status["busy"])
+            self.assertFalse(svc.fifo.locked())
+            self.assertTrue(svc.restore_after_load and Path(svc.restore_after_load).is_file())
+
+    def test_elastic_vision_reserve_and_unload_flag_and_session_replacement(self):
+        with tempfile.TemporaryDirectory() as d:
+            gen = images_api.ImageGen(image_cfg(d, gpu_policy="shrink"))
+            eng = FakeEngine(elastic=True)
+            svc = self.svc(eng)
+            svc.vram_reserve = 512
+            svc.vision = mock.Mock(elastic_mib=1024)
+            svc.vision_held = True
+            with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}):
+                pass
+            self.assertEqual(eng.calls[-1], ("vram", 1536))
+
+            gen_u = images_api.ImageGen(image_cfg(d, gpu_policy="unload"))
+            old_sess = Path(gen_u.dir) / "llm-session-old.bin"
+            old_sess.write_bytes(b"old")
+            svc.restore_after_load = str(old_sess)
+            with images_api.gpu_turn(svc, gen_u, {"width": 512, "height": 512}):
+                pass
+            self.assertFalse(svc.vision_held)
+            self.assertFalse(old_sess.exists())
+            self.assertTrue(svc.restore_after_load and Path(svc.restore_after_load).is_file())
+
+
+class Lifecycle(unittest.TestCase):
+    def test_start_failure_cleans_workdir_clears_progress_and_counts_failed(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = image_cfg(d)
+            cfg["exe"] = str(Path(d) / "does-not-exist-sd-cli")
+            gen = images_api.ImageGen(cfg)
+            job = {"prompt": "cat", "width": 512, "height": 512, "n": 1, "steps": 8, "seed": 1,
+                   "response_format": "b64_json"}
+            with self.assertRaisesRegex(images_api.ImageJobFailed, "did not start"):
+                gen.run(job)
+            self.assertIsNone(gen.progress)
+            self.assertEqual(gen.totals["failed"], 1)
+            self.assertEqual(list(gen.dir.iterdir()), [])
+
+    def test_pre_cancelled_run_skips_spawn_and_cleans_workdir(self):
+        with tempfile.TemporaryDirectory() as d:
+            gen = images_api.ImageGen(image_cfg(d))
+            job = {"prompt": "cat", "width": 512, "height": 512, "n": 1, "steps": 8, "seed": 1,
+                   "response_format": "b64_json"}
+            cancel = threading.Event()
+            cancel.set()
+            from serve import lifeline
+            with mock.patch.object(lifeline, "popen", side_effect=AssertionError("must not spawn")):
+                with self.assertRaisesRegex(images_api.ImageJobFailed, "cancelled"):
+                    gen.run(job, cancel=cancel)
+            self.assertIsNone(gen.progress)
+            self.assertEqual(gen.totals["failed"], 1)
+            self.assertEqual(list(gen.dir.iterdir()), [])
+
+    def test_run_cleans_subdirectories_and_closes_stdout(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "sd_with_subdir.py"
+            script.write_text(
+                "import os, pathlib, sys\n"
+                "pathlib.Path('cache/nested').mkdir(parents=True, exist_ok=True)\n"
+                "pathlib.Path('cache/nested/tmp.bin').write_bytes(b'1')\n"
+                "out = sys.argv[sys.argv.index('-o') + 1]\n"
+                "pathlib.Path(out % 0).write_bytes(b'\\x89PNG\\r\\n\\x1a\\n')\n",
+                encoding="utf-8",
+            )
+            gen = images_api.ImageGen(image_cfg(d))
+            job = {"prompt": "cat", "width": 512, "height": 512, "n": 1, "steps": 8, "seed": 1,
+                   "response_format": "b64_json"}
+            with mock.patch.object(images_api, "sd_cli_args",
+                                   side_effect=lambda cfg, j, o: [sys.executable, str(script), "-o", o]):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", ResourceWarning)
+                    imgs, _ = gen.run(job)
+                    gc.collect()
+            self.assertEqual(imgs, [b"\x89PNG\r\n\x1a\n"])
+            self.assertEqual(list(gen.dir.iterdir()), [])
+            unclosed = [w for w in caught if issubclass(w.category, ResourceWarning)
+                        and "unclosed file" in str(w.message)]
+            self.assertEqual(unclosed, [], [str(w.message) for w in unclosed])
+
+    def test_store_never_evicts_just_stored_file_on_equal_mtime(self):
+        with tempfile.TemporaryDirectory() as d:
+            gen = images_api.ImageGen(image_cfg(d, keep_files=2))
+            pinned = time.time_ns() + 60_000_000_000
+            kept = []
+            for i in range(6):
+                name = gen.store(f"png-{i}".encode())
+                os.utime(gen.dir / name, ns=(pinned, pinned))
+                kept.append(name)
+                self.assertIsNotNone(gen.file(name), f"just-stored file {name} was evicted on iteration {i}")
+            remaining = {p.name for p in gen.dir.glob("*.png")}
+            self.assertEqual(remaining, set(kept[-2:]))
 
 
 @mock.patch.object(images_api, "sd_cli_args", fake_args)
