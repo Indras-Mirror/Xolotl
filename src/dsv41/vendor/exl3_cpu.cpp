@@ -1026,6 +1026,7 @@ EXL3_AVX2 float prepare_block_avx2(const uint16_t* suh, const float* x, float* x
 // half row - band_generic's sums, FMA-rounded.
 struct HalfTab {
     alignas(32) int32_t i0[16][2][8], i1[16][2][8], sr[16][2][8], sl[16][2][8];
+    alignas(32) int32_t m0[16][2][8][8], m1[16][2][8][8];   // [.][.][j][lane] = -1 where the word is in register j
 };
 HalfTab make_halftab(int K2) {
     const GenTab& g = gentab(K2);
@@ -1038,17 +1039,20 @@ HalfTab make_halftab(int K2) {
                 t.i1[r][h][l] = g.i1[q];
                 t.sr[r][h][l] = g.sr[q];
                 t.sl[r][h][l] = 32 - g.sr[q];   // 32 clears the lane (AVX2 shift counts > 31 give 0): a window in one word
+                for (int j = 0; j < 8; ++j) {
+                    t.m0[r][h][j][l] = (g.i0[q] >> 3) == j ? -1 : 0;
+                    t.m1[r][h][j][l] = (g.i1[q] >> 3) == j ? -1 : 0;
+                }
             }
     return t;
 }
 template <int NR>
-EXL3_AVX2_INLINE __m256i half_pick(const __m256i (&P)[NR], __m256i ix) {
+EXL3_AVX2_INLINE __m256i half_pick(const __m256i (&P)[NR], __m256i ix, const int32_t (*msk)[8]) {
     __m256i v = _mm256_permutevar8x32_epi32(P[0], ix);
-    if constexpr (NR > 1) {
-        const __m256i blk = _mm256_srli_epi32(ix, 3);
-        for (int j = 1; j < NR; ++j)
-            v = _mm256_blendv_epi8(v, _mm256_permutevar8x32_epi32(P[j], ix), _mm256_cmpeq_epi32(blk, _mm256_set1_epi32(j)));
-    }
+    for (int j = 1; j < NR; ++j)
+        v = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(v),
+                                                 _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(P[j], ix)),
+                                                 _mm256_load_ps((const float*) msk[j])));
     return v;
 }
 template <int K2>
@@ -1078,8 +1082,8 @@ EXL3_AVX2 void band_avx2_half(const Exl3Part& m, const float* xh, int tc0, int k
             for (int r = 0; r < 16; ++r) {
                 const __m256 xv = _mm256_broadcast_ss(xk + r);
                 for (int h = 0; h < 2; ++h) {
-                    const __m256i wa = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i0[r][h]));
-                    const __m256i wb = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i1[r][h]));
+                    const __m256i wa = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i0[r][h]), T.m0[r][h]);
+                    const __m256i wb = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i1[r][h]), T.m1[r][h]);
                     const __m256i st = _mm256_and_si256(
                         _mm256_or_si256(_mm256_srlv_epi32(wb, _mm256_load_si256((const __m256i*) T.sr[r][h])),
                                         _mm256_sllv_epi32(wa, _mm256_load_si256((const __m256i*) T.sl[r][h]))),
