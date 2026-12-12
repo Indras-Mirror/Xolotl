@@ -15,9 +15,10 @@ Library names are compared case-insensitively on Windows and by soname elsewhere
 from __future__ import annotations
 
 import fnmatch
+import json
 import struct
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 # ---- Windows ---------------------------------------------------------------------------------------------------------------
 # Libraries Windows itself ships (a clean Windows 10/11 has them) or the GPU driver installs in System32. Anything else an
@@ -67,21 +68,44 @@ def _match(name: str, patterns: tuple[str, ...], fold: bool) -> bool:
 def pe_imports(path: Path) -> list[str]:
     """DLL names a PE file imports at load time (import table) plus delay-load imports (loaded at first call)."""
     data = path.read_bytes()
-    if data[:2] != b"MZ":
+    if len(data) < 0x40 or data[:2] != b"MZ":
         raise ValueError(f"{path}: not a PE file")
-    pe = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[pe:pe + 4] != b"PE\0\0":
+    pe, = struct.unpack_from("<I", data, 0x3C)
+    if pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
         raise ValueError(f"{path}: bad PE header")
     nsec, = struct.unpack_from("<H", data, pe + 6)
     opt_size, = struct.unpack_from("<H", data, pe + 20)
     opt = pe + 24
-    magic, = struct.unpack_from("<H", data, opt)
-    dd = opt + (112 if magic == 0x20B else 96)
-    sections = []
     sec = opt + opt_size
+    if opt_size < 2 or sec > len(data) or sec + nsec * 40 > len(data):
+        raise ValueError(f"{path}: bad PE header")
+    magic, = struct.unpack_from("<H", data, opt)
+    if magic == 0x20B:
+        dd_rel = 112
+        image_base_off, image_base_fmt = 24, "<Q"
+    elif magic == 0x10B:
+        dd_rel = 96
+        image_base_off, image_base_fmt = 28, "<I"
+    else:
+        raise ValueError(f"{path}: unsupported PE magic {magic:#x}")
+    if opt_size < dd_rel:
+        raise ValueError(f"{path}: bad PE optional header")
+    image_base, = struct.unpack_from(image_base_fmt, data, opt + image_base_off)
+    num_dirs_field, = struct.unpack_from("<I", data, opt + dd_rel - 4)
+    max_dirs = (opt_size - dd_rel) // 8
+    num_dirs = min(num_dirs_field, max_dirs) if num_dirs_field else max_dirs
+    dd = opt + dd_rel
+
+    sections = []
     for i in range(nsec):
         vsize, va, rsize, raw = struct.unpack_from("<IIII", data, sec + i * 40 + 8)
-        sections.append((va, max(vsize, rsize), raw))
+        if rsize == 0 or raw >= len(data):
+            continue
+        mapped = min(rsize, len(data) - raw)
+        if vsize:
+            mapped = min(mapped, vsize)
+        if mapped > 0:
+            sections.append((va, mapped, raw))
 
     def off(rva: int) -> int:
         for va, size, raw in sections:
@@ -94,24 +118,29 @@ def pe_imports(path: Path) -> list[str]:
         return data[o:end].decode("ascii", "replace")
 
     names: list[str] = []
-    imp_rva, imp_size = struct.unpack_from("<II", data, dd + 8)
-    if imp_rva and imp_size:
-        o = off(imp_rva)
-        while True:
-            _, _, _, name_rva, _ = struct.unpack_from("<IIIII", data, o)
-            if not name_rva:
-                break
-            names.append(cstr(off(name_rva)))
-            o += 20
-    delay_rva, delay_size = struct.unpack_from("<II", data, dd + 13 * 8)
-    if delay_rva and delay_size:
-        o = off(delay_rva)
-        while True:
-            attrs, name_rva = struct.unpack_from("<II", data, o)
-            if not name_rva:
-                break
-            names.append(cstr(off(name_rva)))
-            o += 32
+    if num_dirs > 1:
+        imp_rva, imp_size = struct.unpack_from("<II", data, dd + 8)
+        if imp_rva and imp_size:
+            o = off(imp_rva)
+            while o + 20 <= len(data):
+                _, _, _, name_rva, _ = struct.unpack_from("<IIIII", data, o)
+                if not name_rva:
+                    break
+                names.append(cstr(off(name_rva)))
+                o += 20
+    if num_dirs > 13:
+        delay_rva, delay_size = struct.unpack_from("<II", data, dd + 13 * 8)
+        if delay_rva and delay_size:
+            o = off(delay_rva)
+            while o + 32 <= len(data):
+                attrs, name_val = struct.unpack_from("<II", data, o)
+                if not name_val:
+                    break
+                name_rva = name_val if (attrs & 1) else name_val - image_base
+                if name_rva < 0:
+                    raise ValueError(f"{path}: delay-load name VA {name_val:#x} precedes ImageBase")
+                names.append(cstr(off(name_rva)))
+                o += 32
     return names
 
 
@@ -200,8 +229,17 @@ def uncovered(folder: Path, files: list[str] | None = None) -> list[tuple[str, s
     lib_dirs = {""}
     if any(r == "BUILD.json" for r in rels):
         try:
-            import json
-            lib_dirs |= {str(d).strip("/\\").replace("\\", "/") for d in json.loads((folder / "BUILD.json").read_text(encoding="utf-8")).get("lib_dirs", [])}
+            raw = json.loads((folder / "BUILD.json").read_text(encoding="utf-8-sig"))
+            entries = raw.get("lib_dirs") if isinstance(raw, dict) else None
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, str) or not entry:
+                        continue
+                    norm = entry.replace("\\", "/")
+                    p = PurePosixPath(norm)
+                    if p.is_absolute() or PureWindowsPath(entry).is_absolute() or PureWindowsPath(entry).drive or ".." in p.parts:
+                        continue
+                    lib_dirs.add("/".join(p.parts))
         except (OSError, ValueError):
             pass
     bundled_win = {Path(r).name.lower() for r in rels if ("" if Path(r).parent.as_posix() == "." else Path(r).parent.as_posix()) in lib_dirs}

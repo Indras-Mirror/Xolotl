@@ -17,13 +17,26 @@ import binary_deps  # noqa: E402
 import package_engine  # noqa: E402
 
 
-def make_pe(imports, delay=()):
-    """A minimal PE32+ file with a .idata section that imports the named DLLs (and delay-loads `delay`)."""
+def make_pe(
+    imports,
+    delay=(),
+    *,
+    pe32: bool = False,
+    num_data_dirs: int = 16,
+    opt_dir_slots: int = 16,
+    delay_va: bool = False,
+    image_base: int | None = None,
+    magic: int | None = None,
+    vsize_override: int | None = None,
+):
+    """A minimal PE32/PE32+ file with a .idata section that imports the named DLLs (and delay-loads `delay`)."""
     va, raw = 0x1000, 0x400
     body = bytearray()
     descriptors = (len(imports) + 1) * 20
     delays = (len(delay) + 1) * 32
     names_at = descriptors + delays
+    if image_base is None:
+        image_base = 0x00400000 if pe32 else 0x140000000
     name_rvas = []
     blob = bytearray()
     for n in list(imports) + list(delay):
@@ -33,19 +46,32 @@ def make_pe(imports, delay=()):
         body += struct.pack("<IIIII", 0, 0, 0, name_rvas[i], 0)
     body += b"\0" * 20
     for j, _ in enumerate(delay):
-        body += struct.pack("<II", 1, name_rvas[len(imports) + j]) + b"\0" * 24
+        attrs = 0 if delay_va else 1
+        name_ref = (image_base + name_rvas[len(imports) + j]) if delay_va else name_rvas[len(imports) + j]
+        body += struct.pack("<II", attrs, name_ref) + b"\0" * 24
     body += b"\0" * 32
     body += blob
     size = len(body)
+    dd_rel = 96 if pe32 else 112
+    opt_size = dd_rel + opt_dir_slots * 8
     dos = bytearray(0x40)
     dos[:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
-    coff = b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, 240, 0x22)
-    opt = bytearray(240)
-    struct.pack_into("<H", opt, 0, 0x20B)
-    struct.pack_into("<II", opt, 112 + 8, va if imports else 0, descriptors if imports else 0)
-    struct.pack_into("<II", opt, 112 + 13 * 8, va + descriptors if delay else 0, delays if delay else 0)
-    section = b".idata\0\0" + struct.pack("<IIIIIIHHI", size, va, size, raw, 0, 0, 0, 0, 0x40000040)
+    machine = 0x014C if pe32 else 0x8664
+    coff = b"PE\0\0" + struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, opt_size, 0x22)
+    opt = bytearray(opt_size)
+    struct.pack_into("<H", opt, 0, (0x10B if pe32 else 0x20B) if magic is None else magic)
+    if pe32:
+        struct.pack_into("<I", opt, 28, image_base)
+    else:
+        struct.pack_into("<Q", opt, 24, image_base)
+    struct.pack_into("<I", opt, dd_rel - 4, num_data_dirs)
+    if opt_dir_slots > 1:
+        struct.pack_into("<II", opt, dd_rel + 8, va if imports else 0, descriptors if imports else 0)
+    if opt_dir_slots > 13:
+        struct.pack_into("<II", opt, dd_rel + 13 * 8, va + descriptors if delay else 0, delays if delay else 0)
+    vsize = size if vsize_override is None else vsize_override
+    section = b".idata\0\0" + struct.pack("<IIIIIIHHI", vsize, va, size, raw, 0, 0, 0, 0, 0x40000040)
     head = bytes(dos) + coff + bytes(opt) + section
     return head + b"\0" * (raw - len(head)) + bytes(body)
 
@@ -56,6 +82,42 @@ class Imports(unittest.TestCase):
             p = Path(d) / "a.exe"
             p.write_bytes(make_pe(["cublas64_13.dll", "KERNEL32.dll"], delay=["cudart64_13.dll"]))
             self.assertEqual(binary_deps.pe_imports(p), ["cublas64_13.dll", "KERNEL32.dll", "cudart64_13.dll"])
+
+    def test_pe_reader_respects_compact_data_directory_bounds(self):
+        with tempfile.TemporaryDirectory() as d:
+            compact = Path(d) / "compact.exe"
+            # 12 data-directory slots: offset dd + 13*8 lands directly inside the .idata section header.
+            compact.write_bytes(make_pe(["cublas64_13.dll", "KERNEL32.dll"], num_data_dirs=12, opt_dir_slots=12))
+            self.assertEqual(binary_deps.pe_imports(compact), ["cublas64_13.dll", "KERNEL32.dll"])
+
+            # NumberOfRvaAndSizes=2 must ignore bytes past index 1 even when opt_size reserves 16 slots.
+            capped = Path(d) / "capped.exe"
+            capped.write_bytes(make_pe(["cublas64_13.dll"], delay=["ignored.dll"], num_data_dirs=2, opt_dir_slots=16))
+            self.assertEqual(binary_deps.pe_imports(capped), ["cublas64_13.dll"])
+
+    def test_pe_reader_handles_va_delay_load_imports(self):
+        with tempfile.TemporaryDirectory() as d:
+            p32 = Path(d) / "old32.exe"
+            p32.write_bytes(make_pe(["KERNEL32.dll"], delay=["cublas64_13.dll"], pe32=True, delay_va=True, image_base=0x00400000))
+            self.assertEqual(binary_deps.pe_imports(p32), ["KERNEL32.dll", "cublas64_13.dll"])
+            p64 = Path(d) / "old64.exe"
+            p64.write_bytes(make_pe(["KERNEL32.dll"], delay=["cudart64_13.dll"], pe32=False, delay_va=True, image_base=0x00400000))
+            self.assertEqual(binary_deps.pe_imports(p64), ["KERNEL32.dll", "cudart64_13.dll"])
+
+    def test_pe_reader_rejects_bad_magic_and_unbacked_bss_rva(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad_magic = Path(d) / "bad_magic.exe"
+            bad_magic.write_bytes(make_pe(["KERNEL32.dll"], magic=0x9999))
+            with self.assertRaises(ValueError):
+                binary_deps.pe_imports(bad_magic)
+
+            bss = bytearray(make_pe(["KERNEL32.dll"], vsize_override=0x2000))
+            # Point the import directory RVA into the zero-filled tail past SizeOfRawData.
+            struct.pack_into("<I", bss, 0x40 + 24 + 112 + 8, 0x1000 + 0x1000)
+            p_bss = Path(d) / "bss.exe"
+            p_bss.write_bytes(bytes(bss))
+            with self.assertRaises(ValueError):
+                binary_deps.pe_imports(p_bss)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "needs a real ELF")
     def test_elf_reader_on_a_system_binary(self):
@@ -142,6 +204,16 @@ class SubfolderDlls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.make(d, ["rocm/bin"])
             self.assertEqual(binary_deps.uncovered(Path(d)), [])
+
+    def test_invalid_or_escaping_lib_dirs_in_build_json_are_ignored(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            self.make(d, ["/rocm/bin", "../outside", "C:\\rocm\\bin"])
+            self.assertEqual(binary_deps.uncovered(Path(d)), [("strata.exe", "rocblas.dll")])
+            (Path(d) / "BUILD.json").write_text(json.dumps({"lib_dirs": None}), encoding="utf-8")
+            self.assertEqual(binary_deps.uncovered(Path(d)), [("strata.exe", "rocblas.dll")])
+            (Path(d) / "BUILD.json").write_text("[]", encoding="utf-8")
+            self.assertEqual(binary_deps.uncovered(Path(d)), [("strata.exe", "rocblas.dll")])
 
 
 if __name__ == "__main__":
