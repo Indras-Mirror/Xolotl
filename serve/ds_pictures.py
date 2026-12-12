@@ -13,6 +13,7 @@ Decoding needs Pillow (the server asks for it by name when it is missing).  Noth
 from __future__ import annotations
 
 import io
+import math
 import os
 import struct
 import tempfile
@@ -38,20 +39,31 @@ def pack_keys(pack_dir) -> dict:
     out = {}
     try:
         for line in (Path(pack_dir) / "ds4.txt").read_text(encoding="utf-8", errors="replace").splitlines():
-            k, _, v = line.partition(" ")
-            if k:
-                out[k] = v.strip()
+            parts = line.strip().split(None, 1)
+            if parts:
+                out[parts[0]] = parts[1].strip() if len(parts) > 1 else ""
     except OSError:
         pass
     return out
 
 
 def args_after(args, flag):
-    """The value that follows `flag` in an engine argument list (None when absent)."""
-    for i, a in enumerate(args or []):
-        if a == flag and i + 1 < len(args):
-            return str(args[i + 1])
-    return None
+    """The last value given for `flag` (`--flag val` or `--flag=val`) in an argument list (None when absent)."""
+    items = list(args or [])
+    prefix = f"{flag}="
+    found = None
+    i = 0
+    while i < len(items):
+        a = str(items[i])
+        if a == flag:
+            if i + 1 < len(items):
+                found = str(items[i + 1])
+                i += 2
+                continue
+        elif a.startswith(prefix):
+            found = a[len(prefix):]
+        i += 1
+    return found
 
 
 def vision_wanted(args) -> bool:
@@ -60,8 +72,24 @@ def vision_wanted(args) -> bool:
     return v is None or v.strip().lower() not in OFF_WORDS
 
 
+def _pos_int(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _nonneg_int(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
 def span_length(width: int, height: int, patch: int = PATCH, merge: int = MERGE) -> int:
     """The image tokens one picture takes in the prompt: n_h * (n_w + 1) + 2 (the engine's own count, ds4_model.cu encode)."""
+    width = _pos_int(width, "width")
+    height = _pos_int(height, "height")
+    patch = _pos_int(patch, "patch")
+    merge = _pos_int(merge, "merge")
     gh, gw = height // patch, width // patch
     n_h, n_w = -(-gh // merge), -(-gw // merge)
     return n_h * (n_w + 1) + 2
@@ -71,9 +99,14 @@ def fit_size(width: int, height: int, max_tokens: int = MAX_TOKENS, min_pixels: 
              patch: int = PATCH, merge: int = MERGE) -> tuple[int, int]:
     """The size to resize a width x height picture to: its own shape, both sides a multiple of patch * merge, scaled down until its
     span is within `max_tokens` and up until it has `min_pixels` (when that fits the budget).  Never smaller than one cell."""
+    width = _pos_int(width, "width")
+    height = _pos_int(height, "height")
+    max_tokens = _pos_int(max_tokens, "max_tokens")
+    patch = _pos_int(patch, "patch")
+    merge = _pos_int(merge, "merge")
+    if isinstance(min_pixels, bool) or not isinstance(min_pixels, (int, float)) or not math.isfinite(min_pixels) or min_pixels < 0:
+        raise ValueError("min_pixels must be a finite non-negative number")
     cell = patch * merge
-    if width <= 0 or height <= 0:
-        raise ValueError("the picture has no size")
 
     def snap(scale: float) -> tuple[int, int]:
         return max(cell, int(round(width * scale / cell)) * cell), max(cell, int(round(height * scale / cell)) * cell)
@@ -99,16 +132,19 @@ class DsPictures:
 
     def __init__(self, image_token: int, max_tokens: int = MAX_TOKENS, min_pixels: int = MIN_PIXELS, tmp_dir=None,
                  patch: int = PATCH, merge: int = MERGE):
-        self.image_token = int(image_token)
-        self.max_tokens = int(max_tokens)
-        self.min_pixels = int(min_pixels)
-        self.patch, self.merge = int(patch), int(merge)
+        self.image_token = _nonneg_int(image_token, "image_token")
+        self.max_tokens = _pos_int(max_tokens, "max_tokens")
+        self.min_pixels = _nonneg_int(min_pixels, "min_pixels")
+        self.patch = _pos_int(patch, "patch")
+        self.merge = _pos_int(merge, "merge")
         self.dir = Path(tmp_dir) if tmp_dir else Path(tempfile.gettempdir())
 
     @classmethod
     def from_config(cls, cfg: dict, tmp_dir=None):
         """-> DsPictures, or None: pictures are off (`--vision off`), or the pack has no vision tower (no vision.* keys / image token)."""
-        args = cfg.get("args") or []
+        if not isinstance(cfg, dict):
+            return None
+        args = list(cfg.get("args") or []) + list(cfg.get("user_args") or [])
         if not vision_wanted(args):
             return None
         pack = args_after(args, "--pack")
@@ -118,10 +154,13 @@ class DsPictures:
         try:
             if int(k.get("vision.num_hidden_layers", "0")) <= 0 or "image_token_id" not in k:
                 return None
+            min_px = float(k.get("vision.min_pixels", MIN_PIXELS))
+            if not math.isfinite(min_px):
+                return None
             return cls(int(k["image_token_id"]), int(k.get("vision.max_image_tokens", MAX_TOKENS)),
-                       int(float(k.get("vision.min_pixels", MIN_PIXELS))), tmp_dir,
+                       int(min_px), tmp_dir,
                        int(k.get("vision.patch_size", PATCH)), int(k.get("vision.downsample_ratio", MERGE)))
-        except ValueError:
+        except (ValueError, OverflowError, TypeError):
             return None
 
     # ---- the members the Service asks of any picture encoder
@@ -151,7 +190,12 @@ class DsPictures:
             im = ImageOps.exif_transpose(im)
         except Exception as e:  # noqa: BLE001 - any decoder failure is the picture's
             raise ValueError(f"the image could not be read ({e})") from None
-        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        has_alpha = (
+            getattr(im, "has_transparency_data", False)
+            or im.mode in ("RGBA", "LA", "PA", "RGBa", "La")
+            or "transparency" in im.info
+        )
+        if has_alpha:
             im = im.convert("RGBA")
             bg = Image.new("RGB", im.size, (255, 255, 255))
             bg.paste(im, mask=im.split()[-1])
@@ -169,7 +213,7 @@ class DsPictures:
 
     def encode(self, source) -> None:
         """Checks that a picture can be read and sized (the Service's pre-check of tool pictures); nothing is stored."""
-        data = source if isinstance(source, bytes) else None
+        data = bytes(source) if isinstance(source, (bytes, bytearray, memoryview)) else None
         if data is None:
             from serve.server import Vision
             data = Vision.load(source)
