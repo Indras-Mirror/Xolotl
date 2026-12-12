@@ -8255,6 +8255,50 @@ static void gpu_ensure_scratch(Gpu& gp, int64_t entries, int64_t n_ff) {
     gp.c_scratch_cap = need;
 }
 
+// S4b (12 Dec 2026): one adjacent run of trellis experts (entries [first[es[0]], first[es.back()] + cnt) of the sorted
+// c_dst / c_tokv arrays, blobs at ptrs) through exl3::expert_grouped, in windows of <= STRATA_EXL3_CHUNK_CAP entries
+// (default 4096): the kernel's scratch is laid out per entry (expert_scratch_floats), so a whole 12K-row chunk would need
+// ~6 GiB.  Outputs land in parts rows ent_dst (unweighted), exactly where native_expert_grouped writes them.
+static void exl3_chunk_launch(Gpu& gp, const std::vector<int32_t>& es, const std::vector<unsigned long long>& ptrs,
+                              const std::vector<int32_t>& first, const std::vector<int32_t>& cnt, const float* XD, int H,
+                              int FF, float* parts, int64_t NE) {
+    static const int64_t CAPE = std::getenv("STRATA_EXL3_CHUNK_CAP")
+                                    ? std::max(64, std::atoi(std::getenv("STRATA_EXL3_CHUNK_CAP"))) : 4096;
+    static float* scr = nullptr;
+    static unsigned long long* d_ptr = nullptr;
+    static int32_t* d_meta = nullptr;   // [grp_start (CAPE + 1) | n_groups]
+    if (!scr) {
+        ck(cudaMalloc(&scr, strata::kernels::exl3::expert_scratch_floats(CAPE, H, FF) * sizeof(float)), "x3 chunk scratch");
+        ck(cudaMalloc(&d_ptr, sizeof(unsigned long long) * (size_t) (CAPE + 1)), "x3 chunk ptr");
+        ck(cudaMalloc(&d_meta, sizeof(int32_t) * (size_t) (CAPE + 3)), "x3 chunk meta");
+    }
+    (void) NE;
+    const int32_t e0 = first[(size_t) es.front()], e1 = first[(size_t) es.back()] + cnt[(size_t) es.back()];
+    std::vector<unsigned long long> gptr;
+    std::vector<int32_t> meta;
+    for (int32_t w0 = e0; w0 < e1; w0 += (int32_t) CAPE) {
+        const int32_t w1 = std::min<int32_t>(e1, w0 + (int32_t) CAPE);
+        gptr.clear();
+        meta.clear();
+        for (size_t q = 0; q < es.size(); ++q) {
+            const int32_t a = first[(size_t) es[q]], b = a + cnt[(size_t) es[q]];
+            if (b <= w0 || a >= w1) continue;
+            gptr.push_back(ptrs[q]);
+            meta.push_back(std::max(a, w0) - w0);
+        }
+        const int32_t ng = (int32_t) gptr.size();
+        meta.push_back(w1 - w0);
+        meta.push_back(ng);
+        // pageable host vectors: cudaMemcpyAsync stages them before returning; the previous window's kernel (same
+        // stream) has read these buffers before the copies land
+        ck(cudaMemcpyAsync(d_ptr, gptr.data(), sizeof(unsigned long long) * gptr.size(), cudaMemcpyHostToDevice, gp.s), "x3 ptr");
+        ck(cudaMemcpyAsync(d_meta, meta.data(), sizeof(int32_t) * meta.size(), cudaMemcpyHostToDevice, gp.s), "x3 meta");
+        strata::kernels::exl3::expert_grouped(d_ptr, d_meta, d_meta + ng + 1, (const int32_t*) gp.c_dst + w0,
+                                              (const int32_t*) gp.c_tokv + w0, ng, (long long) (w1 - w0), XD, (long long) H,
+                                              H, FF, scr, parts, gp.s, gp.gl.swiglu_limit);
+    }
+}
+
 // x_dev (run_chunk_xdev, a "wide" call): the n input rows are already on the card and the sums go to out_dev - no c_x,
 // no c_out, no pinned landing pad, and the MMVQ buffers only when a launch needs them (the MMQ path never does).
 // Same kernels on the same rows: the sums are the classic call's bits.
@@ -8263,7 +8307,9 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                    const float* x_dev = nullptr) {
     Gpu& gp = *im.gpu;
     if (demote_async_on()) dem_drain(gp, -1);   // (STRATA_DEMOTE_ASYNC: none is in flight past a decode token)
-    if (im.g.has_exl3()) {   // REFUSE (S4a): the prompt GEMM is S4b; a trellis expert must never run the MMQ/MMVQ path
+    // S4b (12 Dec 2026): an EXL3 class pass (cf = a trellis class) runs exl3::expert_grouped in `launch` below; only a
+    // whole-layer call (cf < 0, no per-class passes) could still hand a trellis expert to the MMQ/MMVQ path -> refuse that
+    if (im.g.has_exl3() && cf < 0) {
         for (int64_t j = 0; j < (int64_t) n * im.g.top_k; ++j)
             if (ids[j] >= 0 && ids[j] < im.g.n_experts && im.g.exl3_class(im.g.cls(layer, ids[j]))) {
                 std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld expert %d reached the prompt GEMM (gpu_run_chunk) - "
@@ -8376,7 +8422,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
 #if defined(DS4_MOE_MMQ)
     namespace mmq = strata::prefill::mmq;
     MmqPlan MP;
-    if (im.cfg.chunk_mmq && mmq::built() && GL.act == 0) {   // the MMQ path folds SwiGLU only
+    if (im.cfg.chunk_mmq && mmq::built() && GL.act == 0 && !im.g.exl3_class(CI)) {   // the MMQ path folds SwiGLU only (S4b: never a trellis class)
         if (gp.m_ok.size() != gp.gll.size()) gp.m_ok.assign(gp.gll.size(), -1);
         int8_t& ok = gp.m_ok[(size_t) CI];
         MP = mmq_plan(GL, BL);
@@ -8564,6 +8610,10 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
 #endif
     auto launch = [&](const std::vector<int32_t>& es, const std::vector<unsigned long long>& ptrs) {
         if (es.empty()) return;
+        if (im.g.exl3_class(CI)) {   // S4b: trellis experts on the prompt path - exl3::expert_grouped (f32 rows, DS4 clamp)
+            exl3_chunk_launch(gp, es, ptrs, first, cnt, XD, (int) H, (int) im.g.n_ff, (float*) gp.c_parts, NE);
+            return;
+        }
 #if defined(DS4_MOE_MMQ)
         bool strided = use_mmq;
         for (size_t q = 1; strided && q < ptrs.size(); ++q) strided = ptrs[q] == ptrs[0] + q * (unsigned long long) SL;
