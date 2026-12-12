@@ -82,6 +82,18 @@ public:
     /// pointers into the cache arena.  Requires the cache opened with `expert_slot_sizes`.
     bool upload_experts(ExpertCache& cache, std::string& err);
 
+    // ---- the RAM tier (12 Dec 2026): only a VRAM budget of pairs in the cache, the rest in pinned host memory the
+    // GPU reads over PCIe (mapped, zero-copy).  `in_vram[i]` (pair index) picks the cache pairs; they are admitted in
+    // pair order, so cache slot k = the k-th VRAM pair.
+    /// Slot sizes of the VRAM pairs only, in pair order.
+    void expert_slot_sizes(std::vector<int64_t>& out, const std::vector<char>& in_vram) const;
+    /// Upload the VRAM pairs into the cache and copy every other pair into one pinned, mapped host arena (owned by
+    /// this model); every record points at its copy.  `host_dev_ptr[i]` = the device address of pair i's host blob
+    /// (0 for a VRAM pair) - the residency table's virtual slots point there.
+    bool upload_experts_tiered(ExpertCache& cache, const std::vector<char>& in_vram, std::vector<uint64_t>& host_dev_ptr,
+                               std::string& err);
+    uint64_t host_tier_bytes() const { return host_bytes_; }
+
     size_t dense_records() const { return dense_.size(); }
     size_t expert_pairs() const { return experts_.size(); }
     uint64_t dense_bytes() const { return dense_bytes_; }
@@ -100,6 +112,8 @@ private:
     std::vector<Exl3Dense> dense_;
     std::vector<Exl3ExpertPair> experts_;
     uint8_t* dense_dev_ = nullptr;           ///< owned cudaMalloc of dense.exl3
+    uint8_t* host_arena_ = nullptr;          ///< owned cudaHostAlloc (mapped) of the RAM-tier pairs
+    uint64_t host_bytes_ = 0;
     uint64_t dense_bytes_ = 0, expert_bytes_ = 0, dense_vram_bytes_ = 0;
     int64_t n_layers_ = 0, n_expert_ = 0;
 };

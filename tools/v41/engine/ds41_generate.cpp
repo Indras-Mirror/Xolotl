@@ -136,7 +136,7 @@ struct Args {
     bool ppl = false, serve = false, quiet = false, vram_lru = true, arena_adapt = false, chunk_mmq = true;
     bool act_quant = true, chunk_prefetch = true, kv_fp4 = false;
     std::string loop_adapter;     // --loop-adapter FILE (tools/v41/loop/dsv41_loop_to_gguf.py): the looped core (opt-in)
-    int   loop_passes = 2;        // --loop-passes T
+    int   loop_passes = 2;        // --loop-passes T (1 = Gear 1: anchor-only single pass, the core once with its LoRA)
     float loop_cd_omega = 0.0f;   // --loop-cd-omega W: LoopCD-Hidden before the coda (0 = off)
     int  kv_type = -1;            // --kv-q8 / --kv-type N: the compressed KV + indexer keys' ggml type (-1 = BF16 with act_quant, else F32)
     int  enc_skip = -1;           // -1 = default (on for one-shot layer-major runs), 1 = --enc-skip, 0 = --no-enc-skip; only run the tokens before the replay window through layers 21-39
@@ -1213,7 +1213,7 @@ int main(int argc, char ** argv) {
             if (!tok_ok) { ferr = "tier.run failed"; return false; }
             if (dprof) { const double t1 = dp_now(); dp[3] += t1 - ta; ta = t1; }
             const float * rsum = rdev ? nullptr : routed1.data();
-            const bool loop_edge = d.loop_on() && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // the next layer is not l + 1
+            const bool loop_edge = d.loop_passes() > 1 && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // the next layer is not l + 1
             if (fuse_predict && mc.pf_b > 0 && !mc.cpu_only && l + 1 < stage_end && !loop_edge) {
                 int t16[16];
                 if (spec_top > 0 && spec_ahead > 0) {
@@ -1594,7 +1594,7 @@ int main(int argc, char ** argv) {
                 }
             }
             lap(1);
-            const bool pv_loop_edge = d.loop_on() && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // next != l + 1
+            const bool pv_loop_edge = d.loop_passes() > 1 && (l == d.loop_core_lo() - 1 || l == d.loop_core_hi() - 1);   // next != l + 1
             if (passv_fpred && pf_now && l + 1 < stage_end && !pv_loop_edge) {
                 pv_pred.resize((size_t) m * 16);
                 if (!d.finish_predict_multi(l, rdev ? nullptr : crouted_m.data(), l + 1, pv_pred.data())) { ferr = d.last_error(); return false; }
@@ -1653,6 +1653,12 @@ int main(int argc, char ** argv) {
     // never end inside the enc-skip replay window (either would run layers 20-39 for an extra batch).  Same kernels and
     // sums per token: the last logits are the narrow batch's bits.
     const bool wide = std::getenv("STRATA_WIDE_PROMPT") && std::atoi(std::getenv("STRATA_WIDE_PROMPT")) != 0;
+    // TEST HOOK (S4a): STRATA_EXL3_PROMPT_VERIFY=1 runs prompt rows through the verify window (run_multi_to_dev) - the
+    // EXL3-capable expert kernel - because the prompt GEMM refuses an EXL3 expert until S4b lands.  Off = unchanged.
+    static const bool x3_prompt_verify = [] {
+        const char* v = std::getenv("STRATA_EXL3_PROMPT_VERIFY");
+        return v && v[0] != '0';
+    }();
     if (wide && (routed_host || mc.cpu_only || pipe.enabled() || !tier.chunk_xdev_ok())) {
         // the dense half no longer copies the MoE input to the host, so a host-row tier call would read stale rows
         std::fprintf(stderr, "ds41_generate: STRATA_WIDE_PROMPT needs one GPU stage with a GPU tier, no remote helper "
@@ -1881,8 +1887,23 @@ int main(int argc, char ** argv) {
     // prompt's full logits would be 12 GB).  0 = off.
     int tail_keep = 0;
     std::vector<float> tail_logits;
+    // STRATA_SERVE_DUMP_ROWS=1 (12 Dec 2026, packed quality scoring): when <dump dir>/reqNNN.rows exists (int32 row indices
+    // into this request's new tokens, ascending), capture exactly those rows instead of the tail, in that order, into the
+    // same reqNNN.tail.f32.  Lets the scorer pack many cases into one prompt (each expert read once per chunk, not per case).
+    std::vector<int> sel_slot;   // per feed row: output slot or -1 (empty = tail mode)
     auto capture_tail = [&](int n, int row0, int nrows, int dense_row0) -> bool {   // rows [row0, row0+nrows) of this feed
         if (tail_keep <= 0) return true;
+        if (!sel_slot.empty()) {
+            const int hi = std::min(row0 + nrows, (int) sel_slot.size());
+            for (int r = row0; r < hi;) {
+                if (sel_slot[(size_t) r] < 0) { ++r; continue; }
+                int e = r + 1;   // a run of consecutive rows with consecutive slots -> one head call
+                while (e < hi && sel_slot[(size_t) e] == sel_slot[(size_t) (e - 1)] + 1) ++e;
+                if (!head_logits(dense_row0 + (r - row0), e - r, tail_logits.data() + (size_t) sel_slot[(size_t) r] * nv)) return false;
+                r = e;
+            }
+            return true;
+        }
         const int t0 = n - tail_keep, lo = std::max(row0, t0), hi = row0 + nrows;
         if (lo >= hi) return true;
         if (tail_logits.size() != (size_t) tail_keep * (size_t) nv) tail_logits.assign((size_t) tail_keep * (size_t) nv, 0.0f);
@@ -2070,10 +2091,24 @@ int main(int argc, char ** argv) {
                     if (l < 2) vram_log("pre-tier", l);
                     for (int s = d0; s < B; s += piece) {   // the experts for the dense rows (in pieces if the buffers cap)
                         const int pn = std::min(piece, B - s);
-                        const bool ok = wide ? cur_tier->run_chunk_xdev(l, pn, cur_dense->batch_ids() + (size_t) s * top_k,
-                                                                        cur_dense->batch_wts() + (size_t) s * top_k,
-                                                                        cur_dense->batch_fn_dev() + (size_t) s * n_embd,
-                                                                        rdev + (size_t) s * n_embd)
+                        bool ok;
+                        if (x3_prompt_verify && rdev && !wide) {
+                            // TEST HOOK (STRATA_EXL3_PROMPT_VERIFY=1): prompt rows through the VERIFY window
+                            // (run_multi_to_dev, the EXL3-capable kernel) instead of the prompt GEMM, which refuses an
+                            // EXL3 expert (S4a).  The real prompt GEMM is S4b; this exists for the S4a end-to-end gate.
+                            ok = true;
+                            for (int q = s; q < s + pn && ok; q += (int) Ds41MoeTier::kMaxMulti) {
+                                const int nq = std::min<int>(Ds41MoeTier::kMaxMulti, s + pn - q);
+                                ok = cur_tier->run_multi_to_dev(l, nq, cur_dense->batch_ids() + (size_t) q * top_k,
+                                                                cur_dense->batch_wts() + (size_t) q * top_k,
+                                                                cur_dense->batch_fn() + (size_t) q * n_embd,
+                                                                rdev + (size_t) q * n_embd);
+                            }
+                        } else {
+                            ok = wide ? cur_tier->run_chunk_xdev(l, pn, cur_dense->batch_ids() + (size_t) s * top_k,
+                                                                 cur_dense->batch_wts() + (size_t) s * top_k,
+                                                                 cur_dense->batch_fn_dev() + (size_t) s * n_embd,
+                                                                 rdev + (size_t) s * n_embd)
                                       : rdev ? cur_tier->run_chunk_dev(l, pn, cur_dense->batch_ids() + (size_t) s * top_k,
                                                                   cur_dense->batch_wts() + (size_t) s * top_k,
                                                                   cur_dense->batch_fn() + (size_t) s * n_embd,
@@ -2082,6 +2117,7 @@ int main(int argc, char ** argv) {
                                                               cur_dense->batch_wts() + (size_t) s * top_k,
                                                               cur_dense->batch_fn() + (size_t) s * n_embd,
                                                               brouted.data() + (size_t) s * n_embd);
+                        }
                         if (!ok) { ferr = "tier run refused"; return false; }
                     }
                     t0 = now_ms();
@@ -3959,6 +3995,24 @@ int main(int argc, char ** argv) {
             static const int dump_tail = std::getenv("STRATA_SERVE_DUMP_TAIL") ? std::atoi(std::getenv("STRATA_SERVE_DUMP_TAIL")) : 0;
             tail_keep = dump_tail > 0 ? std::min(dump_tail, delta) : 0;
             tail_logits.clear();
+            sel_slot.clear();
+            static const bool dump_rows = std::getenv("STRATA_SERVE_DUMP_ROWS") && std::getenv("STRATA_SERVE_DUMP");
+            if (dump_rows) {
+                char nb[48];
+                std::snprintf(nb, sizeof(nb), "/req%03d.rows", n_req);
+                std::ifstream rf(std::string(std::getenv("STRATA_SERVE_DUMP")) + nb, std::ios::binary);
+                if (rf) {
+                    rf.seekg(0, std::ios::end); const std::streamoff sz = rf.tellg(); rf.seekg(0);
+                    std::vector<int32_t> rows((size_t) (sz / 4));
+                    rf.read((char *) rows.data(), (std::streamsize) (rows.size() * 4));
+                    sel_slot.assign((size_t) delta, -1);
+                    int k = 0;
+                    for (int32_t r : rows) if (r >= 0 && r < delta) sel_slot[(size_t) r] = k++;
+                    tail_keep = k;
+                    tail_logits.assign((size_t) k * (size_t) nv, 0.0f);
+                    std::fprintf(stderr, "serve: dump rows: %d selected rows of %d (%s)\n", k, delta, nb + 1);
+                }
+            }
             // VRAM-aware batch width for this turn (feed() halves it again if even this does not fit): the batch's
             // state columns + graph are ~0.48 MiB a column, and the card is shared with whatever else the desktop
             // runs.  This is what lets a big --prompt-batch stay OPT-IN: the engine takes what is actually free.
@@ -4325,6 +4379,7 @@ int main(int argc, char ** argv) {
                 }
             }
             tail_keep = 0;
+            sel_slot.clear();
             if (!ok) {
                 if (grammar.active() && (ferr == "grammar has no valid token" || ferr == "nonfinite logits")) {
                     snap_seed_n = cur_seed_n = 0;

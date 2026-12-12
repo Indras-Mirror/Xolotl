@@ -144,6 +144,65 @@ void band_scalar(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, 
         }
 }
 
+// Half-integer rates (xolotl S4c): the ring ends come from the prefix sum of the per-position steps (K2/2 or K2/2 + 1 by
+// bit p%16 of 0xAAAA; exllamav3 bits_k), the ring is R = S(255) bits = 4*K2 words; otherwise band_scalar's loop.  The
+// window of position p ends at b1 = S(p) + R (a whole ring on, so b1 - 16 >= 0), as make_rowtab's (p + 1 + 256) K.
+struct GenTab {
+    int32_t i0[256] = {}, i1[256] = {}, sr[256] = {};   // indexed r * 16 + c
+};
+GenTab make_gentab(int K2) {
+    GenTab t{};
+    const int ka = K2 / 2;
+    int S[256];
+    int acc = 0;
+    for (int p = 0; p < 256; ++p) {
+        acc += (K2 & 1) ? ka + (int) ((0xAAAAu >> (p & 15)) & 1u) : ka;
+        S[p] = acc;
+    }
+    const int R = acc, W = R / 32;
+    for (int p = 0; p < 256; ++p) {
+        const int lane = p >> 3, j = p & 7;
+        const int r = (lane & 3) * 2 + (j & 1) + 8 * ((j >> 1) & 1);
+        const int c = (lane >> 2) + 8 * (j >> 2);
+        const int b1 = S[p] + R;
+        t.i0[r * 16 + c] = ((b1 - 16) >> 5) % W;
+        t.i1[r * 16 + c] = ((b1 - 1) >> 5) % W;
+        t.sr[r * 16 + c] = (((b1 - 1) >> 5) + 1) * 32 - b1;
+    }
+    return t;
+}
+const GenTab& gentab(int K2) {
+    static const std::array<GenTab, 17> tabs = [] {
+        std::array<GenTab, 17> a{};
+        for (int k2 = 2; k2 <= 16; ++k2) a[(size_t) k2] = make_gentab(k2);
+        return a;
+    }();
+    return tabs[(size_t) K2];
+}
+void band_generic(const Exl3Part& m, int K2, const float* xh, int tc0, int ks0, int ks1, float* acc /* 128 */) {
+    const GenTab& T = gentab(K2);
+    const int W = 4 * K2, ld = m.n / 16;
+    for (int i = 0; i < 128; ++i) acc[i] = 0.0f;
+    for (int ks = ks0; ks < ks1; ++ks)
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t* w = m.trellis + ((size_t) ks * ld + tc0 + t) * W;
+            float* at = acc + t * 16;
+            for (int r = 0; r < 16; ++r) {
+                const float xv = xh[ks * 16 + r];
+                const int32_t* i0 = T.i0 + r * 16;
+                const int32_t* i1 = T.i1 + r * 16;
+                const int32_t* sr = T.sr + r * 16;
+                for (int c = 0; c < 16; ++c) {
+                    const uint64_t a = w[i0[c]], b = w[i1[c]];
+                    const uint32_t st = (uint32_t) (((a << 32) | b) >> sr[c]) & 0xffffu;
+                    const uint32_t x = st * kMul1;
+                    const int sb = (int) ((x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + (x >> 24));
+                    at[c] += (float) sb * xv;
+                }
+            }
+        }
+}
+
 // band_gemm's chunk of inputs (see below); outside the x86 section, as exl3_cpu_gemm_scratch() sizes by it on any CPU
 constexpr int kGemmK = 256;
 
@@ -961,6 +1020,97 @@ EXL3_AVX2 float prepare_block_avx2(const uint16_t* suh, const float* x, float* x
     const __m128d t6 = _mm_add_pd(_mm256_extractf128_pd(t3, 1), _mm256_castpd256_pd128(t3));
     return (float) (_mm_cvtsd_f64(t6) + _mm_cvtsd_f64(_mm_unpackhi_pd(t6, t6)));
 }
+// Half-integer rates on AVX2 (xolotl S4c): band_generic's states without gathers.  A tile's W = 4 K2 words sit in NR = W/8
+// rounded-up registers (the last one masked: W % 8 == 4); a half row's 8 window words come out of them by vpermd (the
+// word index mod 8) and a blend per extra register (index / 8), then the funnel shift, the mul1 byte sum and one FMA per
+// half row - band_generic's sums, FMA-rounded.
+struct HalfTab {
+    alignas(32) int32_t i0[16][2][8], i1[16][2][8], sr[16][2][8], sl[16][2][8];
+    alignas(32) int32_t m0[16][2][8][8], m1[16][2][8][8];   // [.][.][j][lane] = -1 where the word is in register j
+};
+HalfTab make_halftab(int K2) {
+    const GenTab& g = gentab(K2);
+    HalfTab t{};
+    for (int r = 0; r < 16; ++r)
+        for (int h = 0; h < 2; ++h)
+            for (int l = 0; l < 8; ++l) {
+                const int q = r * 16 + h * 8 + l;
+                t.i0[r][h][l] = g.i0[q];
+                t.i1[r][h][l] = g.i1[q];
+                t.sr[r][h][l] = g.sr[q];
+                t.sl[r][h][l] = 32 - g.sr[q];   // 32 clears the lane (AVX2 shift counts > 31 give 0): a window in one word
+                for (int j = 0; j < 8; ++j) {
+                    t.m0[r][h][j][l] = (g.i0[q] >> 3) == j ? -1 : 0;
+                    t.m1[r][h][j][l] = (g.i1[q] >> 3) == j ? -1 : 0;
+                }
+            }
+    return t;
+}
+template <int NR>
+EXL3_AVX2_INLINE __m256i half_pick(const __m256i (&P)[NR], __m256i ix, const int32_t (*msk)[8]) {
+    __m256i v = _mm256_permutevar8x32_epi32(P[0], ix);
+    for (int j = 1; j < NR; ++j)
+        v = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(v),
+                                                 _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(P[j], ix)),
+                                                 _mm256_load_ps((const float*) msk[j])));
+    return v;
+}
+template <int K2>
+EXL3_AVX2 void band_avx2_half(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out /* 128 */) {
+    constexpr int W = 4 * K2, NR = (W + 7) / 8;
+    static const HalfTab T = make_halftab(K2);
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const __m256i mult = _mm256_set1_epi32((int) kMul1), ones8 = _mm256_set1_epi8(1), ones16 = _mm256_set1_epi16(1);
+    const __m256i low16 = _mm256_set1_epi32(0xffff);
+    const __m256i tail = _mm256_setr_epi32(-1, -1, -1, -1, (W % 8) > 4 ? -1 : 0, (W % 8) > 5 ? -1 : 0, (W % 8) > 6 ? -1 : 0, 0);
+    alignas(32) float acc[128];
+    for (int i = 0; i < 128; ++i) acc[i] = 0.0f;
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        const char* pf = (const char*) (row + 4 * row_words);
+        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
+        const float* xk = xh + ks * 16;
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t* w = row + t * W;
+            __m256i P[NR];
+            for (int j = 0; j < NR; ++j)
+                P[j] = (j + 1) * 8 <= W ? _mm256_loadu_si256((const __m256i*) (w + 8 * j))
+                                        : _mm256_maskload_epi32((const int*) (w + 8 * j), tail);
+            __m256 a0 = _mm256_load_ps(acc + t * 16), a1 = _mm256_load_ps(acc + t * 16 + 8);
+#pragma GCC unroll 4
+            for (int r = 0; r < 16; ++r) {
+                const __m256 xv = _mm256_broadcast_ss(xk + r);
+                for (int h = 0; h < 2; ++h) {
+                    const __m256i wa = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i0[r][h]), T.m0[r][h]);
+                    const __m256i wb = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i1[r][h]), T.m1[r][h]);
+                    const __m256i st = _mm256_and_si256(
+                        _mm256_or_si256(_mm256_srlv_epi32(wb, _mm256_load_si256((const __m256i*) T.sr[r][h])),
+                                        _mm256_sllv_epi32(wa, _mm256_load_si256((const __m256i*) T.sl[r][h]))),
+                        low16);
+                    const __m256i bs = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_mullo_epi32(st, mult), ones8), ones16);
+                    if (h == 0) a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(bs), xv, a0);
+                    else a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(bs), xv, a1);
+                }
+            }
+            _mm256_store_ps(acc + t * 16, a0);
+            _mm256_store_ps(acc + t * 16 + 8, a1);
+        }
+    }
+    for (int i = 0; i < 128; ++i) out[i] = acc[i];
+}
+bool band_avx2_half_k2(const Exl3Part& m, int K2, const float* xh, int tc0, int ks0, int ks1, float* out) {
+    switch (K2) {
+        case 3: band_avx2_half<3>(m, xh, tc0, ks0, ks1, out); return true;
+        case 5: band_avx2_half<5>(m, xh, tc0, ks0, ks1, out); return true;
+        case 7: band_avx2_half<7>(m, xh, tc0, ks0, ks1, out); return true;
+        case 9: band_avx2_half<9>(m, xh, tc0, ks0, ks1, out); return true;
+        case 11: band_avx2_half<11>(m, xh, tc0, ks0, ks1, out); return true;
+        case 13: band_avx2_half<13>(m, xh, tc0, ks0, ks1, out); return true;
+        case 15: band_avx2_half<15>(m, xh, tc0, ks0, ks1, out); return true;
+        default: return false;
+    }
+}
 EXL3_AVX2 void band_out_avx2(const float* acc, float ki, float kz, const uint16_t* svh, float* y) {
     const __m256 vk = _mm256_set1_ps(ki), vz = _mm256_set1_ps(kz);
     for (int i = 0; i < 128; i += 8) _mm256_storeu_ps(y + i, _mm256_fmadd_ps(_mm256_loadu_ps(acc + i), vk, vz));
@@ -1115,6 +1265,14 @@ void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int k
 
 void band_acc_tier(int tier, const Exl3Part& m, const float* xh, int c0, int ks0, int ks1, float* acc) {
     const int tc0 = c0 / 16;
+    if (m.K2 > 0 && (m.K2 & 1)) {   // a half-integer rate (xolotl S4c)
+#if defined(EXL3_X86)
+        static const bool gen = std::getenv("STRATA_EXL3_CPU_GENERIC") && std::getenv("STRATA_EXL3_CPU_GENERIC")[0] == '1';
+        if (tier >= 1 && !gen && band_avx2_half_k2(m, m.K2, xh, tc0, ks0, ks1, acc)) return;
+#endif
+        band_generic(m, m.K2, xh, tc0, ks0, ks1, acc);
+        return;
+    }
     switch (m.K) {
         case 1: band_on<1>(tier, m, xh, tc0, ks0, ks1, acc); break;
         case 2: band_on<2>(tier, m, xh, tc0, ks0, ks1, acc); break;

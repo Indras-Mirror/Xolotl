@@ -1225,7 +1225,9 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_ == 0) {
+        if (mode_ == -1) {
+            (*fn_)((int) i);
+        } else if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
             s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
         } else if (mode_ == 1) {
@@ -1342,6 +1344,13 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
         }
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+}
+
+void ExpertPool::run_tasks(const std::function<void(int)>& f, int n_tasks) {
+    if (n_tasks <= 0) return;
+    fn_ = &f;
+    run_phase(-1, n_tasks);
+    fn_ = nullptr;
 }
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {

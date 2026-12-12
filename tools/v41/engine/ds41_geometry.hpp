@@ -33,6 +33,10 @@ constexpr uint32_t F32 = 0, F16 = 1, Q8_0 = 8, Q3_K = 11, Q5_K = 13, Q6_K = 14, 
 
 /// One layer's routed experts: the type of each expert's gate+up and of its down, and where each expert's rows are
 /// (tensor name + slot inside it).  Uniform roles have a single tensor (slot == expert id).
+/// XQL3 (12 Dec 2026): an expert type-map value meaning "this expert is an EXL3 trellis expert held by the file's EXL3 sidecar"
+/// (experts.exl3 + exl3_experts.txt, STRATA_EXL3 or <model stem>.exl3/ next to the file): no stacked GGUF tensor holds it.
+constexpr int kDs41TypeExl3Sidecar = 254;
+
 struct Ds41ExpertMap {
     std::vector<int> gu_type, d_type;              ///< [n_expert] ggml type ids
     std::vector<int> gu_slot, d_slot;              ///< [n_expert] index inside the type's stacked tensor
@@ -668,6 +672,7 @@ inline std::string ds41_check_tensors(const GgufModel & m, Ds41Geometry & G, con
             std::map<int, int> count;
             for (uint64_t e = 0; e < NE; ++e) { tv[e] = mv[e]; sv[e] = count[mv[e]]++; }
             for (const auto & [t, n] : count) {
+                if (t == kDs41TypeExl3Sidecar) continue;   // XQL3: in the EXL3 sidecar, no tensor here (Ds41FileBlobs checks it)
                 // MXFP4 = an expert kept exactly as trained (the checkpoint's own FP4 bytes); TQP5/6/7 (147-149) = the
                 // Gyro-L pair trellis (XQT editions: native_fmt3 has their CPU rows, the tier's MMVQ their GPU dots)
                 if (t != (int) ty::Q2_0 && t != (int) ty::Q3_K && t != (int) ty::PTQ1_0 && t != (int) ty::MXFP4 &&

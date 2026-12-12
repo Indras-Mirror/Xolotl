@@ -479,6 +479,8 @@ struct Ds41Dense::Impl {
     struct Loop {
         bool on = false;
         int T = 1, trained = 2, pass = 0;
+        bool one = false;          // --loop-passes 1: Gear 1 (anchor-only, 1 pass): the core runs once WITH its LoRA
+        bool entry_zero = false;   // entry p1 gm == 0 everywhere (e.g. zero_gates p1): the anchor-only entry is the identity
         int core_lo = 0, core_hi = 0, coda_lo = 0, coda_hi = 0;
         float omega = 0.0f;
         ggml_context * ctx = nullptr;
@@ -489,7 +491,7 @@ struct Ds41Dense::Impl {
         int64_t cols = 0;
     } lp;
     bool lora_on(int64_t il) const {
-        return lp.on && ((il >= lp.core_lo && il < lp.core_hi && lp.pass > 0) || (il >= lp.coda_lo && il < lp.coda_hi));
+        return lp.on && ((il >= lp.core_lo && il < lp.core_hi && (lp.pass > 0 || lp.one)) || (il >= lp.coda_lo && il < lp.coda_hi));
     }
     int lp_key(int64_t il) const { return lp.on && il >= lp.core_lo && il < lp.core_hi ? lp.pass : 0; }
     ggml_tensor * LW(int64_t il, const char * site, const char * ab) const {
@@ -1517,6 +1519,22 @@ static ggml_cgraph * build_loop_entry(Ds41Dense::Impl & im, ggml_context * gc, i
     return gf;
 }
 
+// --loop-passes 1 (spark-ds41f Gear 1, VLLM_DS41_LOOP_ANCHOR_ONLY=1 + ANCHOR_1PASS=1): pass 0 is skipped and the one
+// core pass starts from WorkspaceEntryWeights.anchor_only() of slot 1 - gs = 0 and the s half of A zeroed, so with
+// s unused:  out = a + gm ([0, na] A B) = a + gm (na A[D:2D] B); pre-mix = the anchor's (unchanged).
+static ggml_cgraph * build_loop_entry_anchor(Ds41Dense::Impl & im, ggml_context * gc, int64_t n) {
+    B b { &im, gc, &im.g };
+    const int64_t D = im.D, HC = im.HC;
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, 64, false);
+    ggml_tensor * at = im.lp.w.at("loop.entry.p1.at"), * bt = im.lp.w.at("loop.entry.p1.bt"), * gm = im.lp.w.at("loop.entry.p1.gm");
+    ggml_tensor * at_a = ggml_cont(gc, ggml_view_2d(gc, at, D, at->ne[1], at->nb[1], (size_t) D * ggml_element_size(at)));
+    ggml_tensor * a = b.cols3(im.x_state, D, HC, n);
+    ggml_tensor * na = ggml_reshape_2d(gc, ggml_rms_norm(gc, a, 1e-6f), D, HC * n);
+    ggml_tensor * delta = ggml_reshape_3d(gc, ggml_mul_mat(gc, bt, ggml_mul_mat(gc, at_a, na)), D, HC, n);
+    ggml_build_forward_expand(gf, ggml_cpy(gc, ggml_add(gc, a, ggml_mul(gc, delta, gm)), b.cols3(im.x_state, D, HC, n)));
+    return gf;
+}
+
 // LoopCD-Hidden (math_ops.loop_cd): m + w (m - ref), rescaled to rms(m) per (stream, token); ref = the previous pass
 static ggml_cgraph * build_loop_cd(Ds41Dense::Impl & im, ggml_context * gc, int64_t n) {
     B b { &im, gc, &im.g };
@@ -2412,8 +2430,13 @@ static bool init_loop(Ds41Dense::Impl & im, const Ds41DenseConfig & cfg, int n_s
     L.core_lo = u32("loop.core_lo", 24); L.core_hi = u32("loop.core_hi", 36);
     L.coda_lo = u32("loop.coda_lo", L.core_hi); L.coda_hi = u32("loop.coda_hi", L.core_hi);
     L.trained = std::max(2, u32("loop.trained_passes", 2));
-    L.T = std::max(2, std::min(8, cfg.loop_passes));
+    L.one = cfg.loop_passes == 1;
+    L.T = L.one ? 1 : std::max(2, std::min(8, cfg.loop_passes));
     L.omega = cfg.loop_cd_omega;
+    if (L.one && L.omega != 0.0f) {
+        err = "--loop-adapter: --loop-passes 1 (anchor-only single pass) needs --loop-cd-omega 0";
+        gguf_free(gg); ggml_free(meta); return false;
+    }
     const int ncore = L.core_hi - L.core_lo;
     bool ok = L.core_lo > 0 && ncore > 0 && L.core_hi <= L.coda_lo && L.coda_hi <= im.nl;
     for (int j = 0; ok && j < ncore; ++j) {
@@ -2450,18 +2473,26 @@ static bool init_loop(Ds41Dense::Impl & im, const Ds41DenseConfig & cfg, int n_s
     ggml_backend_buffer_clear(L.buf, 0);
     std::FILE * f = std::fopen(cfg.loop_adapter.c_str(), "rb");
     std::vector<uint8_t> buf;
+    bool gm1_seen = false, gm1_zero = true;
     for (int64_t i = 0; f && i < nt; ++i) {
-        ggml_tensor * t = L.w[gguf_get_tensor_name(gg, i)];
+        const std::string tname = gguf_get_tensor_name(gg, i);
+        ggml_tensor * t = L.w[tname];
         buf.resize(ggml_nbytes(t));
         ok = fseeko(f, (off_t) (gguf_get_data_offset(gg) + gguf_get_tensor_offset(gg, i)), SEEK_SET) == 0 &&
              std::fread(buf.data(), 1, buf.size(), f) == buf.size();
         if (!ok) break;
+        if (tname == "loop.entry.p1.gm" && t->type == GGML_TYPE_F32) {
+            gm1_seen = true;
+            const float * v = (const float *) buf.data();
+            for (size_t k = 0; k < buf.size() / 4 && gm1_zero; ++k) gm1_zero = v[k] == 0.0f;
+        }
         ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
     }
     if (f) std::fclose(f);
     gguf_free(gg);
     ggml_free(meta);
     if (!f || !ok) { err = "--loop-adapter: short read of " + cfg.loop_adapter; return false; }
+    L.entry_zero = gm1_seen && gm1_zero;
     // the shapes this model needs (the converter's layout: tools/v41/loop/dsv41_loop_to_gguf.py)
     for (int q = 1; q < L.trained; ++q) {
         const auto it = L.w.find("loop.entry.p" + std::to_string(q) + ".at");
@@ -2470,8 +2501,10 @@ static bool init_loop(Ds41Dense::Impl & im, const Ds41DenseConfig & cfg, int n_s
     ggml_tensor * qa = im.LW(L.core_lo, "wq_a", "at");
     if (!qa || qa->ne[0] != im.D) { err = "--loop-adapter: core LoRA missing / not for this model"; return false; }
     L.on = true;
-    std::fprintf(stderr, "ds41_dense: loop adapter %s: T=%d core [%d,%d) coda [%d,%d) trained passes %d, LoopCD omega %.2f, "
-                 "%zu tensors, %.1f MiB\n", cfg.loop_adapter.c_str(), L.T, L.core_lo, L.core_hi, L.coda_lo, L.coda_hi, L.trained,
+    std::fprintf(stderr, "ds41_dense: loop adapter %s: T=%d%s core [%d,%d) coda [%d,%d) trained passes %d, LoopCD omega %.2f, "
+                 "%zu tensors, %.1f MiB\n", cfg.loop_adapter.c_str(), L.T,
+                 L.one ? (L.entry_zero ? " (1 pass, anchor-only, entry = identity: pure LoRA)" : " (1 pass, anchor-only entry)") : "",
+                 L.core_lo, L.core_hi, L.coda_lo, L.coda_hi, L.trained,
                  L.omega, L.w.size(), ggml_backend_buffer_get_size(L.buf) / 1048576.0);
     return true;
 }
@@ -2505,6 +2538,8 @@ bool Ds41Dense::loop_anchor() {
     Impl & im = *p_;
     if (!im.lp.on) return true;
     im.set_loop_pass(0);
+    if (im.lp.one)   // Gear 1: no anchor copy needed (nothing reads it); the entry only when it is not the identity
+        return im.lp.entry_zero || loop_run(im, 49, [&](ggml_context * c, int64_t n) { return build_loop_entry_anchor(im, c, n); });
     return loop_run(im, 40, [&](ggml_context * c, int64_t n) { return build_loop_anchor(im, c, n); });
 }
 

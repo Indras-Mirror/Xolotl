@@ -91,6 +91,8 @@ struct Ds41DenseConfig {
     /// WorkspaceEntry(anchor, pass p-1's output), uses the anchor's attention pre-mix, carries the core LoRA and its own
     /// 128-row window rings (the core layers only read the compressed KV of layers below them); the coda layers carry
     /// their LoRA.  Empty = off: no tensor, graph node or key changes.
+    /// loop_passes 1 = spark-ds41f "Gear 1" (VLLM_DS41_LOOP_ANCHOR_ONLY + ANCHOR_1PASS): pass 0 skipped, the core runs
+    /// once with its LoRA from the anchor-only entry of slot 1 (identity when its gm is all zero, e.g. simple-candidate-1).
     std::string loop_adapter;
     int   loop_passes = 2;
     float loop_cd_omega = 0.0f;   ///< LoopCD-Hidden (arXiv 2610.02185) before the coda, against the previous pass

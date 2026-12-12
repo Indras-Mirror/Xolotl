@@ -14,9 +14,14 @@
 #include "ggml.h"   // ggml_row_size / ggml_type_name / quantize (the expert sidecar, --build-shadow)
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/ptq1_0.hpp"
+#include "strata/dsv41/exl3_cpu.hpp"   // S4c: STRATA_EXL3 routed experts on the CPU pool (Project Maya's mul1 byte-sum kernels)
+#if defined(DS4_MOE_CUDA)
+#include "strata/kernels/exl3.hpp"   // STRATA_EXL3: the routed-expert trellis kernels (expert_grouped; CUDA only)
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -111,8 +116,97 @@ constexpr size_t kHitPtr = 0, kHitStart = 8 * kMaxParts, kHitNg = kHitStart + 4 
                  kHitWrec = kHitDst2 + 4 * kMaxParts, kHitMetaBytes = 64 * kMaxParts;
 static_assert(kHitWrec + 12 <= kHitMetaBytes, "d_hit layout");
 constexpr int kMetaSites = 3;   ///< gpu_run's grouped-launch sites: the VRAM hits, the PCIe share, the file misses
-constexpr int kMetaClsMax = 9;  ///< DS4 is per_expert = 9 format classes, each getting a fixed metadata slot (slice B)
+constexpr int kMetaClsMax = 64;  ///< fixed per-class metadata slots (slice B): DS4's 9 native + STRATA_EXL3's pseudo classes
+                                 ///< (<= 36 (K_gu,K_dn) pairs at the allocator's six rungs; 3 sites x 64 x ~192 B < 64 KiB)
 constexpr int kBatch = 512;    ///< a `ds4routes.bin` ubatch, in tokens (what route_probe tokenises)
+
+/// S4c (12 Dec 2026): STRATA_EXL3 routed experts on the CPU pool.  One item = one trellis expert blob (gate | up | down
+/// records, the sidecar layout: 16-byte header {"EXL3", u16 K, u16 cb, u32 k, u32 n}, suh f16[k], svh f16[n], trellis,
+/// padded to 256 B) applied to one f32 activation row -> out (n_embd floats, unweighted, like a native job).  Phase 1 =
+/// the gate/up bands (128 outputs each) of every item across the pool, then the DS4 clamp + SwiGLU on this thread,
+/// phase 2 = the down bands.  f32 throughout (the card rounds xh and the down input to fp16), so the bits differ from
+/// the card's within the kernels' rounding.  false: a record header is not a mul1 EXL3 record of this geometry.
+struct X3CpuItem {
+    const uint8_t* blob;
+    const float* x;
+    float* out;
+};
+[[maybe_unused]] bool exl3_cpu_experts(cpu::ExpertPool& pool, const std::vector<X3CpuItem>& items, int H, int FF,
+                                       float lim) {
+    namespace kc = strata::dsv41k::cpu;
+    const int ni = (int) items.size();
+    if (ni == 0) return true;
+    if (H % 128 || FF % 128) return false;
+    static std::atomic<int64_t> x3_items{0};
+    if (x3_items.fetch_add(ni) == 0)
+        std::fprintf(stderr, "ds41_moe: STRATA_EXL3: the CPU lane runs trellis experts (S4c, %s kernels)\n",
+                     kc::exl3_cpu_tier() == 2 ? "AVX-512" : kc::exl3_cpu_tier() == 1 ? "AVX2" : "scalar");
+    std::vector<std::array<kc::Exl3Part, 3>> P((size_t) ni);
+    for (int i = 0; i < ni; ++i) {
+        size_t off = 0;
+        for (int r = 0; r < 3; ++r) {
+            const uint8_t* b = items[(size_t) i].blob + off;
+            uint16_t K = 0, cb = 0;
+            uint32_t k = 0, n = 0;
+            std::memcpy(&K, b + 4, 2);
+            std::memcpy(&cb, b + 6, 2);
+            std::memcpy(&k, b + 8, 4);
+            std::memcpy(&n, b + 12, 4);
+            const uint32_t wk = r < 2 ? (uint32_t) H : (uint32_t) FF, wn = r < 2 ? (uint32_t) FF : (uint32_t) H;
+            if (std::memcmp(b, "EXL3", 4) != 0 || cb != 2 || k != wk || n != wn || K < 2 || K > 16) return false;
+            kc::Exl3Part& q = P[(size_t) i][(size_t) r];
+            q.suh = (const uint16_t*) (b + 16);
+            q.svh = (const uint16_t*) (b + 16 + 2 * (size_t) k);
+            q.trellis = (const uint32_t*) (b + 16 + 2 * (size_t) k + 2 * (size_t) n);
+            q.k = (int) k;
+            q.n = (int) n;
+            q.K2 = (int) K;      // the header's rate field is in half-bits (k2 = 2K: 3 = 1.5 bits)
+            q.K = (int) K / 2;   // the integer kernels' K (an odd K2 runs the generic half-integer loop)
+            const size_t rb = 16 + 2 * (size_t) k + 2 * (size_t) n + 2 * (size_t) (k / 16) * (size_t) (n / 16) * (size_t) (8 * K);
+            // (record_bytes: tile_u16 = 8 * k2 u16 words = 4 * k2 u32 words - 16K for integer K, 16 KA + 8 half-integer)
+            off += (rb + 255) & ~(size_t) 255;
+        }
+    }
+    static thread_local std::vector<float> xh, z, xhd, xs, xsd;
+    xh.resize((size_t) ni * 2 * (size_t) H);
+    z.resize((size_t) ni * 2 * (size_t) FF);
+    xhd.resize((size_t) ni * (size_t) FF);
+    xs.resize((size_t) ni * 2);
+    xsd.resize((size_t) ni);
+    for (int i = 0; i < ni; ++i)
+        for (int r = 0; r < 2; ++r)
+            xs[(size_t) (2 * i + r)] = kc::exl3_cpu_prepare(P[(size_t) i][(size_t) r], items[(size_t) i].x,
+                                                            xh.data() + (size_t) (2 * i + r) * H);
+    const int GBn = FF / 128, DBn = H / 128;
+    // (the buffers are this thread's thread_locals: the pool's workers get plain pointers - naming a thread_local inside
+    // the lambdas would read each worker's own, empty, copy)
+    float* const XH = xh.data();
+    float* const Z = z.data();
+    float* const XHD = xhd.data();
+    const float* const XS = xs.data();
+    const float* const XSD = xsd.data();
+    const std::function<void(int)> f1 = [&, XH, Z, XS](int t) {
+        const int i = t / (2 * GBn), r = (t / GBn) % 2, b = t % GBn;
+        kc::exl3_cpu_band(P[(size_t) i][(size_t) r], XH + (size_t) (2 * i + r) * H, XS[2 * i + r], b * 128,
+                          Z + (size_t) (2 * i + r) * FF + (size_t) b * 128);
+    };
+    pool.run_tasks(f1, ni * 2 * GBn);
+    for (int i = 0; i < ni; ++i) {
+        float* g = z.data() + (size_t) (2 * i) * FF;
+        const float* u = g + FF;
+        for (int c = 0; c < FF; ++c) {   // the card's exp_mid: gate <= L, |up| <= L (+inf: unchanged)
+            const float gc = std::fmin(g[c], lim), uc = std::fmin(std::fmax(u[c], -lim), lim);
+            g[c] = gc / (1.0f + std::exp(-gc)) * uc;
+        }
+        xsd[(size_t) i] = kc::exl3_cpu_prepare(P[(size_t) i][2], g, xhd.data() + (size_t) i * FF);
+    }
+    const std::function<void(int)> f2 = [&, XHD, XSD](int t) {
+        const int i = t / DBn, b = t % DBn;
+        kc::exl3_cpu_band(P[(size_t) i][2], XHD + (size_t) i * FF, XSD[i], b * 128, items[(size_t) i].out + (size_t) b * 128);
+    };
+    pool.run_tasks(f2, ni * DBn);
+    return true;
+}
 
 [[maybe_unused]] double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1164,6 +1258,8 @@ struct RemoteTier {
     float* h_out = nullptr;              ///< pinned: the call's remote rows, summed per token (n x H)
     int64_t h_out_tok = 0;
     float* h_xd = nullptr;               ///< pinned: run_dev's input copied off the main card
+    float* x3_scr = nullptr;             ///< S4d: exl3::expert_grouped scratch, kX3Win entries (made on first need)
+    static constexpr int kX3Win = 1024;  ///< S4d: entries per EXL3 launch (the kernel's scratch is per entry: ~87 KiB each)
     float* h_xs = nullptr;               ///< pinned: one block's input rows, only the tokens with remote entries (kRB x H)
     /// STRATA_REMOTE_PIPE=1: a prompt call's blocks overlap - block b+1's host prep and rows up (stream su) run while
     /// block b's kernels do (s), and b's rows come down on sd meanwhile.  The staging that a block writes (rows in,
@@ -1592,6 +1688,46 @@ bool remote_compute(Ds41MoeImpl& im, RemoteTier& r) {
             const int c = im.g.cls(layer, ids[src_e[(size_t) ents[i]]]);
             size_t i1 = i;
             while (i1 < NS && im.g.cls(layer, ids[src_e[(size_t) ents[i1]]]) == c) ++i1;
+            if (im.g.exl3_class(c)) {   // S4d (12 Dec 2026): a trellis class on the remote card - exl3::expert_grouped on the
+                // f32 rows, in windows of kX3Win entries (its scratch is per entry), rows to d_parts[q] like the MMVQ path
+                if (!r.x3_scr &&
+                    cudaMalloc((void**) &r.x3_scr, strata::kernels::exl3::expert_scratch_floats(RemoteTier::kX3Win, (int) H,
+                                                                                                (int) im.g.n_ff) * sizeof(float)) != cudaSuccess) {
+                    std::fprintf(stderr, "ds41_moe: remote: the EXL3 scratch does not fit on the card\n");
+                    return false;
+                }
+                for (size_t w0 = i; w0 < i1; w0 += RemoteTier::kX3Win) {
+                    const size_t w1 = std::min(i1, w0 + (size_t) RemoteTier::kX3Win);
+                    ptr.clear(); start.clear(); dst.clear(); tok.clear();
+                    for (size_t q = w0; q < w1; ++q) {
+                        const int32_t e = ids[src_e[(size_t) ents[q]]];
+                        if (q == w0 || ids[src_e[(size_t) ents[q - 1]]] != e) {
+                            ptr.push_back((unsigned long long) (r.base + r.off[(size_t) (layer * NX + e)]));
+                            start.push_back((int32_t) dst.size());
+                        }
+                        dst.push_back((int32_t) q);
+                        tok.push_back(ents[q] / (int32_t) K);
+                    }
+                    start.push_back((int32_t) dst.size());
+                    const int ng = (int) ptr.size();
+                    const size_t ne = dst.size();
+                    const int32_t ngv = ng;
+                    const int64_t o_ptr = put(ptr.data(), 8 * (size_t) ng), o_st = put(start.data(), 4 * (size_t) (ng + 1)),
+                                  o_ng = put(&ngv, 4), o_dst = put(dst.data(), 4 * ne), o_tok = put(tok.data(), 4 * ne);
+                    if (o_ptr < 0 || o_st < 0 || o_ng < 0 || o_dst < 0 || o_tok < 0) return meta_full();
+                    const float lim = im.g.swiglu_limit;
+                    const int x3_ff = (int) im.g.n_ff;
+                    launch([=, &r]() {
+                        strata::kernels::exl3::expert_grouped((const unsigned long long*) (dm + o_ptr), (const int32_t*) (dm + o_st),
+                                                              (const int32_t*) (dm + o_ng), (const int32_t*) (dm + o_dst),
+                                                              (const int32_t*) (dm + o_tok), ng, (long long) ne, (const float*) dx,
+                                                              (long long) H, (int) H, x3_ff, r.x3_scr,
+                                                              (float*) r.d_parts, r.s, lim, ne > 8 ? 8 : 1);
+                    });
+                }
+                i = i1;
+                continue;
+            }
 #if defined(DS4_MOE_MMQ)
             const MmqPlan& MP = r.plan[(size_t) c];
             if (wide && MP.ok) {   // ds41_helper's sub-runs: <= kTc consecutive slots, <= kMr rows, three products each
@@ -1794,12 +1930,12 @@ void remote_worker(Ds41MoeImpl& im, RemoteTier& r) {
     if (warm_us > 0 && r.n > 0) {
         int64_t wl = -1, we = -1;
         for (int64_t l = 0; l < im.g.n_layers && wl < 0; ++l)
-            for (int64_t e = 0; e < im.g.n_experts; ++e)
-                if (r.held(l, e, im.g.n_experts)) { wl = l; we = e; break; }
+            for (int64_t e = 0; e < im.g.n_experts; ++e)   // (S4d: a native expert - the keep-warm runs the native kernel)
+                if (r.held(l, e, im.g.n_experts) && !im.g.exl3_class(im.g.cls(l, e))) { wl = l; we = e; break; }
         const int64_t H = im.g.n_embd;
-        const unsigned long long p = (unsigned long long) (r.base + r.off[(size_t) (wl * im.g.n_experts + we)]);
+        const unsigned long long p = wl >= 0 ? (unsigned long long) (r.base + r.off[(size_t) (wl * im.g.n_experts + we)]) : 0ULL;
         const int32_t meta[6] = {0, 1, 1, 0, 0, 0};   // start {0, 1}, n_groups 1, dst 0, tok 0
-        if (cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking) == cudaSuccess && cudaMalloc(&w_meta, 64) == cudaSuccess &&
+        if (wl >= 0 && cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking) == cudaSuccess && cudaMalloc(&w_meta, 64) == cudaSuccess &&
             cudaMemcpy(w_meta, &p, 8, cudaMemcpyHostToDevice) == cudaSuccess &&
             cudaMemcpy((uint8_t*) w_meta + 16, meta, sizeof(meta), cudaMemcpyHostToDevice) == cudaSuccess &&
             cudaMalloc(&w_xq, strata::kernels::native_q8_1_bytes((int) H, 1)) == cudaSuccess &&
@@ -1941,7 +2077,7 @@ bool remote_build(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>
         const int64_t BL = im.bl[(size_t) c];
         r.stride[(size_t) c] = (BL + 255) & ~(int64_t) 255;
 #if defined(DS4_MOE_MMQ)
-        if (r.mmq_on && BL > 0 && im.gpu->gll[(size_t) c].act == 0) {
+        if (r.mmq_on && BL > 0 && !im.g.exl3_class(c) && im.gpu->gll[(size_t) c].act == 0) {   // (S4d: never a trellis class)
             r.plan[(size_t) c] = mmq_plan(im.gpu->gll[(size_t) c], BL);
             if (r.plan[(size_t) c].ok) r.stride[(size_t) c] = r.plan[(size_t) c].SL;
         }
@@ -2569,6 +2705,126 @@ uint8_t* nact_slot_n(Ds41MoeImpl& im, int t, int gu_act) {
     return im.nact_multi_n.data() + ((size_t) t * im.nact_multi_act.size() + (size_t) b) * cpu::kNativeActBytes;
 }
 
+// ================================ EXL3 overlay (S4a) ================================
+
+size_t ds41_exl3_record_bytes(int64_t k, int64_t n, int k2) {
+    const uint64_t tiles = (uint64_t) (k / 16) * (uint64_t) (n / 16);
+    const uint64_t b = 16 + 2ull * (uint64_t) k + 2ull * (uint64_t) n + tiles * 16ull * (uint64_t) k2;
+    return (size_t) ((b + 255) & ~(uint64_t) 255);
+}
+
+namespace {
+// The 16-byte record header of an expert blob (tools/exl3/ember_to_xolotl.py): "EXL3", u16 k2, u16 cb, u32 k, u32 n.
+struct X3Head { char magic[4] = {}; uint16_t k2 = 0, cb = 0; uint32_t k = 0, n = 0; };
+
+bool x3_header(int fd, uint64_t off, X3Head& h) {
+    return ds41_sys::pread(fd, &h, sizeof h, (int64_t) off) == (ssize_t) sizeof h;
+}
+
+bool x3_check(const X3Head& h, int64_t k, int64_t n, int k2, const char* what, std::string& err) {
+    char buf[256];
+    if (std::memcmp(h.magic, "EXL3", 4) != 0) { err = std::string("EXL3: ") + what + " has no EXL3 magic"; return false; }
+    if ((int) h.k2 != k2 || (int) h.cb != 2 || (int64_t) h.k != k || (int64_t) h.n != n) {
+        std::snprintf(buf, sizeof buf, "EXL3: %s header k2=%u cb=%u k=%u n=%u, the table says k2=%d cb=2 k=%lld n=%lld",
+                      what, (unsigned) h.k2, (unsigned) h.cb, (unsigned) h.k, (unsigned) h.n, k2, (long long) k, (long long) n);
+        err = buf;
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+bool ds41_exl3_parse(const std::string& dir, int64_t n_layers, int64_t n_experts, int64_t n_embd, int64_t n_ff,
+                     std::vector<Ds41Exl3Ent>& out, std::string& err) {
+    out.clear();
+    const std::string ef = dir + "/experts.exl3", et = dir + "/exl3_experts.txt";
+    if (n_layers <= 0 || n_experts <= 0 || n_embd <= 0 || n_ff <= 0) { err = "EXL3: bad model shapes"; return false; }
+    const int fd = ds41_sys::open(ef.c_str(), O_RDONLY);
+    if (fd < 0) { err = "EXL3: cannot open " + ef; return false; }
+    ds41_sys::Stat st{};
+    if (ds41_sys::fstat(fd, &st) != 0) { ds41_sys::close(fd); err = "EXL3: fstat " + ef; return false; }
+    const uint64_t fsz = (uint64_t) st.st_size;
+    std::ifstream tf(et);
+    if (!tf) { ds41_sys::close(fd); err = "EXL3: cannot open " + et; return false; }
+    const size_t nslot = (size_t) (n_layers * n_experts);
+    std::vector<uint8_t> seen(nslot, 0);
+    uint64_t covered = 0;
+    std::string line;
+    int64_t row = 0;
+    bool ok = true;
+    while (ok && std::getline(tf, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> w;
+        for (size_t i = 0; i < line.size();) {
+            while (i < line.size() && std::isspace((unsigned char) line[i])) ++i;
+            const size_t b = i;
+            while (i < line.size() && !std::isspace((unsigned char) line[i])) ++i;
+            if (i > b) w.emplace_back(line.substr(b, i - b));
+        }
+        char buf[384];
+        if (w.size() != 8) {
+            std::snprintf(buf, sizeof buf, "EXL3: %s row %lld has %zu fields (want layer expert offset bytes gate_k2 up_k2 down_k2 cb)",
+                          et.c_str(), (long long) (row + 1), w.size());
+            err = buf;
+            return false;
+        }
+        Ds41Exl3Ent x;
+        x.layer = std::atoll(w[0].c_str());
+        x.expert = std::atoll(w[1].c_str());
+        x.off = std::strtoull(w[2].c_str(), nullptr, 10);
+        x.bytes = std::strtoull(w[3].c_str(), nullptr, 10);
+        const int gk2 = std::atoi(w[4].c_str()), uk2 = std::atoi(w[5].c_str()), dk2 = std::atoi(w[6].c_str());
+        const int cb = std::atoi(w[7].c_str());
+        ++row;
+        auto bad = [&](const char* why) {
+            std::snprintf(buf, sizeof buf, "EXL3: %s row %lld (layer %lld expert %lld): %s", et.c_str(), (long long) row,
+                          (long long) x.layer, (long long) x.expert, why);
+            err = buf;
+            ok = false;
+        };
+        if (x.layer < 0 || x.layer >= n_layers || x.expert < 0 || x.expert >= n_experts) { bad("outside the model's layer/expert range"); break; }
+        if (seen[(size_t) (x.layer * n_experts + x.expert)]++) { bad("duplicate (layer, expert)"); break; }
+        if (cb != 2) { bad("codebook is not mul1 (cb=2)"); break; }
+        if (gk2 < 3 || gk2 > 16 || dk2 < 3 || dk2 > 16) { bad("k2 outside 3..16"); break; }
+        if (uk2 != gk2) { bad("gate and up have different k2 (one class serves both, S4a)"); break; }
+        if (x.off & 255) { bad("offset is not 256-B aligned"); break; }
+        x.k2_gu = gk2;
+        x.k2_dn = dk2;
+        x.rec_g = ds41_exl3_record_bytes(n_embd, n_ff, gk2);
+        x.rec_d = ds41_exl3_record_bytes(n_ff, n_embd, dk2);
+        if (x.bytes != (uint64_t) (2 * x.rec_g + x.rec_d)) { bad("blob bytes are not 2*record(gate) + record(down)"); break; }
+        if (x.off > fsz || x.bytes > fsz - x.off) { bad("blob runs past the end of experts.exl3"); break; }
+        covered += x.bytes;
+        X3Head hg{}, hu{}, hd{};
+        if (!x3_header(fd, x.off, hg) || !x3_header(fd, x.off + x.rec_g, hu) || !x3_header(fd, x.off + 2 * x.rec_g, hd)) {
+            bad("short read of a record header");
+            break;
+        }
+        if (!x3_check(hg, n_embd, n_ff, gk2, "gate", err) || !x3_check(hu, n_embd, n_ff, gk2, "up", err) ||
+            !x3_check(hd, n_ff, n_embd, dk2, "down", err)) {
+            ok = false;
+            break;
+        }
+        out.push_back(x);
+    }
+    ds41_sys::close(fd);
+    if (!ok) return false;
+    if (out.empty()) { err = "EXL3: " + et + " lists no expert"; return false; }
+    if (covered > fsz) { err = "EXL3: the table describes more bytes than experts.exl3 holds"; return false; }
+    {   // no two blobs share bytes (a sidecar whose rows overlap would serve one expert's records as another's)
+        std::vector<std::pair<uint64_t, uint64_t>> r;
+        r.reserve(out.size());
+        for (const Ds41Exl3Ent& x : out) r.push_back({x.off, x.off + x.bytes});
+        std::sort(r.begin(), r.end());
+        for (size_t i = 1; i < r.size(); ++i)
+            if (r[i].first < r[i - 1].second) {
+                err = "EXL3: two expert blobs overlap in experts.exl3 (offset " + std::to_string(r[i].first) + ")";
+                return false;
+            }
+    }
+    return true;
+}
+
 // ================================ geometry ================================
 
 bool ds41_moe_blob_layout(const Ds41MoeGeom& g, cpu::NativeFmt& f, std::string& err) {
@@ -2619,6 +2875,25 @@ bool ds41_moe_blob_layout(const Ds41MoeGeom& g, cpu::NativeFmt& f, std::string& 
 
 bool ds41_moe_class_layout(const Ds41MoeGeom& g, int64_t c, cpu::NativeFmt& f, std::string& err) {
     if (!g.per_expert()) return ds41_moe_layer_layout(g, c, f, err);
+    if (g.exl3_class(c)) {
+        // STRATA_EXL3 (S4a): the class's blob is gate | up | down trellis records; no ggml format, no q8
+        // activation.  `bytes` is what every slot, the arena and the file tier are sized by.
+        const size_t rec_g = ds41_exl3_record_bytes(g.n_embd, g.n_ff, g.cls_k2_gu[(size_t) c]);
+        const size_t rec_d = ds41_exl3_record_bytes(g.n_ff, g.n_embd, g.cls_k2_dn[(size_t) c]);
+        f = cpu::NativeFmt();
+        f.gu_type = g.cls_gu[(size_t) c];
+        f.d_type = g.cls_d[(size_t) c];
+        f.n_embd = g.n_embd;
+        f.n_ff = g.n_ff;
+        f.up_off = rec_g;
+        f.down_off = 2 * rec_g;
+        f.bytes = 2 * rec_g + rec_d;
+        f.swiglu_limit = g.swiglu_limit;
+        f.act = g.act;
+        f.situ_beta = g.situ_beta;
+        f.situ_beta_l = g.situ_beta_l;
+        return true;
+    }
     std::string e;
     const int gu = g.cls_gu[(size_t) c], dt = g.cls_d[(size_t) c];
     if (!cpu::native_fmt3(gu, gu, dt, g.n_embd, g.n_ff, f, e)) {
@@ -2782,6 +3057,11 @@ Ds41GgufBlobs::Ds41GgufBlobs(Ds41MoeGeom g, std::string gguf) : im_(new Impl), g
 Ds41GgufBlobs::~Ds41GgufBlobs() = default;
 
 bool Ds41GgufBlobs::open(std::string& err) {
+    if (const char* xd = std::getenv("STRATA_EXL3"); xd && *xd) {   // the overlay is a Ds41FileBlobs (deepseek41) feature
+        err = std::string("STRATA_EXL3=") + xd + ": the EXL3 overlay needs the per-expert-class deepseek41 file "
+                                                "(Ds41FileBlobs), not this blob source";
+        return false;
+    }
     cpu::NativeFmt f;
     if (!ds41_moe_blob_layout(g_, f, err)) return false;
     blob_ = f.bytes;   // the largest layer's
@@ -3017,6 +3297,7 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     im_->nact_multi_act.clear();
     for (int64_t c = 0; c < NCL; ++c) {
         if (!geom.per_expert() && !geom.routed(c)) continue;
+        if (geom.exl3_class(c)) continue;   // EXL3 reads f32 rows: no q8 activation format
         const int a = im_->fl[(size_t) c].gu_act;
         if (std::find(im_->nact_multi_act.begin(), im_->nact_multi_act.end(), a) == im_->nact_multi_act.end())
             im_->nact_multi_act.push_back(a);
@@ -3026,6 +3307,10 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     im_->parts_n.assign((size_t) kMaxEnt * (size_t) geom.n_embd, 0.0f);
 
     if (cfg.cpu_only) {
+        if (geom.has_exl3()) {   // S4a: the CPU lane has no EXL3 expert kernel
+            err = "STRATA_EXL3: the CPU-only expert tier has no EXL3 kernel (S4a)";
+            return false;
+        }
         im_->inited = true;
         return true;
     }
@@ -3042,7 +3327,16 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     gp.arena.blob = im_->blob;
     gp.arena.n_layers = geom.n_layers;
     gp.arena.n_experts = geom.n_experts;
-    gp.gl = strata::kernels::native_expert_layout(geom.gu_type, geom.d_type, geom.n_embd, geom.n_ff);
+    // the default layout: the first NATIVE class (an EXL3 class has no native layout; its gll entry stays unused)
+    int c_nat = -1;
+    if (geom.per_expert()) {
+        for (int64_t c = 0; c < NCL && c_nat < 0; ++c) if (!geom.exl3_class(c)) c_nat = (int) c;
+    }
+    if (!geom.per_expert() || c_nat >= 0) {
+        const int gt0 = geom.per_expert() ? geom.cls_gu[(size_t) c_nat] : geom.gu_type;
+        const int dt0 = geom.per_expert() ? geom.cls_d[(size_t) c_nat] : geom.d_type;
+        gp.gl = strata::kernels::native_expert_layout(gt0, dt0, geom.n_embd, geom.n_ff);
+    }
     gp.gl.swiglu_limit = geom.swiglu_limit;
     gp.gl.act = (int) geom.act;
     gp.gl.situ_beta = geom.situ_beta;
@@ -3050,6 +3344,7 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     gp.gll.assign((size_t) NCL, gp.gl);
     for (int64_t l = 0; l < NCL; ++l) {   // l = a class (= the layer unless per-expert)
         if (!geom.per_expert() && !geom.routed(l)) continue;
+        if (geom.exl3_class(l)) continue;   // S4a: launched through exl3::expert_grouped, no gll
         const int gt = geom.per_expert() ? geom.cls_gu[(size_t) l] : geom.gate_type(l);
         const int ut = geom.per_expert() ? gt : geom.up_type(l);
         const int dt = geom.per_expert() ? geom.cls_d[(size_t) l] : geom.down_type(l);
@@ -3087,7 +3382,10 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     ck(cudaMalloc(&gp.d_ngroups, sizeof(int32_t)), "d_ngroups");
     ck(cudaMalloc(&gp.d_ent_dst, sizeof(int32_t) * kMaxEnt), "d_ent_dst");
     ck(cudaMalloc(&gp.d_ent_tok, sizeof(int32_t) * kMaxEnt), "d_ent_tok");
-    ck(cudaMalloc(&gp.d_scratch, strata::kernels::native_expert_scratch_bytes(kMaxEnt, geom.n_ff)), "d_scratch");
+    size_t scr = strata::kernels::native_expert_scratch_bytes(kMaxEnt, geom.n_ff);
+    if (geom.has_exl3())   // the native and EXL3 launchers share d_scratch (same stream); size it for the larger
+        scr = std::max(scr, strata::kernels::exl3::expert_scratch_floats(kMaxEnt, geom.n_embd, geom.n_ff) * sizeof(float));
+    ck(cudaMalloc(&gp.d_scratch, scr), "d_scratch");
     // STRATA_D3_DMA_STREAM=1 (default off): gpu_run_n_ex's PCIe site copies on a stream of their own (Gpu::s_dn), into
     // two banks of staging slots.  STRATA_D3_STAGE_SLOTS=N: the d_stage slots (default kMaxParts, 2 * kMaxParts with
     // the stream on); d_stage holds max(kMaxParts, N) blobs, and gpu_run (and the stream-off path) use the first
@@ -4657,6 +4955,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
     }
     const double t0 = now_ms();
     Ds41MoeStats st;
+    bool exl3_cpu = false;   // S4a: an EXL3 expert reached the CPU pool (no CPU lane yet) - this call fails
 
     // ---- split the routed experts: resident, prefetched (also computed on the GPU), CPU, PCIe ----
     int32_t hit_i[kMaxParts], cpu_i[kMaxParts], pcie_i[kMaxParts], slot_i[kMaxParts] = {};
@@ -4803,9 +5102,25 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         } else {
             budget = (int) std::lround((double) eligible * im.cfg.pcie_frac);
         }
-        for (int i = 0; i < nc && np < budget; ++i) {
+        // S4c: an arena-held trellis (STRATA_EXL3) miss always crosses PCIe - the card's kernel takes ~0.5 ms with the
+        // copy, the CPU lane 4.6-13 ms an expert-token on a Zen 3 8-core (12 Dec, the generic half-integer loop) - on top
+        // of the native budget.  STRATA_EXL3_CPU=1 leaves them to the dithered split like a native miss (A/B).
+        static const bool x3_cpu = std::getenv("STRATA_EXL3_CPU") && std::getenv("STRATA_EXL3_CPU")[0] == '1';
+        int forced = 0;
+        if (im.g.has_exl3() && !x3_cpu)
+            for (int i = 0; i < nc; ++i) {
+                const int k = cpu_i[i];
+                if (im.g.exl3_class(im.g.cls(layer, ids6[k])) && gp.arena.ptr(layer, ids6[k])) {
+                    pcie_i[np++] = (int32_t) k;
+                    ++forced;
+                }
+            }
+        for (int i = 0; i < nc && np < budget + forced; ++i) {
             const int k = cpu_i[nc - 1 - i];
-            if (gp.arena.ptr(layer, ids6[k])) pcie_i[np++] = (int32_t) k;
+            if (!gp.arena.ptr(layer, ids6[k])) continue;
+            bool dup = false;
+            for (int j = 0; j < forced && !dup; ++j) dup = pcie_i[j] == k;
+            if (!dup) pcie_i[np++] = (int32_t) k;
         }
         tr_elig = eligible;
         tr_budget = budget;
@@ -4890,6 +5205,10 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             return;
         }
         part_wait();
+        // STRATA_EXL3: the trellis kernel reads the f32 row from gp.d_x, and the paths below that quantize x_dev in
+        // place never wrote it - one D2D when the caller passed the row on the card (the else path copies it anyway).
+        if (im.g.has_exl3() && x_dev && (const void*) x_dev != (const void*) gp.d_x)
+            ck(cudaMemcpyAsync(gp.d_x, x_dev, (size_t) H * 4, cudaMemcpyDeviceToDevice, gp.s), "x3 x d2d");
         if (x_dev && x_host && !x_host_always) {   // run_to_dev with both copies (STRATA_X_DEV): no copy either way
             if (nk > 0) std::memcpy(gp.h_x, x_host, (size_t) H * 4);
             strata::kernels::native_quantize_q8_1((const float*) x_dev, gp.d_xq, (int) H, 1, gp.s);
@@ -4926,7 +5245,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         const char* v = std::getenv("STRATA_TIER_GRAPH");
         return v != nullptr && v[0] != '0';
     }();
-    if (tier_graph_on && !gp.tier_graph_ready && !gp.tier_graph_off) {
+    if (tier_graph_on && !im.g.has_exl3() && !gp.tier_graph_ready && !gp.tier_graph_off) {   // S4a: no EXL3 graph nodes
         if (tier_graph_capture(gp)) gp.tier_graph_ready = true;
         else {
             gp.tier_graph_off = true;
@@ -4973,10 +5292,18 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         meta_at = o.end;
         return o.ptr;
     };
-    auto launch_group1 = [&](const strata::kernels::NativeExpertLayout& GL, int n, size_t off) {
+    auto launch_group1 = [&](int c, int n, size_t off) {
         const MetaOff o = moff(off, n);
         uint8_t* dm = (uint8_t*) gp.d_meta;
-        strata::kernels::native_expert_grouped(GL, (const unsigned long long*) (dm + o.ptr),
+        if (im.g.exl3_class(c)) {   // STRATA_EXL3: the trellis kernel reads the f32 activation (gp.d_x), not q8_1
+            strata::kernels::exl3::expert_grouped(
+                (const unsigned long long*) (dm + o.ptr), (const int32_t*) (dm + o.st), (const int32_t*) (dm + o.ng),
+                (const int32_t*) (dm + o.dst), (const int32_t*) (dm + o.tok), kMaxParts, n, (const float*) gp.d_x,
+                (long long) H, (int) H, (int) im.g.n_ff, (float*) gp.d_scratch, (float*) gp.d_parts, gp.s,
+                gp.gl.swiglu_limit);
+            return;
+        }
+        strata::kernels::native_expert_grouped(gp.gll[(size_t) c], (const unsigned long long*) (dm + o.ptr),
                                               (const int32_t*) (dm + o.st), (const int32_t*) (dm + o.ng),
                                               (const int32_t*) (dm + o.dst), (const int32_t*) (dm + o.tok),
                                               kMaxParts, n, gp.d_xq, gp.d_scratch, (float*) gp.d_parts, gp.s, n);
@@ -5055,7 +5382,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             for (Cls& g : gs) g.off = pack_group1(g.n, g.p2, g.s2, g.d2, g.t2);
             const size_t hi = meta_at;
             meta_up(lo, hi - lo, "grp meta");
-            for (const Cls& g : gs) launch_group1(gp.gll[(size_t) g.c], g.n, g.off);
+            for (const Cls& g : gs) launch_group1(g.c, g.n, g.off);
         } else {
             for (Cls& g : gs) {
                 if (moff(meta_at, g.n).end > kMetaBytes) {   // one class at a time: wrap like the old code did
@@ -5064,7 +5391,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
                 }
                 g.off = pack_group1(g.n, g.p2, g.s2, g.d2, g.t2);
                 meta_up(g.off, moff(g.off, g.n).end - g.off, "grp meta");
-                launch_group1(gp.gll[(size_t) g.c], g.n, g.off);
+                launch_group1(g.c, g.n, g.off);
             }
         }
     };
@@ -5503,6 +5830,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         // CPU expert i's pool job (its class's activation quantized first, once per distinct format); its class
         auto job_for = [&](int i, cpu::ExpertJobMulti& j) -> int {
             const int c = im.g.cls(layer, ids6[cpu_keep[i]]);
+            if (im.g.exl3_class(c)) return -2;   // S4c: a trellis expert - the EXL3 CPU lane (pool_batch) runs it
             const cpu::NativeFmt& fc = im.fl[(size_t) c];
             if (cpu::q2_native_kernels(fc.gu_type)) {
                 if (!q2_done) { cpu::act_quant_any(gp.h_x, (int) fc.n_embd, im.actq); q2_done = true; }
@@ -5528,10 +5856,17 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         auto pool_batch = [&](const int* which, int nw) {
             const double c0 = now_ms();
             int nj = 0, first_c = -1;   // the pool's jobs: every CPU expert the card does not run (STRATA_AA_FILEG)
+            std::vector<X3CpuItem> x3;   // S4c: the trellis experts among them
             for (int w = 0; w < nw; ++w) {
                 const int i = which[w];
                 if (!cpu_k[cpu_keep[i]]) continue;
-                const int c = job_for(i, im.jobs[(size_t) nj++]);
+                const int c = job_for(i, im.jobs[(size_t) nj]);
+                if (c == -2) {
+                    x3.push_back({held[(size_t) i], gp.h_x, im.parts.data() + (size_t) cpu_keep[i] * H});
+                    continue;
+                }
+                if (c < 0) continue;
+                ++nj;
                 if (first_c < 0) first_c = c;
             }
             const cpu::ExpertPool& pl = *im.pool;
@@ -5539,6 +5874,11 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             const int64_t b0 = pl.multi_bytes;
             const double r0 = now_ms();
             if (nj > 0) im.pool->run_split_multi_native(im.fl[(size_t) first_c], im.jobs.data(), nj);
+            if (!x3.empty() && !exl3_cpu_experts(*im.pool, x3, (int) H, (int) im.g.n_ff, gp.gl.swiglu_limit)) {
+                std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld: a CPU-lane expert blob is not a mul1 EXL3 record of "
+                                     "this geometry\n", (long long) layer);
+                exl3_cpu = true;
+            }
             pool_ms += now_ms() - c0;
             if (prof) {   // DS4_TIER_PROF: the pool's own phases + bytes, for tier_prof_print's weight-read rate
                 g_pool_prof[0] += pl.ms_multi_gu - g0; g_pool_prof[1] += pl.ms_multi_q - q0;
@@ -5555,6 +5895,14 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             const double c0 = now_ms();
             const int i = fi[(size_t) q];
             int c = im.g.cls(layer, ids6[cpu_keep[i]]);
+            if (im.g.exl3_class(c)) {   // S4c: no half kernels for a trellis blob - the whole expert once all its parts are home
+                if (half == 1) {
+                    const std::vector<X3CpuItem> one{{held[(size_t) i], gp.h_x, im.parts.data() + (size_t) cpu_keep[i] * H}};
+                    if (!exl3_cpu_experts(*im.pool, one, (int) H, (int) im.g.n_ff, gp.gl.swiglu_limit)) exl3_cpu = true;
+                    pool_ms += now_ms() - c0;
+                }
+                return;
+            }
             if (half == 0) c = job_for(i, fjob[(size_t) q]);
             const int slot = 16 + q;
             im.pool->run_split_multi_native_half(im.fl[(size_t) c], &fjob[(size_t) q], 1, half, &slot);
@@ -5688,6 +6036,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         for (size_t q = 0; q < fi.size(); ++q)
             if (fvic[q] >= 0) arena_check_swap(im, layer, ids6[cpu_keep[fi[q]]], fslot[q]);
     }
+    if (exl3_cpu) return false;   // S4a: an EXL3 expert fell to the CPU lane (the message is already printed)
 
     if (nfg > 0) {   // the file-tier blobs are home: up to the card, one grouped launch behind the hits / PCIe share
         for (auto& t : frd) t.join();
@@ -6236,6 +6585,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     const int   NE = nt * (int) K;
     const double t0 = now_ms();
     Ds41MoeStats st;
+    bool exl3_cpu = false;   // S4a: an EXL3 expert reached the CPU pool (no CPU lane yet) - this call fails
     ++im.run_seq;   // spec_read tags its stash slots with the call that will use them (one call per layer per pass)
     im.run_layer = layer;
     if (std::getenv("DS41_DBG_X")) std::fprintf(stderr, "[dbg_x] ENTER gpu_run_n_ex layer=%lld nt=%d nact_multi_n=%zu nfmt=%zu kNativeActBytes=%d\n",
@@ -6281,6 +6631,14 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         else if (pf_at >= 0) { cls[u] = HIT; from_pf[u] = true; dptr[u] = (unsigned long long) pf_base(gp, layer) + (size_t) pf_at * (size_t) B; ++npf; }
         else if (gp.remote && gp.remote->s->holds[(size_t) (layer * im.g.n_experts + e)]) cls[u] = REMOTE;
         else { cls[u] = CPU; miss[nmiss++] = u; }
+    }
+    if (gp.remote && im.g.has_exl3()) {   // REFUSE (S4a): the helper computes native classes only
+        for (int u = 0; u < nu; ++u)
+            if (cls[u] == REMOTE && im.g.exl3_class(im.g.cls(layer, ue[u]))) {
+                std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld expert %d is held by the remote helper - S4a "
+                                     "has no remote EXL3 lane\n", (long long) layer, ue[u]);
+                return false;
+            }
     }
     // ---- STRATA_DS41_REMOTE: the helper's entries go out now and come back before the sum, so its round trip
     // (~0.1 ms) runs under this call's own launches.  Entry i of the request is routing index rrow[i]. ----
@@ -6505,7 +6863,8 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     const FileDefer prev = im.fdef;   // the previous call's deferred experts, added at this call's sum
     im.fdef.on = false;
     bool fg_def[kMaxFg] = {};
-    if (defer_r >= 0 && out_dev && !gp.remote && layer + 1 < im.g.n_layers && im.g.routed(layer + 1) && nfr > 0) {
+    if (defer_r >= 0 && out_dev && !gp.remote && layer + 1 < im.g.n_layers && im.g.routed(layer + 1) && nfr > 0 &&
+        !im.g.has_exl3()) {   // S4a: the deferred run reads q8_1 rows; EXL3 needs f32
         FileDefer& nd = im.fdef;
         nd.layer = layer; nd.nt = nt; nd.par = (int) (layer & 1); nd.n = 0; nd.nent = 0;
         int keep = 0;
@@ -6724,6 +7083,14 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
            "grp meta");
         meta_at = o_end;
         uint8_t* dm = (uint8_t*) gp.d_meta;
+        if (im.g.exl3_class(c)) {   // STRATA_EXL3: one f32-activation trellis launch for the class
+            strata::kernels::exl3::expert_grouped(
+                (const unsigned long long*) (dm + o_ptr), (const int32_t*) (dm + o_st), (const int32_t*) (dm + o_ng),
+                (const int32_t*) (dm + o_dst), (const int32_t*) (dm + o_tok), ng, (int64_t) ne, (const float*) gp.d_x,
+                (long long) H, (int) H, (int) im.g.n_ff, (float*) gp.d_scratch, parts_out ? parts_out : (float*) gp.d_parts,
+                gp.s, gp.gl.swiglu_limit);
+            return;
+        }
         strata::kernels::native_expert_grouped(gp.gll[(size_t) c], (const unsigned long long*) (dm + o_ptr),
                                               (const int32_t*) (dm + o_st), (const int32_t*) (dm + o_ng),
                                               (const int32_t*) (dm + o_dst), (const int32_t*) (dm + o_tok), ng,
@@ -6949,13 +7316,23 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     };
     auto run_cpu_pool = [&]() {
         int nj = 0, ns = 0;
+        std::vector<X3CpuItem> x3;   // S4c: the trellis experts' entries
         { int nc = 0; for (int u = 0; u < nu; ++u) nc += cls[u] == CPU; reserve_ftmp(im, nc); }
         if ((int) im.jobs.size() < nu * kJobSplit) im.jobs.resize((size_t) nu * kJobSplit);
         std::vector<char> act_done(im.nact_multi_act.size() * (size_t) kMaxTok, 0);
         bool q2_done[kMaxTok] = {};
         for (int u = 0; u < nu; ++u) {
             if (cls[u] != CPU) continue;
-            const cpu::NativeFmt& fc = im.fl[(size_t) im.g.cls(layer, ue[u])];
+            const int cu = im.g.cls(layer, ue[u]);
+            if (im.g.exl3_class(cu)) {   // S4c: the EXL3 CPU lane, one item per (expert, token) entry
+                bool ff = false;
+                const uint8_t* xb = acquire(im, layer, ue[u], ns++, &ff);
+                for (int j = 0; j < NE; ++j)
+                    if (ent_u[j] == u)
+                        x3.push_back({xb, gp.h_x + (size_t) (j / (int) K) * H, im.parts_n.data() + (size_t) j * (size_t) H});
+                continue;
+            }
+            const cpu::NativeFmt& fc = im.fl[(size_t) cu];
             bool from_file = false;
             const uint8_t* blob = acquire(im, layer, ue[u], ns++, &from_file);
             cpu::ExpertJobMulti* jb = nullptr;
@@ -6999,8 +7376,18 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         xmark(3);
         if (nj > 0) {
             const double c0 = now_ms();
-            im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
+            // (the jobs carry their own formats; f = the first job's - ue[0] may be a trellis expert with no NativeFmt, S4c)
+            im.pool->run_split_multi_native(*im.jobs[0].fmt, im.jobs.data(), nj);
             st.cpu_ms = now_ms() - c0;
+        }
+        if (!x3.empty()) {
+            const double c0 = now_ms();
+            if (!exl3_cpu_experts(*im.pool, x3, (int) H, (int) im.g.n_ff, gp.gl.swiglu_limit)) {
+                std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld: a CPU-lane expert blob is not a mul1 EXL3 record of "
+                                     "this geometry\n", (long long) layer);
+                exl3_cpu = true;
+            }
+            st.cpu_ms += now_ms() - c0;
         }
         xmark(4);
     };
@@ -7028,6 +7415,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         xmark(2);
         run_cpu_pool();
     }
+    if (exl3_cpu) return false;   // S4a: an EXL3 expert fell to the CPU lane (the message is already printed)
     if (nr > 0) {
         Remote& r = *gp.remote;
         const double tw = now_ms();
@@ -7142,6 +7530,37 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
                              defer_r, (long long) im.fdef_layers, (long long) im.fdef_experts, (long long) im.fdef_dropped);
         }
         ck(cudaStreamSynchronize(gp.s), "sum sync");
+        // STRATA_EXL3_DUMP=<dir>: every entry of layer STRATA_EXL3_DUMP_LAYER (default 0) as {layer, token, k, expert,
+        // class, x[n_embd] f32, y[n_embd] f32} in <dir>/engine_experts.bin - the engine's EXL3 expert outputs on the
+        // engine's own inputs, for the G2 harness (host oracle / the fixture's ref outputs).
+        {
+            static const char* x3_dump = std::getenv("STRATA_EXL3_DUMP");
+            static const int x3_dump_layer = std::getenv("STRATA_EXL3_DUMP_LAYER") ? std::atoi(std::getenv("STRATA_EXL3_DUMP_LAYER")) : 0;
+            if (x3_dump && *x3_dump && im.g.has_exl3() && layer == x3_dump_layer) {
+                static std::FILE* df = nullptr;
+                if (!df) df = std::fopen((std::string(x3_dump) + "/engine_experts.bin").c_str(), "wb");
+                if (!df) std::fprintf(stderr, "ds41_moe: cannot write %s/engine_experts.bin\n", x3_dump);
+                if (df) {
+                    std::vector<float> parts((size_t) NE * (size_t) H);
+                    ck(cudaMemcpyAsync(parts.data(), gp.d_parts, (size_t) NE * (size_t) H * 4, cudaMemcpyDeviceToHost, gp.s),
+                       "exl3 dump d2h");
+                    ck(cudaStreamSynchronize(gp.s), "exl3 dump sync");
+                    int32_t hdr[5] = {(int32_t) x3_dump_layer, (int32_t) nt, (int32_t) H, (int32_t) K, (int32_t) NE};
+                    const char magic[4] = {'X', '3', 'E', '1'};
+                    std::fwrite(magic, 1, 4, df);
+                    std::fwrite(hdr, sizeof hdr, 1, df);
+                    for (int j = 0; j < NE; ++j) {
+                        const int u = ent_u[j];
+                        if (!im.g.exl3_class(im.g.cls(layer, ue[u]))) continue;
+                        const int32_t e[4] = {j / (int) K, j % (int) K, ue[u], im.g.cls(layer, ue[u])};
+                        std::fwrite(e, sizeof e, 1, df);
+                        std::fwrite(x_host + (size_t) (j / (int) K) * (size_t) H, 4, (size_t) H, df);
+                        std::fwrite(parts.data() + (size_t) j * (size_t) H, 4, (size_t) H, df);
+                    }
+                    std::fflush(df);
+                }
+            }
+        }
     } else {
         ck(cudaMemcpyAsync(gp.h_parts, gp.d_parts, (size_t) NE * (size_t) H * 4, cudaMemcpyDeviceToHost, gp.s), "d2h parts");
         ck(cudaStreamSynchronize(gp.s), "layer sync");
@@ -7763,6 +8182,9 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
         if (!cnt[(size_t) e] || pre[(size_t) e]) continue;
         if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0) continue;   // a VRAM hit
         stream_b += (double) im.bl[(size_t) im.g.cls(layer, e)];
+        // S4b: a trellis (STRATA_EXL3) expert is never a CPU candidate - the CPU lane has no EXL3 kernel; the card's
+        // per-class passes run it (exl3_chunk_launch).  Its bytes still count in stream_b (they cross the link).
+        if (im.g.exl3_class(im.g.cls(layer, e))) continue;
         if (cnt[(size_t) e] <= maxtok && gp.arena.ptr(layer, e)) cand.push_back((int32_t) e);
     }
     if (cand.empty()) return false;
@@ -7993,6 +8415,64 @@ static void gpu_ensure_scratch(Gpu& gp, int64_t entries, int64_t n_ff) {
     gp.c_scratch_cap = need;
 }
 
+// S4b (12 Dec 2026): one adjacent run of trellis experts (entries [first[es[0]], first[es.back()] + cnt) of the sorted
+// c_dst / c_tokv arrays, blobs at ptrs) through exl3::expert_grouped, in windows of <= STRATA_EXL3_CHUNK_CAP entries
+// (default 4096): the kernel's scratch is laid out per entry (expert_scratch_floats), so a whole 12K-row chunk would need
+// ~6 GiB.  Outputs land in parts rows ent_dst (unweighted), exactly where native_expert_grouped writes them.
+static void exl3_chunk_launch(Gpu& gp, const std::vector<int32_t>& es, const std::vector<unsigned long long>& ptrs,
+                              const std::vector<int32_t>& first, const std::vector<int32_t>& cnt, const float* XD, int H,
+                              int FF, float* parts, int64_t NE) {
+    static int64_t CAPE = std::getenv("STRATA_EXL3_CHUNK_CAP")
+                              ? std::max(64, std::atoi(std::getenv("STRATA_EXL3_CHUNK_CAP"))) : 4096;
+    // STRATA_EXL3_CHUNK_GB: rows per decoded weight tile / 8 (8 = weights decoded once per 64 rows of an expert, the
+    // prompt kernel's mode; 1 = the verify-window kernel).  Same MMA products per row either way.
+    static const int GB = std::getenv("STRATA_EXL3_CHUNK_GB") ? std::atoi(std::getenv("STRATA_EXL3_CHUNK_GB")) : 8;
+    static float* scr = nullptr;
+    static unsigned long long* d_ptr = nullptr;
+    static int32_t* d_meta = nullptr;   // [grp_start (CAPE + 1) | n_groups]
+    if (!scr) {
+        // fit the window to the VRAM that is free (the chunk stage takes most of a 12 GB card): half of it, >= 64 entries
+        const size_t per = strata::kernels::exl3::expert_scratch_floats(1, H, FF) * sizeof(float);
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+            const int64_t fit = (int64_t) (fr / 2 / per);
+            if (fit < CAPE) {
+                std::fprintf(stderr, "ds41_moe: EXL3 chunk window %lld -> %lld entries (%.2f GiB of VRAM free)\n", (long long) CAPE,
+                             (long long) std::max<int64_t>(64, fit), (double) fr / 1073741824.0);
+                CAPE = std::max<int64_t>(64, fit);
+            }
+        }
+        ck(cudaMalloc(&scr, strata::kernels::exl3::expert_scratch_floats(CAPE, H, FF) * sizeof(float)), "x3 chunk scratch");
+        ck(cudaMalloc(&d_ptr, sizeof(unsigned long long) * (size_t) (CAPE + 1)), "x3 chunk ptr");
+        ck(cudaMalloc(&d_meta, sizeof(int32_t) * (size_t) (CAPE + 3)), "x3 chunk meta");
+    }
+    (void) NE;
+    const int32_t e0 = first[(size_t) es.front()], e1 = first[(size_t) es.back()] + cnt[(size_t) es.back()];
+    std::vector<unsigned long long> gptr;
+    std::vector<int32_t> meta;
+    for (int32_t w0 = e0; w0 < e1; w0 += (int32_t) CAPE) {
+        const int32_t w1 = std::min<int32_t>(e1, w0 + (int32_t) CAPE);
+        gptr.clear();
+        meta.clear();
+        for (size_t q = 0; q < es.size(); ++q) {
+            const int32_t a = first[(size_t) es[q]], b = a + cnt[(size_t) es[q]];
+            if (b <= w0 || a >= w1) continue;
+            gptr.push_back(ptrs[q]);
+            meta.push_back(std::max(a, w0) - w0);
+        }
+        const int32_t ng = (int32_t) gptr.size();
+        meta.push_back(w1 - w0);
+        meta.push_back(ng);
+        // pageable host vectors: cudaMemcpyAsync stages them before returning; the previous window's kernel (same
+        // stream) has read these buffers before the copies land
+        ck(cudaMemcpyAsync(d_ptr, gptr.data(), sizeof(unsigned long long) * gptr.size(), cudaMemcpyHostToDevice, gp.s), "x3 ptr");
+        ck(cudaMemcpyAsync(d_meta, meta.data(), sizeof(int32_t) * meta.size(), cudaMemcpyHostToDevice, gp.s), "x3 meta");
+        strata::kernels::exl3::expert_grouped(d_ptr, d_meta, d_meta + ng + 1, (const int32_t*) gp.c_dst + w0,
+                                              (const int32_t*) gp.c_tokv + w0, ng, (long long) (w1 - w0), XD, (long long) H,
+                                              H, FF, scr, parts, gp.s, gp.gl.swiglu_limit, GB);
+    }
+}
+
 // x_dev (run_chunk_xdev, a "wide" call): the n input rows are already on the card and the sums go to out_dev - no c_x,
 // no c_out, no pinned landing pad, and the MMVQ buffers only when a launch needs them (the MMQ path never does).
 // Same kernels on the same rows: the sums are the classic call's bits.
@@ -8001,6 +8481,17 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
                    const float* x_dev = nullptr) {
     Gpu& gp = *im.gpu;
     if (demote_async_on()) dem_drain(gp, -1);   // (STRATA_DEMOTE_ASYNC: none is in flight past a decode token)
+    // S4b (12 Dec 2026): an EXL3 class pass (cf = a trellis class) runs exl3::expert_grouped in `launch` below; only a
+    // whole-layer call (cf < 0, no per-class passes) could still hand a trellis expert to the MMQ/MMVQ path -> refuse that
+    if (im.g.has_exl3() && cf < 0) {
+        for (int64_t j = 0; j < (int64_t) n * im.g.top_k; ++j)
+            if (ids[j] >= 0 && ids[j] < im.g.n_experts && im.g.exl3_class(im.g.cls(layer, ids[j]))) {
+                std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld expert %d reached the prompt GEMM (gpu_run_chunk) - "
+                                     "S4a has no prompt EXL3 path; keep prompt batches <= %d rows (the verify window)\n",
+                             (long long) layer, ids[j], Ds41MoeTier::kMaxMulti);
+                return false;
+            }
+    }
     const bool wide = x_dev != nullptr && out_dev != nullptr;
     const bool prof = chunk_prof();
     std::vector<std::pair<cudaEvent_t, cudaEvent_t>> kev;   // prof: one pair per grouped launch
@@ -8105,7 +8596,7 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
 #if defined(DS4_MOE_MMQ)
     namespace mmq = strata::prefill::mmq;
     MmqPlan MP;
-    if (im.cfg.chunk_mmq && mmq::built() && GL.act == 0) {   // the MMQ path folds SwiGLU only
+    if (im.cfg.chunk_mmq && mmq::built() && GL.act == 0 && !im.g.exl3_class(CI)) {   // the MMQ path folds SwiGLU only (S4b: never a trellis class)
         if (gp.m_ok.size() != gp.gll.size()) gp.m_ok.assign(gp.gll.size(), -1);
         int8_t& ok = gp.m_ok[(size_t) CI];
         MP = mmq_plan(GL, BL);
@@ -8293,6 +8784,10 @@ bool gpu_run_chunk(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, co
 #endif
     auto launch = [&](const std::vector<int32_t>& es, const std::vector<unsigned long long>& ptrs) {
         if (es.empty()) return;
+        if (im.g.exl3_class(CI)) {   // S4b: trellis experts on the prompt path - exl3::expert_grouped (f32 rows, DS4 clamp)
+            exl3_chunk_launch(gp, es, ptrs, first, cnt, XD, (int) H, (int) im.g.n_ff, (float*) gp.c_parts, NE);
+            return;
+        }
 #if defined(DS4_MOE_MMQ)
         bool strided = use_mmq;
         for (size_t q = 1; strided && q < ptrs.size(); ++q) strided = ptrs[q] == ptrs[0] + q * (unsigned long long) SL;
@@ -8913,14 +9408,14 @@ static bool hit_setup(Ds41MoeImpl& im, cudaStream_t ds) {
     Gpu& gp = *im.gpu;
     const int64_t K = im.g.top_k, NX = im.g.n_experts;
     if (!gp.cache || !gp.cache->valid() || gp.remote || gp.tier_graph_ready || K > kMaxParts || !gp.d_xq ||
-        !gp.d_scratch || !gp.d_parts)
+        !gp.d_scratch || !gp.d_parts || im.g.has_exl3())   // S4a: hit_kernels has no EXL3 branch
         return false;
     if (gp.hit_cls.empty()) {   // the one format class of each layer's experts (-1: mixed - one grouped launch each)
         gp.hit_cls.assign((size_t) im.g.n_layers, -1);
         for (int64_t l = 0; l < im.g.n_layers; ++l) {
             if (!im.g.routed(l)) continue;
             const int c0 = im.g.cls(l, 0);
-            bool one = c0 >= 0 && c0 < (int) gp.gll.size();
+            bool one = c0 >= 0 && c0 < (int) gp.gll.size() && !im.g.exl3_class(c0);   // S4a: never an EXL3 class
             for (int64_t e = 1; e < NX && one; ++e) one = im.g.cls(l, e) == c0;
             gp.hit_cls[(size_t) l] = one ? c0 : -1;
         }
@@ -10337,6 +10832,30 @@ bool shadow_read(ShadowFile& sf, uint64_t src_size, int64_t NL, int64_t NE, int6
         if (x.l < 0 || x.l >= NL || x.e < 0 || x.e >= NE || (x.off & 4095) || x.off < H.data || x.off + b > (uint64_t) st.st_size ||
             seen[(size_t) (x.l * NE + x.e)]++) { why = "bad index entry in " + sf.path; return false; }
     }
+    // STRATA_SHADOW_USE_LAYERS=a-b[,c-d...] (12 Dec 2026, Kintsugi bands): apply only those layers' entries, so ONE full
+    // parent sidecar serves every band restore.  Unset = every entry.
+    if (const char* ls = std::getenv("STRATA_SHADOW_USE_LAYERS"); ls && *ls) {
+        std::vector<char> use((size_t) NL, 0);
+        std::string spec(ls);
+        size_t pos = 0;
+        while (true) {
+            const size_t c = spec.find(',', pos);
+            const std::string tok = spec.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+            long a = -1, z = -1;
+            const int k = std::sscanf(tok.c_str(), "%ld-%ld", &a, &z);
+            if (k == 1) z = a;
+            if (k < 1 || a < 0 || z < a || z >= NL) { why = "STRATA_SHADOW_USE_LAYERS: bad range " + tok; return false; }
+            for (long l = a; l <= z; ++l) use[(size_t) l] = 1;
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
+        std::vector<ShadowEnt> kept;
+        for (const ShadowEnt& x : sf.ent) if (use[(size_t) x.l]) kept.push_back(x);
+        std::fprintf(stderr, "strata ds41: sidecar %s - %zu of %zu experts used (STRATA_SHADOW_USE_LAYERS=%s)\n", sf.path.c_str(),
+                     kept.size(), sf.ent.size(), ls);
+        if (kept.empty()) { why = "STRATA_SHADOW_USE_LAYERS leaves no expert of " + sf.path; return false; }
+        sf.ent.swap(kept);
+    }
     sf.dfd = ds41_sys::open(sf.path.c_str(), O_RDONLY | O_DIRECT);   // -1 = this filesystem refuses O_DIRECT
     ds41_sys::posix_fadvise(sf.fd, 0, 0, POSIX_FADV_RANDOM);
     return true;
@@ -10398,9 +10917,68 @@ bool Ds41FileBlobs::open(std::string& err) {
             shf.clear();
         }
     }
+    // The EXL3 overlay (STRATA_EXL3, S4a): every listed (layer, expert) is served from a sidecar as gate | up | down
+    // trellis records.  Parsed and validated BEFORE any offset is computed; a bad sidecar fails the open (a silently
+    // ignored overlay would run the XQ experts while the operator believes EXL3 is on).
+    std::vector<Ds41Exl3Ent> x3;
+    std::vector<int16_t> x3_of;   // per (layer, expert): its index in `x3`, -1 = not EXL3
+    std::string x3_path;
+    // XQL3 files (12 Dec 2026): experts typed kDs41TypeExl3Sidecar have no GGUF bytes - the EXL3 sidecar is REQUIRED;
+    // STRATA_EXL3 names it, else <model stem>.exl3/ next to the first shard (the stem without .gguf / -00001-of-0000N)
+    int64_t n_side = 0;
+    for (int64_t l = 0; l < NL; ++l)
+        for (int64_t e = 0; e < NE; ++e) {
+            const int gt = G.experts[(size_t) l].gu_type[(size_t) e], dt = G.experts[(size_t) l].d_type[(size_t) e];
+            if ((gt == kDs41TypeExl3Sidecar) != (dt == kDs41TypeExl3Sidecar)) {
+                err = "layer " + std::to_string(l) + " expert " + std::to_string(e) + ": only one role is in the EXL3 sidecar";
+                return false;
+            }
+            n_side += gt == kDs41TypeExl3Sidecar;
+        }
+    std::string x3_dir;
+    if (const char* xe = std::getenv("STRATA_EXL3"); xe && *xe) x3_dir = xe;
+    else if (n_side > 0) {
+        std::string p0 = m->shard(0).path();
+        if (p0.size() > 5 && p0.compare(p0.size() - 5, 5, ".gguf") == 0) p0.resize(p0.size() - 5);
+        if (const size_t at = p0.rfind("-00001-of-"); at != std::string::npos) p0.resize(at);
+        x3_dir = p0 + ".exl3";
+        std::fprintf(stderr, "exl3: %lld experts of this file are in its EXL3 sidecar - %s (STRATA_EXL3 overrides)\n",
+                     (long long) n_side, x3_dir.c_str());
+    }
+    if (!x3_dir.empty()) {
+        const char* xd = x3_dir.c_str();
+        if (m->size() + shf.size() + 1 >= ((size_t) 1 << (64 - kShardShift))) { err = "Ds41FileBlobs: too many shards"; return false; }
+        std::string why;
+        if (!ds41_exl3_parse(xd, NL, NE, D, FF, x3, why)) { err = std::string("STRATA_EXL3=") + xd + ": " + why; return false; }
+        x3_of.assign((size_t) (NL * NE), -1);
+        for (size_t i = 0; i < x3.size(); ++i) {
+            const size_t s = (size_t) (x3[i].layer * NE + x3[i].expert);
+            if (!sh_of.empty() && sh_of[s] >= 0)
+                std::fprintf(stderr, "exl3: layer %lld expert %lld is in both STRATA_EXL3 and STRATA_SHADOW - EXL3 wins\n",
+                             (long long) x3[i].layer, (long long) x3[i].expert);
+            x3_of[s] = (int16_t) i;
+        }
+        for (int64_t l = 0; l < NL && n_side > 0; ++l)   // every sidecar-typed expert must be in the sidecar
+            for (int64_t e = 0; e < NE; ++e)
+                if (G.experts[(size_t) l].gu_type[(size_t) e] == kDs41TypeExl3Sidecar && x3_of[(size_t) (l * NE + e)] < 0) {
+                    err = std::string(xd) + ": layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                          " is typed 'in the EXL3 sidecar' by the model file but the sidecar does not list it";
+                    return false;
+                }
+        x3_path = std::string(xd) + "/experts.exl3";
+        ds41_sys::FileStat xs{};
+        const bool xs_ok = ds41_sys::stat_file(x3_path.c_str(), &xs);
+        std::fprintf(stderr, "exl3: STRATA_EXL3 overlay: %zu experts (%s: %.2f GiB)\n", x3.size(), x3_path.c_str(),
+                     xs_ok ? (double) xs.size / 1073741824.0 : 0.0);
+    }
     auto ex_types = [&](int64_t l, int64_t e) -> std::pair<int, int> {
-        if (!sh_of.empty() && sh_of[(size_t) (l * NE + e)] >= 0) {
-            const ShadowFile& f = shf[(size_t) sh_of[(size_t) (l * NE + e)]];
+        const size_t s = (size_t) (l * NE + e);
+        if (!x3_of.empty() && x3_of[s] >= 0) {   // the pseudo class: type 200+k2 (kExl3Type = 200, exl3_model.hpp)
+            const Ds41Exl3Ent& x = x3[(size_t) x3_of[s]];
+            return {200 + x.k2_gu, 200 + x.k2_dn};
+        }
+        if (!sh_of.empty() && sh_of[s] >= 0) {
+            const ShadowFile& f = shf[(size_t) sh_of[s]];
             return {f.gu, f.d};
         }
         return {G.experts[(size_t) l].gu_type[(size_t) e], G.experts[(size_t) l].d_type[(size_t) e]};
@@ -10420,6 +10998,21 @@ bool Ds41FileBlobs::open(std::string& err) {
         }
     g_.gu_type = g_.cls_gu[0];
     g_.d_type = g_.cls_d[0];
+    // the EXL3 classes' k2 / record sizes (one class = one (k2_gu, k2_dn) pair, so one size pair)
+    if (!x3.empty()) {
+        g_.cls_k2_gu.assign(g_.cls_gu.size(), 0);
+        g_.cls_k2_dn.assign(g_.cls_gu.size(), 0);
+        x3_rg_.assign(g_.cls_gu.size(), 0);
+        x3_rd_.assign(g_.cls_gu.size(), 0);
+        x3_experts_ = (int64_t) x3.size();
+        for (const Ds41Exl3Ent& x : x3) {
+            const int c = g_.eclass[(size_t) (x.layer * NE + x.expert)];
+            g_.cls_k2_gu[(size_t) c] = x.k2_gu;
+            g_.cls_k2_dn[(size_t) c] = x.k2_dn;
+            x3_rg_[(size_t) c] = (uint32_t) x.rec_g;
+            x3_rd_[(size_t) c] = (uint32_t) x.rec_d;
+        }
+    }
     // tensor name -> its shard's file + the tag its offsets carry (a split GGUF; one shard = tag 0)
     auto locate = [&](const std::string& n, const TensorInfo*& t) -> uint64_t {
         size_t si = 0;
@@ -10432,16 +11025,32 @@ bool Ds41FileBlobs::open(std::string& err) {
         return (uint64_t) (n / be) * (uint64_t) bb;
     };
     for (size_t c = 0; c < g_.cls_gu.size(); ++c) {
+        if (g_.exl3_class((int64_t) c)) {   // a trellis class: sized by its records (x3_rg_/x3_rd_), not by row bytes
+            gu_rb_.push_back(0);
+            d_rb_.push_back(0);
+            continue;
+        }
         gu_rb_.push_back((uint32_t) rb(g_.cls_gu[c], D));
         d_rb_.push_back((uint32_t) rb(g_.cls_d[c], FF));
     }
     gate_off_.assign((size_t) (NL * NE), 0);
     up_off_.assign((size_t) (NL * NE), 0);
     down_off_.assign((size_t) (NL * NE), 0);
+    // the EXL3 sidecar's fd is appended after the model's shards and the shadow files: its offsets carry that tag
+    const size_t x3_tag = m->size() + shf.size();
     for (int64_t l = 0; l < NL; ++l) {
         const Ds41ExpertMap& X = G.experts[(size_t) l];
         for (int64_t e = 0; e < NE; ++e) {
-            if (!sh_of.empty() && sh_of[(size_t) (l * NE + e)] >= 0) {   // a sidecar expert: its own file (shard tag after the model's)
+            const size_t si = (size_t) (l * NE + e);
+            if (!x3_of.empty() && x3_of[si] >= 0) {   // EXL3: gate | up | down records, contiguous in the sidecar
+                const Ds41Exl3Ent& x = x3[(size_t) x3_of[si]];
+                const uint64_t tag = (uint64_t) x3_tag << kShardShift;
+                gate_off_[si] = tag + x.off;
+                up_off_[si] = tag + x.off + x.rec_g;
+                down_off_[si] = tag + x.off + 2 * x.rec_g;
+                continue;
+            }
+            if (!sh_of.empty() && sh_of[si] >= 0) {   // a sidecar expert: its own file (shard tag after the model's)
                 const ShadowFile& f = shf[(size_t) sh_of[(size_t) (l * NE + e)]];
                 const uint64_t tag = (uint64_t) (m->size() + (size_t) sh_of[(size_t) (l * NE + e)]) << kShardShift;
                 const uint64_t gb = rb(f.gu, D) * (uint64_t) FF;
@@ -10463,7 +11072,9 @@ bool Ds41FileBlobs::open(std::string& err) {
         }
     }
     for (size_t c = 0; c < g_.cls_gu.size(); ++c)
-        max_ = std::max<size_t>(max_, (size_t) (2 * (uint64_t) gu_rb_[c] * (uint64_t) FF + (uint64_t) d_rb_[c] * (uint64_t) D));
+        max_ = std::max<size_t>(max_, g_.exl3_class((int64_t) c)
+                                          ? (size_t) (2 * (uint64_t) x3_rg_[c] + (uint64_t) x3_rd_[c])
+                                          : (size_t) (2 * (uint64_t) gu_rb_[c] * (uint64_t) FF + (uint64_t) d_rb_[c] * (uint64_t) D));
     // The chunk-prefetch reader pool's O_DIRECT twin (measured 2.25 -> 4.65 GB/s on the scattered expert pattern).
     // STRATA_BLOB_DIRECT=0 keeps the buffered path; a filesystem that refuses O_DIRECT just leaves dfd_ = -1.
     const char* dv = std::getenv("STRATA_BLOB_DIRECT");
@@ -10492,13 +11103,26 @@ bool Ds41FileBlobs::open(std::string& err) {
                 if (f < 0) continue;
                 ++per[(size_t) f];
                 nb += shadow_blob(shf[(size_t) f].gu, shf[(size_t) f].d, D, FF);
-                was += shadow_blob(G.experts[(size_t) l].gu_type[(size_t) e], G.experts[(size_t) l].d_type[(size_t) e], D, FF);
+                if (G.experts[(size_t) l].gu_type[(size_t) e] != kDs41TypeExl3Sidecar)
+                    was += shadow_blob(G.experts[(size_t) l].gu_type[(size_t) e], G.experts[(size_t) l].d_type[(size_t) e], D, FF);
             }
         for (size_t f = 0; f < shf.size(); ++f)
             std::fprintf(stderr, "shadow: %d experts from %s as %s / %s%s\n", per[f], shf[f].path.c_str(), shadow_tname(shf[f].gu).c_str(),
                          shadow_tname(shf[f].d).c_str(), shf[f].dfd >= 0 ? "" : " (no O_DIRECT: buffered reads)");
         std::fprintf(stderr, "shadow: those experts %.2f GB (in the model file %.2f GB) - CHANGES OUTPUTS unless the sidecar is exact\n",
                      nb / 1e9, was / 1e9);
+    }
+    if (!x3.empty()) {   // the EXL3 sidecar, as the file after the model's shards and the shadow files
+        const int f = ds41_sys::open(x3_path.c_str(), O_RDONLY);
+        if (f < 0) { err = "cannot open " + x3_path; return false; }
+        ds41_sys::posix_fadvise(f, 0, 0, POSIX_FADV_RANDOM);
+        if (sfd_.size() != x3_tag) { err = "Ds41FileBlobs: EXL3 sidecar tag mismatch"; ds41_sys::close(f); return false; }
+        sfd_.push_back(f);
+        const int df = ds41_sys::open(x3_path.c_str(), O_RDONLY | O_DIRECT);   // -1 = buffered reads for it
+        sdfd_.push_back(df);
+        direct_ok_ = direct_ok_ && df >= 0;
+        std::fprintf(stderr, "exl3: sidecar opened as file %zu of %zu%s - %lld experts are EXL3\n", sfd_.size() - 1,
+                     sfd_.size(), df >= 0 ? "" : " (no O_DIRECT: buffered reads)", (long long) x3_experts_);
     }
     fd_ = sfd_[0];
     dfd_ = direct_ok_ ? sdfd_[0] : -1;
@@ -10508,6 +11132,11 @@ bool Ds41FileBlobs::open(std::string& err) {
     part_direct_ = !(pd && pd[0] == '0');
     uint64_t smax = 0;
     for (size_t c = 0; c < gu_rb_.size(); ++c) {
+        if (g_.exl3_class((int64_t) c)) {   // a record span, read whole (a part boundary can split one)
+            smax = std::max<uint64_t>(smax, x3_rg_[c]);
+            smax = std::max<uint64_t>(smax, x3_rd_[c]);
+            continue;
+        }
         smax = std::max<uint64_t>(smax, (uint64_t) gu_rb_[c] * (uint64_t) g_.n_ff);
         smax = std::max<uint64_t>(smax, (uint64_t) d_rb_[c] * (uint64_t) g_.n_embd);
     }
@@ -10636,6 +11265,7 @@ bool Ds41FileBlobs::open_mirror(const char* path, std::string& err, bool primary
 bool Ds41FileBlobs::build_mirror(const std::string& out, const std::vector<std::pair<int32_t, int32_t>>& order,
                                  uint64_t budget, std::string& err) const {
     if (fd_ < 0) { err = "source not open"; return false; }
+    if (x3_experts_ > 0) { err = "STRATA_EXL3 is set: unset it to build a mirror (it would copy trellis blobs as GGUF rows)"; return false; }
     uint64_t src = 0;
     if (!model_bytes(sfd_, src)) { err = "fstat"; return false; }
     std::vector<MirrorEnt> ent;
@@ -10827,6 +11457,7 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
     // (gate/up, down) pairs each get their own file: `out` for (to_gu, to_d), `out.g<gu>d<d>` for the others; `out.list`
     // holds the colon list to set STRATA_SHADOW / XOLOTL_SHADOW to.
     if (fd_ < 0) { err = "source not open"; return false; }
+    if (x3_experts_ > 0) { err = "STRATA_EXL3 is set: unset it to build a shadow (it would re-quantize trellis blobs as GGUF rows)"; return false; }
     if (sfd_.size() > 1) { err = "build from the plain model (a split GGUF or an active STRATA_SHADOW is not supported)"; return false; }
     const int64_t NL = g_.n_layers, NE = g_.n_experts, D = g_.n_embd, FF = g_.n_ff;
     // a target is a ggml type with a dequantizer, or Xolotl's own PTQ1_0 (143: shadow_ptq1_row + cpu::ptq1_0_dequant)
@@ -10848,6 +11479,27 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
     struct PMat { int64_t rows = 0, cols = 0; int wf = -1, sf = -1; int64_t wo = 0, so = 0; };
     std::vector<PMat> pm;
     std::vector<int> pfd;
+    // STRATA_SHADOW_LAYERS=a-b[,c-d...] (12 Dec 2026, Kintsugi band restores): only those layers' experts go into the
+    // sidecar (parent mode: only their matrices must be in the index / their shards present).  Unset = every layer.
+    std::vector<char> lsel((size_t) NL, 1);
+    if (const char* ls = std::getenv("STRATA_SHADOW_LAYERS"); ls && *ls) {
+        std::fill(lsel.begin(), lsel.end(), 0);
+        std::string spec(ls);
+        size_t pos = 0;
+        while (pos <= spec.size()) {
+            const size_t c = spec.find(',', pos);
+            const std::string tok = spec.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+            long a = -1, b = -1;
+            if (std::sscanf(tok.c_str(), "%ld-%ld", &a, &b) == 2 || (std::sscanf(tok.c_str(), "%ld", &a) == 1 && (b = a) >= 0)) {
+                if (a < 0 || b < a || b >= NL) { err = "STRATA_SHADOW_LAYERS: bad range " + tok; return false; }
+                for (long l = a; l <= b; ++l) lsel[(size_t) l] = 1;
+            } else { err = "STRATA_SHADOW_LAYERS: bad range " + tok; return false; }
+            if (c == std::string::npos) break;
+            pos = c + 1;
+        }
+    }
+    int64_t n_sel = 0;
+    for (char c : lsel) n_sel += c;
     const char* pidx = std::getenv("STRATA_SHADOW_PARENT");
     const bool parent = pidx && *pidx;
     if (parent) {
@@ -10867,7 +11519,7 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
         char wf[4096], sf[4096];
         size_t got = 0;
         while (std::fscanf(f, "%ld %ld %ld %ld %ld %4095s %ld %4095s %ld", &l, &e, &r, &R, &C, wf, &wo, sf, &so) == 9) {
-            if (l < 0 || l >= NL || e < 0 || e >= NE || r < 0 || r > 2) continue;
+            if (l < 0 || l >= NL || e < 0 || e >= NE || r < 0 || r > 2 || !lsel[(size_t) l]) continue;
             const bool ok = r < 2 ? (R == FF && C == D) : (R == D && C == FF);
             if (!ok || C % 32) { std::fclose(f); err = "parent index: matrix shape does not match this model"; return false; }
             PMat& m = pm[(size_t) ((l * NE + e) * 3 + r)];
@@ -10876,7 +11528,7 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
         }
         std::fclose(f);
         for (int fd : pfd) if (fd < 0) { err = "parent index: a shard does not open"; return false; }
-        if (got != (size_t) (NL * NE * 3)) { err = "parent index: " + std::to_string(got) + " of " + std::to_string(NL * NE * 3) + " matrices"; return false; }
+        if (got != (size_t) (n_sel * NE * 3)) { err = "parent index: " + std::to_string(got) + " of " + std::to_string(n_sel * NE * 3) + " matrices"; return false; }
         std::fprintf(stderr, "build-shadow: every expert from the parent FP4 (%s, %zu shards)\n", pidx, pfd.size());
     }
     struct Grp { int gu, d; std::string path; uint64_t stride = 0, data = 0; int fd = -1; std::vector<ShadowEnt> ent; };
@@ -10885,6 +11537,7 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
     std::vector<Job> jobs;
     for (int64_t l = 0; l < NL; ++l)
         for (int64_t e = 0; e < NE; ++e) {
+            if (!lsel[(size_t) l]) continue;
             const int c = g_.cls(l, e), sg = g_.cls_gu[(size_t) c], sd = g_.cls_d[(size_t) c];
             if (!parent && !in_from(sg) && !in_from(sd)) continue;
             if (!parent && skip && (size_t) (l * NE + e) < skip->size() && (*skip)[(size_t) (l * NE + e)]) continue;   // stays exact
@@ -11108,6 +11761,8 @@ bool Ds41FileBlobs::build_shadow(const std::string& out, const std::vector<int>&
 
 size_t Ds41FileBlobs::expert_bytes(int64_t l, int64_t e) const {
     const int c = g_.cls(l, e);
+    if (g_.exl3_class(c))
+        return (size_t) (2 * (uint64_t) x3_rg_[(size_t) c] + (uint64_t) x3_rd_[(size_t) c]);
     return (size_t) (2 * (uint64_t) gu_rb_[(size_t) c] * (uint64_t) g_.n_ff + (uint64_t) d_rb_[(size_t) c] * (uint64_t) g_.n_embd);
 }
 
@@ -11120,6 +11775,13 @@ size_t Ds41FileBlobs::blob_bytes(int64_t l) const {
 void Ds41FileBlobs::spans(int64_t l, int64_t e, Span s[3]) const {
     const size_t i = (size_t) (l * g_.n_experts + e);
     const int c = g_.cls(l, e);
+    if (g_.exl3_class(c)) {   // gate | up | down trellis records; up = gate's bytes, down its own
+        const uint64_t gb = (uint64_t) x3_rg_[(size_t) c], db = (uint64_t) x3_rd_[(size_t) c];
+        s[0] = {gate_off_[i], gb};
+        s[1] = {up_off_[i], gb};
+        s[2] = {down_off_[i], db};
+        return;
+    }
     const uint64_t gb = (uint64_t) gu_rb_[(size_t) c] * (uint64_t) g_.n_ff, db = (uint64_t) d_rb_[(size_t) c] * (uint64_t) g_.n_embd;
     s[0] = {gate_off_[i], gb};
     s[1] = {up_off_[i], gb};
@@ -11272,6 +11934,13 @@ std::vector<std::pair<int32_t, int32_t>> ds41_read_ranked(const std::string& pat
     in.read((char*) v.data(), (std::streamsize) (v.size() * 4));
     for (size_t i = 0; i + 1 < v.size(); i += 2) r.push_back({v[i], v[i + 1]});
     return r;
+}
+
+bool ds41_exl3_cpu_experts(cpu::ExpertPool& pool, int n, const uint8_t* const* blobs, const float* const* xs,
+                           float* const* outs, int n_embd, int n_ff, float lim) {
+    std::vector<X3CpuItem> items((size_t) std::max(0, n));
+    for (int i = 0; i < n; ++i) items[(size_t) i] = {blobs[i], xs[i], outs[i]};
+    return exl3_cpu_experts(pool, items, n_embd, n_ff, lim);
 }
 
 }  // namespace strata::v41

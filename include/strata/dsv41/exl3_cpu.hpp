@@ -22,6 +22,10 @@ struct Exl3Part {
     const uint16_t* suh = nullptr;   // FP16 bits [k]
     const uint16_t* svh = nullptr;   // FP16 bits [n]
     int k = 0, n = 0, K = 0;
+    /// Half-bits (xolotl S4c, 12 Dec 2026): 2*K, so an ODD value is a half-integer rate (1.5 / 2.5 / ... / 7.5, mul1
+    /// only; a position advances K-0.5 or K+0.5 bits by 0xAAAA).  0 = K is the rate.  The band kernels run an odd K2 on
+    /// a table-driven generic loop (the integer kernels' residue-class tricks assume a constant step).
+    int K2 = 0;
 };
 /// Whether a vector kernel runs here (AVX-512F/BW or AVX2 + FMA); the scalar one otherwise.
 bool exl3_cpu_vector();

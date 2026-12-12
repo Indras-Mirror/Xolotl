@@ -149,9 +149,16 @@ target_include_directories(ds41_engram_hot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(ds41_engram_hot PRIVATE Threads::Threads)
 # the routed-expert tier with per-expert format classes (fork of tools/ds4/ds4_moe; CPU flavour + CUDA flavour)
 if(TARGET strata_kernels_cpu AND TARGET ggml-cpu)
+    # S4c: the EXL3 routed experts' CPU kernels (Project Maya's mul1 byte sums, runtime AVX-512/AVX2 dispatch)
+    add_library(ds41_exl3_cpu STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/vendor/exl3_cpu.cpp)
+    target_include_directories(ds41_exl3_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_library(ds41_moe_cpu STATIC ${_v41_dir}/ds41_moe.cpp)
     target_include_directories(ds41_moe_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_v41_dir})
-    target_link_libraries(ds41_moe_cpu PUBLIC strata_kernels_cpu strata_artifact ggml ggml-base)
+    target_link_libraries(ds41_moe_cpu PUBLIC strata_kernels_cpu strata_artifact ggml ggml-base ds41_exl3_cpu)
+    # G1 (slice ds41-exl3-s4a): the STRATA_EXL3 sidecar parse/validate check with the engine's own parser, no GPU
+    add_executable(test_ds41_exl3 ${_v41_dir}/test_ds41_exl3.cpp)
+    target_include_directories(test_ds41_exl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_v41_dir})
+    target_link_libraries(test_ds41_exl3 PRIVATE ds41_moe_cpu)
     if(TARGET CUDA::cudart AND TARGET strata_kernels)
         # PTQ1_0 -> Q2_0 on the device (lossless): the prompt path's MMQ runs the ternary experts as Q2_0
         add_library(ds41_transcode STATIC ${_v41_dir}/ds41_transcode.cu)
@@ -163,9 +170,19 @@ if(TARGET strata_kernels_cpu AND TARGET ggml-cpu)
         add_executable(test_ds41_transcode ${_v41_dir}/test_ds41_transcode.cpp)
         target_include_directories(test_ds41_transcode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_v41_dir})
         target_link_libraries(test_ds41_transcode PRIVATE ds41_transcode strata_kernels_cpu ggml ggml-base CUDA::cudart)
+        # G2 (slice ds41-exl3-s4a): expert_grouped on the fixture's blobs vs its reference expert outputs, no model
+        add_executable(test_ds41_exl3_experts ${_v41_dir}/test_ds41_exl3_experts.cpp
+                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/core/exl3_ref.cpp)
+        target_include_directories(test_ds41_exl3_experts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_v41_dir})
+        target_link_libraries(test_ds41_exl3_experts PRIVATE ds41_moe_cpu strata_kernels CUDA::cudart)
+        # S4a dispatch: the real tier (Ds41FileBlobs overlay + Ds41MoeTier) decode T=1 and verify T=2 vs the oracle
+        add_executable(test_ds41_exl3_tier ${_v41_dir}/test_ds41_exl3_tier.cpp
+                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/core/exl3_ref.cpp)
+        target_include_directories(test_ds41_exl3_tier PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_v41_dir})
+        target_link_libraries(test_ds41_exl3_tier PRIVATE ds41_moe_cuda CUDA::cudart)
         target_include_directories(ds41_moe_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_v41_dir})
         target_link_libraries(ds41_moe_cuda PUBLIC strata_engine strata_kernels strata_kernels_cpu strata_artifact ggml
-                                                   ggml-base CUDA::cudart)
+                                                   ggml-base CUDA::cudart ds41_exl3_cpu)
         if(TARGET strata_mmq)
             target_compile_definitions(ds41_moe_cuda PRIVATE DS4_MOE_MMQ=1)
             target_link_libraries(ds41_moe_cuda PUBLIC strata_mmq)
