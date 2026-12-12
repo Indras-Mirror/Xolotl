@@ -147,7 +147,10 @@ class _Amd:
         self.hwmon = None
         if self.dev:
             try:
-                hw = sorted(os.listdir(os.path.join(self.dev, "hwmon")))
+                hw = sorted(
+                    os.listdir(os.path.join(self.dev, "hwmon")),
+                    key=lambda n: (int(n[5:]) if n.startswith("hwmon") and n[5:].isdigit() else sys.maxsize, n),
+                )
                 self.hwmon = os.path.join(self.dev, "hwmon", hw[0]) if hw else None
             except OSError:
                 pass
@@ -182,7 +185,7 @@ class _Amd:
     def _bdf(s):
         """True for a sysfs pci device name ("0000:03:00.0"); nothing is imported for it."""
         return (len(s) == 12 and s[4] == ":" and s[7] == ":" and s[10] == "." and s[11] in "01234567"
-                and all(c in "0123456789abcdef" for c in s[0:4] + s[5:7] + s[8:10]))
+                and all(c in "0123456789abcdefABCDEF" for c in s[0:4] + s[5:7] + s[8:10]))
 
     @staticmethod
     def _read(d, name):
@@ -219,16 +222,18 @@ class _Amd:
         for d in hops:
             g = self._gen(_Amd._read(d, "max_link_speed"))
             w = self._int(os.path.join(d, "max_link_width"))
-            read += 1 if (g is not None or w is not None) else 0
-            if g:
+            if w is not None and w <= 0:
+                w = None
+            if g is not None:
                 gens.append(g)
-            if w:
+            if w is not None:
                 widths.append(w)
+            if g is not None and w is not None:
+                read += 1
         own = self.dev or ""
         own_gen = self._gen(_Amd._read(own, "current_link_speed"))
-        whole = bool(hops) and read == len(hops)
-        gen = min(gens) if (whole and gens) else own_gen
-        width = min(widths) if (whole and widths) else self._int(os.path.join(own, "current_link_width"))
+        gen = min(gens) if (hops and len(gens) == len(hops)) else own_gen
+        width = min(widths) if (hops and len(widths) == len(hops)) else self._int(os.path.join(own, "current_link_width"))
         return {"pcie_gen": gen, "pcie_gen_max": gen, "pcie_own_gen": own_gen, "pcie_width": width,
                 "pcie_path": "%d/%d" % (read, len(hops))}
 
@@ -314,12 +319,15 @@ class _Metal:
             return []
         return [b for b in re.split(r"^\s*\+-o ", out, flags=re.M) if '"PerformanceStatistics"' in b]
 
+    def _valid_index(self, count: int) -> bool:
+        return isinstance(self.index, int) and not isinstance(self.index, bool) and 0 <= self.index < count
+
     def _block(self):
         b = self._blocks()
-        return b[self.index] if 0 <= self.index < len(b) else None
+        return b[self.index] if self._valid_index(len(b)) else None
 
     def ok(self):
-        return self.index < self.nodes
+        return self._valid_index(self.nodes)
 
     def name(self):
         return self._name
@@ -365,41 +373,48 @@ def windows_display_adapters(vendor=None) -> list:
         return []
     try:
         import winreg
-        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS)
+        root_ctx = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS)
     except OSError:
         return []
     out = []
-    i = 0
-    while True:
-        try:
-            sub = winreg.EnumKey(root, i)
-        except OSError:
-            break
-        i += 1
-        if not sub.isdigit():
-            continue
-        try:
-            k = winreg.OpenKey(root, sub)
-        except OSError:
-            continue
-
-        def val(name, k=k):
+    with root_ctx as root:
+        i = 0
+        while True:
             try:
-                return winreg.QueryValueEx(k, name)[0]
+                sub = winreg.EnumKey(root, i)
             except OSError:
-                return None
-        name = val("DriverDesc")
-        if not isinstance(name, str) or not name.strip():
-            continue
-        mem = val("HardwareInformation.qwMemorySize")
-        if mem is None:
-            mem = val("HardwareInformation.MemorySize")
-        if isinstance(mem, (bytes, bytearray)):
-            mem = int.from_bytes(bytes(mem[:8]), "little") if mem else None
-        out.append({"name": name.strip(), "provider": str(val("ProviderName") or ""), "driver": val("DriverVersion"),
-                    "vram_bytes": mem if isinstance(mem, int) and mem > 0 else None})
+                break
+            i += 1
+            if not sub.isdigit():
+                continue
+            try:
+                sub_ctx = winreg.OpenKey(root, sub)
+            except OSError:
+                continue
+            with sub_ctx as k:
+                def val(name, k=k):
+                    try:
+                        return winreg.QueryValueEx(k, name)[0]
+                    except OSError:
+                        return None
+                name = val("DriverDesc")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                mem = val("HardwareInformation.qwMemorySize")
+                if mem is None:
+                    mem = val("HardwareInformation.MemorySize")
+                if isinstance(mem, (bytes, bytearray)):
+                    mem = int.from_bytes(bytes(mem[:8]), "little") if mem else None
+                out.append({"name": name.strip(), "provider": str(val("ProviderName") or ""), "driver": val("DriverVersion"),
+                            "vram_bytes": mem if isinstance(mem, int) and mem > 0 else None})
     if vendor:
-        keys = {"amd": ("advanced micro devices", "amd", "radeon"), "nvidia": ("nvidia",), "intel": ("intel",)}[vendor]
+        keys = {
+            "amd": ("advanced micro devices", "amd", "radeon"),
+            "nvidia": ("nvidia",),
+            "intel": ("intel",),
+        }.get(str(vendor).strip().lower())
+        if not keys:
+            return []
         out = [a for a in out if any(s in (a["provider"] + " " + a["name"]).lower() for s in keys)]
     return out
 
@@ -419,7 +434,7 @@ def free_vram_mib(index=0, amd=False):
     r = g.read()
     if r.get("mem_total") is None or r.get("mem_used") is None:
         return None
-    return int((r["mem_total"] - r["mem_used"]) >> 20)
+    return max(0, int(r["mem_total"] - r["mem_used"])) >> 20
 
 
 # ------------------------------------------------------------------------------------------------ CPU / RAM
@@ -455,7 +470,8 @@ def _cpu_topology(root: str = "/sys/devices/system"):
         packages = set()
         for f in glob.glob(os.path.join(root, "cpu", "cpu[0-9]*", "topology", "physical_package_id")):
             try:
-                packages.add(open(f, encoding="utf-8").read().strip())
+                with open(f, encoding="utf-8") as fh:
+                    packages.add(fh.read().strip())
             except OSError:
                 continue
         nodes = len(glob.glob(os.path.join(root, "node", "node[0-9]*")))
@@ -468,14 +484,18 @@ def _cpu_name():
     if os.name == "nt":
         try:
             import winreg
-            k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
-            return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                return winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
         except OSError:
             pass
     elif os.path.exists("/proc/cpuinfo"):
-        for line in open("/proc/cpuinfo", encoding="utf-8", errors="replace"):
-            if line.startswith("model name"):
-                return line.split(":", 1)[1].strip()
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("model name"):
+                        return line.split(":", 1)[1].strip()
+        except OSError:
+            pass
     return platform.processor() or None
 
 
@@ -492,15 +512,16 @@ class _CpuRamFallback:
                 return idle.value, kern.value + user.value           # kernel time includes idle
             return None
         try:
-            f = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+            with open("/proc/stat", encoding="utf-8") as fh:
+                f = [int(x) for x in fh.readline().split()[1:]]
             return f[3] + f[4], sum(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError, IndexError):
             return None
 
     def cpu(self):
         cur = self._times()
         prev, self.prev = self.prev, cur
-        if not cur or not prev or cur[1] == prev[1]:
+        if not cur or not prev or cur[1] <= prev[1] or cur[0] < prev[0]:
             return None
         return max(0.0, min(100.0, 100.0 * (1 - (cur[0] - prev[0]) / (cur[1] - prev[1]))))
 
@@ -519,11 +540,12 @@ class _CpuRamFallback:
                 return m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys
             return None, None
         try:
-            info = dict(line.split(":", 1) for line in open("/proc/meminfo"))
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                info = dict(line.split(":", 1) for line in fh if ":" in line)
             total = int(info["MemTotal"].split()[0]) * 1024
             avail = int(info["MemAvailable"].split()[0]) * 1024
-            return total - avail, total
-        except (OSError, KeyError, ValueError):
+            return max(0, total - avail), total
+        except (OSError, KeyError, ValueError, IndexError):
             return None, None
 
 
@@ -539,7 +561,7 @@ class Telemetry:
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
-        idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
+        idx = list(gpu_indices) if gpu_indices else [gpu_index]
         self.gpus = [(i, gpu_reader(i, amd)) for i in idx]
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
@@ -562,11 +584,13 @@ class Telemetry:
         if win_amd is None and isinstance(self.gpu, _Metal) and self.gpu.ok():
             ws = metal_working_set()
             vram_total = ws >> 20 if ws else None
+        sockets, numa_nodes = _cpu_topology()
+        gpu_count = len(self.gpus) if self.gpu.ok() else (len(win_amd) if win_amd else 0)
         self.static = {
             "gpu_name": gpu_name,
             "gpu_vram_total_mib": (sum(c["vram_bytes"] for c in win_amd) >> 20
                                    if win_amd and all(c["vram_bytes"] for c in win_amd) else vram_total),
-            "gpu_count": len(self.gpus),
+            "gpu_count": gpu_count,
             # #1380: the AMD readings are the amdgpu driver's Linux sysfs files; a Windows AMD card has none yet, and the
             # dashboard said "not readable (NVML)" or showed empty tiles with no word why
             "gpu_note": ("no GPU load or VRAM readings for AMD cards on Windows yet (Linux reads them from the amdgpu "
@@ -575,8 +599,8 @@ class Telemetry:
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
-            "sockets": _cpu_topology()[0],
-            "numa_nodes": _cpu_topology()[1],
+            "sockets": sockets,
+            "numa_nodes": numa_nodes,
             "psutil": self.ps is not None,
         }
         self._disk_prev = None
@@ -593,12 +617,14 @@ class Telemetry:
             return None, None
         if c is None:   # psutil found no disk (a gVisor container, Windows with its disk counters off)
             return None, None
-        t = time.time()
+        t = time.monotonic()
         prev, self._disk_prev = self._disk_prev, (t, c.read_bytes, c.write_bytes)
         if prev is None or t <= prev[0]:
             return None, None
         dt = t - prev[0]
-        return (c.read_bytes - prev[1]) / dt / 2**20, (c.write_bytes - prev[2]) / dt / 2**20
+        read_mb = (c.read_bytes - prev[1]) / dt / 2**20 if c.read_bytes >= prev[1] else None
+        write_mb = (c.write_bytes - prev[2]) / dt / 2**20 if c.write_bytes >= prev[2] else None
+        return read_mb, write_mb
 
     def sample(self):
         s = {}
