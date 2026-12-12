@@ -86,6 +86,7 @@ struct Args {
     float abl_scale = 1.0f;
     int ds41_decode = 0;   // --ds41-decode N: the DS4.1 decode stack (see usage), N = spec_read top (0 = no spec reads)
     bool pf = false;
+    double pf_b = -1.0;   // --pf-b F: prefetch budget, experts per layer (default: the tier's 1.43)
     // --dspark SIDECAR: speculative decoding with ERNIE's DSpark drafter (docs/ernie/ERNIE_DSPARK_SPEC.md)
     std::string dspark, dspark_experts = "cpu";
     int dspark_block = 0;              // 0 = the sidecar's block_size (7)
@@ -127,6 +128,7 @@ void usage(std::FILE* out) {
         "                        passes, the next layer's router guessed on the residual (ErnieGraph::predict) ->\n"
         "                        spec_read of its top N file-tier experts (N=0: none); prints the guess's recall\n"
         "  --pf                  with --ds41-decode: also tier.prefetch (arena -> VRAM staging) of the guess\n"
+        "  --pf-b F              --pf with a budget of F experts per layer (default 1.43, at most 6)\n"
         "  --abl FILE            directional ablation at load (ErnieGraphConfig::abl_file); --abl-scale S (default 1)\n"
         "  --batch FILE          many prompts in one load: FILE = rendered chat texts separated by 0x1E (special\n"
         "                        tokens parsed, BOS added); each runs from position 0 (snapshot/restore)\n"
@@ -194,6 +196,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (f == "--stats") a.stats = true;
         else if (f == "--ds41-decode") { if (!(v = next())) return false; a.ds41_decode = std::max(0, std::atoi(v)) + 1; }
         else if (f == "--pf") a.pf = true;
+        else if (f == "--pf-b") { if (!(v = next())) return false; a.pf_b = std::atof(v); a.pf = true; }
         else if (f == "--dspark") { if (!(v = next())) return false; a.dspark = v; }
         else if (f == "--dspark-block") { if (!(v = next())) return false; a.dspark_block = std::atoi(v); }
         else if (f == "--dspark-noise") { if (!(v = next())) return false; a.dspark_noise = std::atoi(v); }
@@ -379,14 +382,43 @@ std::vector<float>* g_mh = nullptr;
 int g_mh_rows = 0;
 std::vector<int> g_mh_layers;
 
+/// ERNIE_PASS_PROF=1: host wall time of each one-token pass split by phase (predict / attn_router / tier / finish /
+/// logits); =2 also synchronizes the backend after every graph so each phase owns its GPU time (slower, attributable).
+const int g_pprof = [] { const char* e = std::getenv("ERNIE_PASS_PROF"); return e ? std::atoi(e) : 0; }();
+double g_pp[6] = {};   // begin, predict, attn_router, tier, finish, logits (ms, n == 1 passes only)
+int64_t g_pp_n = 0;
+struct PPClock {
+    bool on; ggml_backend_t be; std::chrono::steady_clock::time_point t;
+    PPClock(bool o, ggml_backend_t b) : on(o), be(b), t(std::chrono::steady_clock::now()) {}
+    void lap(int k) {
+        if (!on) return;
+        if (g_pprof >= 2) ggml_backend_synchronize(be);
+        const auto now = std::chrono::steady_clock::now();
+        g_pp[k] += std::chrono::duration<double, std::milli>(now - t).count();
+        t = now;
+    }
+};
+void print_pass_prof() {
+    if (!g_pprof || !g_pp_n) return;
+    const double tot = g_pp[0] + g_pp[1] + g_pp[2] + g_pp[3] + g_pp[4] + g_pp[5];
+    std::printf("pass prof (%s, %lld one-token passes, ms/tok): begin %.2f  predict %.2f  attn_router %.2f  tier %.2f  "
+                "finish %.2f  logits %.2f  = %.2f\n", g_pprof >= 2 ? "synced" : "async", (long long) g_pp_n,
+                g_pp[0] / g_pp_n, g_pp[1] / g_pp_n, g_pp[2] / g_pp_n, g_pp[3] / g_pp_n, g_pp[4] / g_pp_n,
+                g_pp[5] / g_pp_n, tot / g_pp_n);
+}
+
 bool run_pass(ErnieGraph& eg, Ds41MoeTier* tier, int il0, int il1, const int* tids, int n, int64_t pos0,
               std::vector<ErnieGraphTap>* all_taps, std::vector<float>* out_logits, std::string& err) {
+    PPClock pc(g_pprof && n == 1 && !all_taps, eg.backend());
+    if (pc.on) ++g_pp_n;
     if (!eg.begin(tids, n, (int) pos0)) { err = eg.last_error(); return false; }
+    pc.lap(0);
     const size_t nk = (size_t) eg.geom().n_used;
     std::vector<int32_t> ids((size_t) n * nk);
     std::vector<float> wts((size_t) n * nk);
     std::vector<float> routed;
     const bool want_taps = all_taps != nullptr;
+    const bool pred_next = g_ds41 && tier && n == 1;   // finish(il) also computes predict(il + 1)'s guess
     for (int il = il0; il < il1; ++il) {
         const float* fn_host = nullptr;
         std::vector<ErnieGraphTap> taps;
@@ -397,10 +429,12 @@ bool run_pass(ErnieGraph& eg, Ds41MoeTier* tier, int il0, int il1, const int* ti
             if (g_ds41 > 1) tier->spec_read(il, guess, std::min(g_ds41 - 1, (int) ErnieGraph::kPredK));
             if (g_pf) tier->prefetch(il, guess, ErnieGraph::kPredK);
         }
+        pc.lap(1);
         if (!eg.attn_router(il, ids.data(), wts.data(), &fn_host, want_taps ? &taps : nullptr)) {
             err = eg.last_error();
             return false;
         }
+        pc.lap(2);
         if (guessed)
             for (size_t k = 0; k < nk; ++k) {
                 ++g_pred_n;
@@ -408,7 +442,8 @@ bool run_pass(ErnieGraph& eg, Ds41MoeTier* tier, int il0, int il1, const int* ti
                     if (guess[j] == ids[k]) { ++g_pred_in16; g_pred_in8 += j < 8; break; }
             }
         if (dense || !tier) {
-            if (!eg.finish(il, nullptr, want_taps ? &taps : nullptr)) { err = eg.last_error(); return false; }
+            if (!eg.finish(il, nullptr, want_taps ? &taps : nullptr, pred_next)) { err = eg.last_error(); return false; }
+            pc.lap(4);
         } else {
             const int64_t L = eg.geom().n_latent;
             routed.assign((size_t) n * (size_t) L, 0.0f);
@@ -428,7 +463,9 @@ bool run_pass(ErnieGraph& eg, Ds41MoeTier* tier, int il0, int il1, const int* ti
                       " failed at layer " + std::to_string(il);
                 return false;
             }
-            if (!eg.finish(il, routed.data(), want_taps ? &taps : nullptr)) { err = eg.last_error(); return false; }
+            pc.lap(3);
+            if (!eg.finish(il, routed.data(), want_taps ? &taps : nullptr, pred_next)) { err = eg.last_error(); return false; }
+            pc.lap(4);
         }
         if (want_taps) all_taps->insert(all_taps->end(), taps.begin(), taps.end());
         if (g_mh)
@@ -448,6 +485,7 @@ bool run_pass(ErnieGraph& eg, Ds41MoeTier* tier, int il0, int il1, const int* ti
         out_logits->assign((size_t) eg.geom().vocab, 0.0f);
         if (!eg.logits(n - 1, 1, out_logits->data(), nullptr)) { err = eg.last_error(); return false; }
     }
+    pc.lap(5);
     return true;
 }
 
@@ -1152,6 +1190,7 @@ int main(int argc, char** argv) {
         tcfg.remote_device = a.remote_device;
         tcfg.remote_gib = a.remote_gib;
         if (a.pcie >= 0.0) tcfg.pcie_frac = a.pcie;
+        if (a.pf_b >= 0.0) tcfg.pf_b = a.pf_b;
         tier.reset(new Ds41MoeTier());
         if (!tier->init(gm, src.get(), tcfg, err)) { std::fprintf(stderr, "tier init: %s\n", err.c_str()); return 1; }
         if (!a.count_routes.empty()) {
@@ -1481,6 +1520,7 @@ int main(int argc, char** argv) {
     const auto t3 = std::chrono::steady_clock::now();
     const double decode_s = std::chrono::duration<double>(t3 - t2).count();
     print_stats("decode", a.n_predict);
+    print_pass_prof();
     if (drafter && !a.quiet) drafter_report(*drafter);
     if (g_pred_n > 0 && !a.quiet)
         std::printf("predict: %lld routed, %.1f %% in the guessed top 8, %.1f %% in the top 16\n", (long long) g_pred_n,

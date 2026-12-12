@@ -96,7 +96,9 @@ public:
     bool attn_router(int il, int * ids, float * wts, const float ** fn_host, std::vector<ErnieGraphTap> * taps = nullptr);
     /// routed_sum: n * latent_length floats (ignored, may be null, on the leading dense block), the tier's weighted
     /// sum of the selected experts' SiTU-GLU outputs in the latent space.
-    bool finish(int il, const float * routed_sum, std::vector<ErnieGraphTap> * taps = nullptr);
+    /// predict_next: also compute predict(il + 1)'s guess in the same graph (ERNIE_FUSE_PREDICT=0 turns it off), so the
+    /// following predict(il + 1) only reads it back.  The guess is the same either way.
+    bool finish(int il, const float * routed_sum, std::vector<ErnieGraphTap> * taps = nullptr, bool predict_next = false);
 
     /// Guessed top kPredK experts of MoE layer il from the current residual (call after finish(il-1), before
     /// attn_router(il)): the LAST pass column's guess, for Ds41MoeTier::prefetch / spec_read.  False on a dense layer.

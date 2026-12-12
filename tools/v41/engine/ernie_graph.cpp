@@ -217,6 +217,7 @@ struct ErnieGraph::Impl {
     std::vector<float> host_fn, host_wts;
     std::vector<int32_t> host_ids;
     std::vector<int32_t> host_pred;
+    int pred_ready = -1;   // finish(il, .., predict_next) already computed predict(il + 1) into o_pred
 
     // ---- graphs
     ggml_context * gctx = nullptr;
@@ -837,6 +838,7 @@ bool ErnieGraph::begin(const int * tids, int np, int p0) {
     if ((int64_t) p0 + np > im.cfg.ctx_max) { im.err = "pass past ctx_max"; return false; }
     im.pos0 = p0;
     im.n = np;
+    im.pred_ready = -1;
 
     // ---- the residual: the token embedding replicated over the HC streams; pre = one-hot (make_identity_pre_mix)
     size_t es = 0;
@@ -1352,11 +1354,10 @@ static ggml_cgraph * build_attn(ErnieGraph::Impl & im, ggml_context * gc, int il
 // selection bias, top kPredK.  The DS4.1 engine's finish_predict trick (the attention changes the residual a little,
 // so the guess is usually the true top-k plus neighbours); its ids feed Ds41MoeTier::prefetch / spec_read only and
 // never change any output.
-static ggml_cgraph * build_predict(ErnieGraph::Impl & im, ggml_context * gc, int il) {
+// predict(il)'s ops on x [D, HC, n] (layer il-1's output): the cpy of the guessed top kPredK into o_pred
+static ggml_tensor * predict_ops(ErnieGraph::Impl & im, ggml_context * gc, ggml_tensor * x, int il) {
     B b { &im, gc, nullptr };
-    const int64_t D = im.D, HC = im.HC, n = im.n;
-    ggml_cgraph * gf = ggml_new_graph_custom(gc, 1024, false);
-    ggml_tensor * x = ggml_view_3d(gc, im.x_state, D, HC, n, im.x_state->nb[1], im.x_state->nb[2], 0);
+    const int64_t D = im.D, n = im.n;
     ggml_tensor * f_pre = nullptr, * f_post = nullptr, * f_comb = nullptr;
     hc_mixes(im, gc, x, im.BL(il, "hc_ffn_fn.weight"), im.BL(il, "hc_ffn_scale.weight"),
              im.BL(il, "hc_ffn_base.weight"), &f_pre, &f_post, &f_comb, b, "pred_pre", "pred_post");
@@ -1367,14 +1368,22 @@ static ggml_cgraph * build_predict(ErnieGraph::Impl & im, ggml_context * gc, int
     ggml_tensor * sel = ggml_add(gc, ggml_add(gc, ggml_sigmoid(gc, ernie_mm(gc, r0, fn)), ggml_sigmoid(gc, ernie_mm(gc, r1, fn))),
                                  im.BL(il, "exp_probs_b.bias"));
     ggml_tensor * ids = ggml_argsort_top_k(gc, sel, (int) ErnieGraph::kPredK);
-    ggml_build_forward_expand(gf, ggml_cpy(gc, ids, b.cols2(im.o_pred, ErnieGraph::kPredK, n, 0)));
+    return ggml_cpy(gc, ids, b.cols2(im.o_pred, ErnieGraph::kPredK, n, 0));
+}
+
+static ggml_cgraph * build_predict(ErnieGraph::Impl & im, ggml_context * gc, int il) {
+    const int64_t D = im.D, HC = im.HC, n = im.n;
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, 1024, false);
+    ggml_tensor * x = ggml_view_3d(gc, im.x_state, D, HC, n, im.x_state->nb[1], im.x_state->nb[2], 0);
+    ggml_build_forward_expand(gf, predict_ops(im, gc, x, il));
     return gf;
 }
 
-static ggml_cgraph * build_finish(ErnieGraph::Impl & im, ggml_context * gc, int il, std::vector<ggml_tensor *> * taps) {
+static ggml_cgraph * build_finish(ErnieGraph::Impl & im, ggml_context * gc, int il, std::vector<ggml_tensor *> * taps,
+                                  int pred_il = -1) {
     B b { &im, gc, taps };
     const int64_t D = im.D, HC = im.HC, n = im.n, LAT = im.LAT;
-    ggml_cgraph * gf = ggml_new_graph_custom(gc, 256, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(gc, pred_il >= 0 ? 1024 : 256, false);
     const bool dense = il < im.g.dense_lead;
     ggml_tensor * se = ggml_view_2d(gc, im.shexp, D, n, im.shexp->nb[1], 0);
     ggml_tensor * out = se;
@@ -1391,6 +1400,8 @@ static ggml_cgraph * build_finish(ErnieGraph::Impl & im, ggml_context * gc, int 
                                         ggml_view_3d(gc, im.comb_f, HC, HC, n, im.comb_f->nb[1], im.comb_f->nb[2], 0));
     b.tap("l_last-" + std::to_string(il), x);
     ggml_build_forward_expand(gf, ggml_cpy(gc, x, ggml_view_3d(gc, im.x_state, D, HC, n, im.x_state->nb[1], im.x_state->nb[2], 0)));
+    // the next layer's guess on the same values predict() would read from x_state (one graph, no extra launch / sync)
+    if (pred_il >= 0) ggml_build_forward_expand(gf, predict_ops(im, gc, x, pred_il));
     if (taps) for (ggml_tensor * t : *taps) ggml_build_forward_expand(gf, t);
     return gf;
 }
@@ -1489,8 +1500,11 @@ bool ErnieGraph::attn_router(int il, int * ids, float * wts, const float ** fn_h
     return true;
 }
 
-bool ErnieGraph::finish(int il, const float * routed_sum, std::vector<ErnieGraphTap> * taps) {
+bool ErnieGraph::finish(int il, const float * routed_sum, std::vector<ErnieGraphTap> * taps, bool predict_next) {
     Impl & im = *p_;
+    static const bool fuse_on = env_on("ERNIE_FUSE_PREDICT", true);
+    const int pred_il = (predict_next && fuse_on && !taps && il + 1 < im.nl && il + 1 >= im.g.dense_lead) ? il + 1 : -1;
+    im.pred_ready = -1;
     if (im.n < 1) { im.err = "no pass: call begin() first"; return false; }
     const bool dense = il < im.g.dense_lead;
     if (!dense) {
@@ -1507,17 +1521,18 @@ bool ErnieGraph::finish(int il, const float * routed_sum, std::vector<ErnieGraph
         ggml_context * gc = ggml_init(p);
         gf = build_finish(im, gc, il, &tp);
     } else {
-        const Impl::GKey key { il, dense ? 3 : 2, 0, im.n };
+        const Impl::GKey key { il, pred_il >= 0 ? 9 : dense ? 3 : 2, 0, im.n };
         auto it = im.graphs.find(key);
         if (it == im.graphs.end()) {
             if (!im.gctx_room()) im.reset_graphs();
             it = im.graphs.find(key);
-            if (it == im.graphs.end()) it = im.graphs.emplace(key, build_finish(im, im.gctx, il, nullptr)).first;
+            if (it == im.graphs.end()) it = im.graphs.emplace(key, build_finish(im, im.gctx, il, nullptr, pred_il)).first;
         }
         gf = it->second;
         cached = true;
     }
     if (!im.compute(gf, cached)) return false;
+    if (pred_il >= 0) im.pred_ready = pred_il;
     read_taps(tp, taps);
     return true;
 }
@@ -1526,16 +1541,33 @@ bool ErnieGraph::predict(int il, int * top) {
     Impl & im = *p_;
     if (im.n < 1) { im.err = "no pass: call begin() first"; return false; }
     if (il < im.g.dense_lead || il >= im.nl) return false;   // no router there: nothing to guess
-    const Impl::GKey key { il, 6, 0, im.n };
-    auto it = im.graphs.find(key);
-    if (it == im.graphs.end()) {
-        if (!im.gctx_room()) im.reset_graphs();
-        it = im.graphs.find(key);
-        if (it == im.graphs.end()) it = im.graphs.emplace(key, build_predict(im, im.gctx, il)).first;
+    // ERNIE_PRED_CHECK=1: also run the standalone predict graph after a fused one and count guesses that differ (test)
+    static const bool pred_check = env_on("ERNIE_PRED_CHECK", false);
+    static int64_t chk_n = 0, chk_bad = 0;
+    std::vector<int32_t> fused;
+    if (pred_check && im.pred_ready == il) {
+        fused.resize(kPredK);
+        ggml_backend_tensor_get(im.o_pred, fused.data(), (size_t) (im.n - 1) * kPredK * 4, (size_t) kPredK * 4);
+        im.pred_ready = -1;
     }
-    if (!im.compute(it->second, true)) return false;
+    if (im.pred_ready != il) {
+        const Impl::GKey key { il, 6, 0, im.n };
+        auto it = im.graphs.find(key);
+        if (it == im.graphs.end()) {
+            if (!im.gctx_room()) im.reset_graphs();
+            it = im.graphs.find(key);
+            if (it == im.graphs.end()) it = im.graphs.emplace(key, build_predict(im, im.gctx, il)).first;
+        }
+        if (!im.compute(it->second, true)) return false;
+    }
+    im.pred_ready = -1;
     ggml_backend_tensor_get(im.o_pred, im.host_pred.data(), (size_t) (im.n - 1) * kPredK * 4, (size_t) kPredK * 4);
     std::memcpy(top, im.host_pred.data(), (size_t) kPredK * 4);
+    if (!fused.empty()) {
+        ++chk_n;
+        if (std::memcmp(fused.data(), top, (size_t) kPredK * 4) != 0) ++chk_bad;
+        if ((chk_n & 1023) == 0) std::fprintf(stderr, "pred check: %lld fused guesses, %lld differ\n", (long long) chk_n, (long long) chk_bad);
+    }
     return true;
 }
 
