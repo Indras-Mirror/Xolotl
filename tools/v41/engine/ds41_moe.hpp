@@ -703,4 +703,10 @@ private:
 bool ds41_moe_cpu_expert(const cpu::NativeFmt& f, int64_t n_embd, int64_t n_ff, const uint8_t* blob,
                         const float* x, float* out, cpu::ExpertPool& pool);
 
+/// S4c: n STRATA_EXL3 trellis experts on the CPU pool, item i = blobs[i] (gate | up | down records) applied to the f32
+/// row xs[i] -> outs[i] (n_embd floats, unweighted), the DS4 clamp `lim` on the SwiGLU.  The engine's CPU lane (decode
+/// and verify windows) runs exactly this.  false: a blob is not a mul1 EXL3 record set of this geometry.
+bool ds41_exl3_cpu_experts(cpu::ExpertPool& pool, int n, const uint8_t* const* blobs, const float* const* xs,
+                           float* const* outs, int n_embd, int n_ff, float lim);
+
 }  // namespace strata::v41

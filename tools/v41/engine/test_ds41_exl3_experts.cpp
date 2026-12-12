@@ -204,7 +204,21 @@ int main(int argc, char** argv) {
         }
         const double rel = den > 0 ? num / den : (num > 0 ? 1.0 : 0.0);
         const double rel_orig = iden > 0 ? inum / iden : 0.0;
-        const bool ok = rel <= 2e-3;
+        // S4c: the CPU lane (ds41_exl3_cpu_experts, one item per row) vs the same reconstruct reference
+        static strata::kernels::cpu::ExpertPool pool;
+        std::vector<float> cpu_y((size_t) rows * D);
+        std::vector<const uint8_t*> cb((size_t) rows, blob.data());
+        std::vector<const float*> cx((size_t) rows);
+        std::vector<float*> co((size_t) rows);
+        for (int64_t i = 0; i < rows; ++i) { cx[(size_t) i] = x.f32.data() + i * D; co[(size_t) i] = cpu_y.data() + i * D; }
+        const bool cpu_ran = strata::v41::ds41_exl3_cpu_experts(pool, (int) rows, cb.data(), cx.data(), co.data(), (int) D,
+                                                                (int) FF, limit);
+        double cn = 0;
+        for (size_t i = 0; i < cpu_y.size(); ++i) cn += std::fabs((double) cpu_y[i] - (double) y_or[i]);
+        const double crel = den > 0 ? cn / den : 1.0;
+        const bool ok = rel <= 2e-3 && cpu_ran && crel <= 2e-3;
+        std::printf("  expert %lld CPU lane: rel L1 vs reconstruct %.3e%s\n", (long long) e.expert, crel,
+                    cpu_ran ? "" : " (REFUSED the blob)");
         if (const char* gd = std::getenv("STRATA_EXL3_G2_DUMP")) {   // the engine's rows, for an external diff
             std::snprintf(path, sizeof path, "%s/expert_%03lld_engine.f32", gd, (long long) e.expert);
             std::FILE* gf = std::fopen(path, "wb");

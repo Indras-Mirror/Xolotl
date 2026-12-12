@@ -144,6 +144,65 @@ void band_scalar(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, 
         }
 }
 
+// Half-integer rates (xolotl S4c): the ring ends come from the prefix sum of the per-position steps (K2/2 or K2/2 + 1 by
+// bit p%16 of 0xAAAA; exllamav3 bits_k), the ring is R = S(255) bits = 4*K2 words; otherwise band_scalar's loop.  The
+// window of position p ends at b1 = S(p) + R (a whole ring on, so b1 - 16 >= 0), as make_rowtab's (p + 1 + 256) K.
+struct GenTab {
+    int32_t i0[256] = {}, i1[256] = {}, sr[256] = {};   // indexed r * 16 + c
+};
+GenTab make_gentab(int K2) {
+    GenTab t{};
+    const int ka = K2 / 2;
+    int S[256];
+    int acc = 0;
+    for (int p = 0; p < 256; ++p) {
+        acc += (K2 & 1) ? ka + (int) ((0xAAAAu >> (p & 15)) & 1u) : ka;
+        S[p] = acc;
+    }
+    const int R = acc, W = R / 32;
+    for (int p = 0; p < 256; ++p) {
+        const int lane = p >> 3, j = p & 7;
+        const int r = (lane & 3) * 2 + (j & 1) + 8 * ((j >> 1) & 1);
+        const int c = (lane >> 2) + 8 * (j >> 2);
+        const int b1 = S[p] + R;
+        t.i0[r * 16 + c] = ((b1 - 16) >> 5) % W;
+        t.i1[r * 16 + c] = ((b1 - 1) >> 5) % W;
+        t.sr[r * 16 + c] = (((b1 - 1) >> 5) + 1) * 32 - b1;
+    }
+    return t;
+}
+const GenTab& gentab(int K2) {
+    static const std::array<GenTab, 17> tabs = [] {
+        std::array<GenTab, 17> a{};
+        for (int k2 = 2; k2 <= 16; ++k2) a[(size_t) k2] = make_gentab(k2);
+        return a;
+    }();
+    return tabs[(size_t) K2];
+}
+void band_generic(const Exl3Part& m, int K2, const float* xh, int tc0, int ks0, int ks1, float* acc /* 128 */) {
+    const GenTab& T = gentab(K2);
+    const int W = 4 * K2, ld = m.n / 16;
+    for (int i = 0; i < 128; ++i) acc[i] = 0.0f;
+    for (int ks = ks0; ks < ks1; ++ks)
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t* w = m.trellis + ((size_t) ks * ld + tc0 + t) * W;
+            float* at = acc + t * 16;
+            for (int r = 0; r < 16; ++r) {
+                const float xv = xh[ks * 16 + r];
+                const int32_t* i0 = T.i0 + r * 16;
+                const int32_t* i1 = T.i1 + r * 16;
+                const int32_t* sr = T.sr + r * 16;
+                for (int c = 0; c < 16; ++c) {
+                    const uint64_t a = w[i0[c]], b = w[i1[c]];
+                    const uint32_t st = (uint32_t) (((a << 32) | b) >> sr[c]) & 0xffffu;
+                    const uint32_t x = st * kMul1;
+                    const int sb = (int) ((x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + (x >> 24));
+                    at[c] += (float) sb * xv;
+                }
+            }
+        }
+}
+
 // band_gemm's chunk of inputs (see below); outside the x86 section, as exl3_cpu_gemm_scratch() sizes by it on any CPU
 constexpr int kGemmK = 256;
 
@@ -1115,6 +1174,10 @@ void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int k
 
 void band_acc_tier(int tier, const Exl3Part& m, const float* xh, int c0, int ks0, int ks1, float* acc) {
     const int tc0 = c0 / 16;
+    if (m.K2 > 0 && (m.K2 & 1)) {   // a half-integer rate (xolotl S4c)
+        band_generic(m, m.K2, xh, tc0, ks0, ks1, acc);
+        return;
+    }
     switch (m.K) {
         case 1: band_on<1>(tier, m, xh, tc0, ks0, ks1, acc); break;
         case 2: band_on<2>(tier, m, xh, tc0, ks0, ks1, acc); break;

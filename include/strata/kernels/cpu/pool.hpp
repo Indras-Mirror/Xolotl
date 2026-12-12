@@ -36,6 +36,7 @@
 #include <memory>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -273,6 +274,10 @@ public:
     /// outputs are its bits.  A batch of mixed n_embd/n_ff runs one job at a time, like the one call.
     void run_split_multi_native_half(const NativeFmt& f, ExpertJobMulti* jobs, int n, int half, const int* slots);
     static constexpr int kMaxSplitMulti = 96;
+    /// Generic phase (S4c, 12 Dec 2026): f(i) for every i < n_tasks across the workers (and the host thread when it
+    /// works), returning when all are done.  Tasks must be independent; no NUMA slicing.  For kernels the pool has no
+    /// mode of its own (the EXL3 CPU lane of ds41_moe).
+    void run_tasks(const std::function<void(int)>& f, int n_tasks);
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -379,7 +384,8 @@ private:
     std::vector<std::thread> threads_;
     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
     // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts
-    int mode_ = 0;
+    int mode_ = 0;   // (-1: run_tasks' generic phase, fn_)
+    const std::function<void(int)>* fn_ = nullptr;
     int parts_a_ = 1, parts_b_ = 1;
     struct SplitBuf {
         alignas(64) float ff[FF];

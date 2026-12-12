@@ -14,6 +14,7 @@
 #include "ggml.h"   // ggml_row_size / ggml_type_name / quantize (the expert sidecar, --build-shadow)
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/ptq1_0.hpp"
+#include "strata/dsv41/exl3_cpu.hpp"   // S4c: STRATA_EXL3 routed experts on the CPU pool (Project Maya's mul1 byte-sum kernels)
 #if defined(DS4_MOE_CUDA)
 #include "strata/kernels/exl3.hpp"   // STRATA_EXL3: the routed-expert trellis kernels (expert_grouped; CUDA only)
 #endif
@@ -118,6 +119,94 @@ constexpr int kMetaSites = 3;   ///< gpu_run's grouped-launch sites: the VRAM hi
 constexpr int kMetaClsMax = 64;  ///< fixed per-class metadata slots (slice B): DS4's 9 native + STRATA_EXL3's pseudo classes
                                  ///< (<= 36 (K_gu,K_dn) pairs at the allocator's six rungs; 3 sites x 64 x ~192 B < 64 KiB)
 constexpr int kBatch = 512;    ///< a `ds4routes.bin` ubatch, in tokens (what route_probe tokenises)
+
+/// S4c (12 Dec 2026): STRATA_EXL3 routed experts on the CPU pool.  One item = one trellis expert blob (gate | up | down
+/// records, the sidecar layout: 16-byte header {"EXL3", u16 K, u16 cb, u32 k, u32 n}, suh f16[k], svh f16[n], trellis,
+/// padded to 256 B) applied to one f32 activation row -> out (n_embd floats, unweighted, like a native job).  Phase 1 =
+/// the gate/up bands (128 outputs each) of every item across the pool, then the DS4 clamp + SwiGLU on this thread,
+/// phase 2 = the down bands.  f32 throughout (the card rounds xh and the down input to fp16), so the bits differ from
+/// the card's within the kernels' rounding.  false: a record header is not a mul1 EXL3 record of this geometry.
+struct X3CpuItem {
+    const uint8_t* blob;
+    const float* x;
+    float* out;
+};
+[[maybe_unused]] bool exl3_cpu_experts(cpu::ExpertPool& pool, const std::vector<X3CpuItem>& items, int H, int FF,
+                                       float lim) {
+    namespace kc = strata::dsv41k::cpu;
+    const int ni = (int) items.size();
+    if (ni == 0) return true;
+    if (H % 128 || FF % 128) return false;
+    static std::atomic<int64_t> x3_items{0};
+    if (x3_items.fetch_add(ni) == 0)
+        std::fprintf(stderr, "ds41_moe: STRATA_EXL3: the CPU lane runs trellis experts (S4c, %s kernels)\n",
+                     kc::exl3_cpu_tier() == 2 ? "AVX-512" : kc::exl3_cpu_tier() == 1 ? "AVX2" : "scalar");
+    std::vector<std::array<kc::Exl3Part, 3>> P((size_t) ni);
+    for (int i = 0; i < ni; ++i) {
+        size_t off = 0;
+        for (int r = 0; r < 3; ++r) {
+            const uint8_t* b = items[(size_t) i].blob + off;
+            uint16_t K = 0, cb = 0;
+            uint32_t k = 0, n = 0;
+            std::memcpy(&K, b + 4, 2);
+            std::memcpy(&cb, b + 6, 2);
+            std::memcpy(&k, b + 8, 4);
+            std::memcpy(&n, b + 12, 4);
+            const uint32_t wk = r < 2 ? (uint32_t) H : (uint32_t) FF, wn = r < 2 ? (uint32_t) FF : (uint32_t) H;
+            if (std::memcmp(b, "EXL3", 4) != 0 || cb != 2 || k != wk || n != wn || K < 2 || K > 16) return false;
+            kc::Exl3Part& q = P[(size_t) i][(size_t) r];
+            q.suh = (const uint16_t*) (b + 16);
+            q.svh = (const uint16_t*) (b + 16 + 2 * (size_t) k);
+            q.trellis = (const uint32_t*) (b + 16 + 2 * (size_t) k + 2 * (size_t) n);
+            q.k = (int) k;
+            q.n = (int) n;
+            q.K2 = (int) K;      // the header's rate field is in half-bits (k2 = 2K: 3 = 1.5 bits)
+            q.K = (int) K / 2;   // the integer kernels' K (an odd K2 runs the generic half-integer loop)
+            const size_t rb = 16 + 2 * (size_t) k + 2 * (size_t) n + 2 * (size_t) (k / 16) * (size_t) (n / 16) * (size_t) (8 * K);
+            // (record_bytes: tile_u16 = 8 * k2 u16 words = 4 * k2 u32 words - 16K for integer K, 16 KA + 8 half-integer)
+            off += (rb + 255) & ~(size_t) 255;
+        }
+    }
+    static thread_local std::vector<float> xh, z, xhd, xs, xsd;
+    xh.resize((size_t) ni * 2 * (size_t) H);
+    z.resize((size_t) ni * 2 * (size_t) FF);
+    xhd.resize((size_t) ni * (size_t) FF);
+    xs.resize((size_t) ni * 2);
+    xsd.resize((size_t) ni);
+    for (int i = 0; i < ni; ++i)
+        for (int r = 0; r < 2; ++r)
+            xs[(size_t) (2 * i + r)] = kc::exl3_cpu_prepare(P[(size_t) i][(size_t) r], items[(size_t) i].x,
+                                                            xh.data() + (size_t) (2 * i + r) * H);
+    const int GBn = FF / 128, DBn = H / 128;
+    // (the buffers are this thread's thread_locals: the pool's workers get plain pointers - naming a thread_local inside
+    // the lambdas would read each worker's own, empty, copy)
+    float* const XH = xh.data();
+    float* const Z = z.data();
+    float* const XHD = xhd.data();
+    const float* const XS = xs.data();
+    const float* const XSD = xsd.data();
+    const std::function<void(int)> f1 = [&, XH, Z, XS](int t) {
+        const int i = t / (2 * GBn), r = (t / GBn) % 2, b = t % GBn;
+        kc::exl3_cpu_band(P[(size_t) i][(size_t) r], XH + (size_t) (2 * i + r) * H, XS[2 * i + r], b * 128,
+                          Z + (size_t) (2 * i + r) * FF + (size_t) b * 128);
+    };
+    pool.run_tasks(f1, ni * 2 * GBn);
+    for (int i = 0; i < ni; ++i) {
+        float* g = z.data() + (size_t) (2 * i) * FF;
+        const float* u = g + FF;
+        for (int c = 0; c < FF; ++c) {   // the card's exp_mid: gate <= L, |up| <= L (+inf: unchanged)
+            const float gc = std::fmin(g[c], lim), uc = std::fmin(std::fmax(u[c], -lim), lim);
+            g[c] = gc / (1.0f + std::exp(-gc)) * uc;
+        }
+        xsd[(size_t) i] = kc::exl3_cpu_prepare(P[(size_t) i][2], g, xhd.data() + (size_t) i * FF);
+    }
+    const std::function<void(int)> f2 = [&, XHD, XSD](int t) {
+        const int i = t / DBn, b = t % DBn;
+        kc::exl3_cpu_band(P[(size_t) i][2], XHD + (size_t) i * FF, XSD[i], b * 128, items[(size_t) i].out + (size_t) b * 128);
+    };
+    pool.run_tasks(f2, ni * DBn);
+    return true;
+}
 
 [[maybe_unused]] double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -5683,13 +5772,7 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         // CPU expert i's pool job (its class's activation quantized first, once per distinct format); its class
         auto job_for = [&](int i, cpu::ExpertJobMulti& j) -> int {
             const int c = im.g.cls(layer, ids6[cpu_keep[i]]);
-            if (im.g.exl3_class(c)) {   // REFUSE (S4a): the CPU lane has no EXL3 kernel; never compute garbage
-                std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld expert %d (class %d) reached the CPU pool - "
-                                     "S4a has no CPU EXL3 lane; keep the EXL3 experts VRAM/PCIe/file-tier resident\n",
-                             (long long) layer, ids6[cpu_keep[i]], c);
-                exl3_cpu = true;
-                return -1;
-            }
+            if (im.g.exl3_class(c)) return -2;   // S4c: a trellis expert - the EXL3 CPU lane (pool_batch) runs it
             const cpu::NativeFmt& fc = im.fl[(size_t) c];
             if (cpu::q2_native_kernels(fc.gu_type)) {
                 if (!q2_done) { cpu::act_quant_any(gp.h_x, (int) fc.n_embd, im.actq); q2_done = true; }
@@ -5715,11 +5798,16 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         auto pool_batch = [&](const int* which, int nw) {
             const double c0 = now_ms();
             int nj = 0, first_c = -1;   // the pool's jobs: every CPU expert the card does not run (STRATA_AA_FILEG)
+            std::vector<X3CpuItem> x3;   // S4c: the trellis experts among them
             for (int w = 0; w < nw; ++w) {
                 const int i = which[w];
                 if (!cpu_k[cpu_keep[i]]) continue;
                 const int c = job_for(i, im.jobs[(size_t) nj]);
-                if (c < 0) continue;   // EXL3: refused (job_for warns); the call fails below
+                if (c == -2) {
+                    x3.push_back({held[(size_t) i], gp.h_x, im.parts.data() + (size_t) cpu_keep[i] * H});
+                    continue;
+                }
+                if (c < 0) continue;
                 ++nj;
                 if (first_c < 0) first_c = c;
             }
@@ -5728,6 +5816,11 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             const int64_t b0 = pl.multi_bytes;
             const double r0 = now_ms();
             if (nj > 0) im.pool->run_split_multi_native(im.fl[(size_t) first_c], im.jobs.data(), nj);
+            if (!x3.empty() && !exl3_cpu_experts(*im.pool, x3, (int) H, (int) im.g.n_ff, gp.gl.swiglu_limit)) {
+                std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld: a CPU-lane expert blob is not a mul1 EXL3 record of "
+                                     "this geometry\n", (long long) layer);
+                exl3_cpu = true;
+            }
             pool_ms += now_ms() - c0;
             if (prof) {   // DS4_TIER_PROF: the pool's own phases + bytes, for tier_prof_print's weight-read rate
                 g_pool_prof[0] += pl.ms_multi_gu - g0; g_pool_prof[1] += pl.ms_multi_q - q0;
@@ -5744,11 +5837,12 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
             const double c0 = now_ms();
             const int i = fi[(size_t) q];
             int c = im.g.cls(layer, ids6[cpu_keep[i]]);
-            if (im.g.exl3_class(c)) {   // REFUSE (S4a): no native half kernels for a trellis blob
-                if (!exl3_cpu)
-                    std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld expert %d (class %d) reached the CPU "
-                                         "half path - refusing (S4a)\n", (long long) layer, ids6[cpu_keep[i]], c);
-                exl3_cpu = true;
+            if (im.g.exl3_class(c)) {   // S4c: no half kernels for a trellis blob - the whole expert once all its parts are home
+                if (half == 1) {
+                    const std::vector<X3CpuItem> one{{held[(size_t) i], gp.h_x, im.parts.data() + (size_t) cpu_keep[i] * H}};
+                    if (!exl3_cpu_experts(*im.pool, one, (int) H, (int) im.g.n_ff, gp.gl.swiglu_limit)) exl3_cpu = true;
+                    pool_ms += now_ms() - c0;
+                }
                 return;
             }
             if (half == 0) c = job_for(i, fjob[(size_t) q]);
@@ -7164,6 +7258,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
     };
     auto run_cpu_pool = [&]() {
         int nj = 0, ns = 0;
+        std::vector<X3CpuItem> x3;   // S4c: the trellis experts' entries
         { int nc = 0; for (int u = 0; u < nu; ++u) nc += cls[u] == CPU; reserve_ftmp(im, nc); }
         if ((int) im.jobs.size() < nu * kJobSplit) im.jobs.resize((size_t) nu * kJobSplit);
         std::vector<char> act_done(im.nact_multi_act.size() * (size_t) kMaxTok, 0);
@@ -7171,11 +7266,12 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         for (int u = 0; u < nu; ++u) {
             if (cls[u] != CPU) continue;
             const int cu = im.g.cls(layer, ue[u]);
-            if (im.g.exl3_class(cu)) {   // REFUSE (S4a): the CPU lane has no EXL3 kernel; never compute garbage
-                std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld expert %d (class %d) reached the CPU pool - "
-                                     "S4a has no CPU EXL3 lane; keep the EXL3 experts VRAM/PCIe/file-tier resident\n",
-                             (long long) layer, ue[u], cu);
-                exl3_cpu = true;
+            if (im.g.exl3_class(cu)) {   // S4c: the EXL3 CPU lane, one item per (expert, token) entry
+                bool ff = false;
+                const uint8_t* xb = acquire(im, layer, ue[u], ns++, &ff);
+                for (int j = 0; j < NE; ++j)
+                    if (ent_u[j] == u)
+                        x3.push_back({xb, gp.h_x + (size_t) (j / (int) K) * H, im.parts_n.data() + (size_t) j * (size_t) H});
                 continue;
             }
             const cpu::NativeFmt& fc = im.fl[(size_t) cu];
@@ -7222,8 +7318,18 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         xmark(3);
         if (nj > 0) {
             const double c0 = now_ms();
-            im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
+            // (the jobs carry their own formats; f = the first job's - ue[0] may be a trellis expert with no NativeFmt, S4c)
+            im.pool->run_split_multi_native(*im.jobs[0].fmt, im.jobs.data(), nj);
             st.cpu_ms = now_ms() - c0;
+        }
+        if (!x3.empty()) {
+            const double c0 = now_ms();
+            if (!exl3_cpu_experts(*im.pool, x3, (int) H, (int) im.g.n_ff, gp.gl.swiglu_limit)) {
+                std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld: a CPU-lane expert blob is not a mul1 EXL3 record of "
+                                     "this geometry\n", (long long) layer);
+                exl3_cpu = true;
+            }
+            st.cpu_ms += now_ms() - c0;
         }
         xmark(4);
     };
@@ -8000,13 +8106,6 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
     static const int maxn = std::getenv("STRATA_CHUNK_CPU_MAXN") ? std::atoi(std::getenv("STRATA_CHUNK_CPU_MAXN")) : 2048;
     Gpu& gp = *im.gpu;
     if (!on || frac <= 0 || !im.pool || !x_host || n > maxn || im.cfg.saliency) return false;
-    if (im.g.has_exl3())   // REFUSE (S4a): the CPU chunk lane has no EXL3 kernel; gpu_run_chunk will refuse too
-        for (int64_t j = 0; j < (int64_t) n * im.g.top_k; ++j)
-            if (ids[j] >= 0 && ids[j] < im.g.n_experts && im.g.exl3_class(im.g.cls(layer, ids[j]))) {
-                std::fprintf(stderr, "ds41_moe: STRATA_EXL3: layer %lld expert %d reached the chunk CPU lane - refusing "
-                                     "(S4a)\n", (long long) layer, ids[j]);
-                return false;
-            }
     if (!gp.ccpu) gp.ccpu = std::make_unique<ChunkCpu>();
     ChunkCpu& c = *gp.ccpu;
     chunk_cpu_drop(gp);
@@ -8025,6 +8124,9 @@ bool chunk_cpu_post(Ds41MoeImpl& im, int64_t layer, int n, const int32_t* ids, c
         if (!cnt[(size_t) e] || pre[(size_t) e]) continue;
         if (gp.cache && !im.cfg.no_cache && gp.cache->slot_of(layer, e) >= 0) continue;   // a VRAM hit
         stream_b += (double) im.bl[(size_t) im.g.cls(layer, e)];
+        // S4b: a trellis (STRATA_EXL3) expert is never a CPU candidate - the CPU lane has no EXL3 kernel; the card's
+        // per-class passes run it (exl3_chunk_launch).  Its bytes still count in stream_b (they cross the link).
+        if (im.g.exl3_class(im.g.cls(layer, e))) continue;
         if (cnt[(size_t) e] <= maxtok && gp.arena.ptr(layer, e)) cand.push_back((int32_t) e);
     }
     if (cand.empty()) return false;
@@ -11743,6 +11845,13 @@ std::vector<std::pair<int32_t, int32_t>> ds41_read_ranked(const std::string& pat
     in.read((char*) v.data(), (std::streamsize) (v.size() * 4));
     for (size_t i = 0; i + 1 < v.size(); i += 2) r.push_back({v[i], v[i + 1]});
     return r;
+}
+
+bool ds41_exl3_cpu_experts(cpu::ExpertPool& pool, int n, const uint8_t* const* blobs, const float* const* xs,
+                           float* const* outs, int n_embd, int n_ff, float lim) {
+    std::vector<X3CpuItem> items((size_t) std::max(0, n));
+    for (int i = 0; i < n; ++i) items[(size_t) i] = {blobs[i], xs[i], outs[i]};
+    return exl3_cpu_experts(pool, items, n_embd, n_ff, lim);
 }
 
 }  // namespace strata::v41
