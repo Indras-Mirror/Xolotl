@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 import threading
@@ -15,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.prometheus import BUCKETS, Latencies, render, wants_prometheus  # noqa: E402
+from serve.prometheus import BUCKETS, Histogram, Latencies, render, wants_prometheus  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +97,143 @@ class Units(unittest.TestCase):
         self.assertNotIn(("strata:gpu_power_watts", lab + ',gpu="0"'), got)   # not measured: no sample
         self.assertEqual(got[("strata:ram_total_bytes", lab)], 64 << 30)
 
+    def test_content_negotiation_handles_case_q_zero_and_exact_params(self):
+        # Case-insensitive media types and query value
+        self.assertTrue(wants_prometheus("TEXT/PLAIN; VERSION=0.0.4", ""))
+        self.assertTrue(wants_prometheus("Application/OpenMetrics-Text; version=1.0.0", ""))
+        self.assertTrue(wants_prometheus("application/json, text/plain; q=0.5", ""))
+        self.assertTrue(wants_prometheus("", "requests=all&format=Prometheus"))
+        self.assertTrue(wants_prometheus("", "?format=prometheus"))
+        # Explicit q=0 rejections and substring false positives must stay JSON
+        for accept, query in (
+            ("text/plain;q=0", ""),
+            ("text/plain; version=0.0.4; q=0.000, application/json", ""),
+            ("application/openmetrics-text; q=0", ""),
+            ("text/plain; q=notanumber", ""),
+            ("application/x-text/plain", ""),
+            ("application/vnd.openmetrics-foo", ""),
+            ("text/plain-ish", ""),
+            ("", "myformat=prometheus"),
+            ("", "format=prometheus2"),
+            ("", "note=format=prometheus"),
+            ("text/plain", "format=json"),
+        ):
+            with self.subTest(accept=accept, query=query):
+                self.assertFalse(wants_prometheus(accept, query))
+
+    def test_histograms_reject_non_finite_negative_bool_and_overflow_samples(self):
+        h = Histogram()
+        h.observe(0.05)
+        for bad_v, bad_times in (
+            (float("nan"), 1),
+            (float("inf"), 1),
+            (float("-inf"), 1),
+            (-0.25, 1),
+            (True, 1),
+            (False, 1),
+            ("0.05", 1),
+            (1e308, 2),
+            (0.05, 0),
+            (0.05, -3),
+            (0.05, True),
+            (0.05, 1.5),
+        ):
+            with self.subTest(v=bad_v, times=bad_times):
+                h.observe(bad_v, bad_times)
+        self.assertEqual(h.n, 1)
+        self.assertAlmostEqual(h.sum, 0.05)
+        self.assertEqual(h.counts[BUCKETS.index(0.06)], 1)
+        self.assertEqual(h.counts[BUCKETS.index(0.04)], 0)
+
+        lat = Latencies()
+        lat.observe(0.2, 5, 0.4, 0.6)               # baseline valid request: 4 gaps of 0.1 s
+        # Clock jump / corrupted timings must not poison sum or counts
+        lat.observe(-0.5, 5, -0.2, float("nan"))
+        lat.observe(float("inf"), True, 0.5, float("-inf"))
+        lat.observe(None, 2.5, 0.5, 0.8)            # non-int output_tokens skips itl, keeps valid e2e
+        lat.observe(None, 5, float("nan"), -1.0)
+        s = lat.snapshot()
+        self.assertEqual(s["ttft"][2], 1)
+        self.assertAlmostEqual(s["ttft"][1], 0.2)
+        self.assertEqual(s["itl"][2], 4)
+        self.assertAlmostEqual(s["itl"][1], 0.4)
+        self.assertEqual(s["e2e"][2], 2)
+        self.assertAlmostEqual(s["e2e"][1], 1.4)
+
+    def test_label_escaping_and_non_finite_metric_sanitization(self):
+        m = {
+            "engine": {"model": 'org\\m\nfake_metric 1\r\n"q"\rend', "max_context": -100},
+            "live": {
+                "state": "generating",
+                "running": True,
+                "queued": float("nan"),
+                "waiting": float("inf"),
+                "prompt_tokens": -50,
+                "generated": float("nan"),
+                "tok_s": float("nan"),
+                "prefill_tok_s_mean": float("inf"),
+                "prompt_read": True,
+            },
+            "totals": {
+                "requests": float("nan"),
+                "prompt_tokens": "bad",
+                "output_tokens": True,
+                "prompt_ms": float("inf"),
+                "decode_ms": True,
+            },
+            "requests": [None],
+            "hardware": {
+                "gpus": [
+                    "bad",
+                    {"index": '0"\n1', "util": 42.0, "mem_used": float("nan"), "power": float("inf")},
+                    {"util": 10.0},
+                ],
+                "cpu": float("nan"),
+                "ram_used": 1024,
+            },
+        }
+        text = render(m, {})
+        got = parse(text)
+        for sample_key, val in got.items():
+            self.assertTrue(math.isfinite(val), f"non-finite sample {sample_key}: {val}")
+        lab = 'model_name="org\\\\m\\nfake_metric 1\\n\\"q\\"\\nend"'
+        self.assertEqual(got[("vllm:num_requests_running", lab)], 1)
+        self.assertEqual(got[("vllm:num_requests_waiting", lab)], 0)
+        self.assertEqual(got[("vllm:kv_cache_usage_perc", lab)], 0)
+        self.assertEqual(got[("strata:live_tok_s", lab)], 0)
+        self.assertEqual(got[("strata:live_prefill_tok_s_mean", lab)], 0)
+        self.assertEqual(got[("strata:live_prompt_read", lab)], 0)
+        self.assertEqual(got[("strata:totals_prompt_seconds_total", lab)], 0)
+        self.assertEqual(got[("strata:totals_decode_seconds_total", lab)], 0)
+        self.assertEqual(got[("strata:gpu_util", lab + ',gpu="0\\"\\n1"')], 42.0)
+        self.assertEqual(got[("strata:gpu_util", lab + ',gpu="1"')], 10.0)
+        self.assertNotIn(("strata:gpu_mem_used_bytes", lab + ',gpu="0\\"\\n1"'), got)
+        self.assertNotIn(("strata:gpu_power_watts", lab + ',gpu="0\\"\\n1"'), got)
+        self.assertNotIn(("strata:cpu", lab), got)
+        self.assertEqual(got[("strata:ram_used_bytes", lab)], 1024)
+
+    def test_kv_usage_clamps_negative_and_single_gpu_fallback_without_util(self):
+        m = {
+            "engine": {"model": "m", "max_context": 1000},
+            "live": {"state": "generating", "prompt_tokens": -200, "generated": 0},
+            "totals": {},
+            "hardware": {
+                "gpu_util": None,
+                "gpu_mem_used": 4 << 30,
+                "gpu_mem_total": 16 << 30,
+                "gpu_temp": 55,
+                "gpu_power": 120.5,
+            },
+        }
+        got = parse(render(m, Latencies().snapshot()))
+        lab = 'model_name="m"'
+        self.assertEqual(got[("vllm:kv_cache_usage_perc", lab)], 0.0)
+        self.assertNotIn(("strata:gpu_util", lab + ',gpu="0"'), got)
+        self.assertEqual(got[("strata:gpu_mem_used_bytes", lab + ',gpu="0"')], 4 << 30)
+        self.assertEqual(got[("strata:gpu_mem_total_bytes", lab + ',gpu="0"')], 16 << 30)
+        self.assertEqual(got[("strata:gpu_temp_celsius", lab + ',gpu="0"')], 55)
+        self.assertEqual(got[("strata:gpu_power_watts", lab + ',gpu="0"')], 120.5)
+
 
 class Endpoint(unittest.TestCase):
     @classmethod
@@ -133,6 +271,15 @@ class Endpoint(unittest.TestCase):
         self.assertGreaterEqual(json.loads(text)["totals"]["requests"], 1)
         ctype, _ = self.get("/metrics?format=prometheus", "*/*")
         self.assertTrue(ctype.startswith("text/plain"))
+        ctype, text = self.get("/metrics", "TEXT/PLAIN; version=0.0.4")
+        self.assertTrue(ctype.startswith("text/plain"))
+        parse(text)
+        ctype, text = self.get("/metrics", "text/plain; q=0, application/json")
+        self.assertTrue(ctype.startswith("application/json"))
+        self.assertIn("totals", json.loads(text))
+        ctype, text = self.get("/metrics?myformat=prometheus", "*/*")
+        self.assertTrue(ctype.startswith("application/json"))
+        self.assertIn("totals", json.loads(text))
 
 
 class BatchEngine(MockEngine):
