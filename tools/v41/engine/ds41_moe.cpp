@@ -10923,7 +10923,30 @@ bool Ds41FileBlobs::open(std::string& err) {
     std::vector<Ds41Exl3Ent> x3;
     std::vector<int16_t> x3_of;   // per (layer, expert): its index in `x3`, -1 = not EXL3
     std::string x3_path;
-    if (const char* xd = std::getenv("STRATA_EXL3"); xd && *xd) {
+    // XQL3 files (12 Dec 2026): experts typed kDs41TypeExl3Sidecar have no GGUF bytes - the EXL3 sidecar is REQUIRED;
+    // STRATA_EXL3 names it, else <model stem>.exl3/ next to the first shard (the stem without .gguf / -00001-of-0000N)
+    int64_t n_side = 0;
+    for (int64_t l = 0; l < NL; ++l)
+        for (int64_t e = 0; e < NE; ++e) {
+            const int gt = G.experts[(size_t) l].gu_type[(size_t) e], dt = G.experts[(size_t) l].d_type[(size_t) e];
+            if ((gt == kDs41TypeExl3Sidecar) != (dt == kDs41TypeExl3Sidecar)) {
+                err = "layer " + std::to_string(l) + " expert " + std::to_string(e) + ": only one role is in the EXL3 sidecar";
+                return false;
+            }
+            n_side += gt == kDs41TypeExl3Sidecar;
+        }
+    std::string x3_dir;
+    if (const char* xe = std::getenv("STRATA_EXL3"); xe && *xe) x3_dir = xe;
+    else if (n_side > 0) {
+        std::string p0 = m->shard(0).path();
+        if (p0.size() > 5 && p0.compare(p0.size() - 5, 5, ".gguf") == 0) p0.resize(p0.size() - 5);
+        if (const size_t at = p0.rfind("-00001-of-"); at != std::string::npos) p0.resize(at);
+        x3_dir = p0 + ".exl3";
+        std::fprintf(stderr, "exl3: %lld experts of this file are in its EXL3 sidecar - %s (STRATA_EXL3 overrides)\n",
+                     (long long) n_side, x3_dir.c_str());
+    }
+    if (!x3_dir.empty()) {
+        const char* xd = x3_dir.c_str();
         if (m->size() + shf.size() + 1 >= ((size_t) 1 << (64 - kShardShift))) { err = "Ds41FileBlobs: too many shards"; return false; }
         std::string why;
         if (!ds41_exl3_parse(xd, NL, NE, D, FF, x3, why)) { err = std::string("STRATA_EXL3=") + xd + ": " + why; return false; }
@@ -10935,6 +10958,13 @@ bool Ds41FileBlobs::open(std::string& err) {
                              (long long) x3[i].layer, (long long) x3[i].expert);
             x3_of[s] = (int16_t) i;
         }
+        for (int64_t l = 0; l < NL && n_side > 0; ++l)   // every sidecar-typed expert must be in the sidecar
+            for (int64_t e = 0; e < NE; ++e)
+                if (G.experts[(size_t) l].gu_type[(size_t) e] == kDs41TypeExl3Sidecar && x3_of[(size_t) (l * NE + e)] < 0) {
+                    err = std::string(xd) + ": layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                          " is typed 'in the EXL3 sidecar' by the model file but the sidecar does not list it";
+                    return false;
+                }
         x3_path = std::string(xd) + "/experts.exl3";
         ds41_sys::FileStat xs{};
         const bool xs_ok = ds41_sys::stat_file(x3_path.c_str(), &xs);
@@ -11073,7 +11103,8 @@ bool Ds41FileBlobs::open(std::string& err) {
                 if (f < 0) continue;
                 ++per[(size_t) f];
                 nb += shadow_blob(shf[(size_t) f].gu, shf[(size_t) f].d, D, FF);
-                was += shadow_blob(G.experts[(size_t) l].gu_type[(size_t) e], G.experts[(size_t) l].d_type[(size_t) e], D, FF);
+                if (G.experts[(size_t) l].gu_type[(size_t) e] != kDs41TypeExl3Sidecar)
+                    was += shadow_blob(G.experts[(size_t) l].gu_type[(size_t) e], G.experts[(size_t) l].d_type[(size_t) e], D, FF);
             }
         for (size_t f = 0; f < shf.size(); ++f)
             std::fprintf(stderr, "shadow: %d experts from %s as %s / %s%s\n", per[f], shf[f].path.c_str(), shadow_tname(shf[f].gu).c_str(),
