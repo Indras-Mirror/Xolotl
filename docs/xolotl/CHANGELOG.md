@@ -4,6 +4,11 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **12 Dec** - Swift-Qwen4 (ukisai's attention-only fine-tune of Qwen4-35B-A3B, Apache-2.0) as a run-time tensor override:
+  `XOLOTL_TENSOR_OVERRIDE=<side.gguf>` replaces every natively served dense tensor the side file also has (same name, type
+  and shape) and refuses unless all of them matched.  Side file `Qwen4-35B-A3B-Swift-attn.override.gguf` (1.28 GB, 100 attention
+  tensors Q8_0); exact vs a patched full copy (KL 0); with Sparkle + Unbound, paired n=100: MATH 89 -> 92 % at -18 % tokens,
+  MMLU 85 -> 83 % at -6 % (within noise), three.js 6/8 vs 6/8 at -24 % tokens
 - **12 Dec** - Hyper-connection read v4b (opt-in `STRATA_GR_V4=1`, 7-8 token windows only): the down read tiled in 512-column
   chunks with per-call scratch (no global state); T = 8 23.2 -> 15.2 us per call (nsys, Ember DF2 decode), slower than v3 at
   T <= 6 so it stays off there; gr_parity 0 failures, eval16 PPL 7.108 vs v3 7.137 (Q8_0 7.127).  Note: on Qwen4 a KL jump

@@ -20,6 +20,7 @@
 ## Models
 
 - Weights: DeepSeek, Zhipu AI and Qwen, with quants and fine-tunes by peasantsmith, ukisai, d0xin and gcsa-abliterix.
+- [Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) is ukisai's (Apache-2.0); Xolotl loads its attention tensors as a run-time override on our Qwen4 file.
 - Ember-4-35B-A3B, the EXL3 encode of Qwen4-35B-A3B Xolotl serves with `--exl3`, is Kryzern's.
 - SenseNova-Loop-9B by SenseTime; the dense engine's loop and mHC follow their reference `modeling_sensenova_loop.py`.
 - LFM3-Omni by [Liquid AI](https://huggingface.co/LiquidAI); its engine follows llama.cpp's LFM3 and libmtmd work.

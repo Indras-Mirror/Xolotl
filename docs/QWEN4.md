@@ -1,6 +1,32 @@
 # Qwen 4
 
-## 11 Dec 2026: EXL3 models run on Xolotl (Ember-4-35B-A3B)
+## 12 Dec 2026: Swift-Qwen4
+
+[Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) by ukisai (Apache-2.0) is an attention-only fine-tune of Qwen4-35B-A3B: all 100 attention tensors change (about
+0.1 % relative, flat spectrum), the experts, router and everything else are untouched.  So instead of a new quant it
+ships as a **run-time tensor override**: `Qwen4-35B-A3B-Swift-attn.override.gguf` on
+[Hugging Face](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) (1.28 GB, the 100 attention tensors at Q8_0) replaces the matching tensors of our 29 GB file
+when the engine loads it.  No merge, no requant, and it stacks with Sparkle + Unbound.
+
+    XOLOTL_TENSOR_OVERRIDE=Qwen4-35B-A3B-Swift-attn.override.gguf
+
+The engine (`src/core/native_dense.cpp`) uploads every natively served dense tensor that the side file also has (same
+name after the shared-input split, same type and shape; the 100 side tensors become 130 after the split) and refuses
+to start unless every side tensor matched, so a wrong file cannot half-apply.  Exactness: override vs a patched full
+copy of the model, eval16 KL 0.00000.  Against the current serve: KL 0.037, PPL 5.738 -> 5.638.  A rank-256 LoRA of the
+same change only gets ~14 % of the way (KL 0.032 left), which is why it is a tensor override and not a LoRA.
+
+Measured on the 29 GB file with Sparkle + Unbound on both arms (thinking on, paired, same questions):
+
+| set | base | + Swift | tokens |
+|---|---|---|---|
+| MATH, n=100 | 89 % | 92 % (McNemar p 0.38) | -18 % |
+| MMLU, n=100 | 85 % | 83 % (p 0.63) | -6 % |
+| three.js scenes, 2 prompts x 4 samples | 6/8 render | 6/8 render | -24 % |
+
+Accuracy is the same within noise; the gain is shorter thinking.
+
+
 
 Xolotl now reads EXL3, the trellis format of exllamav3 (MIT, `third_party/exllamav3/`), natively on the GPU: experts
 and dense projections stay EXL3 (no conversion to GGUF quants), decoded in the matmul kernels.  First model: Ember-4-35B-A3B
