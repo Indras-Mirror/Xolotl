@@ -1881,8 +1881,23 @@ int main(int argc, char ** argv) {
     // prompt's full logits would be 12 GB).  0 = off.
     int tail_keep = 0;
     std::vector<float> tail_logits;
+    // STRATA_SERVE_DUMP_ROWS=1 (12 Dec 2026, packed quality scoring): when <dump dir>/reqNNN.rows exists (int32 row indices
+    // into this request's new tokens, ascending), capture exactly those rows instead of the tail, in that order, into the
+    // same reqNNN.tail.f32.  Lets the scorer pack many cases into one prompt (each expert read once per chunk, not per case).
+    std::vector<int> sel_slot;   // per feed row: output slot or -1 (empty = tail mode)
     auto capture_tail = [&](int n, int row0, int nrows, int dense_row0) -> bool {   // rows [row0, row0+nrows) of this feed
         if (tail_keep <= 0) return true;
+        if (!sel_slot.empty()) {
+            const int hi = std::min(row0 + nrows, (int) sel_slot.size());
+            for (int r = row0; r < hi;) {
+                if (sel_slot[(size_t) r] < 0) { ++r; continue; }
+                int e = r + 1;   // a run of consecutive rows with consecutive slots -> one head call
+                while (e < hi && sel_slot[(size_t) e] == sel_slot[(size_t) (e - 1)] + 1) ++e;
+                if (!head_logits(dense_row0 + (r - row0), e - r, tail_logits.data() + (size_t) sel_slot[(size_t) r] * nv)) return false;
+                r = e;
+            }
+            return true;
+        }
         const int t0 = n - tail_keep, lo = std::max(row0, t0), hi = row0 + nrows;
         if (lo >= hi) return true;
         if (tail_logits.size() != (size_t) tail_keep * (size_t) nv) tail_logits.assign((size_t) tail_keep * (size_t) nv, 0.0f);
@@ -3959,6 +3974,24 @@ int main(int argc, char ** argv) {
             static const int dump_tail = std::getenv("STRATA_SERVE_DUMP_TAIL") ? std::atoi(std::getenv("STRATA_SERVE_DUMP_TAIL")) : 0;
             tail_keep = dump_tail > 0 ? std::min(dump_tail, delta) : 0;
             tail_logits.clear();
+            sel_slot.clear();
+            static const bool dump_rows = std::getenv("STRATA_SERVE_DUMP_ROWS") && std::getenv("STRATA_SERVE_DUMP");
+            if (dump_rows) {
+                char nb[48];
+                std::snprintf(nb, sizeof(nb), "/req%03d.rows", n_req);
+                std::ifstream rf(std::string(std::getenv("STRATA_SERVE_DUMP")) + nb, std::ios::binary);
+                if (rf) {
+                    rf.seekg(0, std::ios::end); const std::streamoff sz = rf.tellg(); rf.seekg(0);
+                    std::vector<int32_t> rows((size_t) (sz / 4));
+                    rf.read((char *) rows.data(), (std::streamsize) (rows.size() * 4));
+                    sel_slot.assign((size_t) delta, -1);
+                    int k = 0;
+                    for (int32_t r : rows) if (r >= 0 && r < delta) sel_slot[(size_t) r] = k++;
+                    tail_keep = k;
+                    tail_logits.assign((size_t) k * (size_t) nv, 0.0f);
+                    std::fprintf(stderr, "serve: dump rows: %d selected rows of %d (%s)\n", k, delta, nb + 1);
+                }
+            }
             // VRAM-aware batch width for this turn (feed() halves it again if even this does not fit): the batch's
             // state columns + graph are ~0.48 MiB a column, and the card is shared with whatever else the desktop
             // runs.  This is what lets a big --prompt-batch stay OPT-IN: the engine takes what is actually free.
@@ -4325,6 +4358,7 @@ int main(int argc, char ** argv) {
                 }
             }
             tail_keep = 0;
+            sel_slot.clear();
             if (!ok) {
                 if (grammar.active() && (ferr == "grammar has no valid token" || ferr == "nonfinite logits")) {
                     snap_seed_n = cur_seed_n = 0;
