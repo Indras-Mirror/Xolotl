@@ -41,7 +41,7 @@ import sys
 
 import numpy as np
 
-SHIM = pathlib.Path("/tmp/libgqshim.so")
+SHIM = pathlib.Path(os.environ.get("QX_SHIM") or "/tmp/libgqshim.so")  # QX_SHIM survives reboots
 
 FGATE, FUP, FDOWN = "gate_proj", "up_proj", "down_proj"
 
