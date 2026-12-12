@@ -8262,12 +8262,26 @@ static void gpu_ensure_scratch(Gpu& gp, int64_t entries, int64_t n_ff) {
 static void exl3_chunk_launch(Gpu& gp, const std::vector<int32_t>& es, const std::vector<unsigned long long>& ptrs,
                               const std::vector<int32_t>& first, const std::vector<int32_t>& cnt, const float* XD, int H,
                               int FF, float* parts, int64_t NE) {
-    static const int64_t CAPE = std::getenv("STRATA_EXL3_CHUNK_CAP")
-                                    ? std::max(64, std::atoi(std::getenv("STRATA_EXL3_CHUNK_CAP"))) : 4096;
+    static int64_t CAPE = std::getenv("STRATA_EXL3_CHUNK_CAP")
+                              ? std::max(64, std::atoi(std::getenv("STRATA_EXL3_CHUNK_CAP"))) : 4096;
+    // STRATA_EXL3_CHUNK_GB: rows per decoded weight tile / 8 (8 = weights decoded once per 64 rows of an expert, the
+    // prompt kernel's mode; 1 = the verify-window kernel).  Same MMA products per row either way.
+    static const int GB = std::getenv("STRATA_EXL3_CHUNK_GB") ? std::atoi(std::getenv("STRATA_EXL3_CHUNK_GB")) : 8;
     static float* scr = nullptr;
     static unsigned long long* d_ptr = nullptr;
     static int32_t* d_meta = nullptr;   // [grp_start (CAPE + 1) | n_groups]
     if (!scr) {
+        // fit the window to the VRAM that is free (the chunk stage takes most of a 12 GB card): half of it, >= 64 entries
+        const size_t per = strata::kernels::exl3::expert_scratch_floats(1, H, FF) * sizeof(float);
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+            const int64_t fit = (int64_t) (fr / 2 / per);
+            if (fit < CAPE) {
+                std::fprintf(stderr, "ds41_moe: EXL3 chunk window %lld -> %lld entries (%.2f GiB of VRAM free)\n", (long long) CAPE,
+                             (long long) std::max<int64_t>(64, fit), (double) fr / 1073741824.0);
+                CAPE = std::max<int64_t>(64, fit);
+            }
+        }
         ck(cudaMalloc(&scr, strata::kernels::exl3::expert_scratch_floats(CAPE, H, FF) * sizeof(float)), "x3 chunk scratch");
         ck(cudaMalloc(&d_ptr, sizeof(unsigned long long) * (size_t) (CAPE + 1)), "x3 chunk ptr");
         ck(cudaMalloc(&d_meta, sizeof(int32_t) * (size_t) (CAPE + 3)), "x3 chunk meta");
@@ -8295,7 +8309,7 @@ static void exl3_chunk_launch(Gpu& gp, const std::vector<int32_t>& es, const std
         ck(cudaMemcpyAsync(d_meta, meta.data(), sizeof(int32_t) * meta.size(), cudaMemcpyHostToDevice, gp.s), "x3 meta");
         strata::kernels::exl3::expert_grouped(d_ptr, d_meta, d_meta + ng + 1, (const int32_t*) gp.c_dst + w0,
                                               (const int32_t*) gp.c_tokv + w0, ng, (long long) (w1 - w0), XD, (long long) H,
-                                              H, FF, scr, parts, gp.s, gp.gl.swiglu_limit);
+                                              H, FF, scr, parts, gp.s, gp.gl.swiglu_limit, GB);
     }
 }
 

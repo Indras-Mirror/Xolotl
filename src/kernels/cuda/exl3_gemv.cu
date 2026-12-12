@@ -553,7 +553,7 @@ __global__ void exp_post_d(ExpArgs a) {
 cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                            const int32_t* ent_dst, const int32_t* ent_tok, long long cap_groups, long long cap_entries,
                            const float* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
-                           cudaStream_t stream, float swiglu_limit) {
+                           cudaStream_t stream, float swiglu_limit, int grp_b) {
     if (cap_entries <= 0) return cudaSuccess;
     if (n_embd % 128 || n_ff % 128 || cap_entries > 65535 || cap_groups <= 0 || cap_groups > 65535) return cudaErrorInvalidValue;
     ExpArgs a{};
@@ -564,9 +564,11 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
     const unsigned ce = (unsigned) cap_entries;
     exp_pre_gu<<<dim3(n_embd / 128, ce, 2), 128, 0, stream>>>(a);
     const unsigned cg = (unsigned) cap_groups;
-    exp_main_gu<1><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    if (grp_b >= 8) exp_main_gu<8, 2><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    else exp_main_gu<1><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
     exp_mid<<<dim3(n_ff / 128, ce), 128, 0, stream>>>(a);
-    exp_main_d<1><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
+    if (grp_b >= 8) exp_main_d<8, 2><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
+    else exp_main_d<1><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
     exp_post_d<<<dim3(n_embd / 128, ce), 128, 0, stream>>>(a);
     return cudaGetLastError();
 }
