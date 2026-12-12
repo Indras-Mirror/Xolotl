@@ -102,10 +102,11 @@ inline size_t expert_scratch_floats(long long cap_entries, int n_embd, int n_ff)
 /// address grp_ptr[g] (gate | up | down records), entries [grp_start[g], grp_start[g+1]).  Entry e reads the fp32 activation
 /// row x + ent_tok[e] * x_stride (n_embd values) and writes out + ent_dst[e] * n_embd = down(silu(gate x) * (up x)), fp32,
 /// unweighted (the router weights are applied by the combine, as for native_expert_grouped).  K may differ per projection.
+/// swiglu_limit L (DeepSeek-V4: 10): gate -> min(gate, L), up -> clamp(up, -L, L) before the SwiGLU; +inf (default) = unclamped, bit for bit.
 cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                            const int32_t* ent_dst, const int32_t* ent_tok, long long cap_groups, long long cap_entries,
                            const float* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
-                           cudaStream_t stream);
+                           cudaStream_t stream, float swiglu_limit = __builtin_huge_valf());
 
 /// Routed experts over contiguous fp16 rows (the prompt path): group g = the expert blob rg.blob[g] (gate | up | down records)
 /// over rows [rg.start[g], rg.start[g+1]) of x ([rows][x_stride] fp16, n_embd used) -> out rows ([rows][n_embd] fp32,
@@ -118,6 +119,6 @@ struct RowGroups {
     int start[kRowGroupsMax + 1] = {};
 };
 cudaError_t expert_rows(const RowGroups& rg, const __half* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
-                        cudaStream_t stream);
+                        cudaStream_t stream, float swiglu_limit = __builtin_huge_valf());
 
 }  // namespace strata::kernels::exl3

@@ -99,6 +99,14 @@ struct Ds41MoeGeom {
     /// GPU layout below is per class; the VRAM LRU swaps only within a (layer, class).
     std::vector<int16_t> eclass;
     std::vector<int> cls_gu, cls_d;
+    /// EXL3 OVERLAY CLASSES (STRATA_EXL3, stage S4a): one entry per class, 0 = a native class, else the trellis k2 of
+    /// its gate/up and of its down record (pseudo types 200+k2 in cls_gu/cls_d).  Empty = no overlay was applied.
+    /// A class's blob is gate | up | down records: 2*record(n_embd,n_ff,k2_gu) + record(n_ff,n_embd,k2_dn) bytes.
+    std::vector<int> cls_k2_gu, cls_k2_dn;
+    bool has_exl3() const { return !cls_k2_gu.empty(); }
+    bool exl3_class(int64_t c) const {
+        return c >= 0 && (size_t) c < cls_k2_gu.size() && cls_k2_gu[(size_t) c] > 0;
+    }
     bool per_expert() const { return !eclass.empty(); }
     int64_t n_classes() const { return per_expert() ? (int64_t) cls_gu.size() : n_layers; }
     int cls(int64_t l, int64_t e) const { return per_expert() ? (int) eclass[(size_t) (l * n_experts + e)] : (int) l; }
@@ -130,6 +138,27 @@ bool ds41_moe_blob_layout(const Ds41MoeGeom& g, cpu::NativeFmt& f, std::string& 
 bool ds41_moe_class_layout(const Ds41MoeGeom& g, int64_t c, cpu::NativeFmt& f, std::string& err);
 /// Layer `l`'s own layout (any geometry).  False for a layer without routed experts.
 bool ds41_moe_layer_layout(const Ds41MoeGeom& g, int64_t l, cpu::NativeFmt& f, std::string& err);
+
+// ================================ EXL3 overlay (S4a) ================================
+
+/// One EXL3 record's padded bytes in a converter blob (tools/exl3/ember_to_xolotl.py; kernels/exl3.hpp's record_bytes).
+size_t ds41_exl3_record_bytes(int64_t k, int64_t n, int k2);
+
+/// One converted (layer, expert) of an `experts.exl3` sidecar: `off` is its gate | up | down blob in the file, each
+/// record 256-B padded; `rec_g`/`rec_d` are the per-role record sizes (k2_gu for gate and up, k2_dn for down).
+struct Ds41Exl3Ent {
+    int64_t layer = 0, expert = 0;
+    uint64_t off = 0, bytes = 0;
+    int k2_gu = 0, k2_dn = 0;
+    size_t rec_g = 0, rec_d = 0;
+};
+
+/// Parse + validate `<dir>/experts.exl3` + `<dir>/exl3_experts.txt` against a model's shapes (D = n_embd, FF = n_ff).
+/// Checks every index row (bounds, no duplicate, 256-B alignment, no overlap, cb == 2, k2 3..16, gate/up share k2, the
+/// 3 record headers' magic / k / n / k2 / cb, the record sizes against `record_bytes`, the blob inside the file).
+/// `out` is in table order.  False with a reason the caller reports verbatim.
+bool ds41_exl3_parse(const std::string& dir, int64_t n_layers, int64_t n_experts, int64_t n_embd, int64_t n_ff,
+                     std::vector<Ds41Exl3Ent>& out, std::string& err);
 
 // ================================ blob sources ================================
 
@@ -324,6 +353,8 @@ private:
     std::vector<int32_t> slot_gu_, slot_d_;
     std::vector<uint64_t> gate_off_, up_off_, down_off_;   ///< per (layer, expert): absolute file offsets
     std::vector<uint32_t> gu_rb_, d_rb_;                   ///< per class: row bytes of gate/up and of down
+    std::vector<uint32_t> x3_rg_, x3_rd_;                  ///< per class (EXL3 only): gate/up and down record bytes
+    int64_t x3_experts_ = 0;                               ///< (layer, expert) pairs served from STRATA_EXL3
 };
 
 /// Experts ranked by calibration routing counts (tools/v41/engine/v41_rank.py writes int32 (layer, expert) pairs).
