@@ -2007,6 +2007,7 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(draft_policy_test PRIVATE strata_spec)
   add_test(NAME draft_policy_test COMMAND draft_policy_test)
   add_executable(drafter_choice_test src/spec/drafter_choice_test.cpp)   # header-only: the choice policy
+  target_include_directories(drafter_choice_test PRIVATE include)
   add_test(NAME drafter_choice_test COMMAND drafter_choice_test)
   add_executable(spec_start_test src/spec/spec_start_test.cpp)
   target_include_directories(spec_start_test PRIVATE include)
