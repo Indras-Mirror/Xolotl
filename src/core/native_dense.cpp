@@ -301,6 +301,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
         int64_t mtp = -1;                   // the in-file MTP block's first layer (mtp_first_layer)
+        // XOLOTL_TENSOR_OVERRIDE=<side.gguf> (12 Dec 2026): a runtime WEIGHT ADAPTER - every natively served dense tensor
+        // the side file also has (same name after the shared-input split, same type, same shape) is uploaded from the
+        // side file instead; the model file is untouched.  The side file carries the model's metadata (the split needs
+        // the qwen4exp ssm / hyper_connection keys) and only the replaced tensors, e.g. Swift-Qwen4's Q8_0 attention.
+        std::unique_ptr<strata::GgufFile> ov;
+        if (const char* op = std::getenv("XOLOTL_TENSOR_OVERRIDE"); op && *op) {
+            ov = std::make_unique<strata::GgufFile>(op);
+            std::fprintf(stderr, "native dense: XOLOTL_TENSOR_OVERRIDE %s (%zu tensors)\n", op, ov->tensors().size());
+        }
+        size_t n_ov = 0;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             const auto* count = gguf.get("split.count");
@@ -386,11 +396,22 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
+                const void* src_data = gguf.tensor_data(tensor);
+                if (ov) {
+                    if (const strata::TensorInfo* ot = ov->find(tensor.name)) {
+                        if (ot->type != tensor.type || ot->shape != tensor.shape) {
+                            err = "XOLOTL_TENSOR_OVERRIDE: " + tensor.name + " differs in type or shape from the model's";
+                            return false;
+                        }
+                        src_data = ov->tensor_data(*ot);
+                        ++n_ov;
+                    }
+                }
                 void* allocation = nullptr;
                 auto status = cudaMalloc(&allocation, bytes);
                 DevicePtr data(allocation);
                 if (status == cudaSuccess)
-                    status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
+                    status = cudaMemcpy(data.get(), src_data, bytes, cudaMemcpyHostToDevice);
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
@@ -404,7 +425,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                     std::vector<uint8_t> host(bytes);
-                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
+                    strata::kernels::native_q8_0_pack_host(src_data, host.data(), (int) ref.ne0,
                                                            (int) ref.ne1);
                     void* packed_allocation = nullptr;
                     auto packed_status = cudaMalloc(&packed_allocation, bytes);
@@ -444,6 +465,17 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     weights_.push_back(p);
                     hc_q8_bytes += bytes;
                 }
+        }
+        if (ov) {
+            // every side tensor must have replaced one model tensor: a typo / wrong model must not pass silently
+            const size_t want = ov->tensors().size();   // after the shared-input split (attn_qkv_gate -> attn_qkv + attn_gate)
+            std::fprintf(stderr, "native dense: XOLOTL_TENSOR_OVERRIDE replaced %zu of the side file's %zu tensors\n", n_ov, want);
+            const bool whole_model = layer_hi < 0 && g_layer_lb < 0;   // a layer-split stage serves only its own layers
+            if (whole_model ? n_ov != want : n_ov == 0) {
+                err = "XOLOTL_TENSOR_OVERRIDE: only " + std::to_string(n_ov) + " of " + std::to_string(want) +
+                      " side tensors matched a natively served model tensor";
+                return false;
+            }
         }
         if (hc_q8_env()) {
             // a bf16 pack stores no Q8_0 copy: quantize the layers' down / up projections. A row the arena kept
