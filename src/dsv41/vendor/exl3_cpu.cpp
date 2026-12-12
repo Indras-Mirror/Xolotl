@@ -1020,6 +1020,93 @@ EXL3_AVX2 float prepare_block_avx2(const uint16_t* suh, const float* x, float* x
     const __m128d t6 = _mm_add_pd(_mm256_extractf128_pd(t3, 1), _mm256_castpd256_pd128(t3));
     return (float) (_mm_cvtsd_f64(t6) + _mm_cvtsd_f64(_mm_unpackhi_pd(t6, t6)));
 }
+// Half-integer rates on AVX2 (xolotl S4c): band_generic's states without gathers.  A tile's W = 4 K2 words sit in NR = W/8
+// rounded-up registers (the last one masked: W % 8 == 4); a half row's 8 window words come out of them by vpermd (the
+// word index mod 8) and a blend per extra register (index / 8), then the funnel shift, the mul1 byte sum and one FMA per
+// half row - band_generic's sums, FMA-rounded.
+struct HalfTab {
+    alignas(32) int32_t i0[16][2][8], i1[16][2][8], sr[16][2][8], sl[16][2][8];
+};
+HalfTab make_halftab(int K2) {
+    const GenTab& g = gentab(K2);
+    HalfTab t{};
+    for (int r = 0; r < 16; ++r)
+        for (int h = 0; h < 2; ++h)
+            for (int l = 0; l < 8; ++l) {
+                const int q = r * 16 + h * 8 + l;
+                t.i0[r][h][l] = g.i0[q];
+                t.i1[r][h][l] = g.i1[q];
+                t.sr[r][h][l] = g.sr[q];
+                t.sl[r][h][l] = 32 - g.sr[q];   // 32 clears the lane (AVX2 shift counts > 31 give 0): a window in one word
+            }
+    return t;
+}
+template <int NR>
+EXL3_AVX2_INLINE __m256i half_pick(const __m256i (&P)[NR], __m256i ix) {
+    __m256i v = _mm256_permutevar8x32_epi32(P[0], ix);
+    if constexpr (NR > 1) {
+        const __m256i blk = _mm256_srli_epi32(ix, 3);
+        for (int j = 1; j < NR; ++j)
+            v = _mm256_blendv_epi8(v, _mm256_permutevar8x32_epi32(P[j], ix), _mm256_cmpeq_epi32(blk, _mm256_set1_epi32(j)));
+    }
+    return v;
+}
+template <int K2>
+EXL3_AVX2 void band_avx2_half(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out /* 128 */) {
+    constexpr int W = 4 * K2, NR = (W + 7) / 8;
+    static const HalfTab T = make_halftab(K2);
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const __m256i mult = _mm256_set1_epi32((int) kMul1), ones8 = _mm256_set1_epi8(1), ones16 = _mm256_set1_epi16(1);
+    const __m256i low16 = _mm256_set1_epi32(0xffff);
+    const __m256i tail = _mm256_setr_epi32(-1, -1, -1, -1, (W % 8) > 4 ? -1 : 0, (W % 8) > 5 ? -1 : 0, (W % 8) > 6 ? -1 : 0, 0);
+    alignas(32) float acc[128];
+    for (int i = 0; i < 128; ++i) acc[i] = 0.0f;
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        const char* pf = (const char*) (row + 4 * row_words);
+        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
+        const float* xk = xh + ks * 16;
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t* w = row + t * W;
+            __m256i P[NR];
+            for (int j = 0; j < NR; ++j)
+                P[j] = (j + 1) * 8 <= W ? _mm256_loadu_si256((const __m256i*) (w + 8 * j))
+                                        : _mm256_maskload_epi32((const int*) (w + 8 * j), tail);
+            __m256 a0 = _mm256_load_ps(acc + t * 16), a1 = _mm256_load_ps(acc + t * 16 + 8);
+#pragma GCC unroll 4
+            for (int r = 0; r < 16; ++r) {
+                const __m256 xv = _mm256_broadcast_ss(xk + r);
+                for (int h = 0; h < 2; ++h) {
+                    const __m256i wa = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i0[r][h]));
+                    const __m256i wb = half_pick<NR>(P, _mm256_load_si256((const __m256i*) T.i1[r][h]));
+                    const __m256i st = _mm256_and_si256(
+                        _mm256_or_si256(_mm256_srlv_epi32(wb, _mm256_load_si256((const __m256i*) T.sr[r][h])),
+                                        _mm256_sllv_epi32(wa, _mm256_load_si256((const __m256i*) T.sl[r][h]))),
+                        low16);
+                    const __m256i bs = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_mullo_epi32(st, mult), ones8), ones16);
+                    if (h == 0) a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(bs), xv, a0);
+                    else a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(bs), xv, a1);
+                }
+            }
+            _mm256_store_ps(acc + t * 16, a0);
+            _mm256_store_ps(acc + t * 16 + 8, a1);
+        }
+    }
+    for (int i = 0; i < 128; ++i) out[i] = acc[i];
+}
+bool band_avx2_half_k2(const Exl3Part& m, int K2, const float* xh, int tc0, int ks0, int ks1, float* out) {
+    switch (K2) {
+        case 3: band_avx2_half<3>(m, xh, tc0, ks0, ks1, out); return true;
+        case 5: band_avx2_half<5>(m, xh, tc0, ks0, ks1, out); return true;
+        case 7: band_avx2_half<7>(m, xh, tc0, ks0, ks1, out); return true;
+        case 9: band_avx2_half<9>(m, xh, tc0, ks0, ks1, out); return true;
+        case 11: band_avx2_half<11>(m, xh, tc0, ks0, ks1, out); return true;
+        case 13: band_avx2_half<13>(m, xh, tc0, ks0, ks1, out); return true;
+        case 15: band_avx2_half<15>(m, xh, tc0, ks0, ks1, out); return true;
+        default: return false;
+    }
+}
 EXL3_AVX2 void band_out_avx2(const float* acc, float ki, float kz, const uint16_t* svh, float* y) {
     const __m256 vk = _mm256_set1_ps(ki), vz = _mm256_set1_ps(kz);
     for (int i = 0; i < 128; i += 8) _mm256_storeu_ps(y + i, _mm256_fmadd_ps(_mm256_loadu_ps(acc + i), vk, vz));
@@ -1175,6 +1262,10 @@ void rows_on_n(int tier, const Exl3Part& m, const float* const* xh, int n, int k
 void band_acc_tier(int tier, const Exl3Part& m, const float* xh, int c0, int ks0, int ks1, float* acc) {
     const int tc0 = c0 / 16;
     if (m.K2 > 0 && (m.K2 & 1)) {   // a half-integer rate (xolotl S4c)
+#if defined(EXL3_X86)
+        static const bool gen = std::getenv("STRATA_EXL3_CPU_GENERIC") && std::getenv("STRATA_EXL3_CPU_GENERIC")[0] == '1';
+        if (tier >= 1 && !gen && band_avx2_half_k2(m, m.K2, xh, tc0, ks0, ks1, acc)) return;
+#endif
         band_generic(m, m.K2, xh, tc0, ks0, ks1, acc);
         return;
     }
