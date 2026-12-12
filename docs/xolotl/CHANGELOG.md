@@ -4,6 +4,13 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **12-13 Dec** - DeepSeek-V4.1 with EXL3 experts (opt-in `STRATA_EXL3=<sidecar dir>`, experimental, for the coming XQL3 file):
+  trellis experts on the decode, verify and prompt paths (prompt: `exl3::expert_grouped` with weights decoded once per 64
+  rows, bit-identical to per-row), on the CPU pool (half-integer rates, AVX2) and on the `--remote-device` card; arena misses
+  go over PCIe.  Release format: expert type 254 = "held by the EXL3 sidecar" (no GGUF bytes; the sidecar is then required).
+  Also `STRATA_SHADOW_LAYERS` / `STRATA_SHADOW_USE_LAYERS` (per-layer shadow builds), the EXL3 RAM tier
+  (`XOLOTL_EXL3_EXPERT_GIB`) and the DeepSeek-V4 SwiGLU clamp in the EXL3 expert kernels.  Kernels from exllamav3 (MIT) and
+  Project Maya's exl3_cpu (MIT)
 - **12 Dec** - Swift-Qwen4 (ukisai's attention-only fine-tune of Qwen4-35B-A3B, Apache-2.0) as a run-time tensor override:
   `XOLOTL_TENSOR_OVERRIDE=<side.gguf>` replaces every natively served dense tensor the side file also has (same name, type
   and shape) and refuses unless all of them matched.  Side file `Qwen4-35B-A3B-Swift-attn.override.gguf` (1.28 GB, 100 attention
