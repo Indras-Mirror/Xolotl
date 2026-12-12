@@ -158,11 +158,18 @@ class Off(unittest.TestCase):
 
     def test_bad_settings_are_refused(self):
         with tempfile.TemporaryDirectory() as d:
-            for kw in ({"max_mb": -1}, {"max_mb": "8"}, {"backups": 0}, {"backups": 1.5}):
+            for kw in ({"max_mb": -1}, {"max_mb": "8"}, {"max_mb": True},
+                       {"max_mb": float("inf")}, {"max_mb": float("-inf")}, {"max_mb": float("nan")},
+                       {"backups": 0}, {"backups": 1.5}, {"backups": True}):
                 with self.subTest(**kw), self.assertRaises(ValueError):
                     reqlog.RequestLog(os.path.join(d, "r.jsonl"), **kw)
             with self.assertRaises(ValueError):
                 reqlog.RequestLog("")
+            tiny = reqlog.RequestLog(os.path.join(d, "tiny.jsonl"), max_mb=1e-7)
+            try:
+                self.assertGreaterEqual(tiny.max_bytes, 1)
+            finally:
+                tiny.close()
 
 
 class On(unittest.TestCase):
@@ -535,6 +542,10 @@ class Startup(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             self.run_main({"request_log": "{d}/c.jsonl", "request_log_max_mb": "big"})
         self.assertIn("request_log_max_mb", str(e.exception))
+        for flag_val in ("inf", "nan"):
+            with self.subTest(flag_val=flag_val), self.assertRaises(SystemExit) as e:
+                self.run_main({}, ["--request-log", "{d}/c.jsonl", "--request-log-max-mb", flag_val])
+            self.assertIn("request_log_max_mb", str(e.exception))
 
 
 class Rotation(unittest.TestCase):
@@ -579,6 +590,134 @@ class Rotation(unittest.TestCase):
                 log.write({"n": 1})
                 log.write({"n": 2})
             self.assertEqual(out.getvalue().count("request log could not be written"), 1)
+
+    def test_copytruncate_with_rotation_enabled_does_not_clobber_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "r.jsonl")
+            backup1 = path + ".1"
+            Path(backup1).write_text('{"n":"keep-me"}\n', encoding="utf-8")
+            log = reqlog.RequestLog(path, max_mb=1000 / 2**20, backups=2)
+            try:
+                for i in range(10):
+                    log.write({"n": i, "pad": "x" * 70})
+                with open(path, "r+", encoding="utf-8") as f:               # logrotate copytruncate
+                    f.truncate(0)
+                log.write({"n": "after", "pad": "z" * 200})
+            finally:
+                log.close()
+            self.assertEqual(Path(backup1).read_text(encoding="utf-8"), '{"n":"keep-me"}\n')
+            self.assertFalse(os.path.exists(path + ".2"))
+            self.assertEqual([json.loads(x)["n"] for x in Path(path).read_text(encoding="utf-8").splitlines()],
+                             ["after"])
+
+    @unittest.skipIf(os.name == "nt", "Windows forbids renaming an open file")
+    def test_external_rename_reopens_without_overwriting_external_backup(self):
+        for recreate in (False, True):
+            with self.subTest(recreate=recreate), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "r.jsonl")
+                backup1 = path + ".1"
+                log = reqlog.RequestLog(path, max_mb=500 / 2**20, backups=2)
+                try:
+                    for i in range(5):
+                        log.write({"n": i, "pad": "x" * 70})
+                    os.replace(path, backup1)                               # external logrotate create/rename
+                    if recreate:
+                        Path(path).write_text('{"n":"fresh"}\n', encoding="utf-8")
+                    log.write({"n": "next", "pad": "y" * 200})
+                finally:
+                    log.close()
+                saved = [json.loads(x)["n"] for x in Path(backup1).read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(saved, [0, 1, 2, 3, 4])
+                self.assertFalse(os.path.exists(path + ".2"))
+                current = [json.loads(x)["n"] for x in Path(path).read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(current, (["fresh", "next"] if recreate else ["next"]))
+
+    def test_existing_oversized_file_rotates_on_first_write_even_when_tell_is_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "r.jsonl")
+            Path(path).write_text('{"n":0,"pad":"' + "x" * 900 + '"}\n', encoding="utf-8")
+            log = reqlog.RequestLog(path, max_mb=1000 / 2**20, backups=2)
+            try:
+                # On Linux O_APPEND, f.tell() returns 0 before the first write even on a non-empty file.
+                real_f = log.f
+                class ZeroTellWrapper:
+                    def __getattr__(self, name):
+                        return getattr(real_f, name)
+                    def tell(self):
+                        return 0
+                log.f = ZeroTellWrapper()
+                log.write({"n": 1, "pad": "y" * 200})
+            finally:
+                log.close()
+            self.assertTrue(os.path.exists(path + ".1"))
+            self.assertEqual([json.loads(x)["n"] for x in Path(path + ".1").read_text(encoding="utf-8").splitlines()], [0])
+            self.assertEqual([json.loads(x)["n"] for x in Path(path).read_text(encoding="utf-8").splitlines()], [1])
+
+    def test_write_after_close_is_ignored_without_reopening(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "r.jsonl")
+            log = reqlog.RequestLog(path)
+            log.close()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                log.write({"n": 1})
+                log.write({"bad": object()})
+            self.assertTrue(log.f.closed)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(Path(path).read_text(encoding="utf-8"), "")
+
+    def test_nonfinite_and_unserializable_entries_never_corrupt_log_or_raise(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "r.jsonl")
+            log = reqlog.RequestLog(path)
+            out = io.StringIO()
+            try:
+                log.write({"n": 1})
+                with contextlib.redirect_stdout(out):
+                    log.write({"bad": float("nan")})
+                    log.write({"bad": float("inf")})
+                    log.write({"bad": object()})
+                log.write({"n": 2})
+            finally:
+                log.close()
+            self.assertEqual(out.getvalue().count("request log could not be written"), 1)
+            raw_lines = Path(path).read_text(encoding="utf-8").splitlines()
+            def _reject_const(tok):
+                raise ValueError(tok)
+            parsed = [json.loads(x, parse_constant=_reject_const) for x in raw_lines]
+            self.assertEqual(parsed, [{"n": 1}, {"n": 2}])
+
+    def test_entry_and_add_run_ignore_nonfinite_metrics(self):
+        stats = reqlog.new_stats(0, "127.0.0.1", "ua", detail=True)
+        reqlog.add_run(
+            stats, prompt_tokens=10, max_tokens=32, thinking=False, generated=5, finish="stop",
+            last={"reused": 2, "prompt_ms": float("nan"), "decode_ms": float("inf"),
+                  "drafts_offered": True, "drafts_accepted": float("nan"), "generated": 5},
+            timings={"prompt_n": 8}, segments=[], start_s=0.1,
+        )
+        self.assertNotIn("prompt_ms", stats)
+        self.assertNotIn("decode_ms", stats)
+        self.assertNotIn("drafts_offered", stats)
+        self.assertNotIn("drafts_accepted", stats)
+        stats["prompt_ms"] = 1e-320                                         # overflows read_tokens / (ms / 1000)
+        stats["decode_ms"] = 1e-320
+        stats["image_wait_s"] = float("nan")
+        stats["expert_hit_rate"] = float("inf")
+        record = {"id": "req1", "path": "/v1/chat/completions", "model": "m", "stream": False,
+                  "started_at": 1700000000.0, "wallclock_s": float("inf"), "queue_s": float("nan"),
+                  "load_s": float("inf"), "first_token_s": float("nan"), "http_status": 200, "state": "completed"}
+        row = reqlog.entry(record, stats, detail=True)
+        encoded = json.dumps(row, ensure_ascii=False, allow_nan=False)
+        decoded = json.loads(encoded)
+        self.assertNotIn("end", decoded)
+        self.assertNotIn("total_s", decoded)
+        self.assertIsNone(decoded["queue_s"])
+        self.assertNotIn("load_s", decoded)
+        self.assertNotIn("ttft_s", decoded)
+        self.assertNotIn("image_wait_s", decoded)
+        self.assertNotIn("expert_hit_rate", decoded)
+        self.assertNotIn("prefill_tok_s", decoded)
+        self.assertNotIn("decode_tok_s", decoded)
 
 
 if __name__ == "__main__":
