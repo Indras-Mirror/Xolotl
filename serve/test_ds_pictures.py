@@ -49,14 +49,51 @@ class Geometry(unittest.TestCase):
         self.assertLessEqual(D.span_length(w, h), 1024)
         self.assertGreater(D.span_length(w, h), 800)                   # but not far below it
 
+    def test_invalid_geometry_raises_value_error(self):
+        for args in (
+            (42, 42, 0, 3),
+            (42, 42, -14, 3),
+            (42, 42, 14, 0),
+            (42, 42, 14, -1),
+            (0, 42, 14, 3),
+            (42, -1, 14, 3),
+            (True, 42, 14, 3),
+        ):
+            with self.subTest(span_length=args):
+                with self.assertRaises(ValueError):
+                    D.span_length(*args)
+        for kwargs in (
+            {"width": 100, "height": 100, "patch": 0},
+            {"width": 100, "height": 100, "merge": 0},
+            {"width": 100, "height": 100, "max_tokens": 0},
+            {"width": 100, "height": 100, "max_tokens": -5},
+            {"width": 100, "height": 100, "min_pixels": -1},
+            {"width": 100, "height": 100, "min_pixels": float("inf")},
+            {"width": 100, "height": 100, "min_pixels": float("nan")},
+            {"width": True, "height": 100},
+        ):
+            with self.subTest(fit_size=kwargs):
+                with self.assertRaises(ValueError):
+                    D.fit_size(**kwargs)
+
 
 class Config(unittest.TestCase):
-    def pack(self, tower=True):
+    def pack(self, tower=True, overrides=None, sep=" "):
         d = tempfile.mkdtemp()
-        lines = ["hidden_size 5120"]
+        self.addCleanup(lambda p=d: __import__("shutil").rmtree(p, ignore_errors=True))
+        vals = {"hidden_size": "5120"}
         if tower:
-            lines += ["vision.num_hidden_layers 32", "vision.patch_size 14", "vision.downsample_ratio 3", "vision.max_image_tokens 1024",
-                      "vision.min_pixels 295936", f"image_token_id {IMG}"]
+            vals.update({
+                "vision.num_hidden_layers": "32",
+                "vision.patch_size": "14",
+                "vision.downsample_ratio": "3",
+                "vision.max_image_tokens": "1024",
+                "vision.min_pixels": "295936",
+                "image_token_id": str(IMG),
+            })
+        if overrides:
+            vals.update(overrides)
+        lines = [f"{k}{sep}{v}" for k, v in vals.items()]
         Path(d, "ds4.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
         return d
 
@@ -76,6 +113,48 @@ class Config(unittest.TestCase):
         self.assertIsNone(D.DsPictures.from_config({"args": ["--pack", self.pack(tower=False)]}))
         self.assertIsNone(D.DsPictures.from_config({"args": []}))
         self.assertIsNone(D.DsPictures.from_config({"args": ["--pack", "/nonexistent"]}))
+
+    def test_equals_flags_last_wins_user_args_and_tab_pack_keys(self):
+        p_dir = self.pack(sep="\t")
+        # --pack=PATH and tab-separated ds4.txt
+        p = D.DsPictures.from_config({"args": [f"--pack={p_dir}"]})
+        self.assertIsNotNone(p)
+        self.assertEqual((p.image_token, p.patch, p.merge), (IMG, 14, 3))
+        # --vision=off turns pictures off
+        self.assertIsNone(D.DsPictures.from_config({"args": [f"--pack={p_dir}", "--vision=off"]}))
+        # last-wins duplicate flags and dangling trailing flag
+        self.assertIsNone(D.DsPictures.from_config({"args": ["--pack", p_dir, "--vision", "on", "--vision", "off"]}))
+        self.assertIsNone(D.DsPictures.from_config({"args": ["--pack", p_dir, "--vision=off", "--vision"]}))
+        self.assertIsNotNone(D.DsPictures.from_config({"args": ["--pack", p_dir, "--vision", "off", "--vision=on"]}))
+        self.assertIsNotNone(D.DsPictures.from_config({"args": ["--pack", "/nonexistent", f"--pack={p_dir}"]}))
+        # user_args overrides base args
+        self.assertIsNone(D.DsPictures.from_config({"args": ["--pack", p_dir, "--vision", "on"], "user_args": ["--vision=off"]}))
+        self.assertIsNotNone(D.DsPictures.from_config({"args": ["--pack", p_dir, "--vision", "off"], "user_args": ["--vision", "on"]}))
+        self.assertIsNotNone(D.DsPictures.from_config({"args": [], "user_args": [f"--pack={p_dir}"]}))
+
+    def test_invalid_pack_tower_geometry_returns_none_and_ctor_rejects_bad_params(self):
+        for bad in (
+            {"vision.patch_size": "0"},
+            {"vision.patch_size": "-14"},
+            {"vision.downsample_ratio": "0"},
+            {"vision.max_image_tokens": "0"},
+            {"vision.min_pixels": "-1"},
+            {"vision.min_pixels": "inf"},
+            {"vision.min_pixels": "nan"},
+            {"image_token_id": "-1"},
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(D.DsPictures.from_config({"args": ["--pack", self.pack(overrides=bad)]}))
+        for kwargs in (
+            {"image_token": -1},
+            {"image_token": IMG, "patch": 0},
+            {"image_token": IMG, "merge": 0},
+            {"image_token": IMG, "max_tokens": 0},
+            {"image_token": IMG, "min_pixels": -1},
+        ):
+            with self.subTest(ctor=kwargs):
+                with self.assertRaises(ValueError):
+                    D.DsPictures(**kwargs)
 
 
 @unittest.skipIf(Image is None, "Pillow is not installed")
@@ -142,6 +221,26 @@ class Build(unittest.TestCase):
         w, h, rgb = self.p.prepare(png(3000, 2000))
         self.assertLessEqual(D.span_length(w, h), 1024)
         self.assertEqual(len(rgb), w * h * 3)
+
+    def test_trns_transparency_in_l_and_rgb_pngs_composites_over_white_and_encode_accepts_buffers(self):
+        # Grayscale 'L' PNG with tRNS chunk marking pixel value 0 as transparent
+        buf_l = io.BytesIO()
+        Image.new("L", (42, 42), 0).save(buf_l, format="PNG", transparency=0)
+        w, h, rgb_l = self.p.prepare(buf_l.getvalue())
+        self.assertEqual((w, h), (42, 42))
+        self.assertEqual(rgb_l[:3], b"\xff\xff\xff")
+
+        # 'RGB' PNG with tRNS chunk marking (0, 0, 0) as transparent
+        buf_rgb = io.BytesIO()
+        Image.new("RGB", (42, 42), (0, 0, 0)).save(buf_rgb, format="PNG", transparency=(0, 0, 0))
+        w, h, rgb_t = self.p.prepare(buf_rgb.getvalue())
+        self.assertEqual((w, h), (42, 42))
+        self.assertEqual(rgb_t[:3], b"\xff\xff\xff")
+
+        # encode() accepts bytearray and memoryview buffers directly
+        raw = png(42, 42)
+        self.p.encode(bytearray(raw))
+        self.p.encode(memoryview(raw))
 
 
 # ---- the server side: a picture reaches the engine as a GENI file, text requests are untouched, pictures off is the old 400
