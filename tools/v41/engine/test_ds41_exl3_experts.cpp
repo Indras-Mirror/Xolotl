@@ -12,6 +12,7 @@
 #include "strata/kernels/exl3.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -213,6 +214,14 @@ int main(int argc, char** argv) {
         for (int64_t i = 0; i < rows; ++i) { cx[(size_t) i] = x.f32.data() + i * D; co[(size_t) i] = cpu_y.data() + i * D; }
         const bool cpu_ran = strata::v41::ds41_exl3_cpu_experts(pool, (int) rows, cb.data(), cx.data(), co.data(), (int) D,
                                                                 (int) FF, limit);
+        if (std::getenv("STRATA_EXL3_CPU_BENCH")) {   // one decode item (one token) on the whole pool, ms per expert
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < 20; ++it)
+                strata::v41::ds41_exl3_cpu_experts(pool, 1, cb.data(), cx.data(), co.data(), (int) D, (int) FF, limit);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 20;
+            std::printf("  expert %lld CPU lane bench: %.3f ms per expert-token (%d pool workers)\n", (long long) e.expert, ms,
+                        pool.workers());
+        }
         double cn = 0;
         for (size_t i = 0; i < cpu_y.size(); ++i) cn += std::fabs((double) cpu_y[i] - (double) y_or[i]);
         const double crel = den > 0 ? cn / den : 1.0;

@@ -5060,9 +5060,25 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         } else {
             budget = (int) std::lround((double) eligible * im.cfg.pcie_frac);
         }
-        for (int i = 0; i < nc && np < budget; ++i) {
+        // S4c: an arena-held trellis (STRATA_EXL3) miss always crosses PCIe - the card's kernel takes ~0.5 ms with the
+        // copy, the CPU lane 4.6-13 ms an expert-token on a Zen 3 8-core (12 Dec, the generic half-integer loop) - on top
+        // of the native budget.  STRATA_EXL3_CPU=1 leaves them to the dithered split like a native miss (A/B).
+        static const bool x3_cpu = std::getenv("STRATA_EXL3_CPU") && std::getenv("STRATA_EXL3_CPU")[0] == '1';
+        int forced = 0;
+        if (im.g.has_exl3() && !x3_cpu)
+            for (int i = 0; i < nc; ++i) {
+                const int k = cpu_i[i];
+                if (im.g.exl3_class(im.g.cls(layer, ids6[k])) && gp.arena.ptr(layer, ids6[k])) {
+                    pcie_i[np++] = (int32_t) k;
+                    ++forced;
+                }
+            }
+        for (int i = 0; i < nc && np < budget + forced; ++i) {
             const int k = cpu_i[nc - 1 - i];
-            if (gp.arena.ptr(layer, ids6[k])) pcie_i[np++] = (int32_t) k;
+            if (!gp.arena.ptr(layer, ids6[k])) continue;
+            bool dup = false;
+            for (int j = 0; j < forced && !dup; ++j) dup = pcie_i[j] == k;
+            if (!dup) pcie_i[np++] = (int32_t) k;
         }
         tr_elig = eligible;
         tr_budget = budget;
