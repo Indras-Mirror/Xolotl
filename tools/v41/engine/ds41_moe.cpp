@@ -1258,6 +1258,8 @@ struct RemoteTier {
     float* h_out = nullptr;              ///< pinned: the call's remote rows, summed per token (n x H)
     int64_t h_out_tok = 0;
     float* h_xd = nullptr;               ///< pinned: run_dev's input copied off the main card
+    float* x3_scr = nullptr;             ///< S4d: exl3::expert_grouped scratch, kX3Win entries (made on first need)
+    static constexpr int kX3Win = 1024;  ///< S4d: entries per EXL3 launch (the kernel's scratch is per entry: ~87 KiB each)
     float* h_xs = nullptr;               ///< pinned: one block's input rows, only the tokens with remote entries (kRB x H)
     /// STRATA_REMOTE_PIPE=1: a prompt call's blocks overlap - block b+1's host prep and rows up (stream su) run while
     /// block b's kernels do (s), and b's rows come down on sd meanwhile.  The staging that a block writes (rows in,
@@ -1686,6 +1688,46 @@ bool remote_compute(Ds41MoeImpl& im, RemoteTier& r) {
             const int c = im.g.cls(layer, ids[src_e[(size_t) ents[i]]]);
             size_t i1 = i;
             while (i1 < NS && im.g.cls(layer, ids[src_e[(size_t) ents[i1]]]) == c) ++i1;
+            if (im.g.exl3_class(c)) {   // S4d (12 Dec 2026): a trellis class on the remote card - exl3::expert_grouped on the
+                // f32 rows, in windows of kX3Win entries (its scratch is per entry), rows to d_parts[q] like the MMVQ path
+                if (!r.x3_scr &&
+                    cudaMalloc((void**) &r.x3_scr, strata::kernels::exl3::expert_scratch_floats(RemoteTier::kX3Win, (int) H,
+                                                                                                (int) im.g.n_ff) * sizeof(float)) != cudaSuccess) {
+                    std::fprintf(stderr, "ds41_moe: remote: the EXL3 scratch does not fit on the card\n");
+                    return false;
+                }
+                for (size_t w0 = i; w0 < i1; w0 += RemoteTier::kX3Win) {
+                    const size_t w1 = std::min(i1, w0 + (size_t) RemoteTier::kX3Win);
+                    ptr.clear(); start.clear(); dst.clear(); tok.clear();
+                    for (size_t q = w0; q < w1; ++q) {
+                        const int32_t e = ids[src_e[(size_t) ents[q]]];
+                        if (q == w0 || ids[src_e[(size_t) ents[q - 1]]] != e) {
+                            ptr.push_back((unsigned long long) (r.base + r.off[(size_t) (layer * NX + e)]));
+                            start.push_back((int32_t) dst.size());
+                        }
+                        dst.push_back((int32_t) q);
+                        tok.push_back(ents[q] / (int32_t) K);
+                    }
+                    start.push_back((int32_t) dst.size());
+                    const int ng = (int) ptr.size();
+                    const size_t ne = dst.size();
+                    const int32_t ngv = ng;
+                    const int64_t o_ptr = put(ptr.data(), 8 * (size_t) ng), o_st = put(start.data(), 4 * (size_t) (ng + 1)),
+                                  o_ng = put(&ngv, 4), o_dst = put(dst.data(), 4 * ne), o_tok = put(tok.data(), 4 * ne);
+                    if (o_ptr < 0 || o_st < 0 || o_ng < 0 || o_dst < 0 || o_tok < 0) return meta_full();
+                    const float lim = im.g.swiglu_limit;
+                    const int x3_ff = (int) im.g.n_ff;
+                    launch([=, &r]() {
+                        strata::kernels::exl3::expert_grouped((const unsigned long long*) (dm + o_ptr), (const int32_t*) (dm + o_st),
+                                                              (const int32_t*) (dm + o_ng), (const int32_t*) (dm + o_dst),
+                                                              (const int32_t*) (dm + o_tok), ng, (long long) ne, (const float*) dx,
+                                                              (long long) H, (int) H, x3_ff, r.x3_scr,
+                                                              (float*) r.d_parts, r.s, lim, ne > 8 ? 8 : 1);
+                    });
+                }
+                i = i1;
+                continue;
+            }
 #if defined(DS4_MOE_MMQ)
             const MmqPlan& MP = r.plan[(size_t) c];
             if (wide && MP.ok) {   // ds41_helper's sub-runs: <= kTc consecutive slots, <= kMr rows, three products each
@@ -1888,12 +1930,12 @@ void remote_worker(Ds41MoeImpl& im, RemoteTier& r) {
     if (warm_us > 0 && r.n > 0) {
         int64_t wl = -1, we = -1;
         for (int64_t l = 0; l < im.g.n_layers && wl < 0; ++l)
-            for (int64_t e = 0; e < im.g.n_experts; ++e)
-                if (r.held(l, e, im.g.n_experts)) { wl = l; we = e; break; }
+            for (int64_t e = 0; e < im.g.n_experts; ++e)   // (S4d: a native expert - the keep-warm runs the native kernel)
+                if (r.held(l, e, im.g.n_experts) && !im.g.exl3_class(im.g.cls(l, e))) { wl = l; we = e; break; }
         const int64_t H = im.g.n_embd;
-        const unsigned long long p = (unsigned long long) (r.base + r.off[(size_t) (wl * im.g.n_experts + we)]);
+        const unsigned long long p = wl >= 0 ? (unsigned long long) (r.base + r.off[(size_t) (wl * im.g.n_experts + we)]) : 0ULL;
         const int32_t meta[6] = {0, 1, 1, 0, 0, 0};   // start {0, 1}, n_groups 1, dst 0, tok 0
-        if (cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking) == cudaSuccess && cudaMalloc(&w_meta, 64) == cudaSuccess &&
+        if (wl >= 0 && cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking) == cudaSuccess && cudaMalloc(&w_meta, 64) == cudaSuccess &&
             cudaMemcpy(w_meta, &p, 8, cudaMemcpyHostToDevice) == cudaSuccess &&
             cudaMemcpy((uint8_t*) w_meta + 16, meta, sizeof(meta), cudaMemcpyHostToDevice) == cudaSuccess &&
             cudaMalloc(&w_xq, strata::kernels::native_q8_1_bytes((int) H, 1)) == cudaSuccess &&
@@ -2035,7 +2077,7 @@ bool remote_build(Ds41MoeImpl& im, const std::vector<std::pair<int32_t, int32_t>
         const int64_t BL = im.bl[(size_t) c];
         r.stride[(size_t) c] = (BL + 255) & ~(int64_t) 255;
 #if defined(DS4_MOE_MMQ)
-        if (r.mmq_on && BL > 0 && im.gpu->gll[(size_t) c].act == 0) {
+        if (r.mmq_on && BL > 0 && !im.g.exl3_class(c) && im.gpu->gll[(size_t) c].act == 0) {   // (S4d: never a trellis class)
             r.plan[(size_t) c] = mmq_plan(im.gpu->gll[(size_t) c], BL);
             if (r.plan[(size_t) c].ok) r.stride[(size_t) c] = r.plan[(size_t) c].SL;
         }
