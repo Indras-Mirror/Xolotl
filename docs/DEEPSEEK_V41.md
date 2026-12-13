@@ -63,6 +63,14 @@ DeepSeek-V4.1 and V4-Flash engines built on <a href="https://github.com/Niko1221
   XQ-EXL3 (4090 + 3060, serve): 9K 372 -> 435, 36K 517 -> 788, 70K ~573 -> 836, 131K 866 tok/s; greedy answers identical
   to narrow batches, decode unchanged.  The prompt is NVMe-bound per sweep (the file tier, ~5 GB/s), so fewer sweeps = faster.
   `STRATA_KV_GATHER=1` (one op writes each query's F16 key block) adds +5 % at 36K and +10 % at 70K with identical answers.
+- **Flash-attention blocks of 32 heads (`GGML_CUDA_FA512_NCOLS2=16|32|64`, opt-in, 13 Dec):** DS4.1 sparse attention (head
+  size 512, 64 heads on one K/V head) ran `flash_attn_ext_f16<512,512,1,8>`: 8 heads per block, so each block re-reads the
+  sequence's K/V; the generic switch has no 16/32/64-head case for 512.  The ggml patch (`tools/xolotl/ggml/xolotl-ggml.patch`)
+  adds those instances.  With `STRATA_KV_GATHER=1` on the serve config (frozen prompts, 9K / 36K / 70K): 463 / 807 / 931 ->
+  `=32` **498 / 907 / 1014** tok/s (+7 / +12 / +9 %), `=64` 509 / 925 / 1035.  `--ppl` (p9k, 9000 tokens): 32 NLL 2.1875 /
+  top-1 0.541 vs base 2.1904 / 0.543; KL(base -> fa32) mean 0.026, top-1 agreement 95.8 % (the block layout changes the
+  accumulation, so not bit-equal), greedy serve text identical at 8K and 64K, one near-tie word differs at 36K; `=64` flips
+  more near ties.  Unset = the generic 8-head kernels, as before.
 - **Sampled DSpark drafts (opt-in):** `STRATA_DSPARK_SAMPLE=1` draws the drafts by Gumbel-max inside the draft graph and
   accepts with min(1, p/q) + the residual max(0, p - q) (lossless at any temperature); `STRATA_DSPARK_SAMPLE_STATS=1`
   prints the expected acceptance of argmax vs sampled drafts on the same rows.  Measured: a small gain on long reasoning at
