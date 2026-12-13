@@ -659,6 +659,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_compile_definitions(strata_exl3_coop PRIVATE EXL3_COOP_NO_TORCH=1 EXL3_COOP_MUL1_ONLY=1)
     target_compile_options(strata_exl3_coop PRIVATE
                            "$<$<COMPILE_LANGUAGE:CUDA>:-O3;--use_fast_math;--expt-relaxed-constexpr;-diag-suppress=177,550,20012>")
+    # Windows (issue #194): nvcc preprocesses the .cu with cl.exe, whose traditional preprocessor expands the shape splat
+    # EXL3_GEMM_FOREACH_SHAPE(X, ...) as X(1, __VA_ARGS__) with two extra empty arguments, so
+    # exl3_gemm_smem_bytes(16, 16, 128, 6, 5, bits, half_k, shmem_out_had, , ) becomes a 10-argument call (C4003 + errors).
+    # The conforming preprocessor expands the vendored header correctly; scoped to this target only.
+    if(MSVC)
+      target_compile_options(strata_exl3_coop PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>")
+    endif()
     set_target_properties(strata_exl3_coop PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(strata_kernels PUBLIC strata_exl3_coop)
     target_compile_definitions(strata_kernels PUBLIC STRATA_EXL3_COOP=1)
