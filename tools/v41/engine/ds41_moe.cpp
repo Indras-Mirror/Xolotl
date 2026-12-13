@@ -1266,6 +1266,7 @@ struct RemoteTier {
     float* h_out = nullptr;              ///< pinned: the call's remote rows, summed per token (n x H)
     int64_t h_out_tok = 0;
     float* h_xd = nullptr;               ///< pinned: run_dev's input copied off the main card
+    int h_xd_tok = 0;                    ///< h_xd's capacity in rows (run_chunk_xdev ships a whole wide batch)
     float* x3_scr = nullptr;             ///< S4d: exl3::expert_grouped scratch, kX3Win entries (made on first need)
     void* x3_coop = nullptr;             ///< STRATA_EXL3_COOP: exl3::expert_coop scratch on this card, kX3Win entries
     bool x3_coop_tried = false;
@@ -2320,9 +2321,14 @@ struct RemoteScope {
             ck(cudaHostAlloc((void**) &r.h_out, (size_t) n * (size_t) H * 4, cudaHostAllocPortable), "remote: h_out");
             r.h_out_tok = n;
         }
-        if (!x && x_dev) {   // run_dev: the input is on the main card
-            if (!r.h_xd) ck(cudaHostAlloc((void**) &r.h_xd, (size_t) H * 4, cudaHostAllocPortable), "remote: h_xd");
-            ck(cudaMemcpy(r.h_xd, x_dev, (size_t) H * 4, cudaMemcpyDeviceToHost), "remote: x d2h");
+        if (!x && x_dev) {   // run_dev / run_chunk_xdev: the input rows are on the main card
+            if (n > r.h_xd_tok) {
+                if (r.h_xd) cudaFreeHost(r.h_xd);
+                r.h_xd = nullptr;
+                ck(cudaHostAlloc((void**) &r.h_xd, (size_t) n * (size_t) H * 4, cudaHostAllocPortable), "remote: h_xd");
+                r.h_xd_tok = n;
+            }
+            ck(cudaMemcpy(r.h_xd, x_dev, (size_t) n * (size_t) H * 4, cudaMemcpyDeviceToHost), "remote: x d2h");
             x = r.h_xd;
         }
         {
@@ -10224,6 +10230,8 @@ bool Ds41MoeTier::run_chunk_dev(int64_t layer, int n, const int32_t* ids, const 
 bool Ds41MoeTier::run_chunk_xdev(int64_t layer, int n, const int32_t* ids, const float* w, const float* x_dev, void* out_dev) {
     if (!im_->inited || !ids || !w || !x_dev || !out_dev || n < 1) return false;
     if (!im_->g.routed(layer) || !chunk_xdev_ok()) return false;
+    // --remote-device: the remote card's experts run there on the batch's rows (copied off the main card), as run_chunk_dev
+    RemoteScope rs(*im_, layer, n, ids, w, nullptr, x_dev, nullptr, out_dev);
 #if defined(DS4_MOE_CUDA)
     return chunk_classes(*im_, layer, n, ids, w, nullptr, nullptr, out_dev, x_dev);
 #else
@@ -10233,8 +10241,9 @@ bool Ds41MoeTier::run_chunk_xdev(int64_t layer, int n, const int32_t* ids, const
 
 bool Ds41MoeTier::chunk_xdev_ok() const {
 #if defined(DS4_MOE_CUDA)
-    // the remote helper cards (RemoteScope, STRATA_DS41_REMOTE) take host rows: those runs keep run_chunk_dev
-    return im_->inited && im_->gpu && !im_->cfg.cpu_only && !im_->remote && !im_->gpu->remote && !im_->gpu->rchunk;
+    // the STRATA_DS41_REMOTE helper process takes host rows: those runs keep run_chunk_dev.  --remote-device (RemoteTier)
+    // works: RemoteScope copies the wide batch's rows off the main card for it (s25, 13 Dec 2026)
+    return im_->inited && im_->gpu && !im_->cfg.cpu_only && !im_->gpu->remote && !im_->gpu->rchunk;
 #else
     return false;
 #endif
