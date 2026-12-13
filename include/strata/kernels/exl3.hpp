@@ -107,6 +107,19 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
                            const int32_t* ent_dst, const int32_t* ent_tok, long long cap_groups, long long cap_entries,
                            const float* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
                            cudaStream_t stream, float swiglu_limit = __builtin_huge_valf(), int grp_b = 1);
+/// expert_grouped's decode / verify calls through exllamav3's fused MoE kernels (exl3_coop.cu; third_party/exllamav3/coop,
+/// MIT, turboderp): same groups, entries, rows and unweighted per-entry output; host counts n_groups / n_entries.  One
+/// (k2_gu, k2_dn) per call (one class), mul1 records only (cb 2; a record with another codebook bumps *bad_cb when given).
+/// `scratch` = expert_coop_scratch_bytes(cap_entries, ...) bytes of its OWN (persistent completion counters), zeroed once
+/// with expert_coop_init_scratch; cap_entries <= 256.  Returns cudaErrorInvalidValue when the call does not fit (the caller
+/// falls back to expert_grouped).
+size_t expert_coop_scratch_bytes(int cap_entries, int n_embd, int n_ff);
+bool expert_coop_supported(int n_embd, int n_ff, int k2_gu, int k2_dn);
+cudaError_t expert_coop_init_scratch(void* scratch, int cap_entries, int n_embd, int n_ff, cudaStream_t stream);
+cudaError_t expert_coop(const unsigned long long* grp_ptr, const int32_t* grp_start, int n_groups, const int32_t* ent_dst,
+                        const int32_t* ent_tok, int n_entries, int cap_entries, const float* x, long long x_stride, int n_embd,
+                        int n_ff, int k2_gu, int k2_dn, void* scratch, float* out, cudaStream_t stream,
+                        float swiglu_limit = __builtin_huge_valf(), int* bad_cb = nullptr);
 /// grp_b: rows per decoded weight tile = 8 * grp_b.  1 = the verify-window kernel (fewest registers); 8 = the prompt
 /// kernel's weight-once-per-64-rows mode (expert_rows' choice), for many entries per group (the DS4.1 chunk path, S4b).
 

@@ -645,6 +645,24 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
   target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})   # loop_adapter.cu: batched LoRA / mixer GEMMs
+  # exllamav3's fused decode MoE kernels for routed EXL3 experts (third_party/exllamav3/coop, MIT, turboderp; vendored
+  # 13 Dec 2026 without the torch front end, mul1 codebook only) + the Xolotl wrapper exl3::expert_coop.  CUDA only;
+  # STRATA_EXL3_COOP tells the callers it is there.
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    file(GLOB _exl3_coop_inst ${CMAKE_CURRENT_SOURCE_DIR}/third_party/exllamav3/coop/quant/comp_units/exl3_moe_coop_inst_*.cu)
+    add_library(strata_exl3_coop STATIC src/kernels/cuda/exl3_coop.cu
+                third_party/exllamav3/coop/quant/exl3_moe_coop.cu
+                third_party/exllamav3/coop/quant/exl3_moe_coop_dp4a.cu
+                third_party/exllamav3/coop/quant/exl3_devctx.cu
+                ${_exl3_coop_inst})
+    target_include_directories(strata_exl3_coop PRIVATE include third_party/exllamav3/coop/shim)
+    target_compile_definitions(strata_exl3_coop PRIVATE EXL3_COOP_NO_TORCH=1 EXL3_COOP_MUL1_ONLY=1)
+    target_compile_options(strata_exl3_coop PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr
+                           -Xcudafe --diag_suppress=177 -Xcudafe --diag_suppress=20012>)
+    set_target_properties(strata_exl3_coop PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(strata_kernels PUBLIC strata_exl3_coop)
+    target_compile_definitions(strata_kernels PUBLIC STRATA_EXL3_COOP=1)
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)

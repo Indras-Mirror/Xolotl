@@ -820,6 +820,8 @@ struct Gpu {
 #endif
     void *d_x = nullptr, *d_xq = nullptr, *d_parts = nullptr, *d_grp_ptr = nullptr, *d_grp_start = nullptr,
          *d_ngroups = nullptr, *d_ent_dst = nullptr, *d_ent_tok = nullptr, *d_scratch = nullptr, *d_stage = nullptr;
+    void* d_coop = nullptr;   ///< STRATA_EXL3_COOP: exl3::expert_coop's own scratch (persistent counters), coop_cap entries
+    int coop_cap = 0;
     cudaEvent_t ev[4] = {};
     void* d_pf = nullptr;         ///< kMaxPf staging slots, one expert blob each
     cudaStream_t s_pf = nullptr;  ///< the prefetch stream (never the main one: the DMAs run under the dense work)
@@ -1123,6 +1125,11 @@ bool demote_async_on() {
 /// prefetched expert into a victim slot no longer waits on the host for those copies before it returns - its finish +
 /// the next attention go out while they run (Gpu::ev_lru, settled at the next gpu_run).  The last routed layer of the
 /// token still waits.  The same copies into the same slots: the same bytes.
+/// STRATA_EXL3_COOP=1: trellis decode / verify launches through exl3::expert_coop (see the d_coop allocation).
+[[maybe_unused]] static bool x3_coop_env() {
+    static const bool on = std::getenv("STRATA_EXL3_COOP") && std::getenv("STRATA_EXL3_COOP")[0] == '1';
+    return on;
+}
 static bool lru_late() {
     static const bool on = std::getenv("STRATA_LRU_LATE") && std::getenv("STRATA_LRU_LATE")[0] == '1' && demote_async_on();
     return on;
@@ -3386,6 +3393,20 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     if (geom.has_exl3())   // the native and EXL3 launchers share d_scratch (same stream); size it for the larger
         scr = std::max(scr, strata::kernels::exl3::expert_scratch_floats(kMaxEnt, geom.n_embd, geom.n_ff) * sizeof(float));
     ck(cudaMalloc(&gp.d_scratch, scr), "d_scratch");
+#ifdef STRATA_EXL3_COOP
+    // STRATA_EXL3_COOP=1 (13 Dec 2026, opt-in while it is measured): decode / verify trellis launches of up to 64 entries go
+    // through exllamav3's fused MoE kernels (exl3::expert_coop) - 1.6-2.3x faster than expert_grouped on XQ-EXL3 experts.
+    if (geom.has_exl3() && x3_coop_env()) {
+        gp.coop_cap = 64;
+        const size_t cb = strata::kernels::exl3::expert_coop_scratch_bytes(gp.coop_cap, (int) geom.n_embd, (int) geom.n_ff);
+        ck(cudaMalloc(&gp.d_coop, cb), "d_coop");
+        ck(strata::kernels::exl3::expert_coop_init_scratch(gp.d_coop, gp.coop_cap, (int) geom.n_embd, (int) geom.n_ff, nullptr),
+           "d_coop init");
+        ck(cudaDeviceSynchronize(), "d_coop init sync");
+        std::fprintf(stderr, "ds41_moe: STRATA_EXL3_COOP on: exl3::expert_coop for trellis launches of <= %d entries (%.1f MB)\n",
+                     gp.coop_cap, cb / 1e6);
+    }
+#endif
     // STRATA_D3_DMA_STREAM=1 (default off): gpu_run_n_ex's PCIe site copies on a stream of their own (Gpu::s_dn), into
     // two banks of staging slots.  STRATA_D3_STAGE_SLOTS=N: the d_stage slots (default kMaxParts, 2 * kMaxParts with
     // the stream on); d_stage holds max(kMaxParts, N) blobs, and gpu_run (and the stream-off path) use the first
@@ -4911,6 +4932,25 @@ static uint64_t trace_hash(const void* p, size_t n) {
     return h;
 }
 
+/// STRATA_EXL3_COOP: one trellis class launch (groups ptr/start, entries dst/tok - device arrays, host counts ng / ne)
+/// through exl3::expert_coop when its scratch was made and the launch fits; false = nothing was launched, the caller runs
+/// exl3::expert_grouped.  Same rows in (fp32 x), same unweighted per-entry rows out.
+static bool x3_coop(Ds41MoeImpl& im, Gpu& gp, int64_t c, const unsigned long long* ptr, const int32_t* start, int ng,
+                    const int32_t* dst, const int32_t* tok, int64_t ne, const float* x, long long x_stride, float* out,
+                    cudaStream_t s) {
+#ifdef STRATA_EXL3_COOP
+    if (!gp.d_coop || ne <= 0 || ne > gp.coop_cap || ng <= 0) return false;
+    const int kg = im.g.cls_k2_gu[(size_t) c], kd = im.g.cls_k2_dn[(size_t) c];
+    const int H = (int) im.g.n_embd, F = (int) im.g.n_ff;
+    if (!strata::kernels::exl3::expert_coop_supported(H, F, kg, kd)) return false;
+    return strata::kernels::exl3::expert_coop(ptr, start, ng, dst, tok, (int) ne, gp.coop_cap, x, x_stride, H, F, kg, kd,
+                                              gp.d_coop, out, s, gp.gl.swiglu_limit) == cudaSuccess;
+#else
+    (void) im; (void) gp; (void) c; (void) ptr; (void) start; (void) ng; (void) dst; (void) tok; (void) ne; (void) x;
+    (void) x_stride; (void) out; (void) s;
+    return false;
+#endif
+}
 bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6, const float* x_host,
              const void* x_dev, float* out, void* out_dev = nullptr) {
     static const bool prof = std::getenv("DS4_TIER_PROF") != nullptr;
@@ -5296,6 +5336,10 @@ bool gpu_run(Ds41MoeImpl& im, int64_t layer, const int32_t* ids6, const float* w
         const MetaOff o = moff(off, n);
         uint8_t* dm = (uint8_t*) gp.d_meta;
         if (im.g.exl3_class(c)) {   // STRATA_EXL3: the trellis kernel reads the f32 activation (gp.d_x), not q8_1
+            if (x3_coop(im, gp, c, (const unsigned long long*) (dm + o.ptr), (const int32_t*) (dm + o.st), n,
+                        (const int32_t*) (dm + o.dst), (const int32_t*) (dm + o.tok), n, (const float*) gp.d_x, (long long) H,
+                        (float*) gp.d_parts, gp.s))
+                return;
             strata::kernels::exl3::expert_grouped(
                 (const unsigned long long*) (dm + o.ptr), (const int32_t*) (dm + o.st), (const int32_t*) (dm + o.ng),
                 (const int32_t*) (dm + o.dst), (const int32_t*) (dm + o.tok), kMaxParts, n, (const float*) gp.d_x,
@@ -7099,6 +7143,10 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         meta_at = o_end;
         uint8_t* dm = (uint8_t*) gp.d_meta;
         if (im.g.exl3_class(c)) {   // STRATA_EXL3: one f32-activation trellis launch for the class
+            if (x3_coop(im, gp, c, (const unsigned long long*) (dm + o_ptr), (const int32_t*) (dm + o_st), ng,
+                        (const int32_t*) (dm + o_dst), (const int32_t*) (dm + o_tok), (int64_t) ne, (const float*) gp.d_x,
+                        (long long) H, parts_out ? parts_out : (float*) gp.d_parts, gp.s))
+                return;
             strata::kernels::exl3::expert_grouped(
                 (const unsigned long long*) (dm + o_ptr), (const int32_t*) (dm + o_st), (const int32_t*) (dm + o_ng),
                 (const int32_t*) (dm + o_dst), (const int32_t*) (dm + o_tok), ng, (int64_t) ne, (const float*) gp.d_x,
