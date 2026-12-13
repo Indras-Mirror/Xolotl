@@ -1,5 +1,7 @@
 import json
+import math
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 import unittest
 import urllib.error
@@ -39,6 +41,35 @@ class LogitBias(unittest.TestCase):
                 validate_request({'logit_bias': {'1': -100}}, engine, 10)
             self.assertEqual(validate_request({}, engine, 10), {})
         self.assertEqual(validate_request({'logit_bias': {'1': -100}}, SimpleNamespace(info={'logit_bias': 1}), 10), {1: -100})
+
+    def test_empty_bias_allowed_with_zero_vocab_size(self):
+        for empty in (None, {}, []):
+            self.assertEqual(normalize(empty, 0), {})
+
+    def test_negative_zero_canonicalizes_to_positive_zero(self):
+        norm = normalize({"7": -0.0}, 10)
+        self.assertEqual(norm, {7: 0.0})
+        self.assertEqual(math.copysign(1.0, norm[7]), 1.0)
+        self.assertEqual(engine_key({"7": -0.0}), " logit_bias=7:0")
+
+    def test_oversized_token_ids_and_leading_zeros(self):
+        # Oversized digit strings and huge ints raise domain logit_bias errors instead of Python's 4300-digit int() limit.
+        for huge in ({"9" * 5000: 1}, [[10**5000, 1]]):
+            with self.assertRaisesRegex(ValueError, r"logit_bias: token ID outside the model vocabulary"):
+                normalize(huge, 10)
+        # Leading zeros on an in-range token string still normalize cleanly.
+        self.assertEqual(normalize({"0" * 5000 + "7": 1}, 10), {7: 1.0})
+        # Non-ASCII digits remain rejected.
+        with self.assertRaisesRegex(ValueError, r"logit_bias: token IDs must be non-negative integers"):
+            normalize({"١": 1}, 10)
+
+    def test_validate_request_handles_none_info_and_string_capability(self):
+        with self.assertRaisesRegex(ValueError, r"logit_bias: this engine does not support token biases"):
+            validate_request({"logit_bias": {"1": -100}}, SimpleNamespace(info=None), 10)
+        self.assertEqual(
+            validate_request({"logit_bias": {"1": -100}}, SimpleNamespace(info={"logit_bias": "1"}), 10),
+            {1: -100.0},
+        )
 
     def test_http_rejects_before_stream(self):
         tok = ByteTokenizer()
@@ -141,3 +172,39 @@ class LogitBiasCache(unittest.TestCase):
         for n in range(logit_bias._CACHE_MAX + 3):
             normalize({str(i): -(n + 1) for i in range(100)})
         self.assertEqual(len(logit_bias._cache), logit_bias._CACHE_MAX)
+
+    def test_reordered_dict_keys_hit_cache_and_concurrent_access_is_safe(self):
+        from serve import logit_bias
+        a = {str(i): -100 for i in range(100)}
+        b = dict(reversed(a.items()))
+        key_a = engine_key(a)
+        logit_bias._last = None
+        key_b = engine_key(b)
+        self.assertIs(key_a, key_b)
+        self.assertEqual(len(logit_bias._cache), 1)
+
+        # Mixed int/str duplicate keys in a large dict must still raise duplicate token ID.
+        dup = {**{str(i): 1 for i in range(99)}, 0: 1}
+        with self.assertRaisesRegex(ValueError, r"logit_bias: duplicate token ID"):
+            normalize(dup, 1000)
+
+        # Concurrent normalize() and engine_key() calls across threads never raise or corrupt state.
+        errors = []
+        payloads = [{str(i): (i % 5) - 2 for i in range(100)} for _ in range(4)]
+
+        def worker(idx):
+            try:
+                p = payloads[idx % len(payloads)]
+                for _ in range(25):
+                    out = normalize(p, 1000)
+                    self.assertEqual(len(out), 100)
+                    self.assertTrue(engine_key(p).startswith(" logit_bias=0:"))
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
