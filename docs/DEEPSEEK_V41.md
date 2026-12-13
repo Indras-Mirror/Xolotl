@@ -15,6 +15,43 @@ DeepSeek-V4.1 and V4-Flash engines built on <a href="https://github.com/Niko1221
 
 > **To check (2026-10-31): row-interleaved CPU expert kernels.** The CPU expert tier is where V4.1's decode comes from when experts spill off the card, and its 1-token path is still ggml's per-row dot. Check each expert class (PTQ1_0, Q2_K/Q2_0, Q4_0/Q6_K/Q8_0) for a row-interleaved kernel. See [CPU_EXPERT_TILING.md](CPU_EXPERT_TILING.md).
 
+## Latest (2026-12-13): XQ-EXL3 - trellis experts, ~30 tok/s decode on a 4090 + 3060
+
+**XQ-EXL3** is the DeepSeek-V4.1-Flash-1017 XQ build with 13,347 of its routed experts re-encoded as EXL3 trellis tensors
+(exllamav3's format, mixed per-expert K 1.5-3, mul1 codebook; the MXFP4 and the rest stay native): 136 GiB instead of v4's
+163 GB, at v4 quality (1017 API set, 238 cases / 20,376 positions, packed scoring, one card: NLL 0.7123 vs 0.7182, top-1
+81.93 % vs 82.17 %, KL to v4 0.085, top-1 agreement 91.8 %).
+
+- **Files:** `V41-XQ-EXL3-1017.gguf` (37.4 GiB: dense, native experts, the EXL3 experts as type-254 stubs) + the sidecar
+  directory `V41-XQ-EXL3-1017.exl3/` (`experts.exl3` 99 GiB + `exl3_experts.txt`).  Keep the directory next to the GGUF with
+  that name: the engine finds it as `<stem>.exl3` (no `STRATA_EXL3` needed).  Hugging Face:
+  **IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-EXL3-Uncensored** (byte-range parts + `reassemble.sh`; upload in progress).
+- **Run it** exactly like the XQ file (same flags, same Engram / rank / DSpark sidecars); `--remote-device 1` puts the
+  overflow experts on a second card.  Nothing else to set: on a file with EXL3 experts the engine turns on the paths below.
+- **What makes it fast (13 Dec, engine changes):**
+
+  | XQ-EXL3, RTX 4090 + 3060, short-prompt decode | engine tok/s | ms / pass |
+  |---|---|---|
+  | before | 13-16 | 100-150 |
+  | EXL3 misses always cross PCIe in the multi-token tier path (S4c) | 26.0-26.3 | 56-58 |
+  | + PCIe copies on their own stream (`STRATA_D3_DMA_STREAM`, default on for EXL3) | 27.7-28.3 | 51-53 |
+  | + exllamav3's fused decode MoE kernels (`STRATA_EXL3_COOP`, default on for EXL3) | **29.7** | **48.6** |
+
+  - **S4c in the multi-token path.**  DSpark verify / serve decode calls split arena misses between PCIe and the CPU lane by
+    `--tier-batch-pcie`.  The CPU lane decodes a trellis expert in 4.6-13 ms per expert-token on an 8-core Zen 3; the card
+    does it in ~26 us after a ~7 MB DMA.  Arena-held EXL3 misses now always cross PCIe (on top of the native budget) in
+    `gpu_run_n_ex` as they already did in `gpu_run`; `STRATA_EXL3_CPU=1` restores the old split.
+  - **`exl3::expert_coop`** (`src/kernels/cuda/exl3_coop.cu`): exllamav3's `exl3_moe_coop` kernels (gate/up in one launch,
+    down in the next, rotations + activation fused through completion counters; dp4a register streaming at one row),
+    vendored in `third_party/exllamav3/coop` without the torch front end, with DeepSeek-V4's clamped SwiGLU added.  A
+    drop-in for `exl3::expert_grouped` on decode / verify launches of up to 64 entries, on the main and the remote card.
+    `test_ds41_exl3_coop` (real XQ-EXL3 experts, 6 classes x 5 shapes): max error 5-8e-4 of the output scale vs
+    expert_grouped; 1.3-2.1x faster per launch on the 4090 (3060: ~1180 -> ~450-530 us per 8 experts).
+    `STRATA_EXL3_COOP=0` / `STRATA_D3_DMA_STREAM=0` turn them off.
+  - The CPU lane no longer matters for EXL3 decode; the bottleneck now is the PCIe copy of the VRAM-cache misses
+    (~1.3 experts per layer call) and the drafter's acceptance (~1.45 tokens per DSpark pass at temperature 0.6).
+- **Credits:** turboderp (exllamav3, MIT) for the EXL3 format, the encoder this build used and the fused MoE kernels.
+
 ## Latest (2026-10-15)
 
 - **Coding quality vs speed, measured on real tasks** (21 HumanEval + 10 tool calls, greedy; `~/AI/v41-dev/taskeval`):

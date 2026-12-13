@@ -662,6 +662,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_target_properties(strata_exl3_coop PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(strata_kernels PUBLIC strata_exl3_coop)
     target_compile_definitions(strata_kernels PUBLIC STRATA_EXL3_COOP=1)
+    # exl3::expert_coop vs exl3::expert_grouped on real XQ-EXL3 expert blobs: test_ds41_exl3_coop --cache <xql3 cache dir>
+    add_executable(test_ds41_exl3_coop EXCLUDE_FROM_ALL tools/v41/engine/test_ds41_exl3_coop.cu)
+    target_include_directories(test_ds41_exl3_coop PRIVATE include)
+    target_link_libraries(test_ds41_exl3_coop PRIVATE strata_kernels)
   endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
