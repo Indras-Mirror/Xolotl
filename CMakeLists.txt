@@ -657,8 +657,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                 ${_exl3_coop_inst})
     target_include_directories(strata_exl3_coop PRIVATE include third_party/exllamav3/coop/shim)
     target_compile_definitions(strata_exl3_coop PRIVATE EXL3_COOP_NO_TORCH=1 EXL3_COOP_MUL1_ONLY=1)
-    target_compile_options(strata_exl3_coop PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr
-                           -Xcudafe --diag_suppress=177 -Xcudafe --diag_suppress=20012>)
+    target_compile_options(strata_exl3_coop PRIVATE
+                           "$<$<COMPILE_LANGUAGE:CUDA>:-O3;--use_fast_math;--expt-relaxed-constexpr;-diag-suppress=177,550,20012>")
     set_target_properties(strata_exl3_coop PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_link_libraries(strata_kernels PUBLIC strata_exl3_coop)
     target_compile_definitions(strata_kernels PUBLIC STRATA_EXL3_COOP=1)
