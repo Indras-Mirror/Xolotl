@@ -135,6 +135,8 @@ struct Args {
     std::vector<int> stop;
     bool ppl = false, serve = false, quiet = false, vram_lru = true, arena_adapt = false, chunk_mmq = true;
     bool act_quant = true, chunk_prefetch = true, kv_fp4 = false;
+    std::vector<std::pair<std::string, float>> loras;   // --lora FILE [--lora-scale S] / --lora-scaled FILE S (repeatable)
+    float lora_scale = 1.0f;      // --lora-scale S: the scale of every --lora given without one (xolotl-dense's flag)
     std::string loop_adapter;     // --loop-adapter FILE (tools/v41/loop/dsv41_loop_to_gguf.py): the looped core (opt-in)
     int   loop_passes = 2;        // --loop-passes T (1 = Gear 1: anchor-only single pass, the core once with its LoRA)
     float loop_cd_omega = 0.0f;   // --loop-cd-omega W: LoopCD-Hidden before the coda (0 = off)
@@ -296,6 +298,9 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--prefill-chunk") a.prefill_chunk = std::atoi(next().c_str());
         else if (k == "--prompt-batch") a.prompt_batch = std::atoi(next().c_str());
         else if (k == "--loop-adapter") a.loop_adapter = next();
+        else if (k == "--lora") a.loras.push_back({next(), -1.0f});   // -1: --lora-scale (default 1) after parsing
+        else if (k == "--lora-scaled") { std::string f = next(); a.loras.push_back({f, (float) std::atof(next().c_str())}); }
+        else if (k == "--lora-scale") a.lora_scale = (float) std::atof(next().c_str());
         else if (k == "--loop-passes") a.loop_passes = std::atoi(next().c_str());
         else if (k == "--loop-cd-omega") a.loop_cd_omega = (float) std::atof(next().c_str());
         // prompt experts on MMQ (int8 tensor cores; PTQ1_0 through its lossless Q2_0 transcode) - DEFAULT since
@@ -407,6 +412,8 @@ void usage(std::FILE * out) {
         "                       Without --threads, the usable list determines the worker count\n"
         "  --host-core WHERE    Pin the executor after startup: first, last or sibling\n"
         "                       STRATA_HOST_CORE sets it too; unset leaves the executor unpinned\n"
+        "  --lora FILE          llama.cpp LoRA adapter GGUF on the dense projections (repeatable; --lora-scale S)\n"
+        "  --lora-scaled FILE S The same with its own scale (adapters on one projection are summed)\n"
         "  --help, -h           Show this help without loading a model\n"
         "Other model and inference options are documented in tools/v41/engine/ds41_generate.cpp.\n");
 }
@@ -725,6 +732,7 @@ int main(int argc, char ** argv) {
     if (dc.kv_fp4) std::fprintf(stderr, "kv: compressed KV NVFP4 + indexer keys MXFP4 (--kv-fp4, exact)\n");
     dc.kv_type = a.kv_type;
     dc.loop_adapter = a.loop_adapter;
+    for (auto & l : a.loras) dc.loras.push_back({l.first, l.second < 0.0f ? a.lora_scale : l.second});
     dc.loop_passes = a.loop_passes;
     dc.loop_cd_omega = a.loop_cd_omega;
     if (a.kv_type >= 0) std::fprintf(stderr, "kv: compressed KV + indexer keys as %s (--kv-q8/--kv-type)\n",

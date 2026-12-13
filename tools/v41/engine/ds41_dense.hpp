@@ -94,6 +94,11 @@ struct Ds41DenseConfig {
     /// loop_passes 1 = spark-ds41f "Gear 1" (VLLM_DS41_LOOP_ANCHOR_ONLY + ANCHOR_1PASS): pass 0 skipped, the core runs
     /// once with its LoRA from the anchor-only entry of slot 1 (identity when its gm is all zero, e.g. simple-candidate-1).
     std::string loop_adapter;
+    /// --lora FILE / --lora-scaled FILE S (repeatable, 13 Dec 2026): llama.cpp LoRA adapter GGUFs on the dense projections
+    /// (blk.N.{attn_q_a, attn_q_b, attn_kv, attn_output_b, ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp}.weight .lora_a /
+    /// .lora_b, F32 / F16 / BF16, any rank): y += S * alpha / rank * B (A x), adapters on one projection summed (as
+    /// xolotl-dense's --lora).  Routed experts, attn_output_a and the MTP draft layers take none (reported at load).
+    std::vector<std::pair<std::string, float>> loras;
     int   loop_passes = 2;
     float loop_cd_omega = 0.0f;   ///< LoopCD-Hidden (arXiv 2610.02185) before the coda, against the previous pass
 };

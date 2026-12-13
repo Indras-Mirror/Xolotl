@@ -490,6 +490,24 @@ struct Ds41Dense::Impl {
         ggml_tensor * anc_x = nullptr, * anc_pre = nullptr, * s_prev = nullptr;   // [D, HC, AC], [HC, AC], [D, HC, AC]
         int64_t cols = 0;
     } lp;
+    // ---- --lora (Ds41DenseConfig::loras): user adapters, "blk.{il}.{weight}" -> (A [n_in, r], B [r, n_out] with
+    // S * alpha / r folded in), F32 on this instance's backend
+    struct UserLora { ggml_tensor * a = nullptr, * b = nullptr; };
+    std::map<std::string, std::vector<UserLora>> ua;
+    std::vector<char> ua_layer;              // [il]: some projection of layer il carries an adapter
+    ggml_context * ua_ctx = nullptr;
+    ggml_backend_buffer_t ua_buf = nullptr;
+    bool ua_on(int64_t il) const { return il >= 0 && (size_t) il < ua_layer.size() && ua_layer[(size_t) il]; }
+    const std::vector<UserLora> * UA(int64_t il, const char * site) const {
+        if (!ua_on(il)) return nullptr;
+        static const std::map<std::string, std::string> w = {
+            {"wq_a", "attn_q_a"}, {"wq_b", "attn_q_b"}, {"wkv", "attn_kv"}, {"wo_b", "attn_output_b"},
+            {"shexp_w1", "ffn_gate_shexp"}, {"shexp_w3", "ffn_up_shexp"}, {"shexp_w2", "ffn_down_shexp"}};
+        const auto s = w.find(site);
+        if (s == w.end()) return nullptr;
+        const auto it = ua.find("blk." + std::to_string(il) + "." + s->second + ".weight");
+        return it == ua.end() ? nullptr : &it->second;
+    }
     bool lora_on(int64_t il) const {
         return lp.on && ((il >= lp.core_lo && il < lp.core_hi && (lp.pass > 0 || lp.one)) || (il >= lp.coda_lo && il < lp.coda_hi));
     }
@@ -1349,7 +1367,7 @@ static ggml_tensor * shexp_ffn(Ds41Dense::Impl & im, ggml_context * gc, int il, 
     // MMVQ launch for gate and up (the two clamps below keep it from matching).  Batches keep the old graph.
     static const bool shexp_glu = env_on("STRATA_SHEXP_GLU", false);
     static const bool passv_fuse = env_on("STRATA_PASSV_FUSE", false);
-    if (im.lora_on(il)) {   // --loop-adapter: w1 (gate) / w3 (up) LoRA before the clamps, w2 (down) on the activation
+    if (im.lora_on(il) || im.ua_on(il)) {   // --loop-adapter / --lora: w1 (gate) / w3 (up) LoRA before the clamps, w2 (down) on the activation
         ggml_tensor * up = loop_lora(im, gc, il, "shexp_w3", ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn), fn);
         ggml_tensor * gt = loop_lora(im, gc, il, "shexp_w1", ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn), fn);
         if (lim > 0) {
@@ -1468,16 +1486,31 @@ static ggml_tensor * ffn_write(const Ds41Dense::Impl & im, ggml_context * gc, gg
 // - STRATA_ATTN_TAIL's single-token graphs, completed by build_attn_tail (=3: by the same ops at this graph's end)
 // ---- --loop-adapter: y + scale * ((x @ A) @ B) in F32 (dsv41_loop math_ops.lora_delta; scale folded into bt), when
 // layer il's graph carries its LoRA (a core layer on a pass >= 1, a coda layer) and the site has one; else y.
+// ---- --lora: y + sum over the user adapters on this projection of B (A x) (S * alpha / r folded into B), F32; else y.
+static ggml_tensor * ua_lora(const Ds41Dense::Impl & im, ggml_context * gc, int il, const char * site, ggml_tensor * y,
+                             ggml_tensor * x) {
+    const auto * ad = im.UA(il, site);
+    if (!ad) return y;
+    ggml_tensor * xf = x->type == GGML_TYPE_F32 ? x : ggml_cast(gc, x, GGML_TYPE_F32);
+    if (!ggml_is_contiguous(xf)) xf = ggml_cont(gc, xf);
+    for (const auto & u : *ad) {
+        ggml_tensor * d = ggml_mul_mat(gc, u.b, ggml_mul_mat(gc, u.a, xf));
+        if (!ggml_are_same_shape(d, y)) d = ggml_reshape(gc, d, y);
+        y = ggml_add(gc, y, d);
+    }
+    return y;
+}
+
 static ggml_tensor * loop_lora(const Ds41Dense::Impl & im, ggml_context * gc, int il, const char * site, ggml_tensor * y,
                                ggml_tensor * x) {
-    if (!im.lora_on(il)) return y;
+    if (!im.lora_on(il)) return ua_lora(im, gc, il, site, y, x);
     ggml_tensor * at = im.LW(il, site, "at"), * bt = im.LW(il, site, "bt");
-    if (!at || !bt) return y;
+    if (!at || !bt) return ua_lora(im, gc, il, site, y, x);
     ggml_tensor * xf = x->type == GGML_TYPE_F32 ? x : ggml_cast(gc, x, GGML_TYPE_F32);
     if (!ggml_is_contiguous(xf)) xf = ggml_cont(gc, xf);
     ggml_tensor * d = ggml_mul_mat(gc, bt, ggml_mul_mat(gc, at, xf));
     if (!ggml_are_same_shape(d, y)) d = ggml_reshape(gc, d, y);
-    return ggml_add(gc, y, d);
+    return ua_lora(im, gc, il, site, ggml_add(gc, y, d), x);
 }
 
 // ---- --loop-adapter boundary graphs, over the pass's columns [0, n)
@@ -2177,7 +2210,8 @@ static ggml_cgraph * build_attn_kv_only(Ds41Dense::Impl & im, ggml_context * gc,
     ggml_tensor * xn = b.rms_w(xin, im.BL(il, "attn_norm.weight"));
 
     // ---- window K (= V): the same post-RoPE raw row build_attn writes into the ring
-    ggml_tensor * kv = b.rms_w(ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), im.BL(il, "attn_kv_a_norm.weight"));
+    ggml_tensor * kv = b.rms_w(ua_lora(im, gc, il, "wkv", ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), xn),
+                               im.BL(il, "attn_kv_a_norm.weight"));
     kv = b.rope(ggml_reshape_3d(gc, kv, DH, 1, n), pos, r);
     ggml_tensor * kv2 = ggml_reshape_2d(gc, kv, DH, n);
     if (im.cfg.act_quant) kv2 = fake_quant(gc, ggml_cont(gc, kv2), Ds41Quant::FP8_POW2_32);
@@ -2415,6 +2449,97 @@ ggml_backend_t Ds41Dense::backend() const { return p_->backend; }
 // ================================================================== --loop-adapter (Ds41DenseConfig::loop_adapter)
 
 static bool tail_flush(Ds41Dense::Impl & im);
+
+// ================================================================== --lora (Ds41DenseConfig::loras)
+// llama.cpp LoRA adapter GGUFs: every blk.N.<weight>.lora_a / .lora_b pair on a supported dense projection of a layer this
+// instance runs becomes (A, B') in F32 on the backend, B' = B * S * alpha / r (alpha: adapter.lora.alpha, else r).
+static bool init_user_loras(Ds41Dense::Impl & im, const Ds41DenseConfig & cfg, std::string & err) {
+    static const std::set<std::string> ok_w = {"attn_q_a", "attn_q_b", "attn_kv", "attn_output_b", "ffn_gate_shexp",
+                                              "ffn_up_shexp", "ffn_down_shexp"};
+    struct Pend { std::string key; int64_t il; std::vector<float> a, b; int64_t n_in, n_out, r; };
+    std::vector<Pend> pend;
+    for (const auto & [path, S] : cfg.loras) {
+        ggml_context * meta = nullptr;
+        gguf_init_params gip = { true, &meta };
+        gguf_context * gg = gguf_init_from_file(path.c_str(), gip);
+        if (!gg) { err = "--lora: cannot read " + path; return false; }
+        const int64_t ka = gguf_find_key(gg, "adapter.lora.alpha");
+        const float alpha = ka >= 0 ? gguf_get_val_f32(gg, ka) : 0.0f;
+        std::FILE * f = std::fopen(path.c_str(), "rb");
+        if (!f) { err = "--lora: cannot open " + path; gguf_free(gg); ggml_free(meta); return false; }
+        auto read_f32 = [&](int64_t ti, std::vector<float> & out) -> bool {
+            ggml_tensor * t = ggml_get_tensor(meta, gguf_get_tensor_name(gg, ti));
+            const int64_t n = ggml_nelements(t);
+            std::vector<uint8_t> raw(ggml_nbytes(t));
+            if (fseeko(f, (off_t) (gguf_get_data_offset(gg) + gguf_get_tensor_offset(gg, ti)), SEEK_SET) != 0 ||
+                std::fread(raw.data(), 1, raw.size(), f) != raw.size())
+                return false;
+            out.resize((size_t) n);
+            if (t->type == GGML_TYPE_F32) { std::memcpy(out.data(), raw.data(), (size_t) n * 4); return true; }
+            const auto * tr = ggml_get_type_traits(t->type);
+            if (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) return false;
+            tr->to_float(raw.data(), out.data(), n);
+            return true;
+        };
+        int used = 0, skipped = 0;
+        const int64_t nt = gguf_get_n_tensors(gg);
+        for (int64_t i = 0; i < nt; ++i) {
+            const std::string nm = gguf_get_tensor_name(gg, i);
+            const std::string sfx = ".lora_a";
+            if (nm.size() <= sfx.size() || nm.compare(nm.size() - sfx.size(), sfx.size(), sfx) != 0) continue;
+            const std::string base = nm.substr(0, nm.size() - sfx.size());   // blk.N.<weight>.weight
+            const int64_t ib = gguf_find_tensor(gg, (base + ".lora_b").c_str());
+            if (ib < 0) { err = "--lora " + path + ": " + base + " has lora_a but no lora_b"; std::fclose(f); gguf_free(gg); ggml_free(meta); return false; }
+            int64_t il = -1;
+            char wn[96] = {};
+            if (std::sscanf(base.c_str(), "blk.%lld.%95[^.].weight", (long long *) &il, wn) != 2 || !ok_w.count(wn)) { ++skipped; continue; }
+            if (il < im.layer_lo || il >= im.layer_hi) continue;   // another instance's layer (layer split)
+            ggml_tensor * W = im.BL(il, (std::string(wn) + ".weight").c_str());
+            ggml_tensor * ta = ggml_get_tensor(meta, nm.c_str());
+            ggml_tensor * tb = ggml_get_tensor(meta, (base + ".lora_b").c_str());
+            const int64_t r = ta->ne[1];
+            if (!W || ta->ne[0] != W->ne[0] || tb->ne[0] != r || tb->ne[1] != W->ne[1] || r < 1) {
+                err = "--lora " + path + ": " + base + " does not fit this model (shape)"; std::fclose(f); gguf_free(gg); ggml_free(meta); return false;
+            }
+            Pend p;
+            p.key = base; p.il = il; p.n_in = W->ne[0]; p.n_out = W->ne[1]; p.r = r;
+            if (!read_f32(i, p.a) || !read_f32(ib, p.b)) {
+                err = "--lora " + path + ": " + base + " is not F32 / F16 / BF16 (or a short read)"; std::fclose(f); gguf_free(gg); ggml_free(meta); return false;
+            }
+            const float sc = S * (alpha > 0.0f ? alpha / (float) r : 1.0f);
+            for (float & v : p.b) v *= sc;
+            pend.push_back(std::move(p));
+            ++used;
+        }
+        std::fclose(f);
+        gguf_free(gg);
+        ggml_free(meta);
+        std::fprintf(stderr, "ds41_dense: --lora %s: scale %.3f, alpha %.1f, %d projections%s\n", path.c_str(), S, alpha, used,
+                     skipped ? (" (" + std::to_string(skipped) + " tensors on unsupported weights skipped: routed experts / "
+                                "attn_output_a / MTP)").c_str() : "");
+    }
+    if (pend.empty()) return true;
+    ggml_init_params p = { ggml_tensor_overhead() * (pend.size() * 2 + 4), nullptr, true };
+    im.ua_ctx = ggml_init(p);
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> ts;
+    for (const auto & q : pend) {
+        ggml_tensor * a = ggml_new_tensor_2d(im.ua_ctx, GGML_TYPE_F32, q.n_in, q.r);
+        ggml_tensor * b = ggml_new_tensor_2d(im.ua_ctx, GGML_TYPE_F32, q.r, q.n_out);
+        ts.push_back({a, b});
+    }
+    im.ua_buf = ggml_backend_alloc_ctx_tensors(im.ua_ctx, im.backend);
+    if (!im.ua_buf) { err = "--lora: cannot allocate the adapters on the card"; return false; }
+    im.ua_layer.assign((size_t) im.nl, 0);
+    for (size_t i = 0; i < pend.size(); ++i) {
+        ggml_backend_tensor_set(ts[i].first, pend[i].a.data(), 0, pend[i].a.size() * 4);
+        ggml_backend_tensor_set(ts[i].second, pend[i].b.data(), 0, pend[i].b.size() * 4);
+        im.ua[pend[i].key].push_back({ts[i].first, ts[i].second});
+        im.ua_layer[(size_t) pend[i].il] = 1;
+    }
+    std::fprintf(stderr, "ds41_dense: --lora: %zu adapter products on %zu projections, %.1f MiB on the card\n", pend.size(),
+                 im.ua.size(), ggml_backend_buffer_get_size(im.ua_buf) / 1048576.0);
+    return true;
+}
 
 static bool init_loop(Ds41Dense::Impl & im, const Ds41DenseConfig & cfg, int n_slots, std::string & err) {
     auto & L = im.lp;
@@ -3033,6 +3158,7 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
             if (X.st_sc) { std::vector<float> v((size_t) (im.DH * 2), -1.0e30f); ggml_backend_tensor_set(X.st_sc, v.data(), 0, v.size() * 4); }
     im.stash_slot();   // slots[0] = slot 0's tensors too (slot_layer / slot_bytes read every slot the same way)
     if (!cfg.loop_adapter.empty() && !init_loop(im, cfg, NS, err)) return false;
+    if (!cfg.loras.empty() && !init_user_loras(im, cfg, err)) return false;
     if (im.rknob) set_route_select(env_rank("STRATA_RB_PROTECT"), env_rank("STRATA_RB_POOL"));   // all-zero knobs would protect everything
     // inputs (skipped on head_only: only the pass columns hold x / pre for the logits)
     if (!cfg.head_only) {
