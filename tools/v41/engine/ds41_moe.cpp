@@ -1266,6 +1266,9 @@ struct RemoteTier {
     int64_t h_out_tok = 0;
     float* h_xd = nullptr;               ///< pinned: run_dev's input copied off the main card
     float* x3_scr = nullptr;             ///< S4d: exl3::expert_grouped scratch, kX3Win entries (made on first need)
+    void* x3_coop = nullptr;             ///< STRATA_EXL3_COOP: exl3::expert_coop scratch on this card, kX3Win entries
+    bool x3_coop_tried = false;
+    static constexpr int kX3Coop = 64;   ///< STRATA_EXL3_COOP: entries per coop launch (bigger windows: expert_grouped)
     static constexpr int kX3Win = 1024;  ///< S4d: entries per EXL3 launch (the kernel's scratch is per entry: ~87 KiB each)
     float* h_xs = nullptr;               ///< pinned: one block's input rows, only the tokens with remote entries (kRB x H)
     /// STRATA_REMOTE_PIPE=1: a prompt call's blocks overlap - block b+1's host prep and rows up (stream su) run while
@@ -1703,6 +1706,25 @@ bool remote_compute(Ds41MoeImpl& im, RemoteTier& r) {
                     std::fprintf(stderr, "ds41_moe: remote: the EXL3 scratch does not fit on the card\n");
                     return false;
                 }
+#ifdef STRATA_EXL3_COOP
+                if (x3_coop_env() && !r.x3_coop_tried) {   // its own scratch (persistent counters), zeroed once
+                    r.x3_coop_tried = true;
+                    const size_t cb = strata::kernels::exl3::expert_coop_scratch_bytes(RemoteTier::kX3Coop, (int) H, (int) im.g.n_ff);
+                    if (cudaMalloc(&r.x3_coop, cb) != cudaSuccess || cudaMemset(r.x3_coop, 0, cb) != cudaSuccess ||
+                        cudaDeviceSynchronize() != cudaSuccess) {
+                        if (r.x3_coop) cudaFree(r.x3_coop);
+                        r.x3_coop = nullptr;
+                        cudaGetLastError();
+                        std::fprintf(stderr, "ds41_moe: remote: no room for the EXL3 coop scratch - expert_grouped stays\n");
+                    }
+                }
+                const bool x3c = r.x3_coop && strata::kernels::exl3::expert_coop_supported(
+                                     (int) H, (int) im.g.n_ff, im.g.cls_k2_gu[(size_t) c], im.g.cls_k2_dn[(size_t) c]);
+                const int x3_kg = im.g.cls_k2_gu[(size_t) c], x3_kd = im.g.cls_k2_dn[(size_t) c];
+#else
+                const bool x3c = false;
+                const int x3_kg = 0, x3_kd = 0;
+#endif
                 for (size_t w0 = i; w0 < i1; w0 += RemoteTier::kX3Win) {
                     const size_t w1 = std::min(i1, w0 + (size_t) RemoteTier::kX3Win);
                     ptr.clear(); start.clear(); dst.clear(); tok.clear();
@@ -1725,6 +1747,16 @@ bool remote_compute(Ds41MoeImpl& im, RemoteTier& r) {
                     const float lim = im.g.swiglu_limit;
                     const int x3_ff = (int) im.g.n_ff;
                     launch([=, &r]() {
+#ifdef STRATA_EXL3_COOP
+                        if (x3c && strata::kernels::exl3::expert_coop(
+                                       (const unsigned long long*) (dm + o_ptr), (const int32_t*) (dm + o_st), ng,
+                                       (const int32_t*) (dm + o_dst), (const int32_t*) (dm + o_tok), (int) ne, RemoteTier::kX3Coop,
+                                       (const float*) dx, (long long) H, (int) H, x3_ff, x3_kg, x3_kd, r.x3_coop,
+                                       (float*) r.d_parts, r.s, lim) == cudaSuccess)
+                            return;
+#else
+                        (void) x3c; (void) x3_kg; (void) x3_kd;
+#endif
                         strata::kernels::exl3::expert_grouped((const unsigned long long*) (dm + o_ptr), (const int32_t*) (dm + o_st),
                                                               (const int32_t*) (dm + o_ng), (const int32_t*) (dm + o_dst),
                                                               (const int32_t*) (dm + o_tok), ng, (long long) ne, (const float*) dx,
