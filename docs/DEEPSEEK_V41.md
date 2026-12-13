@@ -71,6 +71,14 @@ DeepSeek-V4.1 and V4-Flash engines built on <a href="https://github.com/Niko1221
   top-1 0.541 vs base 2.1904 / 0.543; KL(base -> fa32) mean 0.026, top-1 agreement 95.8 % (the block layout changes the
   accumulation, so not bit-equal), greedy serve text identical at 8K and 64K, one near-tie word differs at 36K; `=64` flips
   more near ties.  Unset = the generic 8-head kernels, as before.
+- **MXFP4 indexer keys on the tensor cores + no needless drafter reload (14 Dec):** with `--kv-fp4` the lightning indexer's keys
+  are MXFP4, which takes the fp32 `vec` kernel unless `STRATA_INDEXER_NVIS=1 GGML_CUDA_MXFP4_WMMA=1` (the checked fp16 WMMA path,
+  `tools/v41/ggml/INDEXER_FAST.md`).  On an RTX 4090: `test_ds41_indexer --cuda --large` 46/46 cases bit-equal, `--ppl` logits
+  bit-equal (1000 rows), prompt speed (serve config, 9K / 36K / 70K) 493 / 852 / 1019 -> 498 / 964 / 1134 tok/s.  Serve
+  (`STRATA_SERVE_DSPARK_EVICT`): the check that keeps the DSpark drafter loaded for a batch that fits used the narrow-batch
+  column sizes, so every wide batch over ~5.5K tokens freed the drafter and reloaded it (2.3-3.8 s) before the first token.
+  It now uses the wide sizes and also keeps the drafter when freeing it would not save an expert sweep
+  (`STRATA_SERVE_DSPARK_EVICT_SWEEPS=0`: the old rule): 9K prompt 498 -> 580 tok/s, same answer.
 - **Sampled DSpark drafts (opt-in):** `STRATA_DSPARK_SAMPLE=1` draws the drafts by Gumbel-max inside the draft graph and
   accepts with min(1, p/q) + the residual max(0, p - q) (lossless at any temperature); `STRATA_DSPARK_SAMPLE_STATS=1`
   prints the expected acceptance of argmax vs sampled drafts on the same rows.  Measured: a small gain on long reasoning at
