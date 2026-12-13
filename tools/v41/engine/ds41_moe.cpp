@@ -1125,9 +1125,10 @@ bool demote_async_on() {
 /// prefetched expert into a victim slot no longer waits on the host for those copies before it returns - its finish +
 /// the next attention go out while they run (Gpu::ev_lru, settled at the next gpu_run).  The last routed layer of the
 /// token still waits.  The same copies into the same slots: the same bytes.
-/// STRATA_EXL3_COOP=1: trellis decode / verify launches through exl3::expert_coop (see the d_coop allocation).
+/// STRATA_EXL3_COOP (default ON for a file with EXL3 experts; =0 off): trellis decode / verify launches through
+/// exl3::expert_coop (see the d_coop allocation).
 [[maybe_unused]] static bool x3_coop_env() {
-    static const bool on = std::getenv("STRATA_EXL3_COOP") && std::getenv("STRATA_EXL3_COOP")[0] == '1';
+    static const bool on = !(std::getenv("STRATA_EXL3_COOP") && std::getenv("STRATA_EXL3_COOP")[0] == '0');
     return on;
 }
 static bool lru_late() {
@@ -3426,8 +3427,8 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
         scr = std::max(scr, strata::kernels::exl3::expert_scratch_floats(kMaxEnt, geom.n_embd, geom.n_ff) * sizeof(float));
     ck(cudaMalloc(&gp.d_scratch, scr), "d_scratch");
 #ifdef STRATA_EXL3_COOP
-    // STRATA_EXL3_COOP=1 (13 Dec 2026, opt-in while it is measured): decode / verify trellis launches of up to 64 entries go
-    // through exllamav3's fused MoE kernels (exl3::expert_coop) - 1.6-2.3x faster than expert_grouped on XQ-EXL3 experts.
+    // STRATA_EXL3_COOP (13 Dec 2026; default on with EXL3 experts, =0 off): decode / verify trellis launches of up to 64
+    // entries go through exllamav3's fused MoE kernels (exl3::expert_coop) - 1.3-2.1x faster than expert_grouped per launch.
     if (geom.has_exl3() && x3_coop_env()) {
         gp.coop_cap = 64;
         const size_t cb = strata::kernels::exl3::expert_coop_scratch_bytes(gp.coop_cap, (int) geom.n_embd, (int) geom.n_ff);
@@ -3444,8 +3445,10 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     // the stream on); d_stage holds max(kMaxParts, N) blobs, and gpu_run (and the stream-off path) use the first
     // kMaxParts as before.
     {
+        // Default ON for a file with EXL3 experts (13 Dec 2026, XQ-EXL3 dual: tier 31-32 -> 27 ms a pass, 26 -> 27.7 tok/s;
+        // the same copies and kernels, only overlapped), off otherwise; STRATA_D3_DMA_STREAM=1 / =0 forces it.
         const char* dn = std::getenv("STRATA_D3_DMA_STREAM");
-        const bool dn_on = dn && dn[0] == '1';
+        const bool dn_on = dn && *dn ? dn[0] == '1' : geom.has_exl3();
         const char* ns = std::getenv("STRATA_D3_STAGE_SLOTS");
         const int want = ns && *ns ? std::max(1, std::atoi(ns)) : (dn_on ? 2 * kMaxParts : kMaxParts);
         gp.n_stage = std::max(kMaxParts, want);
