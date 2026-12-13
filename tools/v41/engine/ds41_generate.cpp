@@ -3870,12 +3870,30 @@ int main(int argc, char ** argv) {
                         }
                         if (frb == std::numeric_limits<size_t>::max()) return false;
                         const double g_need = (double) dense.span_graph_bytes(total, SB);
-                        const double room = (double) frb - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
-                        const double room_g = (double) frb - a.vram_margin_gib * 1073741824.0 - 2.5 * 1073741824.0 - g_need;
-                        const int64_t fit = std::min<int64_t>((int64_t) (room / (0.95 * 1048576.0)), (int64_t) (room_g / (0.78 * 1048576.0)));
-                        const bool one = fit >= dh && PB >= dh;
-                        if (one) std::fprintf(stderr, "serve: DSpark kept for a %d-token batch (%lld columns fit with it loaded)\n",
-                                              dh, (long long) fit);
+                        // s28: the width line's own constants - STRATA_WIDE_PROMPT columns (no kept cache here) are 0.44 /
+                        // 0.38 MiB with a 4.3 GiB graph term, not 0.95 / 0.78 + 2.5 (that made every wide batch >= ~5.5K
+                        // columns evict and pay the 2.3-3.3 s reload in its TTFT)
+                        const bool wc = wide;
+                        const double mib_line = wc ? 0.44 : 0.95, mib_g = wc ? 0.38 : 0.78, gib_g = wc ? 4.3 : 2.5;
+                        auto fit_at = [&](double fb) -> int64_t {
+                            const double room = fb - a.vram_margin_gib * 1073741824.0 - 4.3 * 1073741824.0;
+                            const double room_g = fb - a.vram_margin_gib * 1073741824.0 - gib_g * 1073741824.0 - g_need;
+                            return std::max<int64_t>(1, std::min<int64_t>(PB, std::min<int64_t>((int64_t) (room / (mib_line * 1048576.0)),
+                                                                                                (int64_t) (room_g / (mib_g * 1048576.0)))));
+                        };
+                        const int64_t fit = fit_at((double) frb);
+                        bool one = fit >= dh && PB >= dh;
+                        // STRATA_SERVE_DSPARK_EVICT_SWEEPS (s28, default on with wide prompts): keep it too when evicting
+                        // would not save an expert sweep - ceil(dh / width) the same with and without its weights
+                        static const bool ev_sweeps = wide && !(std::getenv("STRATA_SERVE_DSPARK_EVICT_SWEEPS") &&
+                                                                std::atoi(std::getenv("STRATA_SERVE_DSPARK_EVICT_SWEEPS")) == 0);
+                        int64_t fit_wo = 0;
+                        if (!one && ev_sweeps && dsp) {
+                            fit_wo = fit_at((double) frb + (double) dsp->weight_bytes());
+                            one = (dh + fit - 1) / fit <= (dh + fit_wo - 1) / fit_wo;
+                        }
+                        if (one) std::fprintf(stderr, "serve: DSpark kept for a %d-token batch (%lld columns fit with it loaded, %lld without)\n",
+                                              dh, (long long) fit, (long long) fit_wo);
                         return one;
                     };
                     if (dsp && dsp_evict > 0 && dh >= dsp_evict && !one_sweep_now()) {
