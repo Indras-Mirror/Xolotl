@@ -50,6 +50,13 @@ DeepSeek-V4.1 and V4-Flash engines built on <a href="https://github.com/Niko1221
     `STRATA_EXL3_COOP=0` / `STRATA_D3_DMA_STREAM=0` turn them off.
   - The CPU lane no longer matters for EXL3 decode; the bottleneck now is the PCIe copy of the VRAM-cache misses
     (~1.3 experts per layer call) and the drafter's acceptance (~1.45 tokens per DSpark pass at temperature 0.6).
+- **LoRA adapters at run time (`--lora`, 13 Dec):** `ds41_generate --lora FILE` (repeatable), `--lora-scaled FILE S` and
+  `--lora-scale S` load llama.cpp LoRA adapter GGUFs (`blk.N.<weight>.lora_a` / `.lora_b`, F32 / F16 / BF16, any rank) on
+  `attn_q_a`, `attn_q_b`, `attn_kv`, `attn_output_b` and the shared expert's gate / up / down: `y += S * alpha / r * B (A x)`
+  in F32 inside the graph, no merge, no requant, works on every DS4.1 file (XQ, XQ-EXL3).  Combines with `--ablate`.
+  Gate on XQ-EXL3 (64 prompt rows, greedy): a zero adapter is bit-equal to no adapter, a random one changes the logits.
+  `tools/v41/loop/sushi_lora_to_gguf.py` converts single-pass `sushi-dsv41-loop-v1` checkpoints (for example
+  spark-ds41f `simple-candidate-1`, Jordi Posthumus, MIT) to this format.
 - **Credits:** turboderp (exllamav3, MIT) for the EXL3 format, the encoder this build used and the fused MoE kernels.
 
 ## Latest (2026-10-15)
