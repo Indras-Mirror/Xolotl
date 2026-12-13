@@ -4294,6 +4294,14 @@ int main(int argc, char ** argv) {
                 else cache_open = true;
                 ph_open = now_ms() - to0;
             }
+            // STRATA_DSPARK_SAMPLE=1 (opt-in, s25): at temperature > 0 the drafter SAMPLES its block (softmax(logits / T'),
+            // T' = T * STRATA_DSPARK_SAMPLE_T, default 1) and the verify accepts with min(1, p/q) (spec_accept_q) - lossless,
+            // acceptance 1 - TV(p, q) instead of p(argmax q).  T = 0: argmax drafts as before.
+            if (dsp) {
+                static const bool dsp_samp = std::getenv("STRATA_DSPARK_SAMPLE") && std::atoi(std::getenv("STRATA_DSPARK_SAMPLE")) != 0;
+                static const float dsp_samp_t = std::getenv("STRATA_DSPARK_SAMPLE_T") ? (float) std::atof(std::getenv("STRATA_DSPARK_SAMPLE_T")) : 1.0f;
+                dsp->set_sampling(dsp_samp && temp > 0 ? temp * dsp_samp_t : 0.0f, dsp_samp ? rng() : 0);
+            }
             if (ok && dsp && sp_tail > 0) {   // the tail through pass_v (chunks of <= 16); routing as the passes
                 bias_now = pass_bias;
                 apply_bias();
@@ -4485,6 +4493,7 @@ int main(int argc, char ** argv) {
                 bool dirty = false;
                 std::vector<int> vt;
                 std::vector<std::pair<int, double>> dist;
+                std::vector<float> sp_q;   // STRATA_DSPARK_SAMPLE: the drafter's q for the row being accepted
                 // STRATA_SERVE_LOOKUP=L (s6, opt-in until measured; mab776/Strata-DS4 M11's design): when the context's
                 // last G+1 tokens (STRATA_LOOKUP_NGRAM=G, default 3) occurred earlier in this request (prompt + output),
                 // the tokens that followed them there are the verify pass's drafts instead of DSpark's - an agent's output
@@ -4629,7 +4638,8 @@ int main(int argc, char ** argv) {
                     for (; acc < k; ++acc) {
                         grammar_status = grammar_dist(trial, vlog.data() + (size_t) (r0 + acc) * nv, nv, temp, tk, top_p, min_p, dist);
                         if (grammar_status <= 0) break;
-                        if (!spec_accept(dist, dr[acc], rng, tn)) break;
+                        if (!is_lk && dsp && dsp->draft_q(acc, sp_q)) { if (!spec_accept_q(dist, dr[acc], sp_q, rng, tn)) break; }
+                        else if (!spec_accept(dist, dr[acc], rng, tn)) break;
                         trial.accept(dr[acc]);
                         // Later verify rows are unreachable once an accepted draft ends the reply.
                         if (grammar.active() && is_stop(dr[acc])) { tn = dr[acc]; ++acc; break; }

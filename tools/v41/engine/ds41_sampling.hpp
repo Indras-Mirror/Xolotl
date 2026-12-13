@@ -114,3 +114,34 @@ inline bool spec_accept(const std::vector<std::pair<int, double>> & dist, int d,
     return false;
 }
 
+// Speculative sampling with a SAMPLED draft d ~ q (STRATA_DSPARK_SAMPLE: q = the drafter's softmax(logits / T), full
+// vocabulary).  Leviathan / Chen: accept with min(1, p(d) / q(d)); on rejection sample from norm(max(0, p - q)) over p's
+// support (q mass outside it never matters: p is 0 there).  Output ~ p exactly; acceptance = 1 - TV(p, q) on average
+// instead of p(argmax q).
+inline bool spec_accept_q(const std::vector<std::pair<int, double>> & dist, int d, const std::vector<float> & q,
+                          std::mt19937_64 & rng, int & out) {
+    double pd = 0;
+    for (const auto & c : dist) if (c.first == d) pd = c.second;
+    const double qd = d >= 0 && d < (int) q.size() ? (double) q[(size_t) d] : 0.0;
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    if (pd > 0 && (qd <= pd || u(rng) * qd < pd)) return true;
+    double tot = 0;
+    for (const auto & c : dist) tot += std::max(0.0, c.second - (c.first < (int) q.size() ? (double) q[(size_t) c.first] : 0.0));
+    if (tot <= 0) {   // p <= q everywhere on p's support (rounding): plain sample from p
+        double r = u(rng);
+        for (const auto & c : dist) if ((r -= c.second) <= 0) { out = c.first; return false; }
+        out = dist.empty() ? d : dist.back().first;
+        return false;
+    }
+    double r = u(rng) * tot;
+    int last = -1;
+    for (const auto & c : dist) {
+        const double w = std::max(0.0, c.second - (c.first < (int) q.size() ? (double) q[(size_t) c.first] : 0.0));
+        if (w <= 0) continue;
+        last = c.first;
+        if ((r -= w) <= 0) { out = c.first; return false; }
+    }
+    out = last;
+    return false;
+}
+

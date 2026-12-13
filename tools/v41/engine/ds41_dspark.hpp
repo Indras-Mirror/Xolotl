@@ -17,6 +17,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -48,6 +49,13 @@ public:
     /// likewise.  `bonus` < 0: append only (seeding the window from a prompt).  Positions must be increasing and each
     /// appended position is "accepted" (it stays in the window until 128 later positions push it out).
     bool step(const float * main_hidden, const int * pos, int k, int bonus, int * ids, float * conf);
+    /// Sampled drafts (STRATA_DSPARK_SAMPLE): temp > 0 -> every later draft step SAMPLES its block from softmax(logits / temp)
+    /// (Gumbel-max in the graph, the Markov head conditioned on the sampled tokens) instead of argmax; draft_q(i) then
+    /// returns that softmax for block row i (valid until the next step) for speculative sampling with a real q.  temp <= 0:
+    /// argmax drafts (default).
+    void set_sampling(float temp, uint64_t seed);
+    bool draft_q(int i, std::vector<float> & q) const;
+    int64_t vocab() const;
     /// Forget the window (a new conversation / a rewind past it).
     void reset();
     double last_ms() const;             ///< wall time of the last step's graph

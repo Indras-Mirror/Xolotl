@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <random>
 #include <thread>
 
 using namespace strata;
@@ -51,10 +52,17 @@ struct Ds41DSpark::Impl {
     std::vector<ggml_tensor *> ring;
     ggml_tensor * i_main = nullptr, * i_mpos = nullptr, * i_mslot = nullptr, * i_emb = nullptr, * i_bpos = nullptr;
     ggml_tensor * i_mask = nullptr, * i_bonus = nullptr, * i_pre = nullptr;
+    // sampled drafts (set_sampling, temp > 0): Gumbel noise [V, BS] + 1/T; the draft graph then takes
+    // argmax(li / T + g) = a sample of softmax(li / T) per block row, and outputs that softmax (q) for spec_accept_q
+    ggml_tensor * i_gum = nullptr, * i_invt = nullptr;
+    float samp_t = 0.0f;
+    std::mt19937_64 srng;
+    std::vector<float> gpool;          // host Gumbel pool; each draft step uploads a window at a random offset
     std::vector<int> filled;           // ring slot -> position held (-1 empty)
     // graphs (one per (k, draft?) shape), one allocator
     ggml_gallocr_t ga = nullptr;
-    struct G { ggml_context * c = nullptr; ggml_cgraph * gf = nullptr; std::vector<ggml_tensor *> ids, conf, rids; };
+    struct G { ggml_context * c = nullptr; ggml_cgraph * gf = nullptr; std::vector<ggml_tensor *> ids, conf, rids, q; };
+    G * last_draft = nullptr;          ///< the last draft step's graph when it sampled (its q outputs stay valid until the next step)
     // STRATA_DSPARK_COUNT=<file>: every block's routed-expert picks are counted (draft AND feed graphs) and written at
     // exit as 3 lines of NE counts - the input of STRATA_DSPARK_KEEP.
     std::vector<std::vector<int64_t>> counts;
@@ -63,8 +71,8 @@ struct Ds41DSpark::Impl {
     // of the card - VRAM the trunk's expert cache does not get.  Drafts are verified by the trunk, so this moves only
     // acceptance, never the output.
     std::vector<std::vector<int32_t>> keep;
-    std::map<std::pair<int, bool>, G> graphs;
-    std::pair<int, bool> last_key { -1, false };   ///< the graph ga was last planned for
+    std::map<std::pair<int, int>, G> graphs;   // key {k, draft ? (sampled ? 2 : 1) : 0}
+    std::pair<int, int> last_key { -1, 0 };   ///< the graph ga was last planned for
     double ms = 0;
 
     std::thread stash_th;              ///< STRATA_DSPARK_STASH: the first load's copy to the host (joined before wbuf goes)
@@ -90,10 +98,30 @@ struct Ds41DSpark::Impl {
     }
     ggml_tensor * BW(int b, const std::string & n) const { return W("mtp." + std::to_string(b) + "." + n); }
     bool load(std::string & e);
-    G & graph(int k, bool draft);
+    G & graph(int k, int mode);
 };
 
 Ds41DSpark::Ds41DSpark() : p_(new Impl) {}
+void Ds41DSpark::set_sampling(float temp, uint64_t seed) {
+    Impl & im = *p_;
+    im.samp_t = temp > 0.0f ? temp : 0.0f;
+    if (im.samp_t <= 0.0f) return;
+    im.srng.seed(seed ^ 0x9e3779b97f4a7c15ull);
+    if (im.gpool.empty()) {   // 16M Gumbel(0, 1) values, made once (~0.3 s); windows at random offsets per draft step
+        im.gpool.resize((size_t) 16 << 20);
+        std::mt19937_64 g(0x5eed5eedull ^ seed);
+        std::uniform_real_distribution<double> u(std::nextafter(0.0, 1.0), 1.0);
+        for (float & x : im.gpool) x = (float) -std::log(-std::log(u(g)));
+    }
+}
+bool Ds41DSpark::draft_q(int i, std::vector<float> & q) const {
+    const Impl & im = *p_;
+    if (!im.last_draft || i < 0 || i >= (int) im.last_draft->q.size()) return false;
+    q.resize((size_t) im.V);
+    ggml_backend_tensor_get(im.last_draft->q[(size_t) i], q.data(), 0, q.size() * 4);
+    return true;
+}
+int64_t Ds41DSpark::vocab() const { return p_->V; }
 Ds41DSpark::~Ds41DSpark() = default;
 int64_t Ds41DSpark::main_dim() const { return 3 * p_->D; }
 double Ds41DSpark::last_ms() const { return p_->ms; }
@@ -366,6 +394,8 @@ bool Ds41DSpark::init(const Ds41DSparkConfig & cfg, std::string & err) {
     im.i_mask = ggml_new_tensor_2d(im.sctx, GGML_TYPE_F32, MP, im.BS);
     im.i_bonus = ggml_new_tensor_1d(im.sctx, GGML_TYPE_I32, 1);
     im.i_pre = ggml_new_tensor_2d(im.sctx, GGML_TYPE_F32, im.HC, im.BS);
+    im.i_gum = ggml_new_tensor_2d(im.sctx, GGML_TYPE_F32, im.V, im.BS);
+    im.i_invt = ggml_new_tensor_1d(im.sctx, GGML_TYPE_F32, 1);
     im.sbuf = ggml_backend_alloc_ctx_tensors_from_buft(im.sctx, ggml_backend_get_default_buffer_type(im.be));
     if (!im.sbuf) { err = "cannot allocate the DSpark state"; return false; }
     ggml_backend_buffer_clear(im.sbuf, 0);
@@ -390,8 +420,9 @@ static ggml_tensor * fake_quant_fp8(ggml_context * c, ggml_tensor * x) {
 #endif
 }
 
-Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, bool draft) {
-    G & gr = graphs[{ k, draft }];
+Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, int mode) {
+    const bool draft = mode > 0, sampled = mode == 2;
+    G & gr = graphs[{ k, mode }];
     if (gr.gf) return gr;
     ggml_init_params ip = { 16384 * ggml_tensor_overhead() + ggml_graph_overhead_custom(16384, false), nullptr, true };
     ggml_context * c = gr.c = ggml_init(ip);
@@ -507,7 +538,16 @@ Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, bool draft) {
         ggml_tensor * bias = ggml_mul_mat(c, W("mtp.2.markov_head.head.weight"), e);             // [V, 1]
         ggml_mul_mat_set_prec(bias, GGML_PREC_F32);
         ggml_tensor * li = ggml_add(c, ggml_view_2d(c, lg, V, 1, lg->nb[1], (size_t) i * lg->nb[1]), bias);
-        tok = ggml_argmax(c, li);                                                                 // I32 [1]
+        if (sampled) {   // Gumbel-max: argmax(li / T + g) ~ softmax(li / T); q = that softmax (spec_accept_q's draft distribution)
+            ggml_tensor * ls = ggml_mul(c, li, i_invt);
+            ggml_tensor * qi = ggml_soft_max(c, ls);
+            ggml_set_output(qi);
+            gr.q.push_back(qi);
+            ggml_build_forward_expand(gf, qi);
+            tok = ggml_argmax(c, ggml_add(c, ls, ggml_view_2d(c, i_gum, V, 1, i_gum->nb[1], (size_t) i * i_gum->nb[1])));
+        } else {
+            tok = ggml_argmax(c, li);                                                             // I32 [1]
+        }
         ggml_tensor * hc = ggml_concat(c, ggml_view_2d(c, hn, D, 1, hn->nb[1], (size_t) i * hn->nb[1]), e, 0);
         ggml_tensor * cf = ggml_mul_mat(c, W("mtp.2.confidence_head.proj.weight"), hc);           // [1, 1]
         ggml_set_output(tok);
@@ -560,8 +600,17 @@ bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int *
         ggml_backend_tensor_set(im.i_bpos, bp.data(), 0, bp.size() * 4);
         ggml_backend_tensor_set(im.i_mask, mask.data(), 0, mask.size() * 4);
         ggml_backend_tensor_set(im.i_bonus, &bo, 0, 4);
+        if (im.samp_t > 0.0f) {
+            const size_t n = (size_t) (im.V * im.BS);
+            const size_t off = std::uniform_int_distribution<size_t>(0, im.gpool.size() - n)(im.srng);
+            ggml_backend_tensor_set(im.i_gum, im.gpool.data() + off, 0, n * 4);
+            const float it = 1.0f / im.samp_t;
+            ggml_backend_tensor_set(im.i_invt, &it, 0, 4);
+        }
     }
-    Impl::G & gr = im.graph(k, draft);
+    const int mode = draft ? (im.samp_t > 0.0f ? 2 : 1) : 0;
+    Impl::G & gr = im.graph(k, mode);
+    im.last_draft = mode == 2 ? &gr : nullptr;
     // ONE gallocr serves every cached graph, and ggml_gallocr only places tensors whose data is NULL: a cached graph
     // kept the addresses of its FIRST allocation, which a later, bigger graph's reserve frees (the buffer is
     // reallocated) - --serve crashed (CUDA invalid argument in a cpy) when a 16-row seeding graph ran again after the
@@ -571,7 +620,7 @@ bool Ds41DSpark::step(const float * mh, const int * pos, int k, int bonus, int *
         t->data = nullptr;
         t->buffer = nullptr;
     }
-    const std::pair<int, bool> key { k, draft };
+    const std::pair<int, int> key { k, mode };
     if (im.last_key != key) {
         if (!ggml_gallocr_reserve(im.ga, gr.gf)) { im.err = "DSpark graph reserve failed"; return false; }
         im.last_key = key;
