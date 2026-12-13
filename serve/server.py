@@ -11061,6 +11061,51 @@ def keep_cut_tool_calls_setting(cfg: dict) -> bool:
     return keep
 
 
+def _force_kill_engine_procs(*targets, wait_timeout: float = ENGINE_TERM_WAIT_S) -> None:
+    """Second Ctrl+C during shutdown: SIGKILL any still-running engine/sidecar process (including split and replica
+    sub-engines) and wait briefly for it to exit so page-cache eviction sees it gone."""
+    from serve import cache_drop
+    procs = cache_drop.engine_processes(*targets)
+    for proc in procs:
+        try:
+            poll = getattr(proc, "poll", None)
+            if not callable(poll) or poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+    try:
+        for proc in procs:
+            try:
+                poll = getattr(proc, "poll", None)
+                wait = getattr(proc, "wait", None)
+                if callable(wait) and (not callable(poll) or poll() is None):
+                    wait(timeout=wait_timeout)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    except KeyboardInterrupt:
+        pass
+
+
+def _run_shutdown_closers(closers, engine, vision=None, *, env=None, advise=None) -> None:
+    """Run shutdown closers, force-killing remaining engine processes on a second Ctrl+C, then release the model files'
+    page cache once the engine has exited (opt-in via STRATA_DROP_CACHE_ON_EXIT=1)."""
+    try:
+        for close in filter(None, closers):
+            try:
+                close()
+            except KeyboardInterrupt:                   # a second Ctrl+C: don't wait for the engine to free its memory
+                _force_kill_engine_procs(engine, vision)
+    finally:
+        try:
+            from serve import cache_drop
+            cache_drop.drop_after_exit(engine, env=env, advise=advise,
+                                       extra=(vision,) if vision is not None else ())
+        except KeyboardInterrupt:
+            pass
+        except Exception as e:  # noqa: BLE001 - never block the exit
+            print(f"[strata] could not release the model files' cache: {e}", flush=True)
+
+
 def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
@@ -11771,10 +11816,12 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             ready_file.publish(ready_path, record)
         except OSError as e:
             print(f"[strata] could not write ready file ({type(e).__name__})", file=sys.stderr)
-            for close in (httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                          hub.close if hub is not None else None):
-                if close:
-                    close()
+            _run_shutdown_closers(
+                (httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+                 hub.close if hub is not None else None),
+                engine,
+                vision,
+            )
             return 6
     if event_sink is not None:
         notify_lifecycle("ready", record)
@@ -11809,17 +11856,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         # (and holding ~1.4 GiB of VRAM) after the server that started it was gone
         closers += [v.stop for v in svc.voice_servers.values()]
         try:
-            for close in filter(None, closers):
-                try:
-                    close()
-                except KeyboardInterrupt:               # a second Ctrl+C: don't wait for the engine to free its memory
-                    if getattr(engine, "proc", None):
-                        engine.proc.kill()
-                        try:
-                            from serve import cache_drop
-                            cache_drop.drop_after_exit(engine)       # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
-                        except Exception as e:  # noqa: BLE001 - never block the exit
-                            print(f"[strata] could not release the model files' cache: {e}", flush=True)
+            _run_shutdown_closers(closers, engine, vision)
         finally:
             if ready_path is not None:
                 ready_file.remove_if_owned(ready_path, svc.instance_id)
