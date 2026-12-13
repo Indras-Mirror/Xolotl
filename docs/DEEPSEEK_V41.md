@@ -57,6 +57,18 @@ DeepSeek-V4.1 and V4-Flash engines built on <a href="https://github.com/Niko1221
   Gate on XQ-EXL3 (64 prompt rows, greedy): a zero adapter is bit-equal to no adapter, a random one changes the logits.
   `tools/v41/loop/sushi_lora_to_gguf.py` converts single-pass `sushi-dsv41-loop-v1` checkpoints (for example
   spark-ds41f `simple-candidate-1`, Jordi Posthumus, MIT) to this format.
+- **Wide prompts on two cards (13 Dec):** `STRATA_WIDE_PROMPT=1` (layer-major prompt batches at ~0.44 MiB a column, one
+  expert sweep per layer and batch) now works with `--remote-device`: the remote tier ships the wide batch's rows off the
+  main card.  With `--prompt-batch 32768` the 4090 + 3060 serve config takes ~18-20K columns per batch.  Prompt speed on
+  XQ-EXL3 (4090 + 3060, serve): 9K 372 -> 435, 36K 517 -> 788, 70K ~573 -> 836, 131K 866 tok/s; greedy answers identical
+  to narrow batches, decode unchanged.  The prompt is NVMe-bound per sweep (the file tier, ~5 GB/s), so fewer sweeps = faster.
+  `STRATA_KV_GATHER=1` (one op writes each query's F16 key block) adds +5 % at 36K and +10 % at 70K with identical answers.
+- **Sampled DSpark drafts (opt-in):** `STRATA_DSPARK_SAMPLE=1` draws the drafts by Gumbel-max inside the draft graph and
+  accepts with min(1, p/q) + the residual max(0, p - q) (lossless at any temperature); `STRATA_DSPARK_SAMPLE_STATS=1`
+  prints the expected acceptance of argmax vs sampled drafts on the same rows.  Measured: a small gain on long reasoning at
+  T 1 (expected acceptance 0.67 -> 0.80 on the longest requests), neutral on prose and short requests; off by default.
+  Real-workload decode with the defaults (`ds41-engine.sh`: confidence cut 0.6, drafter experts 64, depth 4, lookup 14):
+  math 41-55 tok/s, code 37-43, edits 52-56 (lookup drafts), prose 22-29.
 - **Credits:** turboderp (exllamav3, MIT) for the EXL3 format, the encoder this build used and the fused MoE kernels.
 
 ## Latest (2026-10-15)
