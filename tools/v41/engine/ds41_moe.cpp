@@ -6701,6 +6701,21 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         } else {
             budget = (int) std::lround((double) eligible * d3_frac);
         }
+        // S4c, as gpu_run: an arena-held trellis (STRATA_EXL3) miss always crosses PCIe, ON TOP of the native budget -
+        // the card's kernel is ~26 us an expert on the 4090 + a ~1 MB DMA, the CPU lane 4.6-13 ms an expert-token on a
+        // Zen 3 8-core.  This path (every DSpark/serve decode + verify call) used to send (1 - --tier-batch-pcie) of
+        // them to the CPU lane: XQ-EXL3 serving at 0.25 = tier 70-115 ms a pass (13 Dec).  STRATA_EXL3_CPU=1: the old
+        // split (A/B).
+        static const bool x3_cpu_n = std::getenv("STRATA_EXL3_CPU") && std::getenv("STRATA_EXL3_CPU")[0] == '1';
+        if (im.g.has_exl3() && !x3_cpu_n) {
+            int forced = 0;
+            for (int i = 0; i < nmiss; ++i) {
+                const int u = miss[i];
+                if (im.g.exl3_class(im.g.cls(layer, ue[u])) && gp.arena.ptr(layer, ue[u])) { cls[u] = PCIE; ++forced; }
+            }
+            np += forced;
+            budget += forced;
+        }
         budget = std::min(budget, kMaxEnt);   // the PCIe site streams through the d_stage slots in waves
         // q* (budget short of the eligible misses): the RECURRING misses cross PCIe first - missed again inside the
         // vram_lru admission window, so the DMA also admits them to VRAM - and the one-offs go to the CPU pool
@@ -6741,7 +6756,7 @@ bool gpu_run_n_ex(Ds41MoeImpl& im, int64_t layer, int nt, const int32_t* ids, co
         } else {
             for (int i = 0; i < nmiss && np < budget; ++i) {
                 const int u = miss[nmiss - 1 - i];
-                if (gp.arena.ptr(layer, ue[u])) { cls[u] = PCIE; ++np; }
+                if (cls[u] != PCIE && gp.arena.ptr(layer, ue[u])) { cls[u] = PCIE; ++np; }
             }
         }
     }
