@@ -4483,6 +4483,9 @@ int main(int argc, char ** argv) {
             // ---- DSpark speculative sampling (as the one-shot loop: P = last fed position, t = the token for P+1,
             // sp_ids = drafts for P+2..; each verify row's distribution is sample_p's, spec_accept keeps it exact)
             long rq_pass = 0, rq_acc = 0;
+            // STRATA_DSPARK_SAMPLE_STATS=1 (needs STRATA_DSPARK_SAMPLE=1): per verified draft row, the EXPECTED acceptance of an
+            // argmax draft p(argmax q) vs a sampled draft sum_x min(p, q) on the same row - the noise-free A/B of the two rules
+            double ss_det[5] = {0}, ss_tv[5] = {0}; long ss_n[5] = {0};
             // serve pass split (ms summed over this request's passes): verify = pass_v (its own split from pv_ms),
             // sample = sample_dist/spec_accept/sample_p over the verify rows, draft = DSpark step; the rest of the
             // decode wall (emit, lookup, rebalance_tick) is reported as "other"
@@ -4638,7 +4641,17 @@ int main(int argc, char ** argv) {
                     for (; acc < k; ++acc) {
                         grammar_status = grammar_dist(trial, vlog.data() + (size_t) (r0 + acc) * nv, nv, temp, tk, top_p, min_p, dist);
                         if (grammar_status <= 0) break;
-                        if (!is_lk && dsp && dsp->draft_q(acc, sp_q)) { if (!spec_accept_q(dist, dr[acc], sp_q, rng, tn)) break; }
+                        if (!is_lk && dsp && dsp->draft_q(acc, sp_q)) {
+                            static const bool ss_on = std::getenv("STRATA_DSPARK_SAMPLE_STATS") != nullptr;
+                            if (ss_on && acc < 5) {
+                                int qa = 0;
+                                for (int v = 1; v < (int) sp_q.size(); ++v) if (sp_q[(size_t) v] > sp_q[(size_t) qa]) qa = v;
+                                double pa = 0, tv = 0;
+                                for (const auto & c : dist) { if (c.first == qa) pa = c.second; tv += std::min(c.second, (double) sp_q[(size_t) c.first]); }
+                                ss_det[acc] += pa; ss_tv[acc] += tv; ++ss_n[acc];
+                            }
+                            if (!spec_accept_q(dist, dr[acc], sp_q, rng, tn)) break;
+                        }
                         else if (!spec_accept(dist, dr[acc], rng, tn)) break;
                         trial.accept(dr[acc]);
                         // Later verify rows are unreachable once an accepted draft ends the reply.
@@ -4827,6 +4840,11 @@ int main(int argc, char ** argv) {
             if (rq_pass > 0)
                 std::fprintf(stderr, "serve: DSpark %ld passes, %.2f tokens/pass (all requests %.2f)\n", rq_pass,
                              1.0 + (double) rq_acc / rq_pass, 1.0 + (double) sv_acc / std::max(1L, sv_pass));
+                if (ss_n[0] > 0) {
+                    std::fprintf(stderr, "serve: DSpark sample stats (expected acceptance per draft row: argmax p(argmax q) / sampled 1-TV, n):");
+                    for (int r = 0; r < 5; ++r) if (ss_n[r]) std::fprintf(stderr, " r%d %.3f/%.3f n%ld", r, ss_det[r] / ss_n[r], ss_tv[r] / ss_n[r], ss_n[r]);
+                    std::fputc('\n', stderr);
+                }
             if (rq_pass > 0) {
                 const double n = (double) rq_pass;
                 std::fprintf(stderr, "serve: pass split %.2f ms/pass = verify %.2f (dense %.2f, tier %.2f, taps %.2f, logits %.2f) "
