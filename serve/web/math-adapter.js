@@ -13,12 +13,17 @@
     OPTIONS,
     async initialize() {
       if (root.katex && document.querySelector("link[data-katex-ready]")) return;
-      const css = document.createElement("link"); css.rel = "stylesheet";
-      css.href = "web/vendor/katex/dist/katex.min.css";
-      const loaded = new Promise((resolve, reject) => { css.onload = resolve; css.onerror = reject; });
-      document.head.append(css);
+      let loaded = Promise.resolve();
+      if (!document.querySelector("link[data-katex-ready]")) {
+        const css = document.createElement("link"); css.rel = "stylesheet";
+        css.href = "web/vendor/katex/dist/katex.min.css";
+        loaded = new Promise((resolve, reject) => {
+          css.onload = () => { css.dataset.katexReady = "1"; resolve(); };
+          css.onerror = (e) => { css.remove(); reject(e || new Error("Math stylesheet unavailable")); };
+        });
+        document.head.append(css);
+      }
       await Promise.all([loaded, root.katex ? Promise.resolve() : root.StrataMath.script("web/vendor/katex/dist/katex.min.js")]);
-      css.dataset.katexReady = "1";
     },
     async render(source, {display, signal}) {
       if (signal.aborted) return {ok: false, reason: "unavailable"};

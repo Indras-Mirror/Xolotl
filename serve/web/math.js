@@ -15,10 +15,11 @@
     const push = (end, math) => { if (start < i) parts.push({raw: text.slice(start, i)}); parts.push(math); start = i = end; };
     while (i < text.length) {
       // Code takes precedence, including incomplete fences while streaming.
-      const fence = (i === 0 || text[i - 1] === "\n") && text.slice(i).match(/^ {0,3}(`{3,}|~{3,})[^\n]*\n/);
+      const fence = (i === 0 || text[i - 1] === "\n") && text.slice(i).match(/^ {0,3}(?:(`{3,})[^`\n]*|(~{3,})[^\n]*)\n/);
       if (fence) {
-        const marker = fence[1][0], count = fence[1].length;
-        const end = new RegExp("^ {0,3}" + marker + "{" + count + ",}[ \\t]*(?:\\n|$)", "m").exec(text.slice(i + fence[0].length));
+        const delim = fence[1] || fence[2];
+        const marker = delim[0], count = delim.length;
+        const end = new RegExp("^ {0,3}" + marker + "{" + count + ",}[ \\t]*(?:\\r?\\n|$)", "m").exec(text.slice(i + fence[0].length));
         i = end ? i + fence[0].length + end.index + end[0].length : text.length; continue;
       }
       if (text[i] === "`" && !escaped(text, i)) {
@@ -29,8 +30,13 @@
       if (escaped(text, i)) { i++; continue; }
       // Never inject a math element into a Markdown link's href attribute.
       if (text.startsWith("](http", i)) {
-        const end = text.indexOf(")", i + 2);
-        i = end < 0 ? text.length : end + 1; continue;
+        let j = i + 2, depth = 0;
+        while (j < text.length && !/\s/.test(text[j])) {
+          if (text[j] === "(") depth++;
+          else if (text[j] === ")") { if (depth === 0) { j++; break; } depth--; }
+          j++;
+        }
+        i = j; continue;
       }
       let open, close, display;
       if (text.startsWith("\\(", i)) { open = "\\("; close = "\\)"; display = false; }
@@ -38,12 +44,21 @@
       else if (text.startsWith("$$", i)) { open = close = "$$"; display = true; }
       else if (text[i] === "$" && !/\s/.test(text[i + 1] || " ") && text[i - 1] !== "$") { open = close = "$"; display = false; }
       if (!open) { i++; continue; }
+      const hasLaterDollar = (idx) => {
+        const nl = text.indexOf("\n", idx + 1);
+        let next = text.indexOf("$", idx + 1);
+        while (next >= 0 && escaped(text, next)) next = text.indexOf("$", next + 1);
+        return next >= 0 && (nl < 0 || next < nl);
+      };
+      const isOpener = (idx) => idx > i + 2 && /[([{"“‘—–/]/.test(text[idx - 1] || "") &&
+        /[A-Za-z\\({|[+\-]/.test(text[idx + 1] || "") && hasLaterDollar(idx);
       let end = text.indexOf(close, i + open.length);
-      while (end >= 0 && (escaped(text, end) || (close === "$" && (/\s/.test(text[end - 1]) || /[\d$]/.test(text[end + 1] || ""))))) end = text.indexOf(close, end + close.length);
+      while (end >= 0 && (escaped(text, end) || (close === "$" && (/\s/.test(text[end - 1]) || /[\d$]/.test(text[end + 1] || "") || isOpener(end))))) end = text.indexOf(close, end + close.length);
       const source = end >= 0 ? text.slice(i + open.length, end) : text.slice(i + open.length);
-      // Numeric prices are text, even when separated by a second dollar amount.
-      if (open === "$" && (/\n/.test(source) || /\$/.test(source) ||
-          /^\d[\d,.]*(?:\s*[A-Za-z]|\s*$)/.test(source))) { i++; continue; }
+      // Numeric prices are text, even when separated by a second dollar amount or prose punctuation.
+      const isPrice = /^\d[\d,.]*(?:\s*[A-Za-z]|\s*$)/.test(source) ||
+        (end < 0 && /^\d+(?:,\d+)*(?:\.\d+)?(?:\*\*|\*(?=\s|$|[.,;:!?)\]}"”’])|[.,;:!?)\]}"”’—–]|\/[A-Za-z]|\s+(?![+\-=<>^_\\]|[*\/](?!\*)))/.test(source));
+      if (open === "$" && (/\n/.test(source) || /\$/.test(source) || isPrice)) { i++; continue; }
       if (end < 0) { push(text.length, {raw: text.slice(i), incomplete: true}); break; }
       push(end + close.length, {source, display, raw: text.slice(i, end + close.length)});
     }
@@ -87,9 +102,17 @@
       try {
         const adapter = root.StrataMathAdapter;
         if (!adapter) return {ok: false, reason: "unavailable"};
-        initialization ||= Promise.race([adapter.initialize(), new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("Math initialization timed out")), 10000))]);
-        await initialization;
+        const pending = initialization || (() => {
+          let timer;
+          const p = Promise.race([
+            Promise.resolve().then(() => adapter.initialize()),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Math initialization timed out")), 10000); }),
+          ]).finally(() => clearTimeout(timer));
+          initialization = p;
+          return p;
+        })();
+        try { await pending; }
+        catch (e) { if (initialization === pending) initialization = null; throw e; }
         const signal = AbortSignal.timeout(15000);
         let onAbort;
         const deadline = new Promise((resolve) => {
@@ -105,12 +128,16 @@
     // but do not overlap conversions that mutate the engine's macro state.
     queue = task.then(() => work, () => work).then(() => undefined, () => undefined);
     cache.set(key, task);
-    task.then((r) => { if (cache.get(key) === task) done.set(key, r); });
+    task.then((r) => {
+      if (cache.get(key) !== task) return;
+      if (r && r.reason === "unavailable") cache.delete(key);
+      else done.set(key, r);
+    });
     return task;
   }
 
   function place(slot, r, tr) {
-    if (r.ok) slot.replaceChildren(r.element.cloneNode(true));
+    if (r.ok) { delete slot.dataset.mathError; slot.title = ""; slot.replaceChildren(r.element.cloneNode(true)); }
     else { slot.dataset.mathError = r.reason; slot.title = tr ? tr("math.source", "Math source ({reason})", {reason: r.reason}) : "Math source (" + r.reason + ")"; }
   }
   // hydrate(container): draw the placeholders in a container. A formula drawn before is placed at once, so a streaming
