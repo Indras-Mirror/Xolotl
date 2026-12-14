@@ -50,6 +50,9 @@ struct Ds41DenseConfig {
     int     kv_type = -1;
     /// model.py's activation rounding (ds41_ops.hpp): window K FP8, compressed KV FP4/E4M3, indexer q/k FP4.
     bool    act_quant = true;
+    /// --o-fp8 / STRATA_O_FP8=1 (or the GGUF key deepseek41.attention.output_fp8): model.py 1214's FP8 rounding of
+    /// the attention output before wo_a (with act_quant only).  Off for 1017 files.
+    bool    o_fp8 = false;
     /// --kv-fp4 (needs act_quant, CUDA): the compressed KV as NVFP4 and the indexer keys as MXFP4 - their fake-quant
     /// grids exactly (e2m1 x E4M3 per 16 / x 2^k per 32), packed bit for bit by the vendored ggml-cuda's set_rows
     /// (cpy-utils.cuh *_ds41_block): 4.5 / 4.25 bits a value instead of BF16's 16 - ~3.5x less KV VRAM at long ctx.

@@ -156,6 +156,14 @@ def metadata(hf_dir, name, source_url):
         kv_bool("tokenizer.ggml.add_bos_token", True),
         kv_bool("tokenizer.ggml.add_eos_token", False),
     ]
+    # 1214+: model.py FP8-rounds the attention output o before the grouped wo_a einsum (act_quant(o, ...)); the engine
+    # emulates it when this key is set.  Detected from the checkpoint's own reference code; V41_O_FP8=0/1 overrides.
+    ref = os.path.join(hf_dir, "inference", "model.py")
+    o_fp8 = os.environ.get("V41_O_FP8")
+    if o_fp8 is None:
+        o_fp8 = "1" if os.path.exists(ref) and "act_quant(o," in open(ref).read() else "0"
+    if o_fp8 == "1":
+        records.append(kv_u32("deepseek41.attention.output_fp8", 1))
     for key in (
         "vocab_size", "hidden_size", "moe_intermediate_size", "num_hidden_layers",
         "num_attention_heads", "num_key_value_heads", "head_dim", "qk_rope_head_dim",

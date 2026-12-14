@@ -4,6 +4,12 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **15 Dec** - DeepSeek-V4.1-Flash-1214 support: same config / tensors / format as 1017; the engine now does 1214's FP8
+  rounding of the attention output before `wo_a` (main attention + DSpark block) when the GGUF carries
+  `deepseek41.attention.output_fp8` (written by `v41_gguf_meta` from the checkpoint's reference code) or with `--o-fp8` /
+  `STRATA_O_FP8=1`.  1214's indexer-key change already matched the engine; prompt text is byte-identical to 1017.
+  Notes in docs/DEEPSEEK_V41.md.
+
 - **12-13 Dec** - DeepSeek-V4.1 with EXL3 experts (opt-in `STRATA_EXL3=<sidecar dir>`, experimental, for the coming XQL3 file):
   trellis experts on the decode, verify and prompt paths (prompt: `exl3::expert_grouped` with weights decoded once per 64
   rows, bit-identical to per-row), on the CPU pool (half-integer rates, AVX2) and on the `--remote-device` card; arena misses

@@ -15,6 +15,32 @@ DeepSeek-V4.1 and V4-Flash engines built on <a href="https://github.com/Niko1221
 
 > **To check (2026-10-31): row-interleaved CPU expert kernels.** The CPU expert tier is where V4.1's decode comes from when experts spill off the card, and its 1-token path is still ggml's per-row dot. Check each expert class (PTQ1_0, Q2_K/Q2_0, Q4_0/Q6_K/Q8_0) for a row-interleaved kernel. See [CPU_EXPERT_TILING.md](CPU_EXPERT_TILING.md).
 
+## Latest (2026-12-15): DeepSeek-V4.1-Flash-1214
+
+[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) runs on this engine.
+Checked against its own reference code (`inference/`, `encoding/`):
+
+- **Same model shape.** `config.json` is identical to 1017 (40 layers x 384 experts, the same kv / index / candidate
+  source layers, compress ratios and Engram layers); tensor names and the weight format are unchanged (dense FP8 32x32
+  blocks with ue8m0 scales, routed experts FP4 e2m1 + ue8m0).  The 763B on the model page counts the two Engram shards
+  (47-48, ~203 GB); the rest is ~308 GB, as for 1017.  `v41_gguf` converts it with no changes.
+- **Attention output rounding (new in 1214).**  `model.py` now rounds `o` to FP8 (`act_quant`, 32-blocks, ue8m0) before the
+  grouped `wo_a` einsum, in the main attention and in the DSpark block.  The engine does the same when the GGUF has
+  `deepseek41.attention.output_fp8 = 1` (`v41_gguf_meta` writes it when the checkpoint's `inference/model.py` contains it;
+  `V41_O_FP8=0/1` overrides), or with `--o-fp8` / `STRATA_O_FP8=1` (`STRATA_O_FP8=0` forces it off).  It is the same
+  rounding the engine already applies to the window KV, and only with act_quant (the default).  1017 files have no key
+  and are unchanged.
+- **Indexer keys.**  1214's `Indexer` publishes the shared index keys from every owner layer on every step (1017 only when
+  a compression group completed).  The engine already reads each layer's keys from its latest kv-source layer, so there
+  is nothing to change.
+- **Prompt format.**  `encoding.py` produces byte-identical prompt text to 1017 on all of DeepSeek's fixtures (chat and
+  thinking); new is `tokenize_prompt`, which keeps template control tokens as single ids while the same strings inside
+  user or tool text are tokenized as text.
+
+Status: built and checked on the 1017 file (the switch is off by default and changes nothing there; forced on, the
+attention output is rounded as intended).  The parity gate against DeepSeek's 1214 reference on the 1214 weights runs once
+the download is complete; numbers go here.
+
 ## Latest (2026-12-13): XQ-EXL3 - trellis experts, ~30 tok/s decode on a 4090 + 3060
 
 **XQ-EXL3** is the DeepSeek-V4.1-Flash-1017 XQ build with 13,347 of its routed experts re-encoded as EXL3 trellis tensors

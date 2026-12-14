@@ -428,6 +428,9 @@ Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, int mode) {
     ggml_context * c = gr.c = ggml_init(ip);
     ggml_cgraph * gf = gr.gf = ggml_new_graph_custom(c, 16384, false);
     const Ds41Geometry & Gm = g;
+    // model.py 1214 rounds o to FP8 before wo_a (also in the DSpark block); the trunk GGUF's key or STRATA_O_FP8 decides
+    const char * ofe = std::getenv("STRATA_O_FP8");
+    const bool o_fp8 = ofe ? std::atoi(ofe) != 0 : Gm.attn_o_fp8;
     auto rms_w = [&](ggml_tensor * x, ggml_tensor * wt) { return ggml_mul(c, ggml_rms_norm(c, x, (float) Gm.rms_eps), wt); };
     // RoPE over the last d_rope dims, NORMAL pairs; DSpark layers have compress ratio 0: rope_theta, no YaRN
     auto rope = [&](ggml_tensor * a, ggml_tensor * pos, bool back) {
@@ -494,6 +497,7 @@ Ds41DSpark::Impl::G & Ds41DSpark::Impl::graph(int k, int mode) {
         ggml_flash_attn_ext_add_sinks(o, BW(b, "attn.attn_sink"));
         o = rope(ggml_reshape_3d(c, o, DH, NH, BS), bpos, true);
         o = ggml_permute(c, ggml_reshape_3d(c, o, OGD, OG, BS), 0, 2, 1, 3);                      // [OGD, BS, OG]
+        if (o_fp8) o = fake_quant_fp8(c, ggml_cont(c, o));   // model.py 1214 DSpark block: act_quant(o) before wo_a
         ggml_tensor * wo_a = ggml_reshape_3d(c, BW(b, "attn.wo_a.weight"), OGD, OL, OG);
         ggml_tensor * oa = ggml_permute(c, ggml_mul_mat(c, wo_a, o), 0, 2, 1, 3);                 // [OL, OG, BS]
         ggml_tensor * attn = ggml_mul_mat(c, BW(b, "attn.wo_b.weight"), ggml_cont_2d(c, oa, OL * OG, BS));

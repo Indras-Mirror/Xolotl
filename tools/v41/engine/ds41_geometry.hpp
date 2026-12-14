@@ -57,6 +57,9 @@ struct Ds41Geometry {
     double swiglu_limit = 0;
     std::vector<int64_t> ratio;                      ///< [n_layer] 0 / 2 / 1
     std::vector<int64_t> kv_sources, index_sources;
+    /// deepseek41.attention.output_fp8 (optional, 0 = absent): model.py 1214+ FP8-rounds the attention output o
+    /// (act_quant, 32-block, ue8m0) before the grouped wo_a einsum; 1017 does not.  Applied with act_quant only.
+    bool attn_o_fp8 = false;
     // Engram
     std::vector<int64_t> engram_layers, engram_rows; ///< layer ids, table rows per layer
     int64_t engram_heads = 0, engram_dim = 0, engram_ngram = 0, engram_pad = 0, engram_cvocab = 0;
@@ -486,6 +489,7 @@ inline std::string ds41_read_geometry(const GgufModel & model, Ds41Geometry & G)
     const GgufFile & g = model.meta();
     const MetaValue * arch = g.get("general.architecture");
     if (!arch || arch->s != "deepseek41") return "not a deepseek41 GGUF";
+    if (const MetaValue * of = g.get("deepseek41.attention.output_fp8"); of && of->is_num()) G.attn_o_fp8 = of->num() != 0;
     if (ds41_is_llamacpp_gguf(model)) {
         const std::string e = ds41_read_geometry_llamacpp(model, G);
         return e.empty() ? ds41_check_geometry(G) : e;

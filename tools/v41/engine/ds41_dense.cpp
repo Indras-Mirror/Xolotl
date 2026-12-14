@@ -231,6 +231,7 @@ struct Ds41Dense::Impl {
     std::string err;
 
     int64_t D = 0, HC = 0, DH = 0, DHR = 0, NH = 0, OG = 0, OL = 0, OGD = 0, RQ = 0, SWA = 0, RAW = 0;
+    bool o_fp8 = false;   ///< cfg.o_fp8 || STRATA_O_FP8=1 || the GGUF's deepseek41.attention.output_fp8 (model.py 1214)
     int64_t IH = 0, ID = 0, ITOP = 0, NE = 0, NU = 0, NFF = 0, NC = 0, CB = 0, CBS = 0, EC = 0, ED = 0;
     int64_t cmax[3] = { 0, 0, 0 };        // compressed rows per ratio (index 1 / 2)
 
@@ -1938,6 +1939,8 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     o = b.rope(o, pos, r, true);                                                               // de-RoPE the output
     // grouped output LoRA (model.py: einsum over groups) then wo_b
     o = ggml_permute(gc, ggml_reshape_3d(gc, o, im.OGD, im.OG, n), 0, 2, 1, 3);               // [OGD, n, OG]
+    // model.py 1214: act_quant(o, fp8_block_size=32, ue8m0) before the einsum (blocks along OGD, = _window_kv's mode)
+    if (im.cfg.act_quant && im.o_fp8) o = fake_quant(gc, ggml_cont(gc, o), Ds41Quant::FP8_POW2_32);
     ggml_tensor * wo_a = ggml_reshape_3d(gc, im.BL(il, "attn_output_a.weight"), im.OGD, im.OL, im.OG);
     ggml_tensor * oa_g = ggml_mul_mat(gc, wo_a, o);                                            // [OL, n, OG]
     if (im.lora_on(il) && im.LW(il, "wo_a", "at")) {   // --loop-adapter: per head group (grouped_wo_a_lora_delta)
@@ -2908,6 +2911,12 @@ bool Ds41Dense::init(const std::string & path, const Ds41DenseConfig & cfg, std:
         return false;
     }
     if (!(err = ds41_read_geometry(*im.model, im.g)).empty()) return false;
+    {
+        const char * ev = std::getenv("STRATA_O_FP8");
+        im.o_fp8 = ev ? std::atoi(ev) != 0 : (cfg.o_fp8 || im.g.attn_o_fp8);
+        if (im.o_fp8) std::fprintf(stderr, "ds41: attention output FP8-rounded before wo_a (model.py 1214)%s\n",
+                                   cfg.act_quant ? "" : " - inactive: --no-actquant");
+    }
     im.layers = ds41_file_layers(*im.model, im.g);
     if (!(err = ds41_check_tensors(*im.model, im.g, im.layers)).empty()) return false;
     for (size_t i = 0; i < im.layers.size(); ++i)
