@@ -71,9 +71,15 @@ def _content(content, param):
             raise ResponsesError("expected a content part object", f"{param}[{j}]")
         kind = part.get("type")
         if kind in ("input_text", "output_text", "text", "summary_text", "reasoning_text"):
-            parts.append({"type": "text", "text": part.get("text") or ""})
+            text = part.get("text")
+            if text is not None and not isinstance(text, str):
+                raise ResponsesError("text must be a string", f"{param}[{j}].text")
+            parts.append({"type": "text", "text": text or ""})
         elif kind == "refusal":
-            parts.append({"type": "text", "text": part.get("refusal") or ""})
+            refusal = part.get("refusal")
+            if refusal is not None and not isinstance(refusal, str):
+                raise ResponsesError("refusal must be a string", f"{param}[{j}].refusal")
+            parts.append({"type": "text", "text": refusal or ""})
         elif kind in ("input_image", "image_url"):
             img = part.get("image_url")
             url = img.get("url") if isinstance(img, dict) else img
@@ -90,14 +96,26 @@ def _content(content, param):
 def _reasoning_text(item, param) -> str:
     """The thinking a reasoning item carries: its reasoning_text content, else our own encrypted_content.  A summary
     alone, or another server's encrypted_content, carries none that can go back into the prompt."""
-    texts = [p.get("text") or "" for p in item.get("content") or [] if isinstance(p, dict)
-             and p.get("type") in ("reasoning_text", "text")]
+    content = item.get("content")
+    if content is not None and not isinstance(content, list):
+        raise ResponsesError("reasoning content must be an array", param + ".content")
+    texts = []
+    for j, p in enumerate(content or []):
+        if isinstance(p, dict) and p.get("type") in ("reasoning_text", "text"):
+            text = p.get("text")
+            if text is not None and not isinstance(text, str):
+                raise ResponsesError("reasoning text must be a string", f"{param}.content[{j}].text")
+            if text:
+                texts.append(text)
     if texts:
         return "".join(texts)
     enc = item.get("encrypted_content")
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
         try:
-            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            payload = json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+                raise ValueError("missing string text")
+            return payload["text"]
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
                                  "invalid_encrypted_content") from None
@@ -180,8 +198,12 @@ def input_messages(req: dict) -> list[dict]:
             name = item.get("name")
             if not isinstance(name, str) or not name:
                 raise ResponsesError("a function_call needs a name", param + ".name")
-            if item.get("namespace"):
-                name = f"{item['namespace']}.{name}"
+            ns = item.get("namespace")
+            if ns is not None:
+                if not isinstance(ns, str):
+                    raise ResponsesError("namespace must be a string", param + ".namespace")
+                if ns:
+                    name = f"{ns}.{name}"
             if kind == "function_call":
                 args = _arguments(item.get("arguments"), param + ".arguments")
             else:
@@ -244,7 +266,9 @@ def _order_tool_results(messages):
 def request_tools(req: dict):
     """-> (template tools or None, {template name: (namespace, name, kind)}, names of hosted tools left out)."""
     tools, names, skipped = [], {}, []
-    given = req.get("tools") or []
+    given = req.get("tools")
+    if given is None:
+        given = []
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
     # #782 (Codex v0.160): `additional_tools` input items carry more tool definitions (a `tools` array, as the request
@@ -260,7 +284,10 @@ def request_tools(req: dict):
         if not isinstance(name, str) or not name:
             raise ResponsesError("a tool needs a name", param + ".name")
         flat = f"{namespace}.{name}" if namespace else name
-        description = tool.get("description") or ""
+        raw_desc = tool.get("description")
+        if raw_desc is not None and not isinstance(raw_desc, str):
+            raise ResponsesError("tool description must be a string", param + ".description")
+        description = raw_desc or ""
         if ns_description:
             description = ns_description + ("\n\n" + description if description else "")
         if kind == "function":
@@ -288,6 +315,9 @@ def request_tools(req: dict):
             ns_name = tool.get("name")
             if not isinstance(ns_name, str) or not ns_name:
                 raise ResponsesError("a namespace needs a name", param + ".name")
+            ns_desc = tool.get("description")
+            if ns_desc is not None and not isinstance(ns_desc, str):
+                raise ResponsesError("namespace description must be a string", param + ".description")
             members = tool.get("tools")
             if members is None:
                 members = []
@@ -297,7 +327,7 @@ def request_tools(req: dict):
                 if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
                 add({"type": "function", **member}, f"{param}.tools[{j}]", ns_name,
-                    tool.get("description") or "")
+                    ns_desc or "")
         elif kind in HOSTED_TOOLS or isinstance(kind, str):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
@@ -406,7 +436,8 @@ def prompt_tools(req: dict, tools):
     tools the ones its own conversation's last prompt was rendered with (so its prompt starts as that one did)."""
     kind, conversation = _codex_turn(req)
     owner, kept = _kept_prompt_tools
-    if kind != "compaction" or conversation is None or owner != conversation or kept is None or req.get("tools"):
+    if (kind != "compaction" or conversation is None or owner != conversation or kept is None
+            or req.get("tools") or tools or tool_choice_of(req.get("tool_choice"))[0] == "none"):
         return tools
     return json.loads(kept)                          # a fresh copy: the kept one is nobody's to change
 
@@ -584,7 +615,7 @@ class Assembler:
         elif kind == "content":
             if not ev.text:
                 return out
-            if self.json_mode:                       # sent once it is checked (finish)
+            if self.json_mode and not self.called:   # sent once it is checked (finish) or ahead of the first tool call
                 out += self.close()
                 self.json_text.append(ev.text)
                 return out
@@ -600,6 +631,8 @@ class Assembler:
             out += self._call_started()
             out += self._open(self._call_item(ev))
         elif kind == "tool_args":
+            if not ev.text:
+                return out
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:
                 return out
@@ -618,6 +651,10 @@ class Assembler:
                     item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
                     out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                           output_index=self.index, delta=item["arguments"]))
+            elif item["type"] == "function_call" and not item["arguments"]:
+                item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
+                out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
+                                      output_index=self.index, delta=item["arguments"]))
             if item["type"] == "custom_tool_call":
                 value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
@@ -626,7 +663,7 @@ class Assembler:
             out += self.close("completed")
         return out
 
-    def _release(self, text: str) -> list[dict]:
+    def _release(self, text: str, status=None) -> list[dict]:
         """A held structured answer (or the words written beside a tool call) as one message item."""
         if not text.strip():
             return []
@@ -635,7 +672,7 @@ class Assembler:
         self.item["content"][0]["text"] = text
         out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
                               content_index=0, delta=text, logprobs=[]))
-        return out + self.close()
+        return out + self.close(status)
 
     def _call_started(self) -> list[dict]:
         """The first tool call of a JSON-format turn: this turn is not the final answer, so what the model wrote
@@ -671,7 +708,7 @@ class Assembler:
             text = "".join(self.json_text)
             self.json_text = []
             if self.called:
-                out += self._release(text)           # beside a tool call: as written (#782)
+                out += self._release(text, status="incomplete" if length else "completed")  # beside a tool call (#782)
             else:
                 out += self._release(validate(text, done.get("finish")))
         n = done.get("completion_tokens", 0)
@@ -711,6 +748,8 @@ def collect(events) -> dict:
     for e in events:
         if e is not None:
             last = e
+    if last is None:
+        raise ValueError("response stream ended without events")
     if last.get("timings"):                          # as on a whole /v1/chat/completions reply (#107)
         return {**last["response"], "timings": last["timings"]}
     return last["response"]
