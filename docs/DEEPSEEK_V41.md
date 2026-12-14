@@ -37,6 +37,10 @@ Checked against its own reference code (`inference/`, `encoding/`):
   thinking); new is `tokenize_prompt`, which keeps template control tokens as single ids while the same strings inside
   user or tool text are tokenized as text.
 
+**Coming: DeepSeek-V4.1-Flash-1214 XQ-EXL3** - the 1017 XQ-EXL3 recipe redone on 1214 from the untouched parent
+(1214's experts all moved vs 1017, ~1/4 of their FP4 codes; the router ~7 %, so calibration and allocation are redone),
+plus EXL3 dense projections and a run-time uncensor adapter.  Target: the weekend of 19-20 Dec 2026 (AEDT).
+
 Status: built and checked on the 1017 file (the switch is off by default and changes nothing there; forced on, the
 attention output is rounded as intended).  The parity gate against DeepSeek's 1214 reference on the 1214 weights runs once
 the download is complete; numbers go here.
