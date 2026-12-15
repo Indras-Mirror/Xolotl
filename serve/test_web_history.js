@@ -102,26 +102,49 @@ const cases = {
     assert.equal(original.messages[1].tools[0].result, "secret result");
     assert.equal(H.chatTitle(H.branch(original, [], 0, "Branch of q1"), "x"), "Branch of q1", "a branch at the first message keeps its title");
   },
+  history_group_title_filter_and_branch_edge_cases() {
+    const now = Date.UTC(2026, 9, 26, 12), day = 86400000;
+    assert.equal(H.groupKey(now + 1000, now), "today", "slight future clock skew stays in today, not week");
+    assert.equal(H.groupKey(now + 3 * day, now), "today", "future timestamps stay in today");
+    assert.equal(H.groupKey(NaN, now), "older", "invalid timestamps fall back to older");
+    assert.equal(H.groupKey(undefined, now), "older");
+    assert.equal(H.chatTitle({title: "   ", messages: [user("\n\n  First real line\nsecond")]}), "First real line",
+                 "whitespace-only title and leading blank lines fall back to the first non-empty line");
+    assert.equal(H.chatTitle({title: "   ", messages: [user("\n  \n")]}, "Untitled"), "Untitled");
+    const sparse = [{id: "a", title: "old"}, {id: "b", title: "match me", time: 5, messages: [user("hi")]}];
+    assert.deepEqual(H.filterChats(sparse, "").map((c) => c.id), ["b", "a"], "missing time sorts behind dated chats");
+    assert.deepEqual(H.filterChats(sparse, "match").map((c) => c.id), ["b"], "missing messages array does not throw");
+    const orig = {id: "c1", title: "Orig", time: 1, messages: convo()};
+    assert.deepEqual(H.branch(orig, orig.messages, -1, "Empty", 5, 0.25).messages, [], "negative end produces empty branch");
+  },
 };
 
 // ---------------------------------------------------------------- the stub IndexedDB
 function makeIdb(hooks = {}, seed = {}) {
-  const data = Object.assign({}, seed), stores = {}, calls = {upgradeneeded: 0, createObjectStore: 0};
+  const data = Object.assign({}, seed), stores = {}, calls = {open: 0, close: 0, upgradeneeded: 0, createObjectStore: 0};
   let current = null;
   const request = () => ({result: null, error: null, transaction: current, onsuccess: null, onerror: null});
   const store = {
     put(value) {
+      if (hooks.putThrows) throw hooks.putThrows;
       const req = request();
+      const tx = current;
       queueMicrotask(() => {
-        if (hooks.quota) { req.error = {name: "QuotaExceededError"}; req.onerror && req.onerror(); return; }
+        if (hooks.quota || hooks.reqQuotaOnly) {
+          req.error = {name: "QuotaExceededError"};
+          req.onerror && req.onerror({target: req});
+          if (hooks.reqQuotaOnly) { tx.onerror && tx.onerror({target: req}); tx.onabort && tx.onabort({target: tx}); }
+          return;
+        }
         if (hooks.abort) return;
         data[value.id] = value; req.result = value; req.onsuccess && req.onsuccess();
       });
       return req;
     },
     delete(key) {
+      if (hooks.deleteThrows) throw hooks.deleteThrows;
       const req = request();
-      queueMicrotask(() => { if (hooks.quota || hooks.abort) return; delete data[key]; req.result = true; req.onsuccess && req.onsuccess(); });
+      queueMicrotask(() => { if (hooks.quota || hooks.reqQuotaOnly || hooks.abort) return; delete data[key]; req.result = true; req.onsuccess && req.onsuccess(); });
       return req;
     },
     getAll() {
@@ -131,16 +154,26 @@ function makeIdb(hooks = {}, seed = {}) {
     },
   };
   const transaction = () => {
+    if (hooks.txThrows) throw hooks.txThrows;
     const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store};
     current = t;
     queueMicrotask(() => {
+      if (hooks.reqQuotaOnly) return;
       if (hooks.quota || hooks.abort) { t.error = {name: hooks.quota ? "QuotaExceededError" : hooks.abort}; t.onabort && t.onabort(); }
       else if (t.oncomplete) t.oncomplete();
     });
     return t;
   };
-  const db = {objectStoreNames: {contains: (n) => n in stores}, createObjectStore: (n) => { calls.createObjectStore++; stores[n] = store; }, transaction};
+  const db = {
+    objectStoreNames: {contains: (n) => n in stores},
+    createObjectStore: (n) => { calls.createObjectStore++; stores[n] = store; },
+    close: () => { calls.close++; },
+    onversionchange: null,
+    onclose: null,
+    transaction,
+  };
   return {open: () => {
+    calls.open++;
     if (hooks.throws) throw new Error("private mode");
     const r = {result: db, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null};
     queueMicrotask(() => {
@@ -149,7 +182,7 @@ function makeIdb(hooks = {}, seed = {}) {
       r.result = db; r.onsuccess && r.onsuccess();
     });
     return r;
-  }, records: data, calls};
+  }, records: data, calls, db};
 }
 const wait = () => new Promise((r) => setTimeout(r, 10));
 const mk = (hooks, seed) => {
@@ -211,6 +244,63 @@ Object.assign(cases, {
     const a = mk({abort: "DataError"}, {c0: chat("c0")});
     await a.store.start();
     assert.deepEqual(await a.store.all(), [], "no hang, no records");
+  },
+  async store_reuses_open_connection_and_deduplicates_start() {
+    const a = mk({}, {c0: chat("c0")});
+    assert.deepEqual(await Promise.all([a.store.start(), a.store.start()]), [true, true]);
+    assert.equal(a.idb.calls.open, 1, "concurrent start() opens the database once");
+    assert.equal(await a.store.start(), true);
+    assert.equal(a.idb.calls.open, 1, "toggling the list back on reuses the open connection");
+  },
+  async store_closes_missing_store_and_handles_versionchange() {
+    const missing = mk({newDatabase: false});
+    assert.equal(await missing.store.start(), false);
+    assert.equal(missing.idb.calls.close, 1, "a database missing the chats store is closed instead of leaked");
+
+    const live = mk({}, {c0: chat("c0")});
+    assert.equal(await live.store.start(), true);
+    assert.equal(live.store.usable, true);
+    assert.equal(typeof live.idb.db.onversionchange, "function");
+    live.idb.db.onversionchange();
+    assert.equal(live.idb.calls.close, 1, "versionchange closes the connection so other tabs are not blocked");
+    assert.equal(live.store.usable, false);
+    assert.equal(await live.store.start(), true, "start() can reopen after versionchange");
+    assert.equal(live.idb.calls.open, 2);
+  },
+  async store_handles_sync_transaction_and_request_errors_without_throwing() {
+    const invalidState = Object.assign(new Error("closing"), {name: "InvalidStateError"});
+    const a1 = mk({});
+    await a1.store.start();
+    a1.idb.db.transaction = () => { throw invalidState; };
+    assert.deepEqual(await a1.store.all(), [], "synchronous transaction throw on read resolves empty");
+    assert.equal(a1.store.usable, false, "InvalidStateError on read clears dead db handle");
+
+    const a2 = mk({});
+    await a2.store.start();
+    a2.idb.db.transaction = () => { throw invalidState; };
+    a2.store.put(chat("x"));
+    a2.store.remove("x");
+    assert.equal(a2.store.usable, false, "InvalidStateError on write clears dead db handle");
+    assert.deepEqual(a2.problems, ["failed"]);
+
+    const a3 = mk({});
+    await a3.store.start();
+    a3.idb.db.transaction = () => { throw invalidState; };
+    a3.store.remove("x");
+    assert.equal(a3.store.usable, false, "InvalidStateError on remove clears dead db handle");
+    assert.deepEqual(a3.problems, ["failed"]);
+
+    const cloneErr = Object.assign(new Error("uncloneable"), {name: "DataCloneError"});
+    const b = mk({putThrows: cloneErr});
+    await b.store.start();
+    b.store.put(chat("bad"));
+    assert.equal(b.store.usable, true, "DataCloneError does not tear down a healthy connection");
+    assert.deepEqual(b.problems, ["failed"]);
+
+    const q = mk({reqQuotaOnly: true});
+    await q.store.start();
+    q.store.put(chat("big")); await wait();
+    assert.deepEqual(q.problems, ["quota"], "request-level QuotaExceededError is reported as quota even if transaction.error is null");
   },
 });
 

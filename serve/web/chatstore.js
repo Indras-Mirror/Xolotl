@@ -8,8 +8,9 @@
 "use strict";
 (function (root) {
   function createChatStore({indexedDB: idb = root.indexedDB, onProblem = () => {}} = {}) {
-    let db = null, told = false;
+    let db = null, opening = null, told = false;
     const problem = (kind) => { if (!told) { told = true; onProblem(kind); } };
+    const closeQuietly = (d) => { if (d && typeof d.close === "function") try { d.close(); } catch (_) {} };
 
     function open() {
       return new Promise((resolve) => {
@@ -20,44 +21,65 @@
           if (!d.objectStoreNames.contains("chats")) d.createObjectStore("chats", {keyPath: "id"});
         };
         // a database already at version 1 does not run onupgradeneeded, so the store may not be there
-        r.onsuccess = () => resolve(r.result.objectStoreNames.contains("chats") ? r.result : null);
+        r.onsuccess = () => {
+          const d = r.result;
+          if (!d || !d.objectStoreNames.contains("chats")) { closeQuietly(d); resolve(null); return; }
+          d.onversionchange = () => { closeQuietly(d); if (db === d) db = null; };
+          d.onclose = () => { if (db === d) db = null; };
+          resolve(d);
+        };
         r.onerror = () => resolve(null);
         r.onblocked = () => resolve(null);          // another tab holds an older version of the database
       });
     }
     // true when the store is there; false: memory only (and the page has been told)
     async function start() {
-      db = await open();
+      if (db) return true;
+      if (!opening) opening = open().finally(() => { opening = null; });
+      db = await opening;
       if (!db) problem("memory");
       return !!db;
     }
     function all() {
       return new Promise((resolve) => {
         if (!db) { resolve([]); return; }
-        // the result is on the request, not on the store: reading it at oncomplete gives nothing
-        const req = db.transaction("chats", "readonly").objectStore("chats").getAll();
+        let req;
+        try {
+          // the result is on the request, not on the store: reading it at oncomplete gives nothing
+          req = db.transaction("chats", "readonly").objectStore("chats").getAll();
+        } catch (e) {
+          if (e && e.name === "InvalidStateError") db = null;
+          resolve([]);
+          return;
+        }
         req.onsuccess = () => resolve(req.result || []);
         req.onerror = () => resolve([]);
-        req.transaction.onabort = () => resolve([]);        // an aborted read fires abort, not error: do not hang
+        if (req.transaction) req.transaction.onabort = () => resolve([]);        // an aborted read fires abort, not error: do not hang
       });
     }
     // a request that fails because the storage is full aborts the transaction, so it fires abort rather than error
-    function watch(t) {
-      const warn = () => problem(t.error && t.error.name === "QuotaExceededError" ? "quota" : "failed");
+    function watch(t, req) {
+      const isQuota = (e) => {
+        const err = (e && e.target && e.target.error) || (t && t.error) || (req && req.error);
+        return !!(err && err.name === "QuotaExceededError");
+      };
+      const warn = (e) => problem(isQuota(e) ? "quota" : "failed");
+      if (req) req.onerror = warn;
       t.onerror = warn; t.onabort = warn;
     }
-    function put(chat) {                                  // one record per chat: not the whole list for one message
+    function write(op) {
       if (!db) return;
-      const t = db.transaction("chats", "readwrite");
-      t.objectStore("chats").put(chat);
-      watch(t);
+      try {
+        const t = db.transaction("chats", "readwrite");
+        const req = op(t.objectStore("chats"));
+        watch(t, req);
+      } catch (e) {
+        if (e && e.name === "InvalidStateError") db = null;
+        problem(e && e.name === "QuotaExceededError" ? "quota" : "failed");
+      }
     }
-    function remove(id) {
-      if (!db) return;
-      const t = db.transaction("chats", "readwrite");
-      t.objectStore("chats").delete(id);
-      watch(t);
-    }
+    function put(chat) { write((s) => s.put(chat)); }     // one record per chat: not the whole list for one message
+    function remove(id) { write((s) => s.delete(id)); }
     return {start, all, put, remove, get usable() { return !!db; }};
   }
   const api = {createChatStore};
