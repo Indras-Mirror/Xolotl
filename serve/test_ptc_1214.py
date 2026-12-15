@@ -10,6 +10,8 @@ import copy
 import importlib.util
 import sys
 import unittest
+import json
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -159,12 +161,11 @@ class EncoderMultiCall(unittest.TestCase):
     def test_serve_shim_conversions_match_reference_for_multi_calls(self):
         if not REFERENCE.exists():
             self.skipTest(f"1214 reference encoding not present at {REFERENCE}")
-        import serve_ds41 as D
-        spec = importlib.util.spec_from_file_location("ref_1214_encoding", REFERENCE)
-        ref = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(ref)
+        # serve_ds41.py patches the server module globally on import, so run it in a child process
+        # and leave this test process's server classes alone for the other test modules.
         tool_defs = [{"type": "function", "function": t} for t in TOOLS]
-        # OpenAI request with two calls whose tool results arrive out of order.
+        anthropic_tools = [{"name": t["function"]["name"], "description": t["function"]["description"],
+                            "input_schema": t["function"]["parameters"]} for t in tool_defs]
         req = {"tools": tool_defs, "messages": [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "go"},
@@ -174,23 +175,6 @@ class EncoderMultiCall(unittest.TestCase):
             {"role": "tool", "tool_call_id": "c2", "content": "found"},
             {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
             {"role": "user", "content": "next"}]}
-        messages, tools, kw = openai_to_messages(req)
-        tpl = D.Ds41Template()
-        got = tpl.render(messages, tools=tools, **kw)
-        ref_msgs = [
-            {"role": "system", "content": "sys", "tools": tool_defs},
-            {"role": "user", "content": "go"},
-            {"role": "assistant", "content": "calling", "reasoning_content": "think", "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"A","days":2}'}},
-                {"id": "c2", "type": "function", "function": {"name": "lookup", "arguments": '{"query":"x"}'}}]},
-            {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
-            {"role": "tool", "tool_call_id": "c2", "content": "found"},
-            {"role": "user", "content": "next"}]
-        want = str(ref.encode_messages(ref_msgs, thinking_mode="thinking", reasoning_effort=75))
-        self.assertEqual(got, want)
-        # Anthropic request with two tool_use blocks in one assistant turn.
-        anthropic_tools = [{"name": t["function"]["name"], "description": t["function"]["description"],
-                            "input_schema": t["function"]["parameters"]} for t in tool_defs]
         areq = {"system": "sys", "tools": anthropic_tools, "messages": [
             {"role": "user", "content": "go"},
             {"role": "assistant", "content": [
@@ -201,9 +185,38 @@ class EncoderMultiCall(unittest.TestCase):
                 {"type": "tool_result", "tool_use_id": "c2", "content": "found"},
                 {"type": "tool_result", "tool_use_id": "c1", "content": "sunny"},
                 {"type": "text", "text": "next"}]}]}
-        messages, tools, kw = anthropic_to_messages({"model": "x", "max_tokens": 10, **areq})
-        got = tpl.render(messages, tools=tools, **kw)
-        self.assertEqual(got, want)
+        script = r"""
+import json, sys
+sys.path.insert(0, %(root)r)
+sys.path.insert(0, %(tools)r)
+sys.path.insert(0, %(v41)r)
+sys.path.insert(0, %(serve)r)
+import serve_ds41 as D
+from serve.frontend import openai_to_messages, anthropic_to_messages
+req = json.loads(sys.argv[1]); areq = json.loads(sys.argv[2])
+tpl = D.Ds41Template()
+messages, tools, kw = openai_to_messages(req)
+openai_prompt = tpl.render(messages, tools=tools, **kw)
+messages, tools, kw = anthropic_to_messages({"model": "x", "max_tokens": 10, **areq})
+anthropic_prompt = tpl.render(messages, tools=tools, **kw)
+print(json.dumps({"openai": openai_prompt, "anthropic": anthropic_prompt}))
+""" % {"root": str(ROOT), "tools": str(ROOT / "tools"), "v41": str(ROOT / "tools" / "v41"),
+       "serve": str(ROOT / "tools" / "v41" / "serve")}
+        out = subprocess.run([sys.executable, "-c", script, json.dumps(req), json.dumps(areq)],
+                             capture_output=True, text=True, check=True)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        ref_msgs = [
+            {"role": "system", "content": "sys", "tools": tool_defs},
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "calling", "reasoning_content": "think", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"A","days":2}'}},
+                {"id": "c2", "type": "function", "function": {"name": "lookup", "arguments": '{"query":"x"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
+            {"role": "tool", "tool_call_id": "c2", "content": "found"},
+            {"role": "user", "content": "next"}]
+        want = str(E.encode_messages(ref_msgs, thinking_mode="thinking", reasoning_effort=75))
+        self.assertEqual(got["openai"], want)
+        self.assertEqual(got["anthropic"], want)
 
 
 if __name__ == "__main__":
