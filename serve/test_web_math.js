@@ -43,6 +43,50 @@ const cases = {
     assert.equal(parts[1].incomplete, true, "a formula still being written is plain text");
     assert.equal(parts[1].source, undefined);
     assert.equal(split("```\n$$never closed").filter((p) => p.source !== undefined).length, 0, "an open fence swallows the rest");
+    for (const streaming of ["see $5 + ", "see $5 * ", "see $5/2", "see $5(x", "see $5*x"]) {
+      const p = split(streaming);
+      assert.equal(p[p.length - 1].incomplete, true, "streaming math stays incomplete: " + streaming);
+    }
+  },
+  split_fences_links_and_prices() {
+    // Backtick fences cannot contain backticks in their info string (CommonMark / app.js); tilde fences can.
+    assert.deepEqual(sources("```a `` b``` gives $x^2$\nAnd $y^2$"), [["x^2", false], ["y^2", false]]);
+    assert.deepEqual(sources("```$x$```\n$y$"), [["y", false]]);
+    assert.deepEqual(sources("~~~`js`\n$x$\n~~~\n$y$"), [["y", false]]);
+    assert.deepEqual(sources("```js\r\n$x$\r\n```\r\n```py\r\n$w$\r\n```\r\n$z$"), [["z", false]]);
+    // Link targets with balanced parentheses (e.g. Wikipedia URLs) stay opaque; unclosed links stop at whitespace.
+    assert.deepEqual(sources("[w](https://en.wikipedia.org/wiki/Foo_(bar)_$x$) $y$"), [["y", false]]);
+    assert.deepEqual(sources("[w](https://example.com/a_(b_$x$_c)) $y$"), [["y", false]]);
+    assert.deepEqual(sources("see [w](https://example.com/unclosed_(foo and $y$"), [["y", false]]);
+    // Prices next to parenthesized/bracketed/dashed/slashed inline math do not steal the opening $.
+    assert.deepEqual(sources("It costs $5 ($x+1$)"), [["x+1", false]]);
+    assert.deepEqual(sources("It costs $5 [$x+1$]"), [["x+1", false]]);
+    assert.deepEqual(sources("It costs $5—$x+1$"), [["x+1", false]]);
+    assert.deepEqual(sources("It costs $5/$x$"), [["x", false]]);
+    assert.deepEqual(sources("It costs $5 ($x$) and $y$"), [["x", false], ["y", false]]);
+    // Genuine closed inline formulas near punctuation, primes, intervals, or leading digits stay math.
+    assert.deepEqual(sources("符号$($和$)$"), [["(", false], [")", false]]);
+    assert.deepEqual(sources("$[0, 1[$和$[1, 2]$"), [["[0, 1[", false], ["[1, 2]", false]]);
+    assert.deepEqual(sources("$x'$-axis and $y$"), [["x'", false], ["y", false]]);
+    assert.deepEqual(sources("$5!$ and $5, 6$ and $5 (x+1)$ and $5:3$ and $5/2$ and $5+x$"),
+                     [["5!", false], ["5, 6", false], ["5 (x+1)", false], ["5:3", false], ["5/2", false], ["5+x", false]]);
+    // Unclosed prices followed by prose punctuation or Markdown emphasis do not swallow the rest of the message.
+    const boldFmt = (t) => esc(t).replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>").replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>");
+    for (const [text, want] of [
+      ["Costs $5 (tax) and **bold**", "<strong>bold</strong>"],
+      ["It costs $5. **Great**", "<strong>Great</strong>"],
+      ["It costs $5.50. **Great**", "<strong>Great</strong>"],
+      ["(about $5) and **bold**", "<strong>bold</strong>"],
+      ["Costs $5/month and **bold**", "<strong>bold</strong>"],
+      ["Costs $5! **Great**", "<strong>Great</strong>"],
+      ["Costs $5: **Great**", "<strong>Great</strong>"],
+      ["Costs $5, **Great**", "<strong>Great</strong>"],
+      ["Costs **$5** and **more**", "<strong>$5</strong> and <strong>more</strong>"],
+      ["Costs *$5* and **more**", "<em>$5</em> and <strong>more</strong>"],
+    ]) {
+      assert.equal(split(text).some((p) => p.incomplete), false, "price should not be incomplete: " + text);
+      assert.ok(math.markdown(text, boldFmt).includes(want), text + " -> " + math.markdown(text, boldFmt));
+    }
   },
   markdown_escapes_everything() {
     const fmt = (t) => `<p>${esc(t)}</p>`;
@@ -117,6 +161,120 @@ const cases = {
     math.reset(); globalThis.StrataMathAdapter = {initialize: async () => { throw new Error("no engine"); }, render: async () => ({ok: true})};
     assert.deepEqual(await math.result("z", false), {ok: false, reason: "unavailable"}, "an engine that cannot start leaves the source");
     delete globalThis.StrataMathAdapter;
+  },
+  async retry_after_transient_unavailable_and_clear_timer() {
+    const mk = (tag) => ({tag, cloneNode() { return {tag, cloned: true}; }});
+    class Slot {
+      constructor(source, display) { this.dataset = {math: encodeURIComponent(source), display: display ? "1" : "0"}; this.children = []; this.title = ""; }
+      replaceChildren(c) { this.children = [c]; }
+    }
+    const box = (slots) => ({querySelectorAll: () => slots, contains: (s) => slots.includes(s)});
+
+    // Missing adapter is transient: once registered, the same formula can be drawn without reset().
+    math.reset();
+    delete globalThis.StrataMathAdapter;
+    assert.deepEqual(await math.result("a", false), {ok: false, reason: "unavailable"});
+
+    // A transient initialize() failure does not poison later calls or pin "unavailable" in the cache,
+    // and the 10 s initialization timer is cleared once initialize() settles.
+    let initCalls = 0, renderCalls = 0;
+    const activeTimers = new Set();
+    const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const id = realSetTimeout(fn, ms, ...args);
+      if (ms >= 1000) activeTimers.add(id);
+      return id;
+    };
+    globalThis.clearTimeout = (id) => { activeTimers.delete(id); return realClearTimeout(id); };
+    try {
+      globalThis.StrataMathAdapter = {
+        async initialize() {
+          initCalls++;
+          if (initCalls === 1) throw new Error("transient load error");
+        },
+        async render(source) {
+          renderCalls++;
+          if (source === "bad") return {ok: false, reason: "invalid"};
+          return {ok: true, element: mk(source)};
+        },
+      };
+      const slot = new Slot("a", false);
+      math.hydrate(box([slot]));
+      await new Promise((r) => realSetTimeout(r, 20));
+      assert.equal(initCalls, 1, "missing-adapter result was not cached, so initialize() runs");
+      assert.equal(slot.dataset.mathError, "unavailable");
+      assert.equal(activeTimers.size, 0, "failed init must clear its deadline timer");
+
+      // Re-hydrating after recovery retries initialize(), renders the same formula, and clears stale error state.
+      math.hydrate(box([slot]));
+      await new Promise((r) => realSetTimeout(r, 20));
+      assert.equal(initCalls, 2);
+      assert.equal(slot.children[0].tag, "a");
+      assert.equal(slot.dataset.mathError, undefined);
+      assert.equal(slot.title, "");
+      assert.equal(activeTimers.size, 0, "successful init must clear its deadline timer");
+
+      // Permanent invalid-formula results remain cached (rendered only once).
+      const before = renderCalls;
+      assert.deepEqual(await math.result("bad", false), {ok: false, reason: "invalid"});
+      assert.deepEqual(await math.result("bad", false), {ok: false, reason: "invalid"});
+      assert.equal(renderCalls, before + 1);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      delete globalThis.StrataMathAdapter;
+      math.reset();
+    }
+  },
+  async adapter_initialize_cleans_up_and_reuses_css_on_retry() {
+    const adapter = require(path.join(web, "math-adapter.js"));
+    const headLinks = [];
+    const origDoc = globalThis.document, origKatex = globalThis.katex, origScript = math.script;
+    let cssMode = "fail", scriptMode = "fail", scriptCalls = 0;
+    globalThis.document = {
+      createElement(tag) {
+        assert.equal(tag, "link");
+        const el = {tag, dataset: {}, remove() { const idx = headLinks.indexOf(el); if (idx >= 0) headLinks.splice(idx, 1); }};
+        return el;
+      },
+      querySelector(sel) {
+        if (sel === "link[data-katex-ready]") return headLinks.find((l) => l.dataset.katexReady) || null;
+        return null;
+      },
+      head: {
+        append(el) {
+          headLinks.push(el);
+          queueMicrotask(() => {
+            if (cssMode === "fail") el.onerror(new Error("css failed"));
+            else el.onload();
+          });
+        },
+      },
+    };
+    delete globalThis.katex;
+    math.script = async () => {
+      scriptCalls++;
+      if (scriptMode === "fail") throw new Error("script failed");
+      globalThis.katex = {};
+    };
+    try {
+      await assert.rejects(() => adapter.initialize());
+      assert.equal(headLinks.length, 0, "failed stylesheet link is removed from document.head");
+
+      cssMode = "ok"; scriptMode = "fail";
+      await assert.rejects(() => adapter.initialize());
+      assert.equal(headLinks.length, 1, "loaded stylesheet stays marked ready even if script fails");
+      assert.equal(headLinks[0].dataset.katexReady, "1");
+
+      scriptMode = "ok";
+      await adapter.initialize();
+      assert.equal(headLinks.length, 1, "retry reuses the ready stylesheet instead of appending a duplicate");
+      assert.equal(scriptCalls, 3);
+    } finally {
+      math.script = origScript;
+      if (origDoc === undefined) delete globalThis.document; else globalThis.document = origDoc;
+      if (origKatex === undefined) delete globalThis.katex; else globalThis.katex = origKatex;
+    }
   },
   katex_options_are_the_safe_ones() {
     const {OPTIONS} = require(path.join(web, "math-adapter.js"));
