@@ -16,6 +16,13 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#if !defined(__CUDACC__) && !defined(__HIPCC__) && !defined(__HIP__)   // local patch: host TUs (ds4_packinfo.cpp) read this header
+#include <cmath>                                                        //   and call nothing but iq::name / iq::supported
+inline float __fmul_rn(float a, float b) { return a * b; }
+inline float __fdiv_rn(float a, float b) { return a / b; }
+inline float __fadd_rn(float a, float b) { return a + b; }
+#endif
+
 namespace strata::ds4::gguf::iq {
 
 /// The expert nonlinearity, one definition for every iq TU.  act 0 = DeepSeek-V4's clamped SwiGLU (limit <= 0: none),
