@@ -27,6 +27,7 @@
 #include <unordered_map>
 
 namespace strata::ds4::gguf {
+using iq::expert_act;   // local patch (upstream: unqualified call in ds4_gguf.cu)
 namespace {
 
 std::atomic<int> g_errors{0};
