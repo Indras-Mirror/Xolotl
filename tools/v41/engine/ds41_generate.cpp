@@ -327,7 +327,7 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--stop") a.stop = parse_csv(next());
         else if (k == "--ppl") a.ppl = true;
         else if (k == "--no-actquant") a.act_quant = false;
-        else if (k == "--o-fp8") setenv("STRATA_O_FP8", "1", 1);   // model.py 1214 o rounding (dense + DSpark); = the GGUF key
+        else if (k == "--o-fp8") ds41_sys::setenv("STRATA_O_FP8", "1", 1);   // model.py 1214 o rounding (dense + DSpark); = the GGUF key
         else if (k == "--kv-fp4") a.kv_fp4 = true;
         // 8-bit cache: the same compressed-KV / indexer-key tensors as Q8_0 instead of the default BF16 (act_quant).
         // ggml's flash-attn takes Q8_0 K/V (its kv-type list), set_rows quantizes on the way in and the ring's
