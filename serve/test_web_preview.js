@@ -76,6 +76,66 @@ const cases = {
     // with scripts requested for an svg, the markup is inline (an image cannot run anything)
     assert.ok(P.previewDoc("svg", "<svg></svg>", true, light, env).includes("<body><svg></svg>"));
   },
+  svg_prolog_and_self_closing() {
+    const withXml = '<?xml version="1.0" encoding="UTF-8"?>\n<svg viewBox="0 0 10 10"><circle r="4"/></svg>';
+    const withDoctype = '<?xml version="1.0"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n<!-- generated -->\n<svg viewBox="0 0 10 10"><rect/></svg>';
+    const withComment = '<!-- banner -->\n<svg/>';
+    assert.ok(P.canPreview("svg", withXml), "xml declaration before svg");
+    assert.ok(P.canPreview("svg", withDoctype), "xml + simple svg doctype + comment");
+    assert.ok(P.canPreview("svg", withComment), "comment + self-closing svg");
+    assert.ok(P.canPreview("svg", "<svg/>"), "bare self-closing svg");
+    assert.ok(!P.canPreview("svg", "<!-- unclosed <svg></svg>"), "unclosed comment is rejected");
+    assert.ok(!P.canPreview("svg", '<!DOCTYPE svg [<!ENTITY a "b">]><svg/>'), "DTD internal subset is rejected");
+    assert.ok(!P.canPreview("svg", '<?php echo 1; ?><svg/>'), "non-xml PI is rejected");
+    assert.ok(!P.canPreview("svg", null) && !P.canPreview(null, "<svg/>"));
+    assert.equal(P.previewDoc("svg", null, false, light), null);
+
+    const parsed = [];
+    const env = {
+      DOMParser: class { parseFromString(s) {
+        parsed.push(s);
+        const style = {textContent: ""}, root = {namespaceURI: "http://www.w3.org/2000/svg", localName: "svg", firstChild: null,
+          insertBefore(n) { this.style = n; }, hasAttribute: () => false};
+        return {documentElement: root, querySelector: () => null, createElementNS: () => style};
+      } },
+      XMLSerializer: class { serializeToString() { return "<svg/>"; } },
+    };
+    assert.match(P.previewDoc("svg", withXml, false, light, env), /<img alt=""/);
+    assert.equal(parsed[0], '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle r="4"/></svg>');
+    assert.match(P.svgImage(withDoctype, light, env), /<img alt=""/);
+    assert.equal(parsed[1], '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect/></svg>');
+    assert.match(P.svgImage(withComment, light, env), /<img alt=""/);
+    assert.equal(parsed[2], '<svg xmlns="http://www.w3.org/2000/svg"/>');
+    assert.match(P.svgImage('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><g/></svg>', light, env), /<img alt=""/);
+    assert.equal(parsed[3], '<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>', "existing xmlns is not duplicated");
+
+    const inline = P.previewDoc("svg", withXml, false, light, noImage);
+    assert.ok(inline.includes('<body><svg viewBox="0 0 10 10">'), "inline fallback strips xml prolog");
+    assert.ok(!inline.includes("<?xml"), "no raw xml declaration inside html body");
+  },
+  html_complete_documents_without_doctype_or_with_comments() {
+    const noDoctype = '<html lang="en"><head><title>t</title><meta http-equiv="refresh" content="0;url=http://evil.example/"></head><body><b>x</b></body></html>';
+    const doc1 = P.previewDoc("html", noDoctype, false, dark);
+    assert.ok(doc1.startsWith('<!doctype html><html><head><meta http-equiv="Content-Security-Policy"'));
+    assert.ok(doc1.indexOf("Content-Security-Policy") < doc1.indexOf("<title>"));
+    assert.ok(!doc1.includes("<body><html"), "complete html doc without doctype is not wrapped inside <body>");
+    assert.ok(!doc1.includes("background:transparent"), "fragment body reset is not injected on complete html doc");
+    assert.ok(!/refresh/i.test(doc1.replace(/Content-Security-Policy[^>]*>/, "")), "meta refresh still stripped");
+
+    const commentedDoctype = '<!-- demo -->\n<!DOCTYPE html><html><head><title>t</title></head><body><b>x</b></body></html>';
+    const doc2 = P.previewDoc("html", commentedDoctype, false, light);
+    assert.equal((doc2.match(/<!doctype/gi) || []).length, 1, "one doctype even after leading comment");
+    assert.ok(doc2.indexOf("Content-Security-Policy") < doc2.indexOf("<title>"));
+    assert.ok(!doc2.includes("<body><!DOCTYPE"), "commented doctype doc is not wrapped inside <body>");
+
+    const commentedHtml = '<!-- a --><!-- b -->\n<html><head><title>t</title></head><body><b>x</b></body></html>';
+    const doc3 = P.previewDoc("html", commentedHtml, false, light);
+    assert.ok(!doc3.includes("<body><html"), "commented html doc is not wrapped inside <body>");
+
+    const commentedFrag = '<!-- note --><p>hi</p>';
+    const doc4 = P.previewDoc("html", commentedFrag, false, light);
+    assert.ok(doc4.includes("<body><!-- note --><p>hi</p></body></html>"), "commented fragment still wraps cleanly");
+  },
   the_theme_cannot_inject() {
     const evil = {dark: false, ink: "red;}</style><script>parent.x=1</script><style>"};
     assert.ok(!P.previewDoc("html", "<p>x</p>", false, evil).includes("<script>parent.x"), "the ink goes into CSS only after a check");
