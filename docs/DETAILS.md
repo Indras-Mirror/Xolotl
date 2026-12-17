@@ -504,6 +504,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
 | `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
 | `keep_cut_tool_calls` | off | A whole (non-streaming) OpenAI answer that hit the token limit inside a tool call keeps that call in `tool_calls`, its `arguments` as far as they got (never valid JSON), as a streaming client sees it and as OpenAI's API returns it; `finish_reason` stays `"length"`. Off, the call is left out (#211), so the tokens the model spent on it appear in no field of the answer. `"keep_cut_tool_calls": true` turns it on. The Anthropic API is unchanged. |
+| `forward_undeclared_tool_calls` | off | A `<tool_call><function=NAME>` whose NAME the request did not declare is opened as a call anyway and streamed to the client with the model's own name, so the client rejects it ("No tool named NAME") and the model gets the chance to self-correct, instead of the call ending an agent turn as answer text with no error anywhere. Only with tools declared in the request; malformed and JSON-form calls are never forwarded. Both kinds are counted in `strata:tool_calls_unread_total`, the forwarded ones also in `strata:tool_calls_forwarded_total`, and the window names them apart. |
 | `env_to_user` | off | Moves opencode's `<env>` block (working directory, date) to the first user message so the system turn is the same for every session and the disk prefix cache restores it. |
 | `return_progress` | off | Per request `"return_progress": true` adds llama.cpp's `prompt_progress` (`total`, `cache`, `processed`, `time_ms`) to the stream, one update per `--prefill` chunk. A prompt shorter than one chunk sends nothing. |
 | `prevent_sleep` | off | Windows only: keeps the PC awake while a request runs or waits (`SetThreadExecutionState`). On Linux and macOS one startup line says it does nothing. |
@@ -546,9 +547,13 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   `finish_reason` stays `stop` (or `end_turn` on `/v1/messages`). Next to it the reply carries a list, only when there is something in it:
   `"strata_rejected_tool_calls": [{"name": "bash", "reason": "undeclared"}]` (at the top level of a Chat Completions reply, in
   its last streamed chunk, and in the `message_delta` event and the message of `/v1/messages`; up to five names). A client that
-  wants to recover can answer the model with the tool names it does have and ask again; Xolotl never runs or forwards a call for a
-  tool the request did not declare. The server window prints the same names (`N <tool_call> block(s) ... went back as text`), and
-  `/metrics/prometheus` counts the blocks in `strata:tool_calls_unread_total`. A block that is malformed (not an undeclared name) is counted
+  wants to recover can answer the model with the tool names it does have and ask again; Xolotl never runs a call for a tool
+  the request did not declare. With the opt-in `"forward_undeclared_tool_calls": true` such a template-form call is instead
+  opened as a call and streamed to the client carrying the model's own name - a client like opencode answers "No tool named
+  X" and the model can self-correct on its next turn; those calls are absent from `strata_rejected_tool_calls`, which stays
+  exactly the calls that went back as text. The server window prints the names apart (`N ... went back as text` / `N ...
+  forwarded as tool calls`), and `/metrics/prometheus` counts both kinds in `strata:tool_calls_unread_total`, the forwarded
+  ones also in `strata:tool_calls_forwarded_total`. A block that is malformed (not an undeclared name) is counted
   there and in the window, but has no name to list.
 - Native Flash grammar is opt-in at build time: `-DSTRATA_FLASH_GRAMMAR=ON`, with the same pinned llama.cpp
   source as ggml. A native GGUF model then advertises `INFO grammar=1`. The existing API accepts `grammar` or
