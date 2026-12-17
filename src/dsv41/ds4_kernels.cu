@@ -1540,6 +1540,20 @@ __device__ __forceinline__ float iq4nl_value(const uint8_t* b, int e) {
     return __half2float(__ushort_as_half(*(const uint16_t*) b)) * (float) kIq4nl[v];
 }
 
+// ggml Q2_K (block 84 bytes a 256 values: scales[16] 4+4 bit, qs[64] 2-bit, d F16, dmin F16), as dequantize_row_q2_K:
+// value = d * (sc & 0xF) * q - dmin * (sc >> 4); one scale per 16 values, the 2-bit code at byte n*32+p, bits 2*j.
+constexpr int kQ2kBytes = 84;
+__device__ __forceinline__ float q2k_value(const uint8_t* __restrict__ b, int i) {
+    const uint8_t* sc = b;
+    const uint8_t* qs = b + 16;
+    const float d = __half2float(__ushort_as_half((unsigned short) (b[80] | (b[81] << 8))));
+    const float mn = __half2float(__ushort_as_half((unsigned short) (b[82] | (b[83] << 8))));
+    const int n = i >> 7, r = i & 127, j = r >> 5, p = r & 31;
+    const int s = sc[n * 8 + j * 2 + (p >= 16 ? 1 : 0)];
+    const int q = (qs[n * 32 + p] >> (2 * j)) & 3;
+    return __fmul_rn(d * (float) (s & 0xF), (float) q) - mn * (float) (s >> 4);
+}
+
 __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const uint8_t* __restrict__ scales, int hd,
                                       float* __restrict__ out, int fmt) {
     const int r = blockIdx.x;
@@ -1551,6 +1565,11 @@ __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const ui
     if (fmt == 2) {   // (ggml IQ4_NL blocks at the row's start, their scales inside)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = iq4nl_value(rows + (size_t) r * hd + (size_t) (e / 32) * 18, e % 32);
+        return;
+    }
+    if (fmt == 4) {   // (ggml Q2_K superblocks at the row's start, scales and mins inside)
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = q2k_value(rows + (size_t) r * hd + (size_t) (e / 256) * kQ2kBytes, e % 256);
         return;
     }
     for (int e = threadIdx.x; e < hd; e += blockDim.x) {
@@ -1972,6 +1991,11 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
     if (fmt == 2) {   // (ggml IQ4_NL blocks at the row's start, their scales inside)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = iq4nl_value(rows + (size_t) (e / 32) * 18, e % 32);
+        return;
+    }
+    if (fmt == 4) {   // (ggml Q2_K superblocks at the row's start)
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = q2k_value(rows + (size_t) (e / 256) * kQ2kBytes, e % 256);
         return;
     }
     for (int e = threadIdx.x; e < hd; e += blockDim.x) {

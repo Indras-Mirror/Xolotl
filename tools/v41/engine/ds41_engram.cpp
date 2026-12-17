@@ -110,6 +110,36 @@ constexpr int kQ6k = 14;
 // dequantize_row_mxfp8 (exact in fp32 for every code and scale).
 constexpr int kMxfp8 = 43;
 
+// Q2_K (ggml block_q2_K, 84 bytes per 256 weights: scales[16] qs[64] d dmin): AtomicChat's
+// IQ2_XS-Engram-Q2_K per_layer_token_embd.weight (and the other small Engram builds).
+constexpr int kQ2k = 10;
+constexpr int64_t kQ2KBlock = 84;
+
+void q2k_dequant(const uint8_t * x, float * y, int64_t k) {
+    for (int64_t i = 0; i < k / 256; ++i, x += kQ2KBlock) {
+        const uint8_t * scales = x;
+        const uint8_t * q = x + 16;
+        uint16_t dh, mh;
+        std::memcpy(&dh, x + 80, 2); std::memcpy(&mh, x + 82, 2);
+        const float d = fp16_to_f32(dh), min = fp16_to_f32(mh);
+        float * o = y + i * 256;
+        int is = 0;
+        for (int n = 0; n < 256; n += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc = scales[is++];
+                const float dl = d * (sc & 0xF), ml = min * (sc >> 4);
+                for (int l = 0; l < 16; ++l) o[n + j * 32 + l] = dl * (float)((q[l] >> shift) & 3) - ml;
+                sc = scales[is++];
+                const float dl2 = d * (sc & 0xF), ml2 = min * (sc >> 4);
+                for (int l = 0; l < 16; ++l) o[n + j * 32 + 16 + l] = dl2 * (float)((q[l + 16] >> shift) & 3) - ml2;
+                shift += 2;
+            }
+            q += 32;
+        }
+    }
+}
+
 float e4m3_to_f32(uint8_t x) {
     const int e = (x >> 3) & 0xF, m = x & 0x7;
     const float v = e == 0xF && m == 0x7 ? NAN : e == 0 ? std::ldexp((float) m, -9) : std::ldexp((float) (8 + m), e - 10);
@@ -318,6 +348,7 @@ void Ds41Engram::deq_row(const uint8_t * w, const uint8_t * s, float * o) const 
         return;
     }
     if (qtype_ == kQ6k) { q6k_dequant(w, o, dim_); return; }
+    if (qtype_ == kQ2k) { q2k_dequant(w, o, dim_); return; }
     if (qtype_ == kMxfp8) { mxfp8_dequant(w, o, dim_); return; }
     if (qtype_ == kIq4nl) {
         for (int64_t b = 0; b < dim_ / 32; ++b) {
@@ -539,13 +570,13 @@ bool Ds41Engram::open_q6k(const std::vector<std::string> & paths, std::string & 
             try { f = std::make_unique<GgufFile>(c); } catch (const std::exception &) { continue; }
             const TensorInfo * t = f->find(name);
             if (!t) continue;
-            if ((t->type != (uint32_t) kQ6k && t->type != (uint32_t) kMxfp8) || t->shape.size() != 2 || t->shape[0] != (uint64_t) dim_ ||
+            if ((t->type != (uint32_t) kQ6k && t->type != (uint32_t) kMxfp8 && t->type != (uint32_t) kQ2k) || t->shape.size() != 2 || t->shape[0] != (uint64_t) dim_ ||
                 t->shape[1] != (uint64_t) total) {
-                err = "engram: " + c + ": " + name + " is not Q6_K / MXFP8 [" + std::to_string(dim_) + ", " + std::to_string(total) + "]";
+                err = "engram: " + c + ": " + name + " is not Q6_K / MXFP8 / Q2_K [" + std::to_string(dim_) + ", " + std::to_string(total) + "]";
                 return false;
             }
             qtype_ = (int) t->type;
-            wrow_ = qtype_ == kQ6k ? dim_ / 256 * 210 : dim_ / 32 * 33;
+            wrow_ = qtype_ == kQ6k ? dim_ / 256 * 210 : qtype_ == kQ2k ? dim_ / 256 * 84 : dim_ / 32 * 33;
             path = c;
             off = f->data_start() + t->offset;
             break;
@@ -565,7 +596,7 @@ bool Ds41Engram::open_q6k(const std::vector<std::string> & paths, std::string & 
         row0 += (uint64_t) t.rows;
         tables_.push_back(t);
     }
-    std::fprintf(stderr, "engram: %s tables from %s (%lld rows, %lld bytes each)\n", qtype_ == kQ6k ? "Q6_K" : "MXFP8",
+    std::fprintf(stderr, "engram: %s tables from %s (%lld rows, %lld bytes each)\n", qtype_ == kQ6k ? "Q6_K" : qtype_ == kQ2k ? "Q2_K" : "MXFP8",
                  path.c_str(), (long long) total, (long long) wrow_);
     return true;
 }
