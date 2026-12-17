@@ -4,6 +4,17 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **17 Dec** - Inkling serve: a thinking block after the answer is reasoning, and the budget bounds it : Inkling is
+  looped and writes more than one thinking block; after answer text began, a later block reached the client as answer
+  text (a 401K live session saw a 5,270-token deliberation dumped into the answer and cancelled).  Every thinking
+  block - before or after the answer - is now emitted as reasoning items, and `InklingOutputParser.state` reads
+  "reasoning" while any thinking block is open, so the thinking budget, the wrap-up, the reasoning loop check and a
+  forced call treat a re-opened block as they do the first.  Validation: tests/test_inkling_serve.py 35 passing
+  (was 33; one assertion flipped, two added); live, a looping turn ended on its own (`reasoning_recoveries` 1, repeat
+  coverage 0.389, finish stop) and a `reasoning_budget_tokens` 8 request wrapped up and answered.  Not run: a live
+  post-answer re-open (unit-tested; the live proof is indirect - the loop detector saw the loop in the reasoning
+  channel).  Credit @mehzhure (the live 401K report).
+
 - **15 Dec** - DeepSeek-V4.1-Flash-1214 support: same config / tensors / format as 1017; the engine now does 1214's FP8
   rounding of the attention output before `wo_a` (main attention + DSpark block) when the GGUF carries
   `deepseek41.attention.output_fp8` (written by `v41_gguf_meta` from the checkpoint's reference code) or with `--o-fp8` /

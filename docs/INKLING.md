@@ -69,6 +69,17 @@ drafter alone against saved target taps.
 - The drafter's global layer keeps a ring of the last `XOLOTL_DSPARK_WINDOW` positions (default 32768; 0 = a
   full-context cache), so it costs no extra memory at long context.
 
+## Re-opened thinking blocks (serve)
+
+Inkling is looped and writes more than one thinking block in a reply. After the first was closed - by the model or by
+the server's wrap-up - a later block is spliced back as `reasoning_content`, before or after answer text (with
+thinking off it stays answer text). `InklingOutputParser.state` reads "reasoning" while any thinking block is open, so
+the thinking budget (`reasoning_budget_tokens`), the wrap-up, the reasoning loop check
+(`reasoning_loop_recovery`) and a forced call treat a re-opened block as they do the first. Before 17 Dec a
+post-answer block reached the client as answer text (a 401K live session saw a 5,270-token deliberation dumped into
+the answer, cancelled by hand), and no bound applied: the budget only counted the first block. A live looping turn
+now ends on its own (one recovery, wrap mode) and the budget wraps a re-opened block as it does the first.
+
 ## K/V cache types
 
 `--kv-type f16|q8_0|k8v4` sets the cache of the global (full-context) layers; the sliding-window rings stay f16.

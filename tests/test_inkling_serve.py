@@ -216,11 +216,13 @@ class ParserTest(unittest.TestCase):
                + HEADER + "<|content_text|>The answer.<|end_message|>")
         self.assertEqual(parse(raw), ("First pass.Second pass.", "The answer.", []))
 
-    def test_thinking_after_the_answer_began_is_text(self):
+    def test_thinking_after_the_answer_began_is_reasoning(self):
+        """The looped model opens thinking again after answer text (a deliberation loop): that text is reasoning,
+        not answer text, or the loop pours into the answer (the client saw it as dumped thinking)."""
         raw = (HEADER + "<|content_thinking|>Hmm.<|end_message|>"
                + HEADER + "<|content_text|>Answer.<|end_message|>"
                + HEADER + "<|content_thinking|>Aside.<|end_message|>")
-        self.assertEqual(parse(raw), ("Hmm.", "Answer.Aside.", []))
+        self.assertEqual(parse(raw), ("Hmm.Aside.", "Answer.", []))
 
     def test_thinking_with_thinking_off_stays_text(self):
         raw = (HEADER + "<|content_thinking|>Deliberation.<|end_message|>"
@@ -234,6 +236,27 @@ class ParserTest(unittest.TestCase):
         whole = parse(raw)
         for step in (1, 2, 3, 7, 13):
             self.assertEqual(parse(raw, step=step), whole, (step, raw))
+
+    def test_streaming_post_answer_reopen_matches_one_shot(self):
+        raw = (HEADER + "<|content_thinking|>One.<|end_message|>"
+               + HEADER + "<|content_text|>Answer.<|end_message|>"
+               + HEADER + "<|content_thinking|>Two two.<|end_message|>")
+        whole = parse(raw)
+        for step in (1, 2, 3, 7, 13):
+            self.assertEqual(parse(raw, step=step), whole, (step, raw))
+
+    def test_state_reads_reasoning_while_a_reopened_block_is_open(self):
+        """The server's thinking budget counts `parser.state == "reasoning"` and cuts at `parser.clean` (server.py):
+        both must hold in a re-opened thinking block after the answer, or a post-answer loop cannot be bounded."""
+        p = InklingOutputParser(thinking=True, tools=[], stream_tools=True, recover=True)
+        p.feed(HEADER + "<|content_thinking|>Hmm.<|end_message|>")
+        p.feed(HEADER + "<|content_text|>Answer.<|end_message|>")
+        self.assertEqual(p.state, "content")                  # after the answer began
+        p.feed(HEADER + "<|content_thinking|>Looping ")
+        self.assertEqual(p.state, "reasoning")                # an open re-opened thinking block: the budget sees it
+        self.assertTrue(p.clean)                              # and may close it there
+        p.feed("and looping<|end_message|>")
+        self.assertEqual(p.state, "content")                  # the block closed: the answer may continue
 
     def test_undeclared_call_is_still_a_call(self):
         raw = HEADER + 'f<|content_invoke_tool_json|>{"name":"f","args":{"x":1}}<|end_message|>'

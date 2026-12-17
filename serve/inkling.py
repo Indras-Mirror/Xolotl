@@ -19,9 +19,11 @@ serve/dsml.py and serve/atem.py do for their families.  So tool_choice, streamed
 split and the recovery rules behave for Inkling as for the others.
 
 Inkling thinks in more than one block (a looped model; the server's wrap-up also closes a block early, and the model
-may open another).  The Qwen form ends the reasoning once, so a thinking block after that close - before any answer
-text - is emitted as a reasoning item and spliced back as reasoning by InklingOutputParser, not fed to the answer's
-parser.  Once the answer has begun, later thinking is the answer's text, as the other families read it.
+may open another).  The Qwen form ends the reasoning once, so every thinking block after that close - before or after
+answer text - is emitted as a reasoning item and spliced back as reasoning by InklingOutputParser, not fed to the
+answer's parser (with thinking off, a thinking block is the answer's text, as before).  InklingOutputParser.state
+reads "reasoning" while any thinking block is open, so the server's thinking budget, wrap-up and loop check bound a
+re-opened block as they do the first.
 
 render() is the model's own chat template in Python (the pack's chat_template.jinja is the source of truth): the
 tests render the official template with jinja2 and require the same bytes.
@@ -258,10 +260,10 @@ class InklingTranslator:
     thinking: the prompt let the model think (effort above 0), so the reply's first block is the reasoning; otherwise
     (the prompt ended at ANSWER_OPEN) the reply is the answer from the first token.
 
-    A thinking block after the reasoning was closed and before any answer text re-opens the reasoning (the server's
-    wrap-up ends a block early; the model opens another): its text is emitted as reasoning items for
-    InklingOutputParser to splice back.  After answer text, or with thinking off, later thinking is the answer's
-    text, as the other families read it."""
+    A thinking block after the reasoning was closed re-opens the reasoning (the server's wrap-up ends a block early;
+    the model opens another), before or after answer text: its text is emitted as reasoning items for
+    InklingOutputParser to splice back.  With thinking off, a thinking block is the answer's text, as the other
+    families read it."""
 
     def __init__(self, thinking: bool = True):
         self.thinking = thinking
@@ -276,7 +278,7 @@ class InklingTranslator:
         self._json_esc = False
         self.opened: set[str] = set()          # tool names an invoke block opened
         self.emitted = False                   # the client has seen translated text
-        self.answered = False                  # answer text has been written: later thinking is text, as ATEM reads it
+        self.answered = False                  # answer text has been written: stray text after a thinking close is the answer
 
     @property
     def held(self) -> str:
@@ -403,8 +405,8 @@ class InklingTranslator:
             self._append_text(out, text)
             self.emitted = True
             return
-        if self.mode == "think" and not self.answered:
-            self._append_reasoning(out, text)  # re-opened reasoning: spliced back as reasoning, not answer text
+        if self.mode == "think":
+            self._append_reasoning(out, text)  # a re-opened thinking block, before or after the answer: reasoning
             self.emitted = True
             return
         self._close(out)
@@ -421,7 +423,7 @@ class InklingTranslator:
         if marker == THINK:
             self._finish_block(out)
             self.held_name = ""
-            self.mode = "think" if not self.closed or (self.thinking and not self.answered) else "text"
+            self.mode = "think" if not self.closed or self.thinking else "text"
             self.in_block = True
             return
         if marker == TEXT:
@@ -472,6 +474,20 @@ class InklingOutputParser(OutputParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ink = InklingTranslator(thinking=self.state == "reasoning")
+
+    @property
+    def state(self) -> str:
+        """The Qwen parser's state, with any open thinking block read as reasoning: the server's thinking budget,
+        wrap-up and loop check (all `parser.state == "reasoning"`) then bound a re-opened block as they do the
+        first, and a forced call waits for it, as it waits for the first."""
+        ink = self.__dict__.get("ink")
+        if ink is not None and ink.in_block and ink.mode == "think":
+            return "reasoning"
+        return self._state
+
+    @state.setter
+    def state(self, value: str) -> None:
+        self._state = value
 
     def _callable(self, name: str) -> bool:
         """A call the model opened with <|content_invoke_tool_json|> is a call, declared or not (the client can
