@@ -18,6 +18,11 @@ stream (holding back only a marker that is still arriving), and InklingOutputPar
 serve/dsml.py and serve/atem.py do for their families.  So tool_choice, streamed arguments, the reasoning/answer
 split and the recovery rules behave for Inkling as for the others.
 
+Inkling thinks in more than one block (a looped model; the server's wrap-up also closes a block early, and the model
+may open another).  The Qwen form ends the reasoning once, so a thinking block after that close - before any answer
+text - is emitted as a reasoning item and spliced back as reasoning by InklingOutputParser, not fed to the answer's
+parser.  Once the answer has begun, later thinking is the answer's text, as the other families read it.
+
 render() is the model's own chat template in Python (the pack's chat_template.jinja is the source of truth): the
 tests render the official template with jinja2 and require the same bytes.
 """
@@ -247,10 +252,16 @@ def _parse_call(raw: str, header_name: str | None) -> tuple[str, dict] | None:
 
 
 class InklingTranslator:
-    """Inkling's blocks -> the Qwen form (or structured text/call items for InklingOutputParser), a delta at a time.
+    """Inkling's blocks -> the Qwen form (or structured text/call/reasoning items for InklingOutputParser), a delta at
+    a time.
 
     thinking: the prompt let the model think (effort above 0), so the reply's first block is the reasoning; otherwise
-    (the prompt ended at ANSWER_OPEN) the reply is the answer from the first token."""
+    (the prompt ended at ANSWER_OPEN) the reply is the answer from the first token.
+
+    A thinking block after the reasoning was closed and before any answer text re-opens the reasoning (the server's
+    wrap-up ends a block early; the model opens another): its text is emitted as reasoning items for
+    InklingOutputParser to splice back.  After answer text, or with thinking off, later thinking is the answer's
+    text, as the other families read it."""
 
     def __init__(self, thinking: bool = True):
         self.thinking = thinking
@@ -265,6 +276,7 @@ class InklingTranslator:
         self._json_esc = False
         self.opened: set[str] = set()          # tool names an invoke block opened
         self.emitted = False                   # the client has seen translated text
+        self.answered = False                  # answer text has been written: later thinking is text, as ATEM reads it
 
     @property
     def held(self) -> str:
@@ -279,7 +291,7 @@ class InklingTranslator:
         block is not (a forced call waits for its <|end_message|>, so the server never writes into its text)."""
         if self.buf or self.mode in ("name", "tool"):
             return False
-        return not self.in_block or not self.closed
+        return not self.in_block or not self.closed or self.mode == "think"
 
     def feed_items(self, delta: str) -> list[tuple[str, object]]:
         self.buf += delta
@@ -297,7 +309,9 @@ class InklingTranslator:
 
     @staticmethod
     def _render_items(items: list[tuple[str, object]]) -> str:
-        return "".join(payload if kind == "text" else _format_call(*payload) for kind, payload in items)
+        """The Qwen-form text of the items.  A reasoning item renders as its text: the string form cannot carry the
+        split a re-opened thinking block needs, so InklingOutputParser reads the items, not this string."""
+        return "".join(payload if kind in ("text", "reasoning") else _format_call(*payload) for kind, payload in items)
 
     def feed(self, delta: str) -> str:
         return self._render_items(self.feed_items(delta))
@@ -343,6 +357,15 @@ class InklingTranslator:
         else:
             out.append(("text", text))
 
+    @staticmethod
+    def _append_reasoning(out: list[tuple[str, object]], text: str) -> None:
+        if not text:
+            return
+        if out and out[-1][0] == "reasoning":
+            out[-1] = ("reasoning", out[-1][1] + text)
+        else:
+            out.append(("reasoning", text))
+
     def _scan_json(self, text: str) -> None:
         in_str, esc = self._json_in_str, self._json_esc
         for ch in text:
@@ -380,6 +403,10 @@ class InklingTranslator:
             self._append_text(out, text)
             self.emitted = True
             return
+        if self.mode == "think" and not self.answered:
+            self._append_reasoning(out, text)  # re-opened reasoning: spliced back as reasoning, not answer text
+            self.emitted = True
+            return
         self._close(out)
         self._append_text(out, text)
         self.emitted = True
@@ -394,7 +421,7 @@ class InklingTranslator:
         if marker == THINK:
             self._finish_block(out)
             self.held_name = ""
-            self.mode = "think" if not self.closed else "text"
+            self.mode = "think" if not self.closed or (self.thinking and not self.answered) else "text"
             self.in_block = True
             return
         if marker == TEXT:
@@ -402,6 +429,7 @@ class InklingTranslator:
             self.held_name = ""
             self._close(out)
             self.mode, self.in_block = "text", True
+            self.answered = True
             return
         if marker == TOOL_JSON:
             self._finish_block(out)
@@ -415,7 +443,8 @@ class InklingTranslator:
             self._finish_block(out)
             if self.mode == "think" and not self.closed:
                 self._close(out)               # the reasoning block ended: the thinking is over
-            self.mode, self.in_block = ("text" if self.closed else "think"), False
+            self.mode = "text" if self.closed and (self.answered or not self.thinking) else "think"
+            self.in_block = False
 
     def _finish_block(self, out: list[tuple[str, object]]) -> None:
         if self.mode == "tool":
@@ -481,6 +510,8 @@ class InklingOutputParser(OutputParser):
         for kind, payload in items:
             if kind == "text":
                 out += super().feed(payload)
+            elif kind == "reasoning":           # a re-opened thinking block: reasoning again, not answer text
+                out.append(Event("reasoning", self._track(payload)))
             else:
                 name, args, _ = payload
                 out += self._emit_call(name, args)

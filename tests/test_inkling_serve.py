@@ -208,6 +208,33 @@ class ParserTest(unittest.TestCase):
                + HEADER + "<|content_text|>The answer.<|end_message|>")
         self.assertEqual(parse(raw), ("Hmm.", "The answer.", []))
 
+    def test_thinking_reopened_after_the_close_is_reasoning(self):
+        """A second thinking block after the first was closed (the server's wrap-up ends the thinking early while
+        the model is still deliberating) is reasoning, not the answer: no text block has been written yet."""
+        raw = (HEADER + "<|content_thinking|>First pass.<|end_message|>"
+               + HEADER + "<|content_thinking|>Second pass.<|end_message|>"
+               + HEADER + "<|content_text|>The answer.<|end_message|>")
+        self.assertEqual(parse(raw), ("First pass.Second pass.", "The answer.", []))
+
+    def test_thinking_after_the_answer_began_is_text(self):
+        raw = (HEADER + "<|content_thinking|>Hmm.<|end_message|>"
+               + HEADER + "<|content_text|>Answer.<|end_message|>"
+               + HEADER + "<|content_thinking|>Aside.<|end_message|>")
+        self.assertEqual(parse(raw), ("Hmm.", "Answer.Aside.", []))
+
+    def test_thinking_with_thinking_off_stays_text(self):
+        raw = (HEADER + "<|content_thinking|>Deliberation.<|end_message|>"
+               + HEADER + "<|content_text|>Answer.<|end_message|>")
+        self.assertEqual(parse(raw, thinking=False), ("", "Deliberation.Answer.", []))
+
+    def test_streaming_reopen_matches_one_shot(self):
+        raw = (HEADER + "<|content_thinking|>One.<|end_message|>"
+               + HEADER + "<|content_thinking|>Two two.<|end_message|>"
+               + HEADER + "<|content_text|>Answer.<|end_message|>")
+        whole = parse(raw)
+        for step in (1, 2, 3, 7, 13):
+            self.assertEqual(parse(raw, step=step), whole, (step, raw))
+
     def test_undeclared_call_is_still_a_call(self):
         raw = HEADER + 'f<|content_invoke_tool_json|>{"name":"f","args":{"x":1}}<|end_message|>'
         self.assertEqual(parse(raw, tools=[]), ("", "", [("f", {"x": 1})]))
@@ -222,6 +249,10 @@ class ParserTest(unittest.TestCase):
         self.assertTrue(t.clean)                           # the thinking budget may close it here
         t.feed("<|end_message|>")
         self.assertTrue(t.clean)                           # a block boundary
+        t.feed(HEADER + "<|content_thinking|>deliberate more")
+        self.assertTrue(t.clean)                           # a re-opened thinking block: the budget may close it too
+        t.feed("<|end_message|>")
+        self.assertTrue(t.clean)
         t.feed(HEADER + "<|content_text|>answer")
         self.assertFalse(t.clean)                          # the answer block is open
         t.feed("<|end_message|>")
