@@ -5127,6 +5127,7 @@ class Service:
         self.note_role = None                             # the loop guard note's role (_loop_note_role)
         self.tool_call_recovery = True                    # default on (0.2.8): tool calls in forms next to the template's; config "tool_call_recovery": false turns it off
         self.keep_cut_tool_calls = False                  # opt-in: a whole OpenAI answer keeps a call cut at the token limit (openai_collect)
+        self.forward_undeclared_tool_calls = False        # opt-in "forward_undeclared_tool_calls": a `<tool_call>` naming an undeclared tool streams as a call the client rejects by name, instead of the #3075 demote to text that ends an agent turn silently
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
@@ -6245,6 +6246,8 @@ class Service:
             ("strata:drafts_accepted_total", "counter", "Speculative draft tokens accepted", t["drafts_accepted"]),
             ("strata:tool_calls_unread_total", "counter", "<tool_call> blocks returned as text (an undeclared name or a form the template does not use)",
              t.get("tool_calls_unread", 0)),
+            ("strata:tool_calls_forwarded_total", "counter", "of those, the ones forwarded as calls for the client to reject by name (\"forward_undeclared_tool_calls\")",
+             t.get("tool_calls_forwarded", 0)),
             ("strata:tool_args_repaired_total", "counter", "Tool call arguments (a JSON array or object) that were damaged and read as written",
              t.get("tool_args_repaired", 0)),
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
@@ -7113,7 +7116,7 @@ class Service:
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
         parser = self.parser_cls(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
-                                 declared_only=declared_only)
+                                 declared_only=declared_only, forward_undeclared=self.forward_undeclared_tool_calls)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         repeat_wrapped = False                          # the thinking was closed once after a repeated token
@@ -7714,12 +7717,21 @@ class Service:
         rejected = []
         if parser.unread:
             named = getattr(parser, "unread_names", None)
-            print(f"[strata] {parser.unread} <tool_call> block(s) in the answer did not read as a call of a declared "
-                  "tool and went back as text (a name the request did not declare, or a form the template does "
-                  "not use)" + (f"; the names the model wrote: {', '.join(named)}" if named else "")
-                  + "; the response carries them as strata_rejected_tool_calls, /metrics counts them", flush=True)
+            fwd = getattr(parser, "forwarded", 0)
+            if parser.unread - fwd:
+                print(f"[strata] {parser.unread - fwd} <tool_call> block(s) in the answer did not read as a call of a declared "
+                      "tool and went back as text (a name the request did not declare, or a form the template does "
+                      "not use)" + (f"; the names the model wrote: {', '.join(named)}" if named else "")
+                      + "; the response carries them as strata_rejected_tool_calls, /metrics counts them", flush=True)
+            if fwd:
+                print(f"[strata] {fwd} <tool_call> block(s) naming a tool the request did not declare were forwarded "
+                      "as tool calls for the client to reject by name"
+                      + (f"; the names the model wrote: {', '.join(parser.forwarded_names)}" if parser.forwarded_names else "")
+                      + "; /metrics counts them", flush=True)
             with self.status_lock:
                 self.totals["tool_calls_unread"] = self.totals.get("tool_calls_unread", 0) + parser.unread
+                if fwd:
+                    self.totals["tool_calls_forwarded"] = self.totals.get("tool_calls_forwarded", 0) + fwd
             # #3796: the same names for the client (a machine-readable marker next to the text, which stays as the model wrote it)
             rejected = [{"name": nm, "reason": "undeclared"} for nm in named or []]
         if stops is not None and stops.hit is None and stops.held:
@@ -11052,6 +11064,16 @@ def tool_call_recovery_setting(cfg: dict) -> bool:
     return recovery
 
 
+def forward_undeclared_setting(cfg: dict) -> bool:
+    """The config's "forward_undeclared_tool_calls" (see OutputParser's forward_undeclared): OFF when the config
+    does not name it. true forwards a `<tool_call>` naming an undeclared tool as a call the client rejects by
+    name, instead of #3075's demote to text. Anything but true or false stops the start."""
+    fwd = cfg.get("forward_undeclared_tool_calls", False)
+    if not isinstance(fwd, bool):
+        raise SystemExit(f"[strata] config \"forward_undeclared_tool_calls\" must be true or false, not {fwd!r}")
+    return fwd
+
+
 def keep_cut_tool_calls_setting(cfg: dict) -> bool:
     """The config's "keep_cut_tool_calls" (see openai_collect's keep_cut): off when the config does not name it.  Anything
     but true or false stops the start."""
@@ -11687,6 +11709,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}") from None
     svc.keep_cut_tool_calls = keep_cut_tool_calls_setting(cfg)
+    svc.forward_undeclared_tool_calls = forward_undeclared_setting(cfg)
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")
