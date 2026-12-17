@@ -14,22 +14,37 @@
   // [code, the language's own name].  A new language is a locales/<code>.json file plus one line here.
   const LANGUAGES = [["en", "English"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["ja", "日本語"], ["ko", "한국어"],
                      ["pt", "Português"], ["ru", "Русский"], ["zh", "中文"]];
-  let lang = "en", catalog = null, rules = null;
+  let lang = "en", catalog = null, rules = null, enRules = null, switchSeq = 0;
 
-  const fill = (s, vars) => String(s).replace(/\{(\w+)\}/g, (m, k) => (vars && k in vars ? String(vars[k]) : m));
-  function pick(entry, vars) {
+  const has = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+  const pluralRulesFor = (code) => {
+    try { return new Intl.PluralRules(code); } catch (e) { return null; }
+  };
+  const fill = (s, vars) => String(s).replace(/\{(\w+)\}/g, (m, k) => (vars && has(vars, k) && vars[k] != null ? String(vars[k]) : m));
+  function pick(entry, vars, pr) {
+    if (Array.isArray(entry)) return undefined;
     if (entry && typeof entry === "object") {
       const n = vars && vars.n != null ? Number(vars.n) : 1;
       let cat = "other";
-      try { cat = (rules || new Intl.PluralRules(lang === "en" ? "en" : lang)).select(n); } catch (e) { /* other */ }
-      return entry[cat] != null ? entry[cat] : entry.other != null ? entry.other : entry.one;
+      try {
+        const active = pr || rules || pluralRulesFor(lang === "en" ? "en" : lang);
+        if (active) cat = active.select(n);
+      } catch (e) { /* other */ }
+      if (has(entry, cat) && entry[cat] != null) return entry[cat];
+      if (has(entry, "other") && entry.other != null) return entry.other;
+      if (has(entry, "one") && entry.one != null) return entry.one;
+      return undefined;
     }
     return entry;
   }
   // tr(key, english, vars): the catalog's text for the chosen language, else the English text in the code
   function tr(key, english, vars) {
-    const own = catalog && Object.prototype.hasOwnProperty.call(catalog, key) ? catalog[key] : undefined;
-    const text = pick(own != null ? own : english, vars);
+    const own = catalog && has(catalog, key) ? catalog[key] : undefined;
+    let text = own != null ? pick(own, vars, rules) : undefined;
+    if (text == null) {
+      if (!enRules) enRules = pluralRulesFor("en");
+      text = pick(english, vars, enRules);
+    }
     return fill(text == null ? key : text, vars);
   }
 
@@ -54,6 +69,7 @@
   const known = (code) => LANGUAGES.some((l) => l[0] === code);
   // load a catalog; English, or a catalog that cannot be read, leaves the English text in the code
   async function setLanguage(code) {
+    const seq = ++switchSeq;
     code = known(code) ? code : "en";
     let next = null;
     if (code !== "en") {
@@ -64,8 +80,8 @@
       } catch (e) { /* the English text stays */ }
       if (!next) code = "en";
     }
-    lang = code; catalog = next; rules = null;
-    try { rules = new Intl.PluralRules(lang); } catch (e) { /* other */ }
+    if (seq !== switchSeq) return lang;
+    lang = code; catalog = next; rules = pluralRulesFor(lang);
     apply();
     return lang;
   }

@@ -26,12 +26,54 @@
   const themeCss = (theme) => `html{color-scheme:${theme && theme.dark ? "dark" : "light"};color:${safeInk(theme && theme.ink)}}`;
   const frameHead = (css, scripts, theme) => `<!doctype html><html><head>${metaCsp(scripts)}<style>${themeCss(theme)}html,body{background:transparent;margin:0;height:100%}${css}</style></head><body>`;
 
+  const norm = (v) => String(v == null ? "" : v).trim();
+
+  // Strip leading closed HTML comments (<!-- ... -->) before inspecting the opening tag.
+  function stripLeadingComments(s) {
+    let cur = s;
+    while (cur.startsWith("<!--")) {
+      const end = cur.indexOf("-->", 4);
+      if (end < 0) break;
+      cur = cur.slice(end + 3).trimStart();
+    }
+    return cur;
+  }
+
+  // Strip optional XML declaration, leading comments, and simple SVG doctype (no internal DTD subset).
+  function stripSvgProlog(s) {
+    let cur = norm(s);
+    if (/^<\?xml(?:\s|\?>)/i.test(cur)) {
+      const end = cur.indexOf("?>");
+      if (end < 0) return cur;
+      cur = cur.slice(end + 2).trimStart();
+    }
+    let sawDoctype = false;
+    while (cur.startsWith("<!--") || (!sawDoctype && /^<!doctype\s+svg(?:\s|>)/i.test(cur))) {
+      if (cur.startsWith("<!--")) {
+        const end = cur.indexOf("-->", 4);
+        if (end < 0) break;
+        cur = cur.slice(end + 3).trimStart();
+      } else {
+        const end = cur.indexOf(">");
+        if (end < 0 || cur.slice(0, end).includes("[")) break;
+        sawDoctype = true;
+        cur = cur.slice(end + 1).trimStart();
+      }
+    }
+    return cur;
+  }
+
+  const isSvgRoot = (s) => /^<svg(?:\s|>|\/>)/i.test(s);
+
   // a plain svg as an <img> with a data: URL, or null when it is not well-formed XML (then the inline svg is used)
   function svgImage(s, theme, env = root) {
     try {
-      const doc = new env.DOMParser().parseFromString(/^<svg\b[^>]*\sxmlns\s*=/i.test(s) ? s : s.replace(/^<svg\b/i, `<svg xmlns="${SVG_NS}"`), "image/svg+xml");
+      const body = stripSvgProlog(s);
+      if (!isSvgRoot(body)) return null;
+      const xml = /^<svg\b[^>]*\sxmlns\s*=/i.test(body) ? body : body.replace(/^<svg(?=\s|>|\/>)/i, `<svg xmlns="${SVG_NS}"`);
+      const doc = new env.DOMParser().parseFromString(xml, "image/svg+xml");
       const r = doc.documentElement;
-      if (doc.querySelector("parsererror") || r.namespaceURI !== SVG_NS || r.localName !== "svg") return null;
+      if (!r || doc.querySelector("parsererror") || r.namespaceURI !== SVG_NS || r.localName !== "svg") return null;
       const st = doc.createElementNS(SVG_NS, "style");              // an image has no page around it: give currentColor the page's ink
       st.textContent = `svg{color:${safeInk(theme && theme.ink)}}`;
       r.insertBefore(st, r.firstChild);
@@ -42,26 +84,33 @@
 
   // the document for a block, or null when the block is not a previewable svg or html (lang is the fence's language)
   function previewDoc(lang, code, scripts, theme, env) {
-    let s = String(code).trim();
-    if (/^svg\b/i.test(lang) && /^<svg[\s>]/i.test(s)) {
-      const img = scripts ? null : svgImage(s, theme, env);
+    const fence = norm(lang);
+    let s = norm(code);
+    if (/^svg\b/i.test(fence)) {
+      const svg = stripSvgProlog(s);
+      if (!isSvgRoot(svg)) return null;
+      const img = scripts ? null : svgImage(svg, theme, env);
       return frameHead("body{display:flex;align-items:center;justify-content:center}" + (img ? "img" : "svg") + "{max-width:100%;max-height:100%}", scripts, theme) +
-             (img || s) + "</body></html>";
+             (img || svg) + "</body></html>";
     }
-    if (/^html?$/i.test(lang) && /^<[/a-z!]/i.test(s)) {
+    if (/^html?$/i.test(fence) && /^<[/a-z!]/i.test(s)) {
       s = s.replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*["']?\s*refresh\b[^>]*>/gi, "");   // a page that redirects itself would leave the sandbox's document
+      const head = stripLeadingComments(s);
       // a complete document: our CSP and theme come first, then the page without its doctype (its own html and head tags merge
       // into ours, and its own CSS still wins); nothing of the page can run before the CSP is in force
-      if (/^<!doctype\s+html/i.test(s)) return `<!doctype html><html><head>${metaCsp(scripts)}<style>${themeCss(theme)}</style></head>` + s.replace(/^<!doctype[^>]*>/i, "");
+      if (/^<!doctype\s+html(?:\s|>)/i.test(head) || /^<html[\s>]/i.test(head)) {
+        return `<!doctype html><html><head>${metaCsp(scripts)}<style>${themeCss(theme)}</style></head>` + head.replace(/^<!doctype[^>]*>/i, "");
+      }
       return frameHead("", scripts, theme) + s + "</body></html>";               // a fragment: wrap in a minimal document
     }
     return null;
   }
-  const kindOf = (lang) => (/^svg\b/i.test(lang) ? "svg" : "page");
+  const kindOf = (lang) => (/^svg\b/i.test(norm(lang)) ? "svg" : "page");
   // cheap: can this block be previewed at all (the same test as previewDoc, without building anything)
   const canPreview = (lang, code) => {
-    const s = String(code).trim();
-    return (/^svg\b/i.test(lang) && /^<svg[\s>]/i.test(s)) || (/^html?$/i.test(lang) && /^<[/a-z!]/i.test(s));
+    const fence = norm(lang);
+    if (/^svg\b/i.test(fence)) return isSvgRoot(stripSvgProlog(code));
+    return /^html?$/i.test(fence) && /^<[/a-z!]/i.test(norm(code));
   };
 
   // a new frame holding the document (the sandbox attribute only counts when a frame is created, so a frame is never reused)

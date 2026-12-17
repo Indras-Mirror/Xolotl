@@ -88,5 +88,55 @@ const plural = {one: "{n} message hidden", other: "{n} messages hidden"};
   // the list: English first, every entry [code, own name]
   assert.equal(i18n.LANGUAGES[0][0], "en");
   for (const [code, name] of i18n.LANGUAGES) assert.ok(/^[a-z]{2,3}(-[A-Z]{2})?$/.test(code) && name, code);
+
+  // fill ignores inherited Object.prototype properties and nullish values, while keeping falsy 0 / ""
+  assert.equal(tr("x.proto", "Keep {toString} {constructor} {name}", {name: "Ada"}), "Keep {toString} {constructor} Ada");
+  assert.equal(tr("x.undef", "Keep {name} and {n} [{empty}]", {name: undefined, n: 0, empty: ""}), "Keep {name} and 0 []");
+
+  // plural fallback to English uses English plural rules (not the active locale's rules)
+  await i18n.setLanguage("ja");
+  assert.equal(tr("missing.plural", plural, {n: 1}), "1 message hidden", "ja fallback uses English singular for n=1");
+  assert.equal(tr("missing.plural", plural, {n: 3}), "3 messages hidden");
+  await i18n.setLanguage("ru");
+  assert.equal(tr("missing.plural", plural, {n: 1}), "1 message hidden");
+  assert.equal(tr("missing.plural", plural, {n: 21}), "21 messages hidden", "ru fallback uses English plural for n=21");
+
+  // an unusable plural object in a catalog falls back to English rather than showing the raw key
+  catalogs.de["broken.plural"] = {};
+  await i18n.setLanguage("de");
+  assert.equal(tr("broken.plural", plural, {n: 1}), "1 message hidden");
+  delete catalogs.de["broken.plural"];
+
+  // out-of-order setLanguage calls: a slower earlier fetch must not overwrite a newer switch
+  const origFetch = globalThis.fetch;
+  let releaseDe;
+  globalThis.fetch = (url) => {
+    if (url.endsWith("/de.json")) {
+      return new Promise((resolve) => {
+        releaseDe = () => resolve({ok: true, json: async () => catalogs.de});
+      });
+    }
+    return origFetch(url);
+  };
+  try {
+    const slowDeToEn = i18n.setLanguage("de");
+    assert.equal(await i18n.setLanguage("en"), "en");
+    releaseDe();
+    assert.equal(await slowDeToEn, "en");
+    assert.equal(i18n.lang, "en");
+    assert.equal(document.documentElement.lang, "en");
+    assert.equal(marks[0].textContent, "Rewind to here");
+
+    const slowDeToJa = i18n.setLanguage("de");
+    assert.equal(await i18n.setLanguage("ja"), "ja");
+    releaseDe();
+    assert.equal(await slowDeToJa, "ja");
+    assert.equal(i18n.lang, "ja");
+    assert.equal(document.documentElement.lang, "ja");
+    assert.equal(tr("chat.hidden", plural, {n: 1}), "1 件のメッセージを非表示");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
   console.log("ok web i18n");
 })().catch((e) => { console.error(e); process.exitCode = 1; });
