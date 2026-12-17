@@ -1,5 +1,7 @@
 """Request inspection through HTTP; no native model or GPU is required."""
 import json
+import shutil
+import subprocess
 import threading
 import time
 import unittest
@@ -219,6 +221,13 @@ class Monitor(unittest.TestCase):
         self.assertIn("textContent", script)
         self.assertNotIn("innerHTML", script)
         self.assertEqual(self.request("/web/../server.py")[0], 404)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_monitor_client_script(self):
+        result = subprocess.run([shutil.which("node"), str(Path(__file__).with_name("test_web_monitor.js"))],
+                                capture_output=True, text=True, timeout=60)
+        if result.returncode:
+            self.fail((result.stdout + result.stderr).strip())
 
 
 class ConversationCacheCard(unittest.TestCase):

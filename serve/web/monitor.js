@@ -1,25 +1,42 @@
 "use strict";
 const $ = id => document.getElementById(id);
+function readStorage(store, key, fallback) {
+  try { return store.getItem(key) || fallback; } catch (_) { return fallback; }
+}
+function writeStorage(store, key, value) {
+  try { store.setItem(key, value); } catch (_) {}
+}
 let selected = null, detail = null, pane = "input", records = [], state = null, operating = false, stamp = "", actionError = "";
-let apiKey = sessionStorage.getItem("strata.monitor.key") || "";
-document.documentElement.dataset.theme = localStorage.getItem("strata.theme") || "dark";
-const seconds = n => typeof n === "number" ? `${n.toFixed(2)} s` : "—";
-const speed = n => typeof n === "number" ? n.toFixed(1) : "—";
+let refreshSeq = 0, detailSeq = 0, copyTimer = null;
+let apiKey = readStorage(sessionStorage, "strata.monitor.key", "");
+document.documentElement.dataset.theme = readStorage(localStorage, "strata.theme", "dark");
+const seconds = n => typeof n === "number" && Number.isFinite(n) ? `${n.toFixed(2)} s` : "—";
+const speed = n => typeof n === "number" && Number.isFinite(n) ? n.toFixed(1) : "—";
+const formatTime = (t, full) => typeof t === "number" && Number.isFinite(t) ? (full ? new Date(t * 1000).toLocaleString() : new Date(t * 1000).toLocaleTimeString()) : "—";
 const active = r => !["completed", "error", "disconnected"].includes(r.state);
 function text(id, value) { const el = $(id); if (el.textContent !== String(value)) el.textContent = value; }
+function clearSelection() { selected = detail = null; $("selection").hidden = true; $("no-selection").hidden = false; }
 async function api(path, body) {
   const response = await fetch(path, {cache:"no-store", headers:{...(apiKey ? {Authorization:`Bearer ${apiKey}`} : {}), ...(body !== undefined ? {"Content-Type":"application/json"} : {})}, ...(body !== undefined ? {method:"POST", body:JSON.stringify(body)} : {})});
-  const value = await response.json();
+  if (response.status === 401) $("auth").hidden = false;
+  let value = null, validJson = true;
+  try { value = await response.json(); } catch (_) { validJson = false; }
   if (!response.ok) {
-    if (response.status === 401) $("auth").hidden = false;
-    throw new Error(value.error?.message || `HTTP ${response.status}`);
+    const err = new Error((value && typeof value === "object" && value.error?.message) || `HTTP ${response.status}`);
+    err.status = response.status;
+    throw err;
+  }
+  if (!validJson) {
+    const err = new Error(`Invalid JSON response (HTTP ${response.status})`);
+    err.status = response.status;
+    throw err;
   }
   return value;
 }
 function notice(message) { $("error").hidden = !message; text("error", message || ""); }
 function list() {
   const query = $("search").value.toLowerCase(), filter = $("filter").value;
-  const visible = records.filter(r => `${r.id} ${r.path} ${r.model}`.toLowerCase().includes(query) && (filter === "all" || (filter === "active" ? active(r) : r.state === filter)));
+  const visible = records.filter(r => `${r.id || ""} ${r.path || ""} ${r.model || ""}`.toLowerCase().includes(query) && (filter === "all" || (filter === "active" ? active(r) : r.state === filter)));
   const nextStamp = JSON.stringify([visible, selected]);
   if (stamp === nextStamp) return;
   stamp = nextStamp;
@@ -34,14 +51,17 @@ function list() {
     const button = document.createElement("button"); button.className = `request${selected === r.id ? " selected" : ""}`;
     button.dataset.request = r.id; button.setAttribute("aria-label", `Request ${r.id}`); button.setAttribute("aria-pressed", String(selected === r.id));
     const row = document.createElement("div"); row.className = "row";
-    const time = document.createElement("span"); time.textContent = new Date(r.started_at * 1000).toLocaleTimeString();
+    const time = document.createElement("span"); time.textContent = formatTime(r.started_at, false);
     const tag = document.createElement("span"); tag.className = `tag ${r.state}`; tag.textContent = r.state;
     row.append(time, tag);
     const endpoint = document.createElement("div"); endpoint.className = "endpoint"; endpoint.textContent = `POST ${r.path}`;
     const meta = document.createElement("div"); meta.className = "small";
     meta.textContent = `${r.id} · ${seconds(r.wallclock_s)} · ${r.stream ? "stream" : "JSON response"}${r.http_status ? ` · HTTP ${r.http_status}` : ""}`;
     button.append(row, endpoint, meta);
-    button.onclick = async () => { selected = r.id; detail = null; list(); await showDetail(); };
+    button.onclick = async () => {
+      selected = r.id; detail = null; list();
+      try { await showDetail(); } catch (error) { notice(error.message); }
+    };
     $("requests").append(button);
     if (focusId === r.id) button.focus({preventScroll:true});
   }
@@ -56,14 +76,26 @@ function content() {
 }
 async function showDetail() {
   if (!selected) return;
-  const id = selected;
-  const value = await api(`/api/requests?id=${encodeURIComponent(id)}`);
-  if (selected !== id) return;
+  const id = selected, seq = ++detailSeq;
+  let value;
+  try {
+    value = await api(`/api/requests?id=${encodeURIComponent(id)}`);
+  } catch (error) {
+    if (selected !== id || seq !== detailSeq) return;
+    if (error.status === 404) {
+      clearSelection(); list();
+      return;
+    }
+    detail = null; $("selection").hidden = true; $("no-selection").hidden = false;
+    throw error;
+  }
+  if (selected !== id || seq !== detailSeq) return;
   detail = value; $("selection").hidden = false; $("no-selection").hidden = true;
   text("detail-title", `${value.id} · ${value.path}`);
   text("detail-status", value.state); $("detail-status").className = `tag ${value.state}`;
-  text("detail-time", new Date(value.started_at * 1000).toLocaleString());
-  text("detail-wall", seconds(value.wallclock_s ?? ((Date.now() / 1000) - value.started_at)));
+  text("detail-time", formatTime(value.started_at, true));
+  const liveWall = typeof value.started_at === "number" && Number.isFinite(value.started_at) ? Math.max(0, (Date.now() / 1000) - value.started_at) : null;
+  text("detail-wall", seconds(value.wallclock_s ?? liveWall));
   text("detail-load", seconds(value.load_s)); text("detail-queue", seconds(value.queue_s)); text("detail-first", seconds(value.first_token_s));
   text("detail-prompt", value.usage?.prompt_tokens ?? value.usage?.input_tokens ?? "—");
   text("detail-tokens", value.usage?.completion_tokens ?? value.usage?.output_tokens ?? "—");
@@ -71,13 +103,13 @@ async function showDetail() {
   $("detail-error").hidden = !value.error; text("detail-error", value.error?.message || ""); content();
 }
 async function refresh() {
+  const seq = ++refreshSeq;
   try {
     const [status, history] = await Promise.all([api("/v1/status"), api("/api/requests")]);
+    if (seq !== refreshSeq) return;
     state = status; records = history.requests;
     status.loaded = history.loaded; status.auto_load = history.auto_load;
-    if (selected && !records.some(r => r.id === selected)) {
-      selected = detail = null; $("selection").hidden = true; $("no-selection").hidden = false;
-    }
+    if (selected && !records.some(r => r.id === selected)) clearSelection();
     const inflight = Math.max(status.activity.in_flight, records.filter(active).length);
     const loading = records.some(r => r.state === "loading");
     text("loaded", loading ? "Loading…" : inflight ? "In use" : status.loaded ? "Loaded" : "Unloaded");
@@ -88,11 +120,16 @@ async function refresh() {
     text("wall", last ? seconds(last.wallclock_s) : "—"); text("speed", speed(last?.timings?.predicted_per_second));
     $("load").disabled = operating || Boolean(inflight) || status.loaded; $("unload").disabled = operating || Boolean(inflight) || !status.loaded;
     list(); if (selected) await showDetail();
+    if (seq !== refreshSeq) return;
     text("updated", `Live · updated ${new Date().toLocaleTimeString()}`);
     if (!operating) notice(actionError);
-  } catch (error) { notice(error.message); text("updated", "Disconnected · retrying"); $("load").disabled = $("unload").disabled = true; }
+  } catch (error) {
+    if (seq !== refreshSeq) return;
+    notice(error.message); text("updated", "Disconnected · retrying"); $("load").disabled = $("unload").disabled = true;
+  }
 }
 async function control(load) {
+  if (operating) return;
   actionError = "";
   operating = true; $("load").disabled = $("unload").disabled = true;
   text("loaded", load ? "Loading…" : "Unloading…");
@@ -102,10 +139,10 @@ async function control(load) {
 }
 $("load").onclick = () => control(true); $("unload").onclick = () => control(false);
 $("key").onclick = () => { $("auth").hidden = !$("auth").hidden; if (!$("auth").hidden) $("api-key").focus(); };
-$("auth").onsubmit = async event => { event.preventDefault(); apiKey = $("api-key").value.trim(); sessionStorage.setItem("strata.monitor.key", apiKey); $("auth").hidden = true; await refresh(); };
-$("theme").onclick = () => { const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = theme; localStorage.setItem("strata.theme", theme); };
+$("auth").onsubmit = async event => { event.preventDefault(); actionError = ""; apiKey = $("api-key").value.trim(); writeStorage(sessionStorage, "strata.monitor.key", apiKey); $("auth").hidden = true; await refresh(); };
+$("theme").onclick = () => { const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = theme; writeStorage(localStorage, "strata.theme", theme); };
 $("search").oninput = list; $("filter").onchange = list;
 document.querySelectorAll("[data-pane]").forEach(button => { button.onclick = () => { pane = button.dataset.pane; document.querySelectorAll("[data-pane]").forEach(b => b.setAttribute("aria-selected", String(b === button))); content(); }; });
-$("copy").onclick = async () => { try { await navigator.clipboard.writeText($("content").textContent); text("copy", "Copied"); setTimeout(() => text("copy", "Copy"), 1500); } catch (_) { notice("Clipboard unavailable; select the text to copy it."); } };
+$("copy").onclick = async () => { try { await navigator.clipboard.writeText($("content").textContent); text("copy", "Copied"); if (copyTimer !== null) clearTimeout(copyTimer); copyTimer = setTimeout(() => { copyTimer = null; text("copy", "Copy"); }, 1500); } catch (_) { notice("Clipboard unavailable; select the text to copy it."); } };
 async function poll() { await refresh(); setTimeout(poll, 2000); }
 poll();
