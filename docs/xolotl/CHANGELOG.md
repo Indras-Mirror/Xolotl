@@ -4,6 +4,11 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **17 Dec** - Inkling: the DONE line reports the drafter's counts, and /metrics names `--dspark` : the engine's DONE
+  line had literal `0 0` where drafts accepted / offered belong, and strata_control's `engine_info` only knew `--mtp`,
+  so the Monitor said drafting was off while it ran.  Live check: a smoke request reports 15 offered / 11 accepted in
+  /metrics and `drafting: mtp`.  Credit @mehzhure (the live report that exposed both).
+
 - **15 Dec** - DeepSeek-V4.1-Flash-1214 support: same config / tensors / format as 1017; the engine now does 1214's FP8
   rounding of the attention output before `wo_a` (main attention + DSpark block) when the GGUF carries
   `deepseek41.attention.output_fp8` (written by `v41_gguf_meta` from the checkpoint's reference code) or with `--o-fp8` /
