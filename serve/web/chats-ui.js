@@ -21,6 +21,8 @@ const node = (tag, cls, text) => {
 
 // ------------------------------------------------------------------ state
 let listOn = false;                  // the saved-chats list is on
+let listToggleSeq = 0;               // guards async list loading against stale toggles
+const openSeqQueue = [];
 let chats = [], chat = null, chatId = "";
 let sidebarQuery = "", sidebarOpen = true;
 let undoState = null;                // one change, in memory until a new question, another chat or a reload
@@ -41,6 +43,7 @@ function setMessages(next) {
 }
 function saveChat() {
   if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }   // off: one chat, as before
+  if (!chat) return;
   chat.time = Date.now();
   chatStore.put(H.cleanChat(chat));
   renderSidebar();
@@ -53,11 +56,19 @@ function stillWriting() { toast("warn", tr("busy.stillWriting", "Still writing")
 // store is empty.
 async function openChats(fromScreen) {
   await chatStore.start();
-  chats = await chatStore.all();
+  const seq = openSeqQueue.shift();
+  if ((seq !== undefined && seq !== listToggleSeq) || !listOn) return;
+  const loaded = await chatStore.all();
+  if ((seq !== undefined && seq !== listToggleSeq) || !listOn) return;
+  chats = Array.isArray(loaded)
+    ? loaded.filter((c) => c && typeof c === "object").map((c) => Array.isArray(c.messages) ? c : {...c, messages: []})
+    : [];
   if (!chats.length) {
-    const old = fromScreen ? messages : store.get("chat", []);
+    const rawOld = fromScreen ? messages : store.get("chat", []);
+    const old = Array.isArray(rawOld) ? rawOld : [];
     if (old.length) {
-      const c = {...H.newChat(), messages: old, time: old[old.length - 1].time || Date.now()};
+      const last = old[old.length - 1];
+      const c = {...H.newChat(), messages: old, time: (last && last.time) || Date.now()};
       chats = [c];
       chatStore.put(H.cleanChat(c));                    // the migrated chat is a record like the others
     }
@@ -68,6 +79,9 @@ async function openChats(fromScreen) {
   setMessages(chat.messages);
 }
 async function setChatList(on, fromScreen) {
+  const seq = ++listToggleSeq;
+  clearUndo();
+  closePanel();
   listOn = on;
   $("sidebar").hidden = !on;
   $("new-btn").hidden = on;                              // the list has its own New chat
@@ -78,7 +92,9 @@ async function setChatList(on, fromScreen) {
     renderChat();
     return;
   }
+  openSeqQueue.push(seq);
   await openChats(fromScreen);
+  if (seq !== listToggleSeq || !listOn) return;
   renderChat();
 }
 
@@ -124,6 +140,7 @@ function showChat(c) {
   renderChat();
 }
 function openChat(id) {
+  if (!listOn) return;
   if (busy) { stillWriting(); return; }
   const c = chats.find((x) => x.id === id);
   if (!c || c === chat) return;
@@ -133,6 +150,7 @@ function openChat(id) {
 }
 function startChat() {
   if (busy) { stillWriting(); return; }
+  if (!listOn || !chat) return;
   if (!messages.length && !chat.parent) { $("input").focus(); return; }          // already a fresh chat
   releasePending();
   closePanel();
@@ -157,7 +175,12 @@ function deleteChat(c) {
     showChat(next);
   } else renderSidebar();
   toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled()), 6000, {label: tr("undo", "Undo"), run: () => {
-    if (chats.includes(c)) return;                  // already put back
+    if (!listOn || chats.some((x) => x.id === c.id)) return;       // list turned off or already put back
+    if (wasOpen) {
+      if (busy) { stillWriting(); return; }
+      releasePending();
+      closePanel();
+    }
     chats.splice(Math.min(i, chats.length), 0, c);  // the display is sorted by time, so only the index matters
     if (wasOpen) showChat(c); else { chatStore.put(H.cleanChat(c)); renderSidebar(); }
   }});
@@ -165,8 +188,10 @@ function deleteChat(c) {
 // rename: the row turns into a field; Enter or a click outside keeps the name, Escape gives it up
 function renameChat(row, c) {
   const title = row.querySelector(".chat-item__title");
+  if (!title) return;
   const input = node("input", "st-input chat-item__input");
-  input.value = H.chatTitle(c, untitled());
+  const initial = H.chatTitle(c, untitled());
+  input.value = initial;
   input.setAttribute("aria-label", tr("sidebar.nameFor", "Name for this chat"));
   title.replaceWith(input);
   input.focus(); input.select();
@@ -174,11 +199,14 @@ function renameChat(row, c) {
   const finish = (keep) => {
     if (done) return;
     done = true;
-    if (keep) { c.title = input.value.trim(); chatStore.put(H.cleanChat(c)); }
+    if (keep && listOn && chats.some((x) => x.id === c.id)) {
+      const next = input.value.trim();
+      if (next !== initial.trim()) { c.title = next; chatStore.put(H.cleanChat(c)); }
+    }
     renderSidebar();
   };
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); finish(true); }
     else if (e.key === "Escape") { e.preventDefault(); finish(false); }
   });
   input.addEventListener("blur", () => finish(true));
@@ -313,8 +341,9 @@ function regenerateAt(i) {
 
 // edit an answer: its text, in place. The old thinking and tool calls go, and so do the messages after it.
 function editAnswerAt(i) {
-  if (!historyReady() || !messages[i]) return false;
+  if (!historyReady() || !messages[i] || messages[i].role !== "assistant") return false;
   const m = messages[i], el = $("chat").querySelector(`[data-i="${i}"]`);
+  if (!el) return false;
   const later = messages.length - i - 1;
   const box = node("div", "history-editor");
   box.innerHTML = "<label></label><textarea class=\"st-input\" rows=\"6\"></textarea><p class=\"muted small\"></p>" +
@@ -359,6 +388,7 @@ function saveAnswerEdit(i, text) {
 function openRewind(i) {
   if (!historyReady() || !messages[i]) return false;
   const m = messages[i], el = $("chat").querySelector(`[data-i="${i}"]`);
+  if (!el) return false;
   const user = m.role === "user";
   const box = node("div", "history-panel");
   box.setAttribute("role", "group");
@@ -402,7 +432,7 @@ function fillBox(draft) {
   if (draft.lost) toast("warn", tr("hist.lostTitle", "Attachments need to be added again"), tr("hist.lostText2", "This browser kept their names, not their contents. Attach them again."), 7000);
 }
 function rewindHere(i) {
-  if (!settings.chatEdit || busy || pending || !panel || panel.kind !== "rewind") return false;     // called from the open panel
+  if (!settings.chatEdit || busy || pending || !panel || panel.kind !== "rewind" || panel.index !== i) return false;     // called from the open panel
   const plan = H.rewind(messages, i);
   if (!plan) return false;
   const draftBefore = {text: $("input").value, attachments: attachments.slice()};
@@ -413,7 +443,7 @@ function rewindHere(i) {
   return true;
 }
 function branchHere(i) {
-  if (!listOn || busy || pending || !panel || panel.kind !== "rewind") return false;
+  if (!listOn || !settings.chatEdit || !chat || busy || pending || !panel || panel.kind !== "rewind" || panel.index !== i) return false;
   const plan = H.rewind(messages, i);
   if (!plan) return false;
   closePanel();

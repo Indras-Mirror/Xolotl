@@ -6,9 +6,12 @@
 //   node serve/test_web_history.js      (serve/test_web_history.py runs it too and skips when node is missing)
 "use strict";
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 const H = require(path.join(__dirname, "web", "history.js"));
 const {createChatStore} = require(path.join(__dirname, "web", "chatstore.js"));
+const CHATS_UI_SRC = fs.readFileSync(path.join(__dirname, "web", "chats-ui.js"), "utf8");
 
 const user = (text, extra = {}) => ({role: "user", text, time: 1, ...extra});
 const bot = (text, extra = {}) => ({role: "assistant", text, time: 2, ...extra});
@@ -301,6 +304,283 @@ Object.assign(cases, {
     await q.store.start();
     q.store.put(chat("big")); await wait();
     assert.deepEqual(q.problems, ["quota"], "request-level QuotaExceededError is reported as quota even if transaction.error is null");
+  },
+});
+
+// ---------------------------------------------------------------- chats-ui.js DOM/state tests
+function makeUiHarness(storeImpl, kvInit = {}) {
+  function makeEl(tag = "div") {
+    const listeners = {};
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      title: "",
+      dataset: {},
+      attrs: {},
+      children: [],
+      parentNode: null,
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      addEventListener(t, fn) { (listeners[t] ||= []).push(fn); },
+      dispatch(t, ev = {}) { for (const fn of (listeners[t] || [])) fn(ev); },
+      appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+      remove() {
+        if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((x) => x !== this);
+        this.parentNode = null;
+      },
+      replaceWith(n) { this._replacedBy = n; },
+      before() {},
+      focus() {},
+      select() {},
+      scrollIntoView() {},
+      querySelector(sel) {
+        if (sel === ".chat-item__title") return this._titleBtn || null;
+        if (sel === ".history-panel, .history-editor") {
+          return this.children.find((c) => c.className === "history-panel" || c.className === "history-editor") || null;
+        }
+        const idxMatch = /^\[data-i="(\d+)"\]$/.exec(sel);
+        if (idxMatch) return this.children.find((c) => String(c.dataset.i) === idxMatch[1]) || null;
+        if (sel === "button" || sel === "span" || sel === "label" || sel === "textarea" || sel === "p" || sel.startsWith("[data-edit")) {
+          return (this._slots ||= {})[sel] ||= makeEl("button");
+        }
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    return el;
+  }
+  const els = {
+    sidebar: makeEl("aside"),
+    "new-btn": makeEl("button"),
+    "sidebar-list": makeEl("div"),
+    "sidebar-foot": makeEl("div"),
+    "sidebar-toggle": makeEl("button"),
+    "sidebar-new": makeEl("button"),
+    "sidebar-search": makeEl("input"),
+    "chat-parent": makeEl("div"),
+    composer: makeEl("form"),
+    input: makeEl("textarea"),
+    chat: makeEl("div"),
+  };
+  const kv = Object.assign({}, kvInit);
+  const toasts = [];
+  let renderCount = 0, released = 0;
+  const ctx = {
+    StrataHistory: H,
+    StrataChatStore: {createChatStore: () => storeImpl},
+    document: {createElement: (t) => makeEl(t)},
+    matchMedia: () => ({matches: false}),
+    $: (id) => els[id] || null,
+    esc: (s) => String(s),
+    icon: (n) => `<svg>${n}</svg>`,
+    tr: (_k, d) => (typeof d === "string" ? d : d.other),
+    toast: (...args) => toasts.push(args),
+    store: {get: (k, d) => (k in kv ? kv[k] : d), set: (k, v) => { kv[k] = v; }},
+    settings: {chatList: false, chatEdit: true},
+    messages: [],
+    attachments: [],
+    busy: null,
+    pending: null,
+    setBusy: () => {},
+    renderChat: () => { renderCount++; },
+    renderAttachments: () => {},
+    autosize: () => {},
+    generateReply: () => true,
+    releasePending: () => { released++; },
+    console, Date, Math,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(CHATS_UI_SRC, ctx, {filename: "chats-ui.js"});
+  const read = (expr) => vm.runInContext(expr, ctx);
+  return {ctx, els, kv, toasts, makeEl, read, get renderCount() { return renderCount; }, get released() { return released; }};
+}
+
+Object.assign(cases, {
+  async ui_setChatList_ignores_stale_async_open_and_null_chat_calls() {
+    let resolveFirstAll, resolveSecondAll;
+    let allCalls = 0;
+    const puts = [];
+    const storeImpl = {
+      start: () => Promise.resolve(true),
+      all: () => new Promise((r) => {
+        allCalls++;
+        if (allCalls === 1) resolveFirstAll = r;
+        else resolveSecondAll = r;
+      }),
+      put: (c) => puts.push(c),
+      remove: () => {},
+    };
+    const h = makeUiHarness(storeImpl);
+    h.ctx.messages = [user("keep me")];
+    // Case 1: toggle off before chatStore.start() even finishes — openChats bails before calling all().
+    const p0 = h.ctx.setChatList(true, true);
+    assert.doesNotThrow(() => h.ctx.saveChat());
+    assert.doesNotThrow(() => h.ctx.startChat());
+    await h.ctx.setChatList(false, true);
+    await p0;
+    assert.equal(allCalls, 0, "stale openChats stops right after start() without calling all()");
+    assert.deepEqual(h.ctx.messages.map((m) => m.text), ["keep me"]);
+
+    // Case 2: toggle off while chatStore.all() is in flight — late resolution must not clobber off-mode chat.
+    const p1 = h.ctx.setChatList(true, true);
+    await wait();
+    assert.equal(allCalls, 1);
+    await h.ctx.setChatList(false, true);
+    resolveFirstAll([{id: "stale", title: "Stale", time: 1, messages: [user("stale")]}]);
+    await p1;
+    assert.equal(h.read("listOn"), false);
+    assert.equal(h.read("chat"), null);
+    assert.deepEqual(h.ctx.messages.map((m) => m.text), ["keep me"], "stale openChats must not clobber off-mode messages");
+
+    // Case 3: rapid toggle on -> off -> on where stale first all() resolves after fresh second all().
+    allCalls = 0;
+    const r1 = h.ctx.setChatList(true, false);
+    await wait();
+    await h.ctx.setChatList(false, false);
+    const r2 = h.ctx.setChatList(true, false);
+    await wait();
+    resolveSecondAll([{id: "fresh", title: "Fresh", time: 2, messages: [user("fresh")]}]);
+    await r2;
+    resolveFirstAll([{id: "stale2", title: "Stale2", time: 1, messages: [user("stale2")]}]);
+    await r1;
+    assert.equal(h.read("chatId"), "fresh");
+    assert.deepEqual(h.ctx.messages.map((m) => m.text), ["fresh"]);
+  },
+  async ui_openChats_handles_corrupted_records_and_non_array_stored_chat() {
+    const storeImpl = {
+      start: () => Promise.resolve(true),
+      all: () => Promise.resolve([null, {id: "broken", title: "Broken", time: 5}]),
+      put: () => {},
+      remove: () => {},
+    };
+    const h = makeUiHarness(storeImpl, {chat: null});
+    await h.ctx.setChatList(true, false);
+    assert.equal(h.read("chatId"), "broken");
+    assert.equal(Array.isArray(h.ctx.messages), true, "missing messages field on stored chat normalizes to an array");
+    assert.equal(h.ctx.messages.length, 0);
+
+    const emptyStore = {start: () => Promise.resolve(true), all: () => Promise.resolve([]), put: () => {}, remove: () => {}};
+    const h2 = makeUiHarness(emptyStore, {chat: "not-an-array"});
+    await h2.ctx.setChatList(true, false);
+    assert.equal(Array.isArray(h2.ctx.messages), true, "non-array localStorage chat does not throw");
+    assert.equal(h2.ctx.messages.length, 0);
+  },
+  async ui_delete_and_open_undo_respect_busy_listOn_and_panel_state() {
+    const c1 = {id: "c1", title: "One", time: 2, messages: [user("q1"), bot("a1")]};
+    const c2 = {id: "c2", title: "Two", time: 1, messages: [user("q2"), bot("a2")]};
+    const puts = [];
+    const storeImpl = {start: () => Promise.resolve(true), all: () => Promise.resolve([c1, c2]), put: (c) => puts.push(c), remove: () => {}};
+    const h = makeUiHarness(storeImpl, {chatId: "c1"});
+    await h.ctx.setChatList(true, false);
+    h.ctx.deleteChat(h.read("chat"));
+    assert.equal(h.read("chatId"), "c2");
+    const undo = h.toasts[h.toasts.length - 1][4];
+
+    // While busy, Undo must warn instead of switching chats mid-stream.
+    h.ctx.busy = {msg: {}};
+    undo.run();
+    assert.equal(h.read("chatId"), "c2", "Undo does not switch chats while busy");
+    assert.equal(h.toasts[h.toasts.length - 1][0], "warn");
+    h.ctx.busy = null;
+
+    // With a rewind panel open on c2, Undo must close panel and release pending before restoring c1.
+    const msgEl = h.makeEl("div");
+    msgEl.dataset.i = "1";
+    h.els.chat.appendChild(msgEl);
+    assert.equal(h.ctx.openRewind(1), true);
+    assert.ok(h.read("panel") !== null);
+    const releasedBefore = h.released;
+    undo.run();
+    assert.equal(h.read("chatId"), "c1", "Undo restores deleted open chat once idle");
+    assert.equal(h.read("panel"), null, "Undo closes open panel instead of leaving it stuck");
+    assert.equal(h.released, releasedBefore + 1);
+
+    // Turning list off makes delete Undo and startChat Undo (openChat) no-ops.
+    h.ctx.deleteChat(h.read("chat"));
+    const undoOff = h.toasts[h.toasts.length - 1][4];
+    await h.ctx.setChatList(false, false);
+    undoOff.run();
+    h.ctx.openChat("c2");
+    assert.equal(h.read("chat"), null, "Undo and openChat do not reactivate chat when listOn is false");
+  },
+  async ui_renameChat_guards_double_click_ime_untouched_empty_and_deleted_blur() {
+    const empty = {id: "e1", title: "", time: 2, messages: []};
+    const named = {id: "n1", title: "Old", time: 1, messages: [user("hi")]};
+    const puts = [];
+    const storeImpl = {start: () => Promise.resolve(true), all: () => Promise.resolve([empty, named]), put: (c) => puts.push(c), remove: () => {}};
+    const h = makeUiHarness(storeImpl, {chatId: "e1"});
+    await h.ctx.setChatList(true, false);
+    puts.length = 0;
+
+    // Double-click when .chat-item__title is already gone must not throw.
+    const emptyRow = h.makeEl("div");
+    assert.doesNotThrow(() => h.ctx.renameChat(emptyRow, h.read("chats")[0]));
+
+    // Blur without editing an empty chat must NOT freeze "New chat" as a custom title.
+    const row1 = h.makeEl("div");
+    const btn1 = h.makeEl("button");
+    row1._titleBtn = btn1;
+    const eRef = h.read("chats")[0];
+    h.ctx.renameChat(row1, eRef);
+    const input1 = btn1._replacedBy;
+    input1.dispatch("blur");
+    assert.equal(eRef.title, "", "untouched empty chat keeps auto-title instead of freezing 'New chat'");
+    assert.equal(puts.length, 0);
+
+    // IME Enter (isComposing: true) must not commit early; real Enter saves changed title.
+    const row2 = h.makeEl("div");
+    const btn2 = h.makeEl("button");
+    row2._titleBtn = btn2;
+    const nRef = h.read("chats")[1];
+    h.ctx.renameChat(row2, nRef);
+    const input2 = btn2._replacedBy;
+    input2.value = "Draft";
+    input2.dispatch("keydown", {key: "Enter", isComposing: true, preventDefault() {}});
+    assert.equal(nRef.title, "Old", "IME composition Enter does not commit rename");
+    input2.value = "Renamed";
+    input2.dispatch("keydown", {key: "Enter", isComposing: false, preventDefault() {}});
+    assert.equal(nRef.title, "Renamed");
+    assert.equal(puts.length, 1);
+
+    // Blur firing after the chat was deleted must NOT resurrect it in chatStore.
+    puts.length = 0;
+    const row3 = h.makeEl("div");
+    const btn3 = h.makeEl("button");
+    row3._titleBtn = btn3;
+    h.ctx.renameChat(row3, nRef);
+    const input3 = btn3._replacedBy;
+    input3.value = "Ghost";
+    h.ctx.deleteChat(nRef);
+    input3.dispatch("blur");
+    assert.equal(puts.filter((c) => c.id === "n1").length, 0, "deleted chat is not re-written on blur");
+  },
+  async ui_edit_and_rewind_enforce_role_dom_and_panel_index() {
+    const c1 = {id: "c1", title: "One", time: 2, messages: [user("q1"), bot("a1")]};
+    const storeImpl = {start: () => Promise.resolve(true), all: () => Promise.resolve([c1]), put: () => {}, remove: () => {}};
+    const h = makeUiHarness(storeImpl, {chatId: "c1"});
+    await h.ctx.setChatList(true, false);
+
+    // Missing DOM element returns false without throwing.
+    assert.equal(h.ctx.editAnswerAt(1), false);
+    assert.equal(h.ctx.openRewind(0), false);
+
+    // User message cannot open answer editor even when DOM element exists.
+    const el0 = h.makeEl("div"); el0.dataset.i = "0";
+    const el1 = h.makeEl("div"); el1.dataset.i = "1";
+    h.els.chat.appendChild(el0);
+    h.els.chat.appendChild(el1);
+    assert.equal(h.ctx.editAnswerAt(0), false, "cannot edit a user message");
+    assert.equal(h.read("panel"), null);
+
+    // Rewind panel rejects mismatched index on rewindHere / branchHere.
+    assert.equal(h.ctx.openRewind(1), true);
+    assert.equal(h.ctx.rewindHere(0), false, "mismatched index rejected");
+    assert.equal(h.ctx.branchHere(0), false, "mismatched index rejected");
+    assert.equal(h.ctx.rewindHere(1), true);
   },
 });
 
