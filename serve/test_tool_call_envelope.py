@@ -190,6 +190,29 @@ class ForwardUndeclared(unittest.TestCase):
             self.assertEqual(calls(streamed), calls(whole))
             self.assertEqual(text(streamed), text(whole))
 
+    def test_a_whitespace_spelling_of_an_undeclared_name_is_forwarded_too(self):
+        # review nit: `<function= exec_command >` died silently AND uncounted before the gate; with the flag it is forwarded
+        raw = body("<function= exec_command >", "command", "ls")
+        whole, p = run(raw, 0, tools=TOOLS, forward_undeclared=True)
+        self.assertEqual(calls(whole), [("exec_command", {"command": "ls"})])
+        self.assertEqual((p.unread, p.forwarded, p.forwarded_names), (1, 1, ["exec_command"]))
+        for width in (1, 3, 11):
+            streamed, _ = run(raw, width, tools=TOOLS, forward_undeclared=True)
+            self.assertEqual(calls(streamed), calls(whole))
+            self.assertEqual(text(streamed), text(whole))
+
+    def test_a_whitespace_spelling_off_is_unchanged_uncounted_text(self):
+        # the off path stays byte-identical to 058f3f51: the drifted spelling is text and nothing counts it
+        raw = body("<function= exec_command >", "command", "ls")
+        evs, p = run(raw, 4, tools=TOOLS)
+        self.assertEqual((calls(evs), text(evs), p.unread, p.forwarded), ([], raw, 0, 0))
+
+    def test_a_whitespace_spelling_of_a_declared_name_is_still_normalized(self):
+        raw = body("<function= shell >", "cmd", "ls")
+        evs, p = run(raw, 3, tools=TOOLS, forward_undeclared=True)
+        self.assertEqual(calls(evs), [("shell", {"cmd": "ls"})])
+        self.assertEqual((p.unread, p.forwarded), (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

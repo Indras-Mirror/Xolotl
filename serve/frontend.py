@@ -2236,8 +2236,8 @@ class OutputParser:
                     raw_name = is_call.group(1)
                     name = raw_name.strip()
                     name = self.aliases.get(name, name)
-                    if raw_name != raw_name.strip() and name not in self.schemas:
-                        is_call = None     # only declared names gain whitespace normalization
+                    if raw_name != raw_name.strip() and name not in self.schemas and not (self.forward_undeclared and self.schemas):
+                        is_call = None     # only declared names gain whitespace normalization; a forwarding request keeps the drifted spelling and lets the #3075 gate decide it
                 is_partial = FUNC_START.startswith(after) or re.fullmatch(r"<function=\s*[^<>\s]*\s*", after)
                 if not is_call and not is_partial:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
@@ -2408,7 +2408,7 @@ class OutputParser:
         name = self.aliases.get(name, name)
         bare, self.bare = self.bare, False
         try:
-            if raw_name != raw_name.strip() and name not in self.schemas:
+            if raw_name != raw_name.strip() and name not in self.schemas and not (self.forward_undeclared and self.schemas):
                 raise ValueError("whitespace tool name is not declared")
             call = parse_tool_call(body, self.schemas.get(name), self.notes)
             call.name = name
