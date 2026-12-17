@@ -28,6 +28,7 @@ Short version; full numbers, PR links and credits in the [changelog](docs/xolotl
 
 | | |
 | --- | --- |
+| **17 Dec** | **Our DeepSeek-V4.1-Flash-1214 XQ-EXL3 quant is in the works**: calibration and the EXL3 probe are done, sensitivity is 2 of 4 chains in, encode Fri 18 Dec, target still 19-20 Dec. Also a **2.3-3.4x faster CPU kernel for half-bit EXL3 experts** (most of the CPU lane on 12 GB cards, bit-identical) plus an AVX-512 version. [HF progress](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) |
 | **15 Dec** | **DeepSeek-V4.1-Flash-1214 runs on Xolotl** - same shape as 1017; its new FP8 attention-output rounding is in the engine. **Coming: our 1214 XQ-EXL3 build** (EXL3 experts + EXL3 dense, uncensored at run time), target 19-20 Dec. [Notes](docs/DEEPSEEK_V41.md#latest-2026-12-15-deepseek-v41-flash-1214) · [HF](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) |
 | **12 Dec** | **[Swift-Qwen4](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B)** (ukisai) runs on our 29 GB Qwen4 file as a run-time tensor override: MATH 89 -> 92 % at 18 % fewer tokens. [Notes](docs/QWEN4.md#12-dec-2026-swift-qwen4) |
 | **11-12 Dec** | **EXL3 models run on Xolotl** ([exllamav3](https://github.com/turboderp-org/exllamav3)'s trellis format, native on the GPU). Ember-4-35B-A3B: 285 tok/s decode, ~4,750 tok/s prefill on one 4090. [Notes](docs/QWEN4.md#11-dec-2026-exl3-models-run-on-xolotl-ember-4-35b-a3b) |
