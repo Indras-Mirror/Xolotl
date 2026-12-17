@@ -750,7 +750,12 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
             const char* e = std::getenv("XOLOTL_KV_THP_HEADROOM_GIB");
             return (uint64_t) (e != nullptr && *e != '\0' ? std::atoll(e) : 24) << 30;
         }();
+#ifdef MADV_HUGEPAGE
         const bool thp = free_huge >= n + headroom && madvise(m, (size_t) n, MADV_HUGEPAGE) == 0;
+#else
+        const bool thp = false;                      // macOS / BSD: no transparent huge pages (CI macOS build)
+        (void) free_huge;
+#endif
         if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             (void) cudaGetLastError();
             munmap(m, (size_t) n);

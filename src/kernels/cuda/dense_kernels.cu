@@ -969,13 +969,30 @@ __host__ __device__ constexpr int dtc_smem_bytes(int kf, int vf, int mt, int nst
            mt * 16 * kDtSl * 2 + ((mt * 16 * 3 * 4 + 127) / 128) * 128 + 16 * 16 * 4 + nst * dtc_stage_bytes(kf, vf);
 }
 
+// Turing (sm_75, issue #209) has no cp.async: there a stage is a plain 16-byte copy (done when the call returns), so
+// commit and wait have nothing to do; the __syncthreads after every wait still publishes the tile to the block.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define STRATA_DT_SYNC_COPY 1
+#endif
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
+#if defined(STRATA_DT_SYNC_COPY)
+    *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+#endif
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() {
+#if !defined(STRATA_DT_SYNC_COPY)
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
 template <int N>
-__device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_async_wait() {
+#if !defined(STRATA_DT_SYNC_COPY)
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 
 // Dequantizes the first nv cells of a raw tile into dst [32][264] half (cells nv.. -> 0).  A thread step is two
 // adjacent dims of one cell: one 16-bit load, two exact int -> half conversions and a half2 multiply by the scale.
@@ -1328,10 +1345,20 @@ __device__ __forceinline__ void ldsm_x4_t(unsigned (&r)[4], const void* p) {
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
 __device__ __forceinline__ void mma16816(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // sm_75: two m16n8k8 MMAs on the K halves (see exl3_gemv.cu mma_16816)
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -1565,10 +1592,22 @@ void launch_attn_prompt_fa(const float* q, const uint8_t* K, const uint8_t* V, f
 
 int g_dense_tc_attn = -1;                                 // -1: read STRATA_DENSE_TC_ATTN on first use (default on)
 
+// Default on where a block may opt in to the flash kernels' shared memory (kDtSmemMax, 99 KB: sm_80 / 86 / 89 / 120);
+// Turing (sm_75, 64 KB, issue #209) gets the scalar / two-pass kernels unless STRATA_DENSE_TC_ATTN=1 asks for it.
 bool dense_tc_attn_on() {
     if (g_dense_tc_attn < 0) {
         const char* e = std::getenv("STRATA_DENSE_TC_ATTN");
-        g_dense_tc_attn = (e && e[0] == '0') ? 0 : 1;
+        if (e && e[0]) {
+            g_dense_tc_attn = e[0] == '0' ? 0 : 1;
+        } else {
+            int dev = 0, optin = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            g_dense_tc_attn = optin >= kDtSmemMax ? 1 : 0;
+            if (!g_dense_tc_attn)
+                fprintf(stderr, "xolotl-dense: %d bytes of shared memory per block (< %d) - flash attention off "
+                                "(STRATA_DENSE_TC_ATTN=1 forces it)\n", optin, kDtSmemMax);
+        }
     }
     return g_dense_tc_attn == 1;
 }
