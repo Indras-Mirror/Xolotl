@@ -1421,6 +1421,93 @@ EXL3_AVX2 void band_avx2_halfcls(const Exl3Part& m, const float* xh, int tc0, in
         _mm256_storeu_ps(out + t * 16 + 8, acc[t][1]);
     }
 }
+// AVX-512 half-integer rates (17 Dec 2026): a tile row's 16 windows in one register - the window words come from the
+// tile's <= 4 registers by permutex2var over the register pairs (a mask blend when a row reads both pairs), then the
+// funnel shift by the per-lane counts, the mul1 byte sum and one FMA a row.  Lane for lane band_avx2_halfc's operations
+// in its order (that kernel's lo / hi halves are lanes 0-7 / 8-15 here): the same bits.  Checked under Intel SDE
+// (sde64 -icl / -spr) against the AVX2 kernels for K2 3..15 (this box is Zen 3, no AVX-512).
+template <int K2>
+struct HalfZ {
+    alignas(64) int32_t ix0[16][16] = {}, ix1[16][16] = {}, sr[16][16] = {}, sl[16][16] = {};
+    uint16_t hi0[16] = {}, hi1[16] = {};
+};
+template <int K2>
+constexpr HalfZ<K2> make_halfz() {
+    HalfZ<K2> z{};
+    constexpr auto& T = kHalfC<K2>;
+    for (int r = 0; r < 16; ++r)
+        for (int c = 0; c < 16; ++c) {
+            z.ix0[r][c] = T.i0[r][c] & 31;
+            z.ix1[r][c] = T.i1[r][c] & 31;
+            if (T.i0[r][c] >= 32) z.hi0[r] = (uint16_t) (z.hi0[r] | (1u << c));
+            if (T.i1[r][c] >= 32) z.hi1[r] = (uint16_t) (z.hi1[r] | (1u << c));
+            z.sr[r][c] = T.sr[r][c];
+            z.sl[r][c] = 32 - T.sr[r][c];   // 32 clears the lane (variable shifts > 31 give 0)
+        }
+    return z;
+}
+template <int K2>
+inline constexpr HalfZ<K2> kHalfZ = make_halfz<K2>();
+
+template <int K2>
+EXL3_AVX512 void band_avx512_half(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, float* out /* 128 */) {
+    constexpr int W = 4 * K2;
+    constexpr auto& Z = kHalfZ<K2>;
+    constexpr auto ld_mask = [](int n) -> __mmask16 {
+        return n >= 16 ? (__mmask16) 0xffffu : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1u);
+    };
+    constexpr __mmask16 m0 = ld_mask(W), m1 = ld_mask(W - 16), m2 = ld_mask(W - 32), m3 = ld_mask(W - 48);
+    const int ld = m.n / 16;
+    const size_t row_words = (size_t) ld * W;
+    const __m512i mult = _mm512_set1_epi32((int) kMul1);
+    const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
+    const __m512i low16 = _mm512_set1_epi32(0xffff);
+    __m512 acc[8];
+    for (int t = 0; t < 8; ++t) acc[t] = _mm512_setzero_ps();
+    const uint32_t* row = m.trellis + (size_t) ks0 * row_words + (size_t) tc0 * W;
+    for (int ks = ks0; ks < ks1; ++ks, row += row_words) {
+        const char* pf = (const char*) (row + 4 * row_words);
+        for (int l = 0; l < 8 * W * 4; l += 64) _mm_prefetch(pf + l, _MM_HINT_T0);
+        const float* xk = xh + ks * 16;
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t* w = row + t * W;
+            const __m512i p0 = _mm512_maskz_loadu_epi32(m0, w);
+            const __m512i p1 = m1 ? _mm512_maskz_loadu_epi32(m1, w + 16) : _mm512_setzero_si512();
+            const __m512i p2 = m2 ? _mm512_maskz_loadu_epi32(m2, w + 32) : _mm512_setzero_si512();
+            const __m512i p3 = m3 ? _mm512_maskz_loadu_epi32(m3, w + 48) : _mm512_setzero_si512();
+            __m512 a = acc[t];
+#pragma GCC unroll 16
+            for (int r = 0; r < 16; ++r) {
+                const __m512i i0 = _mm512_load_si512((const void*) Z.ix0[r]), i1 = _mm512_load_si512((const void*) Z.ix1[r]);
+                __m512i wa = _mm512_permutex2var_epi32(p0, i0, p1), wb = _mm512_permutex2var_epi32(p0, i1, p1);
+                if constexpr (W > 32) {
+                    if (Z.hi0[r]) wa = _mm512_mask_blend_epi32((__mmask16) Z.hi0[r], wa, _mm512_permutex2var_epi32(p2, i0, p3));
+                    if (Z.hi1[r]) wb = _mm512_mask_blend_epi32((__mmask16) Z.hi1[r], wb, _mm512_permutex2var_epi32(p2, i1, p3));
+                }
+                const __m512i st = _mm512_and_si512(
+                    _mm512_or_si512(_mm512_srlv_epi32(wb, _mm512_load_si512((const void*) Z.sr[r])),
+                                    _mm512_sllv_epi32(wa, _mm512_load_si512((const void*) Z.sl[r]))),
+                    low16);
+                const __m512i bs = _mm512_madd_epi16(_mm512_maddubs_epi16(_mm512_mullo_epi32(st, mult), ones8), ones16);
+                a = _mm512_fmadd_ps(_mm512_cvtepi32_ps(bs), _mm512_set1_ps(xk[r]), a);
+            }
+            acc[t] = a;
+        }
+    }
+    for (int t = 0; t < 8; ++t) _mm512_storeu_ps(out + t * 16, acc[t]);
+}
+bool band_avx512_half_k2(const Exl3Part& m, int K2, const float* xh, int tc0, int ks0, int ks1, float* out) {
+    switch (K2) {
+        case 3: band_avx512_half<3>(m, xh, tc0, ks0, ks1, out); return true;
+        case 5: band_avx512_half<5>(m, xh, tc0, ks0, ks1, out); return true;
+        case 7: band_avx512_half<7>(m, xh, tc0, ks0, ks1, out); return true;
+        case 9: band_avx512_half<9>(m, xh, tc0, ks0, ks1, out); return true;
+        case 11: band_avx512_half<11>(m, xh, tc0, ks0, ks1, out); return true;
+        case 13: band_avx512_half<13>(m, xh, tc0, ks0, ks1, out); return true;
+        case 15: band_avx512_half<15>(m, xh, tc0, ks0, ks1, out); return true;
+        default: return false;
+    }
+}
 bool band_avx2_half_k2(const Exl3Part& m, int K2, const float* xh, int tc0, int ks0, int ks1, float* out) {
     static const bool table = std::getenv("STRATA_EXL3_CPU_HALF_TABLE") && std::getenv("STRATA_EXL3_CPU_HALF_TABLE")[0] == '1';
     if (!table) switch (K2) {
@@ -1601,6 +1688,7 @@ void band_acc_tier(int tier, const Exl3Part& m, const float* xh, int c0, int ks0
     if (m.K2 > 0 && (m.K2 & 1)) {   // a half-integer rate (xolotl S4c)
 #if defined(EXL3_X86)
         static const bool gen = std::getenv("STRATA_EXL3_CPU_GENERIC") && std::getenv("STRATA_EXL3_CPU_GENERIC")[0] == '1';
+        if (tier == 2 && !gen && band_avx512_half_k2(m, m.K2, xh, tc0, ks0, ks1, acc)) return;
         if (tier >= 1 && !gen && band_avx2_half_k2(m, m.K2, xh, tc0, ks0, ks1, acc)) return;
 #endif
         band_generic(m, m.K2, xh, tc0, ks0, ks1, acc);
