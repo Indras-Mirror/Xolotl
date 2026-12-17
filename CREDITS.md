@@ -127,10 +127,14 @@
   DeepSeek-V4.1 Engram read-ahead and late shared expert
   Qwen4-35B-A3B (4 Dec 2026): splitting llama.cpp's merged Qwen4 tensors at read time (11ea13b01) and the `qwen4exp-40x256` expert profile the 35B verify window uses.
 - **[mehzhure](https://github.com/mehzhure)**: the Windows 11 / CUDA 12.8 port report with patches (#148): the tokenizer
-  pack's special-id names (Glimmer's finish_reason), the MSVC + CUDA 12.x shared runtime, the 12.8 `cudaMemcpyBatchAsync` form
+  pack's special-id names (Glimmer's finish_reason), the MSVC + CUDA 12.x shared runtime, the 12.8 `cudaMemcpyBatchAsync`
+  form; then the rest of it as six pull requests (#149-#154): the MSVC POSIX shims, positional shard reads in `ds4_moe`,
+  the LFM3 speech helper and helper build script, and the GLM census write-back on Windows.  And the Inkling-2-Mini serve
+  and reuse fixes (17 Dec): the re-opened-thinking routing and budget bounds, the drafter's request-end flush that kept
+  ADAPT turns from re-reading the whole prompt (400 s to 1.75 s at 385K, live), and the DONE-line draft counters - all
+  reported and measured on the live 378-408K sessions
 
 ---
 
 *Xolotl* is Quetzalcoatl's dark twin, who carries the dead up from the underworld - as the engine carries experts up
 from RAM and NVMe.
- Then the rest of it as six pull requests (#149-#154): the MSVC POSIX shims, positional shard reads in `ds4_moe`, the LFM3 speech helper and helper build script, and the GLM census write-back on Windows.

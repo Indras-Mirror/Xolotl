@@ -4,6 +4,23 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **17 Dec** - Inkling engine: an ADAPT turn that ends mid-plain no longer re-reads the whole prompt : a request that
+  ends while adaptive drafting runs plain steps leaves the drafter's queued context unflushed (up to 16 positions
+  behind); the next request appends, `dspark_rewind` refuses to move ahead of the drafter, and the reset path re-reads
+  the entire prompt.  Live at 385K: every append-eligible turn cost 400.1-428.5 s with 0 reused; after flushing the
+  queue at request end (`spec_flush`, one call), the same session appended with 384,691 of 385,454 reused (99.8 %) and
+  a 1.75 s prompt.  Found and verified with the new `XOLOTL_INKLING_RESUME_DEBUG` lines.  Output text unchanged: the
+  flush only feeds the drafter the context it was owed.  Credit @mehzhure (the live 385K session and reports).
+
+- **17 Dec** - Inkling engine: `XOLOTL_INKLING_RESUME_DEBUG` logs every resume decision (opt-in) : ids / fed / common
+  sizes, each checkpoint's verdict (`pos>common`, `toks!=ids`, eligible), the append / checkpoint / reset outcome, the
+  drafter rewind result, and checkpoint take / drop.  Off by default; the default path is unchanged.
+
+- **17 Dec** - Inkling: the DSpark window stays at 32,768 (measured) : 65,536 decoded 23.9 against 30.2 tok/s with no
+  acceptance gain (1.01 against 1.00 accepted a step; 65.4 against 83.8 ms a step) on one 381K-token prompt,
+  always-draft, RTX 3090 Ti; 131,072 decoded 8.4 against ~32 tok/s on a live session.  Raising
+  `XOLOTL_DSPARK_WINDOW` only costs speed at long context.  Credit @mehzhure (the live 131,072 number).
+
 - **15 Dec** - DeepSeek-V4.1-Flash-1214 support: same config / tensors / format as 1017; the engine now does 1214's FP8
   rounding of the attention output before `wo_a` (main attention + DSpark block) when the GGUF carries
   `deepseek41.attention.output_fp8` (written by `v41_gguf_meta` from the checkpoint's reference code) or with `--o-fp8` /

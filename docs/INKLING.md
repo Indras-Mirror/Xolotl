@@ -65,7 +65,11 @@ drafter alone against saved target taps.
   not a logic error). `XOLOTL_SPEC_EXACT=1` pads those lengths for gates.
 - Speed: 113 -> 136 tok/s on a 2.8K-token prompt (2.4 of up to 7 drafts accepted a step), ~140 on served thinking
   requests. It helps most on structured text (code, maths); on prose acceptance is lower. `XOLOTL_DSPARK_ADAPT=1`
-  (the wrapper's default) switches to plain decoding while drafting is not paying.
+  (opt-in) switches to plain decoding while drafting is not paying (40.1 against 30.2 tok/s on one 381K prompt,
+  17 Dec); a request that ends mid-plain flushes the drafter's queued context, or the next request's append fails its
+  rewind and re-reads the whole prompt (400 s at 385K before the flush, 1.75 s after). The drafter's global-layer
+  window stays at 32,768: raising `XOLOTL_DSPARK_WINDOW` only costs speed at long context (65,536 decoded 23.9
+  against 30.2 tok/s with no acceptance gain, 131,072 8.4 tok/s on a live session, 17 Dec).
 - The drafter's global layer keeps a ring of the last `XOLOTL_DSPARK_WINDOW` positions (default 32768; 0 = a
   full-context cache), so it costs no extra memory at long context.
 
@@ -215,7 +219,13 @@ Thinking effort follows `reasoning_effort` (the chat template's effort line); sa
   with NVFP4 experts kept, loop passes 2 and 3 ran their experts without the per-expert scale (upstream's
   dequantised GGUFs never hit it); `tools/inkling/ref-loop-expert-scale-fix.patch` is the fix for the reference.
 - The conv state is recurrent, so a request resumes by appending to what the engine read, or from the checkpoint
-  one token before the end of the previous prompt (sliding rings + conv states), else from token 0.
+  one token before the end of the previous prompt (sliding rings + conv states), else from token 0. The append needs
+  the new prompt to token-match the whole processed stream: a client collapses several thinking blocks into one
+  `reasoning_content` block, so multi-block replies fall to the checkpoint instead (98 % reuse, ~7 s at 380K). A
+  request that does not extend the conversation (another client, a title call) rewrites the cells and the checkpoints
+  are dropped; the next conversation turn then re-reads in full - one conversation at a time.
+  `XOLOTL_INKLING_RESUME_DEBUG=1` logs every resume decision (sizes, each checkpoint's verdict, the outcome, the
+  drafter rewind).
 - Vision: `--mmproj <mmproj.gguf>` runs the 23-block image tower inside the engine (rebuilt from llama.cpp PR
   #32694's inkling2v). Its weights go to the GPU per picture and are freed after it, so a text-only session keeps
   no VRAM for it; big pictures (a 4K screenshot is 16K positions) use flash attention and encode in 1-2 s. The
