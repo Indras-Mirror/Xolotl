@@ -309,6 +309,6 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
     if asked_dflash2 and not fell_back:
         return {"drafting": "dflash2", "drafting_note": ""}
-    drafter = "mtp" if "--mtp" in items else "off"
+    drafter = "mtp" if "--mtp" in items or "--dspark" in items else "off"  # dspark: Inkling's own MTP-style drafter
     text = fell_back or (mtp_line(note) if note and drafter == "mtp" else "")
     return {"drafting": drafter, "drafting_note": text}

@@ -13,7 +13,7 @@
 // It speaks Xolotl's serve line protocol (the header of src/program/dense_main.cpp), so serve/server.py drives it
 // through its unchanged StrataEngine:
 //   out INFO ... | READY <context> stop | PP <pos> <prompt> <ms> <tok/s> | T <id> | SCORE ... |
-//       DONE <generated> <prompt> <prompt ms> <decode ms> <stop|length|cancel> 0 0 <reused>
+//       DONE <generated> <prompt> <prompt ms> <decode ms> <stop|length|cancel> <accepted drafts> <drafted tokens> <reused>
 //   in  GEN <max_new> [key=value ...] id,id,... | GENI <max_new> [key=value ...] <embeddings file> id,id,... |
 //       STOP | QUIT | PARK | VRAM [mib]
 //
@@ -5099,7 +5099,8 @@ int main(int argc, char** argv) {
             why = "cancel";
         }
         ck_settle(resume);
-        std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu\n", gen, ids.size(), prompt_ms, ms_since(t_dec), why, resume);
+        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu\n", gen, ids.size(), prompt_ms, ms_since(t_dec), why,
+                    ss.accepted, ss.drafted, resume);
         std::fflush(stdout);
     }
     return 0;
