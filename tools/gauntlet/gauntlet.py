@@ -20,7 +20,8 @@ never wrote a file), so a step that ends on finish_reason "length" is counted pe
 reasoning_content is passed back on every assistant turn, as DeepSeek's thinking-mode tool-call protocol requires
 (serve_ds41's encoding renders it the same way).
 Traces: every step (thinking, answer, calls, usage) is appended to <outdir>/trace.jsonl the moment it returns, and
-gauntlet.json is rewritten after every task. For the step still in flight, serve the model with STRATA_TRACE_DIR=<dir>
+gauntlet.json is rewritten after every task; messages.jsonl gets each finished task's whole conversation (tool results
+included - training/distillation data). For the step still in flight, serve the model with STRATA_TRACE_DIR=<dir>
 (serve.server writes each request's thinking live, one text file per request).
 
 The workspace may not decide the grade: write_file refuses the names below (see _write_refusal), anything planted
@@ -358,6 +359,11 @@ def run_task(url: str, task: Path) -> dict:
     part = _partial(ok, out)
     if ok and solved_turn is None:
         solved_turn = len(log)
+    if TRACE_PATH:  # the full conversation (system, prompt, every turn incl. reasoning_content + tool results, grade)
+        with open(os.path.join(os.path.dirname(TRACE_PATH), "messages.jsonl"), "a", encoding="utf-8") as mf:
+            mf.write(json.dumps({"task": meta["id"], "ok": ok, "partial": part, "at": time.strftime("%F %T"),
+                                 "tools": TOOLS, "messages": msgs},
+                                ensure_ascii=False) + "\n")
     return {"id": meta["id"], "ok": ok, "submitted": submitted, "steps": len(log), "test_runs": test_runs,
             "truncated": truncated, "partial": part, "start": start, "progress": progress(part, start),
             "solved_turn": solved_turn, "turns": turns, "curve": curve, "grade_secs": round(grade_secs, 1),
