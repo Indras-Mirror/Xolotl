@@ -1926,15 +1926,43 @@ __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2
 __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
 }
+// Turing (sm_75, issue #209): no m16n8k16 f16 MMA and no cp.async.  The MMA is two m16n8k8 on the K halves (as
+// exl3_gemv.cu mma_16816); a copy is a plain load / store with the same zero fill when !ok, done when the call returns,
+// so commit / wait are no-ops (the __syncthreads around every wait still publish the tile).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define INK_SYNC_COPY 1
+#define INK_CP_COMMIT()
+#define INK_CP_COMMIT_WAIT1()
+#define INK_CP_WAIT0()
+#else
+#define INK_CP_COMMIT() asm volatile("cp.async.commit_group;\n" ::: "memory")
+#define INK_CP_COMMIT_WAIT1() asm volatile("cp.async.commit_group;\ncp.async.wait_group 1;\n" ::: "memory")
+#define INK_CP_WAIT0() asm volatile("cp.async.wait_group 0;\n" ::: "memory")
+#endif
 __device__ __forceinline__ void mma16816(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+#if defined(INK_SYNC_COPY)
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a2), "r"(a3), "r"(b1));
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+#if defined(INK_SYNC_COPY)
+    *reinterpret_cast<uint4*>(dst) = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+#endif
 }
 __device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
+#if defined(INK_SYNC_COPY)
+    *reinterpret_cast<uint2*>(dst) = ok ? *reinterpret_cast<const uint2*>(src) : make_uint2(0, 0);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
+#endif
 }
 // bytes of a 128-dim cache row (q8_0 136, q4_0 72; f16 never stages)
 __host__ __device__ __forceinline__ int kv_row_bytes(int type) { return type == 1 ? 136 : type == 2 ? 72 : 256; }
@@ -2040,15 +2068,15 @@ __global__ void __launch_bounds__(kThreads, 1) k_attn_prompt(const Args a, const
             cur = 0;
             if (quant) load_raw(a, sm.raw[0], kvh, k0, lo, hi, tid);
             else load_tile(a, sm.t0, kvh, k0, lo, hi, tid);
-            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            INK_CP_COMMIT();
         }
         const bool next = far(k0) && k0 + kKeys <= hi && far(k0 + kKeys);
         if (next) {
             if (quant) load_raw(a, sm.raw[cur ^ 1], kvh, k0 + kKeys, lo, hi, tid);
             else load_tile(a, cur ? sm.t0 : sm.u.t1, kvh, k0 + kKeys, lo, hi, tid);
-            asm volatile("cp.async.commit_group;\ncp.async.wait_group 1;\n" ::: "memory");
+            INK_CP_COMMIT_WAIT1();
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            INK_CP_WAIT0();
         }
         // cp.async.wait only covers this thread's own copies: the whole block must see the staged raw rows before any
         // thread dequantises another thread's bytes (the band's __syncthreads then covers the half tile)
