@@ -4726,6 +4726,7 @@ int main(int argc, char** argv) {
     std::vector<Ckpt> cks;
     const size_t ck_cap = (size_t) std::max(1, std::getenv("XOLOTL_INKLING_CKPTS") ? std::atoi(std::getenv("XOLOTL_INKLING_CKPTS")) : 4);
     uint64_t ck_clock = 0;
+    const bool rdbg = std::getenv("XOLOTL_INKLING_RESUME_DEBUG") != nullptr;   // log every resume decision (append / checkpoint / reset)
     auto ck_take = [&](const std::vector<int32_t>& toks, int64_t p, bool with_ds) {
         Ckpt* t = nullptr;
         for (Ckpt& c : cks) if (c.pos == p) { t = &c; break; }
@@ -4736,6 +4737,8 @@ int main(int argc, char** argv) {
         t->has_ds = with_ds && m.dspark;
         if (t->has_ds) dspark_snap(*m.dspark, t->ds);
         t->used = ++ck_clock;
+        if (rdbg) std::fprintf(stderr, "xolotl-inkling: ck_take pos %lld ds %d (%zu of %zu kept)\n",
+                               (long long) p, (int) t->has_ds, cks.size(), ck_cap);
     };
     // after a request wrote cells resume .. fed.size() (+ up to kSpecT rejected draft cells past it)
     auto ck_settle = [&](size_t resume) {
@@ -4745,6 +4748,8 @@ int main(int argc, char** argv) {
             bool ok = c.pos > 0 && (q <= resume ||
                       (q <= fed.size() && std::equal(c.toks.begin() + (long) resume, c.toks.begin() + (long) q, fed.begin() + (long) resume)));
             if (ok) keep.push_back(std::move(c));
+            else if (rdbg) std::fprintf(stderr, "xolotl-inkling: ck_drop pos %lld (resume %zu, fed %zu)\n",
+                                        (long long) c.pos, resume, fed.size());
         }
         cks.swap(keep);
     };
@@ -4897,9 +4902,21 @@ int main(int argc, char** argv) {
         common = std::min(common, fed_media);
         size_t resume = 0;
         const DsparkSnap* ds_restored = nullptr;
+        if (rdbg) std::fprintf(stderr, "xolotl-inkling: resume? ids %zu, fed %zu, common %zu, %zu checkpoints\n",
+                               ids.size(), fed.size(), common, cks.size());
         try {
-            if (!fed.empty() && fed.size() < ids.size() && common == fed.size()) resume = fed.size();
+            if (!fed.empty() && fed.size() < ids.size() && common == fed.size()) {
+                resume = fed.size();
+                if (rdbg) std::fprintf(stderr, "xolotl-inkling: resume: append %zu\n", resume);
+            }
             else {
+                if (rdbg) for (Ckpt& c : cks) {   // why each checkpoint was not taken (an eligible one names the winner)
+                    if (c.pos <= 0) continue;
+                    const char* why = (size_t) c.pos >= ids.size() ? "pos>=ids"
+                                     : (size_t) c.pos > common ? "pos>common"
+                                     : std::equal(c.toks.begin(), c.toks.end(), ids.begin()) ? "eligible" : "toks!=ids";
+                    std::fprintf(stderr, "xolotl-inkling: ck %lld: %s\n", (long long) c.pos, why);
+                }
                 Ckpt* best = nullptr;   // the furthest checkpoint inside the new prompt
                 for (Ckpt& c : cks)
                     if (c.pos > 0 && (size_t) c.pos < ids.size() && (size_t) c.pos <= common && (!best || c.pos > best->pos) &&
@@ -4907,13 +4924,20 @@ int main(int argc, char** argv) {
                 if (best) {
                     ckpt_restore(m, *best); resume = (size_t) best->pos; best->used = ++ck_clock;
                     if (best->has_ds) ds_restored = &best->ds;
-                } else state_reset(m);
+                    if (rdbg) std::fprintf(stderr, "xolotl-inkling: resume: checkpoint %lld (drafter snapshot %d)\n",
+                                           (long long) best->pos, (int) best->has_ds);
+                } else {
+                    state_reset(m);
+                    if (rdbg) std::fprintf(stderr, "xolotl-inkling: resume: reset (no checkpoint matches)\n");
+                }
             }
         } catch (const std::exception& e) { std::printf("ERR %s\n", e.what()); std::fflush(stdout); continue; }
         fed.assign(ids.begin(), ids.begin() + (long) resume);
         bool spec_ok = false;
         if (m.dspark && ds_restored) { dspark_restore(*m.dspark, *ds_restored); spec_ok = true; }   // the drafter as it was there
         else spec_ok = m.dspark && dspark_rewind(*m.dspark, (int64_t) resume);
+        if (rdbg && m.dspark && !ds_restored) std::fprintf(stderr, "xolotl-inkling: drafter rewind to %zu: %s\n",
+                                                           resume, spec_ok ? "ok" : "FAILED");
         if (m.dspark && !spec_ok) {   // the drafter is behind the target: restart both (rare: a drafter-less request ran)
             state_reset(m); dspark_reset(*m.dspark); resume = 0; fed.clear(); spec_ok = true;
         }
@@ -5041,6 +5065,9 @@ int main(int argc, char** argv) {
                     if (end) break;
                     if (in.stop.load()) { why = "cancel"; break; }
                 }
+                spec_flush(m, pol);   // a request can end mid-plain-stretch: feed the queued taps now, or the drafter ends
+                                      // behind fed and the next request's dspark_rewind fails (the reset path then re-reads
+                                      // the whole prompt; seen live 17 Dec: every append-eligible turn cost ~400 s)
                 std::fprintf(stderr, "xolotl-inkling: spec %lld steps, %.2f accepted drafts/step, plain %lld steps, %lld switches\n",
                              ss.steps, ss.steps ? (double) ss.accepted / ss.steps : 0.0, ss.plain, ss.switches);
             } else for (;;) {
