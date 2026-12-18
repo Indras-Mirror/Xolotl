@@ -1574,7 +1574,7 @@ class OutputParser:
     _at_end = False         # set only during finish()'s own feed: held parameter closes are taken (#167)
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False):
+                 recover: bool = False, declared_only: bool = False, forward_undeclared: bool = False):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
@@ -1585,6 +1585,12 @@ class OutputParser:
         # the client has no tool to run).  The Responses route leaves it off: a Codex compaction request keeps its
         # conversation's tools in the prompt only, and its calls come back as before.
         self.declared_only = declared_only
+        # opt-in (config "forward_undeclared_tool_calls"): a `<tool_call><function=NAME>` whose NAME the request
+        # did not declare is opened as a call anyway and streamed to the client, which decides whether the tool
+        # exists (opencode answers "No tool named NAME" and the model recovers on its next turn) - instead of the
+        # #3075 demote to text, which ends an agent turn with no error anywhere. Only with tools declared: a
+        # client that declared none has nothing to run. Still counted in `unread` and still warned about.
+        self.forward_undeclared = forward_undeclared
         # A declared namespace.member tool is also accepted as namespace__member (PR #3556),
         # namespace=member (Qwen writes the <function= tag's equals sign into the name),
         # namespace_member (one underscore dropped), and the bare member when exactly one
@@ -1611,6 +1617,8 @@ class OutputParser:
                         if len(names) == 1 and alias not in self.schemas}
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
         self.unread_names: list[str] = []   # the names (first few) of those that named a tool the request did not declare
+        self.forwarded = 0           # of the unread, those forwarded as calls instead (opt-in above; counted in both)
+        self.forwarded_names: list[str] = []   # their names, kept apart from unread_names: those did not go back as text
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
@@ -2228,8 +2236,8 @@ class OutputParser:
                     raw_name = is_call.group(1)
                     name = raw_name.strip()
                     name = self.aliases.get(name, name)
-                    if raw_name != raw_name.strip() and name not in self.schemas:
-                        is_call = None     # only declared names gain whitespace normalization
+                    if raw_name != raw_name.strip() and name not in self.schemas and not (self.forward_undeclared and self.schemas):
+                        is_call = None     # only declared names gain whitespace normalization; a forwarding request keeps the drifted spelling and lets the #3075 gate decide it
                 is_partial = FUNC_START.startswith(after) or re.fullmatch(r"<function=\s*[^<>\s]*\s*", after)
                 if not is_call and not is_partial:
                     out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
@@ -2257,11 +2265,16 @@ class OutputParser:
                         return out
                     if gt >= 0 and (nl < 0 or gt < nl) and not self._callable(after[len(FUNC_START):gt].strip()):
                         self.unread += 1                 # logged by the server: otherwise "the model ignored my tool" is the only clue
-                        if len(self.unread_names) < 5:
-                            self.unread_names.append(after[len(FUNC_START):gt].strip()[:80])
-                        out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
-                        self.buf = self.buf[i + len(CALL_START):]
-                        continue
+                        if self.forward_undeclared and self.schemas:
+                            self.forwarded += 1          # open the call with the name the model wrote; the client rejects it by name
+                            if len(self.forwarded_names) < 5:
+                                self.forwarded_names.append(after[len(FUNC_START):gt].strip()[:80])
+                        else:
+                            if len(self.unread_names) < 5:
+                                self.unread_names.append(after[len(FUNC_START):gt].strip()[:80])
+                            out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
+                            self.buf = self.buf[i + len(CALL_START):]
+                            continue
                 if i and self.buf[:i].strip():
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                 self.buf = self.buf[i + len(CALL_START):]
@@ -2395,7 +2408,7 @@ class OutputParser:
         name = self.aliases.get(name, name)
         bare, self.bare = self.bare, False
         try:
-            if raw_name != raw_name.strip() and name not in self.schemas:
+            if raw_name != raw_name.strip() and name not in self.schemas and not (self.forward_undeclared and self.schemas):
                 raise ValueError("whitespace tool name is not declared")
             call = parse_tool_call(body, self.schemas.get(name), self.notes)
             call.name = name

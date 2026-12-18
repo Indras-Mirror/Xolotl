@@ -139,5 +139,80 @@ class OnlyDeclaredTools(unittest.TestCase):
         self.assertEqual(calls(evs), [])
 
 
+class ForwardUndeclared(unittest.TestCase):
+    """The opt-in "forward_undeclared_tool_calls": a call for an undeclared name goes to the client as a call
+    (the client answers "No tool named X" and the model recovers) instead of dying as text in the answer."""
+
+    def test_an_undeclared_name_becomes_a_call_when_forwarding(self):
+        raw = body("<function=exec_command>", "command", "ls")
+        for width in (0, 1, 3, 9):
+            with self.subTest(width=width):
+                evs, p = run("I will run.\n" + raw, width, tools=TOOLS, forward_undeclared=True)
+                self.assertEqual(calls(evs), [("exec_command", {"command": "ls"})])
+                self.assertEqual(text(evs), "I will run.")   # the newline before the call is eaten, as for declared calls
+                self.assertEqual((p.unread, p.forwarded), (1, 1))
+                self.assertEqual(p.unread_names, [])       # not demoted: nothing belongs on the client's rejected list
+                self.assertEqual(p.forwarded_names, ["exec_command"])
+
+    def test_off_by_default_stays_text(self):
+        raw = body("<function=exec_command>", "command", "ls")
+        evs, p = run(raw, 4, tools=TOOLS)
+        self.assertEqual((calls(evs), text(evs), p.unread), ([], raw, 1))
+        self.assertEqual(p.forwarded, 0)
+
+    def test_no_tools_declared_is_still_text(self):
+        raw = body("<function=search>", "q", "2+2")
+        evs, p = run(raw, 3, tools=None, declared_only=True, forward_undeclared=True)
+        self.assertEqual((calls(evs), text(evs), p.forwarded), ([], raw, 0))
+        evs, p = run(raw, 3, tools=[], declared_only=True, forward_undeclared=True)
+        self.assertEqual((calls(evs), text(evs), p.forwarded), ([], raw, 0))
+
+    def test_declared_calls_are_untouched_by_the_flag(self):
+        raw = "Let me run.\n" + body("<function=shell>", "cmd", "ls") + "\nDone."
+        for width in (0, 2, 7):
+            with self.subTest(width=width):
+                evs, p = run(raw, width, tools=TOOLS, forward_undeclared=True)
+                self.assertEqual(calls(evs), [("shell", {"cmd": "ls"})])
+                self.assertEqual((p.unread, p.forwarded), (0, 0))
+
+    def test_a_declared_and_a_forwarded_call_side_by_side(self):
+        raw = body("<function=get_indicators>", "symbol", "600076") + "\n" + body("<function=shell>", "cmd", "ls")
+        evs, p = run(raw, 5, tools=TOOLS, forward_undeclared=True)
+        self.assertEqual(calls(evs), [("get_indicators", {"symbol": 600076}), ("shell", {"cmd": "ls"})])
+        # no schema for an undeclared name: the value is JSON-decoded by the documented schemaless rule ("600076" -> int)
+        self.assertEqual((p.unread, p.forwarded), (1, 1))
+
+    def test_a_forwarded_name_can_be_streamed_and_whole_agree(self):
+        raw = body("<function=exec_command>", "command", "ls")
+        whole, _ = run(raw, 0, tools=TOOLS, forward_undeclared=True)
+        for width in (1, 2, 5, 11):
+            streamed, _ = run(raw, width, tools=TOOLS, forward_undeclared=True)
+            self.assertEqual(calls(streamed), calls(whole))
+            self.assertEqual(text(streamed), text(whole))
+
+    def test_a_whitespace_spelling_of_an_undeclared_name_is_forwarded_too(self):
+        # review nit: `<function= exec_command >` died silently AND uncounted before the gate; with the flag it is forwarded
+        raw = body("<function= exec_command >", "command", "ls")
+        whole, p = run(raw, 0, tools=TOOLS, forward_undeclared=True)
+        self.assertEqual(calls(whole), [("exec_command", {"command": "ls"})])
+        self.assertEqual((p.unread, p.forwarded, p.forwarded_names), (1, 1, ["exec_command"]))
+        for width in (1, 3, 11):
+            streamed, _ = run(raw, width, tools=TOOLS, forward_undeclared=True)
+            self.assertEqual(calls(streamed), calls(whole))
+            self.assertEqual(text(streamed), text(whole))
+
+    def test_a_whitespace_spelling_off_is_unchanged_uncounted_text(self):
+        # the off path stays byte-identical to 058f3f51: the drifted spelling is text and nothing counts it
+        raw = body("<function= exec_command >", "command", "ls")
+        evs, p = run(raw, 4, tools=TOOLS)
+        self.assertEqual((calls(evs), text(evs), p.unread, p.forwarded), ([], raw, 0, 0))
+
+    def test_a_whitespace_spelling_of_a_declared_name_is_still_normalized(self):
+        raw = body("<function= shell >", "cmd", "ls")
+        evs, p = run(raw, 3, tools=TOOLS, forward_undeclared=True)
+        self.assertEqual(calls(evs), [("shell", {"cmd": "ls"})])
+        self.assertEqual((p.unread, p.forwarded), (0, 0))
+
+
 if __name__ == "__main__":
     unittest.main()
