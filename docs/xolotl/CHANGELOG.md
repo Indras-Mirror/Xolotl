@@ -4,6 +4,18 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## December 2026
 
+- **18 Dec** - `STRATA_ROUTE_FUSE=1` routes as the stock chain again (#210) : the fused DS4.1 router took softplus as
+  `logf(1 + expf(x))` while llama.cpp's `op_softplus` became `log1pf(expf(x))` (74bca3950, inside our pin), so the fused
+  op drifted from the stock router on every GPU (57 % of router logits in [-12, 12] gave a different score under
+  `-use_fast_math`, up to 1 % relative, worst for negative logits) - enough to flip near-tie expert picks.  One line in the
+  ggml patch.  Default (fuse off) unchanged.  Credit @Adamyno (traced the logit drift to ROUTE_FUSE on sm_75).
+
+- **18 Dec** - RTX 20 (sm_75) builds the whole tree (#209) : m16n8k16 MMAs become two m16n8k8 on Turing
+  (`exl3_gemv.cu`, `dense_kernels.cu`, `inkling_fused.cu`; bit-identical on a test tile), cp.async becomes a plain copy,
+  and the dense flash attention turns itself off where a block cannot opt in to 99 KB of shared memory
+  (`STRATA_DENSE_TC_ATTN=1` forces it).  Q2_K Engram tables in both DS4.1 readers (#211).  macOS: `MADV_HUGEPAGE`
+  guarded in layer.cpp.  Credit @Adamyno (the sm_75 report and the Q2_K reader).
+
 - **17 Dec** - Inkling serve: a thinking block after the answer is reasoning, and the budget bounds it : Inkling is
   looped and writes more than one thinking block; after answer text began, a later block reached the client as answer
   text (a 401K live session saw a 5,270-token deliberation dumped into the answer and cancelled).  Every thinking
