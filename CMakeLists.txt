@@ -2503,6 +2503,18 @@ if(STRATA_NATIVE_EXPERTS)
     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_iq4_w4a8.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
                 src/prefill/mmq_nvfp4_w4a8.cu src/prefill/mmq_mxfp4_w4a8.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
+    if(_strata_mmq_iq1m)
+      # MSVC: the overlay quantize.cu and ggml-cuda both define quantize_mmq_q8_1_cuda and its siblings. The MSVC
+      # link resolved ggml-cuda's copies (no IQ1_M), so the first prompt with IQ1_M experts in MMQ aborted at mmq.cuh.
+      # Inside strata_mmq the overlay's copies get their own names, so moe_mmq.cu always reaches the IQ1_M-aware
+      # quantizer. Rename every function the overlay defines, or the linker pulls its object and hits LNK2005.
+      target_compile_definitions(strata_mmq PRIVATE
+          quantize_mmq_q8_1_cuda=strata_iq1m_quantize_mmq_q8_1_cuda
+          quantize_row_q8_1_cuda=strata_iq1m_quantize_row_q8_1_cuda
+          quantize_mmq_fp4_cuda=strata_iq1m_quantize_mmq_fp4_cuda
+          quantize_scatter_mmq_q8_1_cuda=strata_iq1m_quantize_scatter_mmq_q8_1_cuda
+          quantize_scatter_mmq_fp4_cuda=strata_iq1m_quantize_scatter_mmq_fp4_cuda)
+    endif()
     if(STRATA_EXPERIMENTAL_SM60 AND NOT STRATA_HIP_GFX906)
       # GP100 (sm_60): a resident layer's experts weight-stationary, one launch per product (moe_ws.hpp; opt-in at
       # run time, STRATA_MMQ_WS=1, and only where every visible GPU is cc 6.0)
