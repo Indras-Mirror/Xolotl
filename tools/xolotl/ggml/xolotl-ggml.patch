@@ -1356,7 +1356,7 @@ index 101afeba2..0d82fd73b 100644
 +    ggml_cuda_pdl_sync();
 +    if (c < ncols) {
 +        const float xv = x[row * sx + c];
-+        const float sp = (xv > 20.0f) ? xv : logf(1.0f + expf(xv));
++        const float sp = (xv > 20.0f) ? xv : log1pf(expf(xv));   // = op_softplus (llama.cpp 74bca3950), #210
 +        const float s  = sqrtf(sp);
 +        const float v  = (s + bias0) + bias1;
 +        const unsigned u = __float_as_uint(v);
