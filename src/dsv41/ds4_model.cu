@@ -2910,6 +2910,8 @@ struct Model::Impl {
                     fmt = 1;
                 } else if (tw->dtype == "IQ4_NL") {
                     fmt = 2;
+                } else if (tw->dtype == "Q2_K") {
+                    fmt = 4;
                 } else if (pk.get("layers." + id + ".engram.embed.scale") != nullptr) {
                     fmt = 3;   // (an old pack: FP8 codes in one tensor, their E8M0 scales in another)
                 } else {
@@ -2921,6 +2923,11 @@ struct Model::Impl {
                 }
                 if (fmt == 1 && pk.eg_hd % 256 != 0) {
                     err = "Engram layer " + id + ": Q6_K rows of " + std::to_string(pk.eg_hd) +
+                          " values (not whole superblocks of 256)";
+                    return false;
+                }
+                if (fmt == 4 && pk.eg_hd % 256 != 0) {
+                    err = "Engram layer " + id + ": Q2_K rows of " + std::to_string(pk.eg_hd) +
                           " values (not whole superblocks of 256)";
                     return false;
                 }
@@ -6279,6 +6286,7 @@ sa.beta_l = g.situ_beta_l;
         const int fmt = eg_fmt[(size_t) li];
         const bool mx8 = fmt == 0;   // (a GGUF: the scales between the codes, one per 32)
         const bool q6k = fmt == 1;   // (a GGUF: one Q6_K superblock a 256 values, its scales inside)
+        const bool q2k = fmt == 4;   // (a GGUF: one Q2_K superblock a 256 values, its scales and mins inside)
         const bool iq4 = fmt == 2;   // (a GGUF: 18-byte blocks a 32 values, d and 16 nibble bytes, no scales)
         std::unordered_map<uint64_t, int> first;   // a row this batch reads already -> its read
         int64_t hits = 0;
@@ -6329,8 +6337,8 @@ sa.beta_l = g.situ_beta_l;
                             r.mx8 = true;
                             r.n = (uint32_t) (hd / 32 * 33);
                             r.off = tw->off + (uint64_t) id * r.n;
-                        } else if (q6k || iq4) {   // (into the row's code bytes; its scale bytes unused)
-                            r.n = (uint32_t) (q6k ? hd / 256 * 210 : hd / 32 * 18);
+                        } else if (q6k || iq4 || q2k) {   // (into the row's code bytes; its scale bytes unused)
+                            r.n = (uint32_t) (q6k ? hd / 256 * 210 : q2k ? hd / 256 * 84 : hd / 32 * 18);
                             r.off = tw->off + (uint64_t) id * r.n;
                         } else {
                             r.n = (uint32_t) hd;
