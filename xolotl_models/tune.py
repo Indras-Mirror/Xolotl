@@ -24,7 +24,12 @@ opts keys:
     True/"*" to turn every extra off), sparse (Inkling --kv-sparse cells), pack (Qwen4 pack dir), engram
     ((l1, l14) or (l1, l14, hot) absolute paths for DeepSeek external Engram tables), routes (ERNIE routes.bin),
     companion (Hy4 second shard), draft_vocab (dense draft vocab), mmproj (QFN vision projector), python
-    (DeepSeek vision sidecar interpreter)
+    (DeepSeek vision sidecar interpreter), min_ctx (floor for a ctx cut; default MIN_CTX = 65536)
+
+Fit order when memory is short (every engine rule): (a) max context with the default KV fully in VRAM; (b) newer /
+    cheaper KV from kv_options; (c) KV residency/streaming where the engine supports it (Inkling --kv-vram on any
+    card class, strata --kv-resident, dense --kv-resident); (d) only then shrink ctx in steps, never below MIN_CTX
+    unless opts["min_ctx"] lowers it.  Below the floor the return is (None, [reason naming what to free]).
 
 Measured KV sizes live in catalog.json `tuning.kv_bytes_per_token` with a `kv_basis` note per model (derived from
 docs/INKLING.md, docs/LFM3.md, docs/QWEN4.md, docs/QFN_SPEED.md, setup.py UD_FIT_KV_BYTES and the xol-* wrapper
@@ -51,7 +56,7 @@ ENGINE_EXE = {
     "hy4": "xolotl-hy4",
     "ernie": "ernie_generate",
 }
-DEFAULT_MIN_CTX = 8192
+MIN_CTX = 65536
 
 
 class TuneError(RuntimeError):
@@ -122,22 +127,80 @@ def _preference(kv: str, tuning: dict, kv_override: bool) -> list[str]:
     return [kv] + cheaper
 
 
-def _pick_ctx(desired: int, min_ctx: int, max_ctx: int, step: int, fits) -> int | None:
-    """The largest ctx <= desired that fits: desired, then halves (rounded to step), down to min_ctx."""
-    ctx = min(max_ctx, int(desired))
-    ctx = _round_ctx(ctx, step)
-    if ctx < min_ctx:
-        ctx = min_ctx
-    while True:
-        if fits(ctx):
-            return ctx
-        if ctx <= min_ctx:
-            return None
-        nxt = max(min_ctx, ctx // 2)
-        nxt = _round_ctx(nxt, step)
+def _min_ctx(opts: dict, desired: int) -> int:
+    """The context floor: MIN_CTX (65536), or opts["min_ctx"], never above the desired context."""
+    if opts.get("min_ctx") is not None:
+        floor = int(opts["min_ctx"])
+    else:
+        floor = MIN_CTX
+    return max(1, min(floor, int(desired)))
+
+
+def _fit_ctx(desired: int, ctx_max: int, step: int, opts: dict, kvs: list[str],
+             fits_full, fits_res=None) -> tuple[int, str, str] | None:
+    """Pick (ctx, kv, mode) by the shared fit order.
+
+    kvs is in preference order (default KV first, then cheaper options).  At the desired context: (a) the default
+    KV fully in VRAM, (b) a cheaper KV fully in VRAM, (c) KV residency/streaming (fits_res).  Only when none fit,
+    shrink the context in halving steps (never below the floor) and repeat the same order."""
+    target = _round_ctx(min(int(ctx_max), int(desired)), step)
+    floor = _min_ctx(opts, target)
+
+    def try_at(ctx: int):
+        for kv in kvs:
+            if fits_full(ctx, kv):
+                return ctx, kv, "full"
+        if fits_res is not None:
+            for kv in kvs:
+                if fits_res(ctx, kv):
+                    return ctx, kv, "res"
+        return None
+
+    got = try_at(target)
+    if got is not None:
+        return got
+    ctx = target
+    while ctx > floor:
+        nxt = _round_ctx(max(floor, ctx // 2), step)
         if nxt >= ctx:
-            nxt = max(min_ctx, ctx - step)
+            nxt = max(floor, ctx - step)
+        if nxt >= ctx:
+            break
         ctx = nxt
+        got = try_at(ctx)
+        if got is not None:
+            return got
+    return None
+
+
+def _dense_resident(ctx: int, kb: int, free_vram: float, weights: float, overhead: float,
+                    extras_vram: float, ram_room_gb: float | None, cap: int,
+                    attn_layers: int, mtp_layers: int) -> int | None:
+    """Largest per-head KV cell count <= cap that fits VRAM for xolotl-dense --kv-resident N.
+
+    The MTP block's own cache stays whole in VRAM; only the trunk attention layers spill the cells past N.
+    Returns None when not even 8192 (or ctx) cells fit or the spilled host part exceeds RAM."""
+    total_layers = attn_layers + mtp_layers
+    if total_layers <= 0 or attn_layers <= 0:
+        return None
+    trunk_frac = attn_layers / total_layers
+    mtp_bytes = ctx * kb * (mtp_layers / total_layers)
+    room = (free_vram - weights - overhead - extras_vram) * GIB - mtp_bytes
+    per_cell = kb * trunk_frac
+    if room <= 0 or per_cell <= 0:
+        return None
+    n_max = min(ctx, cap, int(room // per_cell))
+    min_res = min(8192, ctx)
+    if n_max < min_res:
+        return None
+    n = n_max if n_max >= ctx else (n_max // 4096) * 4096
+    if ram_room_gb is not None:
+        need_n = ctx - int(ram_room_gb * GIB // per_cell)
+        if n < need_n:
+            n = ctx if need_n >= ctx else ((need_n + 4095) // 4096) * 4096
+    if n < min_res or n > n_max:
+        return None
+    return min(n, ctx)
 
 
 # --- extra / template resolution ---------------------------------------------------------------------------------------
@@ -165,8 +228,9 @@ def explain(plan: dict) -> str:
     vram_s = f"{vram:g} GB card, {free:.1f} GB free" if isinstance(vram, (int, float)) and isinstance(free, (int, float)) \
         else f"{vram} GB card"
     s = f"context {_fmt_ctx(int(plan['ctx']))} ({name} {vram_s}) - KV {plan['kv']}"
-    if plan.get("kv_vram"):
-        s += f" ({int(plan['kv_vram']) // 1024}K resident)"
+    kv_vram = plan.get("kv_vram")
+    if kv_vram and int(kv_vram) < int(plan["ctx"]):
+        s += f", {int(kv_vram) // 1024}K on the card, rest in RAM"
     if plan.get("arena_gib"):
         s += f" - arena {plan['arena_gib']} GiB"
     for e in plan.get("extras") or []:
@@ -185,10 +249,11 @@ def _rule_ds41(r, t, per, opts):
     extras_ram = r["extras_ram"]
     ctx_max = t["max_ctx"]
     step = t.get("ctx_step", 256)
-    min_ctx = t.get("min_ctx", 1024)
     desired = opts.get("ctx") or per.get("ctx") or ctx_max
-    kv = opts.get("kv") or per.get("kv") or t["kv_default"]
-    kv_bytes = t["kv_bytes_per_token"][kv]
+    kv_explicit = opts.get("kv") is not None
+    kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
+    kvs = _preference(kv0, t, kv_explicit)
+    kv_bytes = t["kv_bytes_per_token"]
     vram_base = float(t.get("vram_base_gb", 5.0))
     margin = float(t.get("vram_margin_gb", 1.5))
     ram_overhead = float(t.get("ram_overhead_gb", 12.0))
@@ -206,19 +271,20 @@ def _rule_ds41(r, t, per, opts):
             lines.append(f"arena {new_arena} GiB (reduced from {arena}: {free_ram:.1f} GB RAM free)")
             arena = new_arena
 
-    def need_vram(ctx: int) -> float:
-        return vram_base + ctx * kv_bytes / GIB + margin + extras_vram
+    def need_vram(ctx: int, kv: str | None = None) -> float:
+        return vram_base + ctx * kv_bytes[kv or kv0] / GIB + margin + extras_vram
 
-    def fits(ctx: int) -> bool:
-        return need_vram(ctx) <= free_vram
-
-    ctx = _pick_ctx(desired, min_ctx, max_ctx := ctx_max, step, fits)
-    if ctx is None:
+    target = _round_ctx(min(ctx_max, int(desired)), step)
+    floor = _min_ctx(opts, target)
+    got = _fit_ctx(desired, ctx_max, step, opts, kvs, lambda c, k: need_vram(c, k) <= free_vram)
+    if got is None:
+        need = need_vram(floor)
         raise _NoFit(
-            f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; "
-            f"{t.get('vram_margin_gb', 1.5):g} GB margin + {vram_base:g} GB working set + KV needs "
-            f"{need_vram(min_ctx):.1f} GB (free the card or lower ctx)")
-    if ctx < min(max_ctx, _round_ctx(int(desired), step)):
+            f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; DS4.1 needs ~{need:.1f} GB at the "
+            f"{_fmt_ctx(floor)} minimum context ({vram_base:g} GB working set + {margin:g} GB margin + KV); "
+            f"free ~{max(0.0, need - free_vram):.1f} GB or lower opts['min_ctx']")
+    ctx, kv, _ = got
+    if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
 
     engram = opts.get("engram")
@@ -278,7 +344,7 @@ def _rule_ds41(r, t, per, opts):
         "args": args, "env": env, "extra_config": cfg,
         "plan": {"ctx": ctx, "kv": kv, "arena_gib": arena},
         "lines": lines,
-        "need_vram": need_vram(ctx),
+        "need_vram": need_vram(ctx, kv),
     }
 
 
@@ -290,10 +356,11 @@ def _rule_ernie(r, t, per, opts):
     extras_vram, extras_ram = r["extras_vram"], r["extras_ram"]
     ctx_max = t["max_ctx"]
     step = t.get("ctx_step", 256)
-    min_ctx = t.get("min_ctx", 8192)
     desired = opts.get("ctx") or per.get("ctx") or ctx_max
-    kv = opts.get("kv") or per.get("kv") or t["kv_default"]
-    kv_bytes = t["kv_bytes_per_token"][kv]
+    kv_explicit = opts.get("kv") is not None
+    kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
+    kvs = _preference(kv0, t, kv_explicit)
+    kv_bytes = t["kv_bytes_per_token"]
     vram_base = float(t.get("vram_base_gb", 6.0))
     ram_overhead = float(t.get("ram_overhead_gb", 16.0))
     min_arena = int(t.get("min_arena_gib", 32))
@@ -310,17 +377,21 @@ def _rule_ernie(r, t, per, opts):
             lines.append(f"arena {new_arena} GiB (reduced from {arena}: {free_ram:.1f} GB RAM free)")
             arena = new_arena
 
-    def need_vram(ctx: int) -> float:
-        return vram_base + ctx * kv_bytes / GIB + extras_vram
+    def need_vram(ctx: int, kv: str | None = None) -> float:
+        return vram_base + ctx * kv_bytes[kv or kv0] / GIB + extras_vram
 
-    def fits(ctx: int) -> bool:
-        return need_vram(ctx) <= free_vram
-
-    ctx = _pick_ctx(desired, min_ctx, ctx_max, step, fits)
-    if ctx is None:
+    target = _round_ctx(min(ctx_max, int(desired)), step)
+    floor = _min_ctx(opts, target)
+    got = _fit_ctx(desired, ctx_max, step, opts, kvs, lambda c, k: need_vram(c, k) <= free_vram)
+    if got is None:
+        need = need_vram(floor)
         raise _NoFit(
-            f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; ERNIE needs {need_vram(min_ctx):.1f} GB "
-            f"(slots cache + working set + KV)")
+            f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; ERNIE needs ~{need:.1f} GB at the "
+            f"{_fmt_ctx(floor)} minimum context (slots cache + working set + KV); free ~{max(0.0, need - free_vram):.1f} GB "
+            f"or lower opts['min_ctx']")
+    ctx, kv, _ = got
+    if ctx < target:
+        lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
 
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
     args = ["-m", gguf, "--experts", "gpu", "--cuda",
@@ -342,7 +413,7 @@ def _rule_ernie(r, t, per, opts):
                      "gpu_order": "as_given"}
     return {"args": args, "env": env, "extra_config": gpu_cfg,
             "plan": {"ctx": ctx, "kv": kv, "arena_gib": arena}, "lines": lines,
-            "need_vram": need_vram(ctx)}
+            "need_vram": need_vram(ctx, kv)}
 
 
 def _rule_hy4(r, t, per, opts):
@@ -354,19 +425,29 @@ def _rule_hy4(r, t, per, opts):
     free_ram = r["free_ram"]
     if free_ram is not None and extras_ram > free_ram:
         raise _NoFit(f"no: needs ~{extras_ram:.0f} GB RAM free; this machine has {free_ram:.1f} GB free")
+    ctx_max = t["max_ctx"]
     step = t.get("ctx_step", 256)
-    min_ctx = t.get("min_ctx", 8192)
-    desired = opts.get("ctx") or per.get("ctx") or t["max_ctx"]
-    kv = opts.get("kv") or per.get("kv") or t["kv_default"]
-    kv_bytes = t["kv_bytes_per_token"][kv]
+    desired = opts.get("ctx") or per.get("ctx") or ctx_max
+    kv_explicit = opts.get("kv") is not None
+    kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
+    kvs = _preference(kv0, t, kv_explicit)
+    kv_bytes = t["kv_bytes_per_token"]
     vram_base = float(t.get("vram_base_gb", 6.0))
 
-    def need_vram(ctx: int) -> float:
-        return vram_base + ctx * kv_bytes / GIB + extras_vram
+    def need_vram(ctx: int, kv: str | None = None) -> float:
+        return vram_base + ctx * kv_bytes[kv or kv0] / GIB + extras_vram
 
-    ctx = _pick_ctx(desired, min_ctx, t["max_ctx"], step, lambda c: need_vram(c) <= free_vram)
-    if ctx is None:
-        raise _NoFit(f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; Hy4 needs {need_vram(min_ctx):.1f} GB")
+    target = _round_ctx(min(ctx_max, int(desired)), step)
+    floor = _min_ctx(opts, target)
+    got = _fit_ctx(desired, ctx_max, step, opts, kvs, lambda c, k: need_vram(c, k) <= free_vram)
+    if got is None:
+        need = need_vram(floor)
+        raise _NoFit(f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; Hy4 needs ~{need:.1f} GB at the "
+                     f"{_fmt_ctx(floor)} minimum context; free ~{max(0.0, need - free_vram):.1f} GB")
+    ctx, kv, _ = got
+    lines: list[str] = ["manual: Hy4 needs the external companion shard Hy4-flash-Q3_K-00002-of-00002.gguf (alesha-pro/Hy4-flash-Uncensored-GGUF; pass opts['companion'])"]
+    if ctx < target:
+        lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
     companion = opts.get("companion") or _p(r["files_dir"], "Hy4-flash-Q3_K-00002-of-00002.gguf")
     args = ["--serve", "--gguf", gguf, "--gguf", str(companion),
@@ -374,7 +455,6 @@ def _rule_hy4(r, t, per, opts):
             "--spec-k", str(t.get("spec_k", 0)), "--gpus", "1"] + r["args_extra"]
     env = dict(t.get("env") or {})
     env.update(r["env_extra"])
-    lines: list[str] = ["manual: Hy4 needs the external companion shard Hy4-flash-Q3_K-00002-of-00002.gguf (alesha-pro/Hy4-flash-Uncensored-GGUF; pass opts['companion'])"]
     if helper is not None:
         env.setdefault("HY4F_TIER_DEVICE", "1")
         gpu_cfg: dict = {"gpu": [main["index"], helper["index"]], "gpu_order": "as_given"}
@@ -382,74 +462,80 @@ def _rule_hy4(r, t, per, opts):
     else:
         gpu_cfg = {"gpu": main["index"]}
     return {"args": args, "env": env, "extra_config": gpu_cfg,
-            "plan": {"ctx": ctx, "kv": kv}, "lines": lines, "need_vram": need_vram(ctx)}
+            "plan": {"ctx": ctx, "kv": kv}, "lines": lines, "need_vram": need_vram(ctx, kv)}
 
 
 def _rule_inkling(r, t, per, opts):
-    """Inkling-2-Mini (xolotl-inkling): k8v4 KV, DSpark drafter, in-engine vision; --kv-vram on 12 GB cards."""
+    """Inkling-2-Mini (xolotl-inkling): k8v4 KV, DSpark drafter, in-engine vision; --kv-vram on any card class."""
     main = r["main"]
     free_vram = float(main.get("vram_free_gb", 0))
     free_ram = r["free_ram"]
     extras_vram, extras_ram = r["extras_vram"], r["extras_ram"]
     ctx_max = t["max_ctx"]
     step = t.get("ctx_step", 256)
-    min_ctx = t.get("min_ctx", 8192)
     desired = opts.get("ctx") or per.get("ctx") or ctx_max
     kv_explicit = opts.get("kv") is not None
     kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
+    kvs = _preference(kv0, t, kv_explicit)
+    kv_bytes_map = t["kv_bytes_per_token"]
     weights = float(r["variant"]["weights_gb"])
     overhead = float(t.get("vram_overhead_gb", 0.8))
     ram_base = float(t.get("ram_base_gb", 4.0))
     is_low = r["class"] == "12"
     vision_on = r["vision"] == "in_engine"
     vision_vram = 0.6 if (vision_on and not is_low) else 0.0
-    kv_vram_cells = int(per.get("kv_vram", 32768)) if is_low else None
-    no_spill = int(per.get("no_spill_below", 0))  # ctx at or below this keeps all K/V in VRAM (no --kv-vram)
-    spill_cells = None if (kv_vram_cells and desired <= no_spill) else kv_vram_cells
+    kv_vram_cells = int(per.get("kv_vram", t.get("kv_vram", 32768)))
     lines: list[str] = []
+    target = _round_ctx(min(ctx_max, int(desired)), step)
+    floor = _min_ctx(opts, target)
+    if free_ram is not None and ram_base + extras_ram > free_ram:
+        raise _NoFit(f"no: needs ~{ram_base + extras_ram:.0f} GB RAM free; this machine has {free_ram:.1f} GB free")
 
-    chosen = None
-    for kv in _preference(kv0, t, kv_explicit):
-        kv_bytes = t["kv_bytes_per_token"][kv]
+    def need_vram(ctx: int, kv: str, resident: int | None = None) -> float:
+        kb = kv_bytes_map[kv]
+        res = min(ctx, kv_vram_cells) if resident is None else resident
+        return weights + res * kb / GIB + overhead + extras_vram + vision_vram
 
-        def resident_of(ctx: int, _spill=spill_cells) -> int:
-            return min(ctx, _spill) if _spill else ctx
+    def fits_full(ctx: int, kv: str) -> bool:
+        return need_vram(ctx, kv, ctx) <= free_vram
 
-        def need_vram(ctx: int, _kv_bytes=kv_bytes, _spill=spill_cells) -> float:
-            resident = resident_of(ctx, _spill)
-            return weights + resident * _kv_bytes / GIB + overhead + extras_vram + vision_vram
-
-        def fits(ctx: int, _kv_bytes=kv_bytes, _spill=spill_cells) -> bool:
-            resident = resident_of(ctx, _spill)
-            host = ctx - resident
-            if need_vram(ctx) > free_vram:
+    def fits_res(ctx: int, kv: str) -> bool:
+        if ctx <= kv_vram_cells:
+            return False
+        if need_vram(ctx, kv) > free_vram:
+            return False
+        if free_ram is not None:
+            host = ctx - kv_vram_cells
+            if ram_base + extras_ram + host * kv_bytes_map[kv] / GIB > free_ram:
                 return False
-            if free_ram is not None and ram_base + extras_ram + host * _kv_bytes / GIB > free_ram:
-                return False
-            return True
+        return True
 
-        ctx = _pick_ctx(desired, min_ctx, ctx_max, step, fits)
-        if ctx is not None:
-            chosen = (ctx, kv, kv_bytes)
-            break
-    if chosen is None:
-        kv_bytes = t["kv_bytes_per_token"][kv0]
-        resident = min(min_ctx, spill_cells) if spill_cells else min_ctx
-        need = weights + resident * kv_bytes / GIB + overhead + extras_vram + vision_vram
+    got = _fit_ctx(desired, ctx_max, step, opts, kvs, fits_full, fits_res)
+    if got is None:
+        kb = kv_bytes_map[kv0]
+        res = min(floor, kv_vram_cells)
+        vram_need = weights + res * kb / GIB + overhead + extras_vram + vision_vram
+        if vram_need > free_vram:
+            raise _NoFit(
+                f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; Inkling needs ~{vram_need:.1f} GB at the "
+                f"{_fmt_ctx(floor)} minimum context (weights {weights:.1f} GB + {_fmt_ctx(res)} K/V on the card + overhead); "
+                f"free ~{max(0.0, vram_need - free_vram):.1f} GB VRAM or lower opts['min_ctx']")
+        host = floor - res
+        ram_need = ram_base + extras_ram + host * kb / GIB
         raise _NoFit(
-            f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; Inkling needs ~{need:.1f} GB "
-            f"(weights {weights:.1f} GB + KV + overhead)")
-    ctx, kv, kv_bytes = chosen
-    if kv_vram_cells and ctx <= no_spill:
-        spill_cells = None
-    resident = min(ctx, spill_cells) if spill_cells else ctx
+            f"no: needs ~{ram_need:.1f} GB RAM free for the pinned K/V spill at the {_fmt_ctx(floor)} minimum context "
+            f"(this machine has {'?' if free_ram is None else f'{free_ram:.1f} GB'} free); "
+            f"free ~{max(0.0, ram_need - (free_ram or 0.0)):.1f} GB RAM or lower opts['min_ctx']")
+    ctx, kv, mode = got
+    use_kv_vram = mode == "res" and ctx > kv_vram_cells
+    resident = kv_vram_cells if use_kv_vram else ctx
     host = ctx - resident
-    if ctx < min(ctx_max, _round_ctx(int(desired), step)):
-        lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
+    if ctx < target:
+        lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM / "
+                     f"{'?' if free_ram is None else f'{free_ram:.1f} GB'} free RAM")
 
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
     args = ["--native", gguf, "--context", str(ctx), "--kv-type", kv]
-    use_kv_vram = bool(spill_cells and ctx > spill_cells)
     if use_kv_vram:
         args += ["--kv-vram", str(kv_vram_cells)]
     if opts.get("sparse"):
@@ -469,77 +555,105 @@ def _rule_inkling(r, t, per, opts):
     if vision_on:
         cfg["vision"] = {"in_engine": True, "max_tokens": 4096}
     if host > 0:
-        lines.append(f"K/V: {resident // 1024}K cells on the card + {host // 1024}K in pinned RAM (~{host * kv_bytes / GIB:.1f} GiB)")
+        lines.append(f"K/V: {resident // 1024}K cells on the card + {host // 1024}K in pinned RAM (~{host * kv_bytes_map[kv] / GIB:.1f} GiB)")
     return {"args": args, "env": env, "extra_config": cfg,
             "plan": {"ctx": ctx, "kv": kv, "kv_vram": kv_vram_cells if use_kv_vram else None},
-            "lines": lines, "need_vram": weights + resident * kv_bytes / GIB + overhead + extras_vram + vision_vram}
+            "lines": lines, "need_vram": need_vram(ctx, kv, resident)}
 
 
 def _rule_dense(r, t, per, opts):
-    """Qwen3.8-27B dense (xolotl-dense): qwen35 hybrid attention, k8v4 default (q4_0 when tight), MTP + vision."""
+    """Qwen3.8-27B dense (xolotl-dense): qwen35 hybrid attention, 256K max, k8v4 default, --kv-resident before a ctx cut."""
     main = r["main"]
     free_vram = float(main.get("vram_free_gb", 0))
     free_ram = r["free_ram"]
     extras_vram, extras_ram = r["extras_vram"], r["extras_ram"]
     ctx_max = t["max_ctx"]
     step = t.get("ctx_step", 1)
-    min_ctx = t.get("min_ctx", 16384)
     desired = opts.get("ctx") or per.get("ctx") or ctx_max
     kv_explicit = opts.get("kv") is not None
     kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
+    kvs = _preference(kv0, t, kv_explicit)
+    kv_bytes_map = t["kv_bytes_per_token"]
     weights = float(r["variant"]["weights_gb"])
     overhead = float(t.get("vram_overhead_gb", 0.9))
     ram_base = float(t.get("ram_base_gb", 6.0))
+    attn_layers = int(t.get("full_attn_layers", 16))
+    mtp_layers = int(t.get("mtp_layers", 1))
+    res_cap = int(per.get("kv_resident", t.get("kv_resident", 32768)))
     vision = r["vision"] == "sidecar"
+    vision_vram = float(r["vision_vram"]) if vision else 0.0
+    other_vram = extras_vram - vision_vram
     lines: list[str] = []
-    if free_ram is not None and ram_base + extras_ram > free_ram:
+    ram_room = None if free_ram is None else free_ram - ram_base - extras_ram
+    if ram_room is not None and ram_room < 0:
         raise _NoFit(f"no: needs ~{ram_base + extras_ram:.0f} GB RAM free; this machine has {free_ram:.1f} GB free")
+    target = _round_ctx(min(ctx_max, int(desired)), step)
+    floor = _min_ctx(opts, target)
+    total_layers = attn_layers + mtp_layers
+    trunk_frac = attn_layers / total_layers if total_layers else 1.0
 
-    chosen = None
-    target = min(ctx_max, _round_ctx(int(desired), step))
-    for kv in _preference(kv0, t, kv_explicit):
-        kv_bytes = t["kv_bytes_per_token"][kv]
-        other_vram = extras_vram - (r["vision_vram"] if vision else 0.0)
+    def vram_add(vision_gpu: bool) -> float:
+        return other_vram + (vision_vram if (vision and vision_gpu) else 0.0)
 
-        def pick(vision_gpu: bool, _kb=kv_bytes, _ov=other_vram):
-            add_vram = _ov + (r["vision_vram"] if (vision and vision_gpu) else 0.0)
+    def full_ok(ctx: int, kv: str, vision_gpu: bool) -> bool:
+        return weights + ctx * kv_bytes_map[kv] / GIB + overhead + vram_add(vision_gpu) <= free_vram
 
-            def fits(ctx: int, _kb2=_kb, _av=add_vram) -> bool:
-                return weights + ctx * _kb2 / GIB + overhead + _av <= free_vram
-
-            return _pick_ctx(desired, min_ctx, ctx_max, step, fits)
-
+    def full_fits(ctx: int, kv: str) -> bool:
         if vision:
-            c_gpu = pick(True)
-            if c_gpu == target:
-                chosen = (c_gpu, kv, kv_bytes, True)
-                break
-            c_cpu = pick(False)
-            if c_cpu is not None:
-                chosen = (c_cpu, kv, kv_bytes, False)
-                break
-            if c_gpu is not None:
-                chosen = (c_gpu, kv, kv_bytes, True)
-                break
-        else:
-            c = pick(False)
-            if c is not None:
-                chosen = (c, kv, kv_bytes, False)
-                break
-    if chosen is None:
-        kv_bytes = t["kv_bytes_per_token"][kv0]
-        need = weights + min_ctx * kv_bytes / GIB + overhead + extras_vram
-        raise _NoFit(
-            f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; the dense engine needs ~{need:.1f} GB "
-            f"(weights {weights:.1f} GB + {_fmt_ctx(min_ctx)} KV + overhead)")
-    ctx, kv, kv_bytes, vision_gpu = chosen
+            return full_ok(ctx, kv, True) or full_ok(ctx, kv, False)
+        return full_ok(ctx, kv, False)
+
+    def resident_n(ctx: int, kv: str, vision_gpu: bool) -> int | None:
+        return _dense_resident(ctx, kv_bytes_map[kv], free_vram, weights, overhead, vram_add(vision_gpu),
+                               ram_room, res_cap, attn_layers, mtp_layers)
+
+    def res_fits(ctx: int, kv: str) -> bool:
+        if vision:
+            return resident_n(ctx, kv, True) is not None or resident_n(ctx, kv, False) is not None
+        return resident_n(ctx, kv, False) is not None
+
+    got = _fit_ctx(desired, ctx_max, step, opts, kvs, full_fits, res_fits)
+    if got is None:
+        kb = kv_bytes_map[kv0]
+        vram_need = weights + floor * kb / GIB + overhead + other_vram
+        if vram_need > free_vram:
+            raise _NoFit(
+                f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; the dense engine needs ~{vram_need:.1f} GB "
+                f"at the {_fmt_ctx(floor)} minimum context (weights {weights:.1f} GB + KV + overhead); "
+                f"free ~{max(0.0, vram_need - free_vram):.1f} GB VRAM or lower opts['min_ctx']")
+        raise _NoFit(f"no: needs ~{ram_base + extras_ram:.1f} GB RAM free for the spilled K/V; "
+                     f"this machine has {'?' if free_ram is None else f'{free_ram:.1f} GB'} free")
+    ctx, kv, mode = got
+    kb = kv_bytes_map[kv]
+    if mode == "full":
+        vision_gpu = bool(vision and full_ok(ctx, kv, True))
+        resident = ctx
+        kv_vram_gib = ctx * kb / GIB
+    else:
+        vision_gpu = False
+        n = None
+        if vision:
+            n_gpu = resident_n(ctx, kv, True)
+            if n_gpu is not None:
+                vision_gpu, n = True, n_gpu
+        if n is None:
+            n = resident_n(ctx, kv, False)
+        if n is None:
+            raise TuneError("internal: dense residency result vanished after selection")
+        resident = n
+        mtp_bytes = ctx * kb * (mtp_layers / total_layers)
+        kv_vram_gib = (mtp_bytes + resident * kb * trunk_frac) / GIB
     if vision and not vision_gpu:
         lines.append("vision encoder on the CPU (no VRAM left for the tower on the GPU)")
-    if ctx < min(ctx_max, _round_ctx(int(desired), step)):
-        lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
+    if ctx < target:
+        lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM / "
+                     f"{'?' if free_ram is None else f'{free_ram:.1f} GB'} free RAM")
 
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
-    args = ["--native", gguf, "--context", str(ctx), "--kv", kv] + r["args_extra"]
+    args = ["--native", gguf, "--context", str(ctx), "--kv", kv]
+    if resident < ctx:
+        args += ["--kv-resident", str(resident)]
+    args += r["args_extra"]
     if "mtp" in r["extras_on_ids"] and opts.get("draft_vocab"):
         args += ["--draft-vocab", str(opts["draft_vocab"])]
     else:
@@ -553,48 +667,49 @@ def _rule_dense(r, t, per, opts):
         cfg["vision"] = {"exe": opts.get("vision_exe") or str(Path(r["engine_dir"]) / "strata-vision"),
                          "mmproj": r["vision_mmproj_path"], "model": gguf,
                          "gpu": bool(vision_gpu), "max_tokens": 6144}
-    need_vram = weights + ctx * kv_bytes / GIB + overhead + (extras_vram if vision_gpu else extras_vram - (r["vision_vram"] if vision else 0.0))
+    need_vram = weights + kv_vram_gib + overhead + vram_add(vision_gpu)
     return {"args": args, "env": env, "extra_config": cfg,
-            "plan": {"ctx": ctx, "kv": kv}, "lines": lines, "need_vram": need_vram}
+            "plan": {"ctx": ctx, "kv": kv, "kv_vram": resident if resident < ctx else None},
+            "lines": lines, "need_vram": need_vram}
 
 
 def _rule_lfm3(r, t, per, opts):
-    """LFM3-Omni-2B (xolotl-lfm3 + vision/speech helpers): 32K context, tiny."""
+    """LFM3-Omni-2B (xolotl-lfm3 + vision/speech helpers): 128K max context, k8v4 KV default, tiny."""
     main = r["main"]
     free_vram = float(main.get("vram_free_gb", 0))
     free_ram = r["free_ram"]
     extras_vram, extras_ram = r["extras_vram"], r["extras_ram"]
     ctx_max = t["max_ctx"]
     step = t.get("ctx_step", 256)
-    min_ctx = t.get("min_ctx", 4096)
     desired = opts.get("ctx") or per.get("ctx") or ctx_max
     kv_explicit = opts.get("kv") is not None
     kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
+    kvs = _preference(kv0, t, kv_explicit)
+    kv_bytes_map = t["kv_bytes_per_token"]
     weights = float(r["variant"]["weights_gb"])
     overhead = float(t.get("vram_overhead_gb", 0.5))
     ram_base = float(t.get("ram_base_gb", 2.0))
     if free_ram is not None and ram_base + extras_ram > free_ram:
         raise _NoFit(f"no: needs ~{ram_base + extras_ram:.0f} GB RAM free; this machine has {free_ram:.1f} GB free")
-    chosen = None
-    for kv in _preference(kv0, t, kv_explicit):
-        kv_bytes = t["kv_bytes_per_token"][kv]
+    target = _round_ctx(min(ctx_max, int(desired)), step)
+    floor = _min_ctx(opts, target)
 
-        def fits(ctx: int, _kb=kv_bytes) -> bool:
-            return weights + ctx * _kb / GIB + overhead + extras_vram <= free_vram
+    def need_vram(ctx: int, kv: str) -> float:
+        return weights + ctx * kv_bytes_map[kv] / GIB + overhead + extras_vram
 
-        ctx = _pick_ctx(desired, min_ctx, ctx_max, step, fits)
-        if ctx is not None:
-            chosen = (ctx, kv, kv_bytes)
-            break
-    if chosen is None:
-        kv_bytes = t["kv_bytes_per_token"][kv0]
+    got = _fit_ctx(desired, ctx_max, step, opts, kvs, lambda c, k: need_vram(c, k) <= free_vram)
+    if got is None:
+        need = need_vram(floor, kv0)
         raise _NoFit(
-            f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; LFM3 needs "
-            f"~{weights + min_ctx * kv_bytes / GIB + overhead + extras_vram:.1f} GB")
-    ctx, kv, kv_bytes = chosen
+            f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; LFM3 needs ~{need:.1f} GB at the "
+            f"{_fmt_ctx(floor)} minimum context; free ~{max(0.0, need - free_vram):.1f} GB or lower opts['min_ctx']")
+    ctx, kv, _ = got
+    lines: list[str] = []
+    if ctx < target:
+        lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
     vision = r["vision"] == "lfm3"
-    args = ["--native", gguf, "--context", str(ctx), "--ubatch", str(t.get("ubatch", 512))]
+    args = ["--native", gguf, "--context", str(ctx), "--kv-type", kv, "--ubatch", str(t.get("ubatch", 512))]
     if vision:
         args += ["--speech-exe", opts.get("speech_exe") or str(Path(r["engine_dir"]) / "xolotl-lfm3-speech")]
     args += r["args_extra"]
@@ -605,7 +720,7 @@ def _rule_lfm3(r, t, per, opts):
         cfg["vision"] = {"exe": opts.get("vision_exe") or str(Path(r["engine_dir"]) / "xolotl-lfm3-vision"),
                          "mmproj": r["vision_mmproj_path"], "model": gguf, "gpu": True, "av": True}
     return {"args": args, "env": env, "extra_config": cfg, "plan": {"ctx": ctx, "kv": kv},
-            "lines": [], "need_vram": weights + ctx * kv_bytes / GIB + overhead + extras_vram}
+            "lines": lines, "need_vram": need_vram(ctx, kv)}
 
 
 def _rule_glimmer(r, t, per, opts):
@@ -615,20 +730,29 @@ def _rule_glimmer(r, t, per, opts):
     extras_vram = r["extras_vram"]
     ctx_max = t["max_ctx"]
     step = t.get("ctx_step", 256)
-    min_ctx = t.get("min_ctx", 8192)
     desired = opts.get("ctx") or per.get("ctx") or ctx_max
-    kv = opts.get("kv") or per.get("kv") or t["kv_default"]
-    kv_bytes = t["kv_bytes_per_token"][kv]
+    kv_explicit = opts.get("kv") is not None
+    kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
+    kvs = _preference(kv0, t, kv_explicit)
+    kv_bytes_map = t["kv_bytes_per_token"]
     weights = float(r["variant"].get("weights_gb", 16.0))
     overhead = float(t.get("vram_overhead_gb", 0.8))
+    target = _round_ctx(min(ctx_max, int(desired)), step)
+    floor = _min_ctx(opts, target)
 
-    def fits(ctx: int) -> bool:
-        return weights + ctx * kv_bytes / GIB + overhead + extras_vram <= free_vram
+    def need_vram(ctx: int, kv: str) -> float:
+        return weights + ctx * kv_bytes_map[kv] / GIB + overhead + extras_vram
 
-    ctx = _pick_ctx(desired, min_ctx, ctx_max, step, fits)
-    if ctx is None:
+    got = _fit_ctx(desired, ctx_max, step, opts, kvs, lambda c, k: need_vram(c, k) <= free_vram)
+    if got is None:
+        need = need_vram(floor, kv0)
         raise _NoFit(f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; Glimmer needs "
-                     f"~{weights + min_ctx * kv_bytes / GIB + overhead:.1f} GB")
+                     f"~{need:.1f} GB at the {_fmt_ctx(floor)} minimum context; free ~{max(0.0, need - free_vram):.1f} GB "
+                     f"or lower opts['min_ctx']")
+    ctx, kv, _ = got
+    lines: list[str] = []
+    if ctx < target:
+        lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
     args = ["--native", gguf, "--context", str(ctx), "--kv-type", kv] + r["args_extra"]
     env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
@@ -638,7 +762,7 @@ def _rule_glimmer(r, t, per, opts):
         cfg["vision"] = {"exe": opts.get("vision_exe") or str(Path(r["engine_dir"]) / "xolotl-glimmer-vision"),
                          "mmproj": r["vision_mmproj_path"], "model": gguf, "gpu": False}
     return {"args": args, "env": env, "extra_config": cfg, "plan": {"ctx": ctx, "kv": kv},
-            "lines": [], "need_vram": weights + ctx * kv_bytes / GIB + overhead}
+            "lines": lines, "need_vram": need_vram(ctx, kv)}
 
 
 def _rule_strata(r, t, per, opts):
@@ -650,50 +774,54 @@ def _rule_strata(r, t, per, opts):
     extras_vram, extras_ram = r["extras_vram"], r["extras_ram"]
     ctx_max = t["max_ctx"]
     step = t.get("ctx_step", 1)
-    min_ctx = t.get("min_ctx", 32768)
     desired = opts.get("ctx") or per.get("ctx") or ctx_max
     kv_explicit = opts.get("kv") is not None
     kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
+    kvs = _preference(kv0, t, kv_explicit)
+    kv_bytes_map = t["kv_bytes_per_token"]
     weights = float(r["variant"]["weights_gb"])
     overhead = float(t.get("vram_overhead_gb", 0.7))
     ram_base = float(t.get("ram_base_gb", 12.0))
-    resident_cap = int(per.get("kv_resident", 32768))
+    resident_cap = int(per.get("kv_resident", t.get("kv_resident", 32768)))
     lines: list[str] = []
     if free_ram is not None and ram_base + extras_ram > free_ram:
         raise _NoFit(f"no: needs ~{ram_base + extras_ram:.0f} GB RAM free; this machine has {free_ram:.1f} GB free")
+    target = _round_ctx(min(ctx_max, int(desired)), step)
+    floor = _min_ctx(opts, target)
 
-    chosen = None
-    for kv in _preference(kv0, t, kv_explicit):
-        kv_bytes = t["kv_bytes_per_token"][kv]
+    def need_vram_at(ctx: int, kv: str) -> float:
+        resident = min(ctx, resident_cap)
+        return weights + resident * kv_bytes_map[kv] / GIB + overhead + extras_vram
 
-        def need_vram_at(ctx: int, _kb=kv_bytes) -> float:
-            resident = min(ctx, resident_cap)
-            return weights + resident * _kb / GIB + overhead + extras_vram
-
-        def fits(ctx: int, _kb=kv_bytes) -> bool:
-            resident = min(ctx, resident_cap)
-            if need_vram_at(ctx) > free_vram:
+    def fits(ctx: int, kv: str) -> bool:
+        resident = min(ctx, resident_cap)
+        if need_vram_at(ctx, kv) > free_vram:
+            return False
+        if free_ram is not None:
+            host = (ctx - resident) * kv_bytes_map[kv] / GIB
+            if ram_base + extras_ram + host > free_ram:
                 return False
-            if free_ram is not None:
-                host = (ctx - resident) * _kb / GIB
-                if ram_base + extras_ram + host > free_ram:
-                    return False
-            return True
+        return True
 
-        ctx = _pick_ctx(desired, min_ctx, ctx_max, step, fits)
-        if ctx is not None:
-            chosen = (ctx, kv, kv_bytes)
-            break
-    if chosen is None:
-        kv_bytes = t["kv_bytes_per_token"][kv0]
+    got = _fit_ctx(desired, ctx_max, step, opts, kvs, fits)
+    if got is None:
+        kb = kv_bytes_map[kv0]
+        res = min(floor, resident_cap)
+        vram_need = weights + res * kb / GIB + overhead + extras_vram
+        if vram_need > free_vram:
+            raise _NoFit(
+                f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; the {layout} engine needs ~{vram_need:.1f} GB "
+                f"VRAM at the {_fmt_ctx(floor)} minimum context; free ~{max(0.0, vram_need - free_vram):.1f} GB or lower opts['min_ctx']")
+        ram_need = ram_base + extras_ram + (floor - res) * kb / GIB
         raise _NoFit(
-            f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free / {free_ram if free_ram is None else round(free_ram, 1)} GB RAM free; "
-            f"the {layout} engine needs ~{weights + min(min_ctx, resident_cap) * kv_bytes / GIB + overhead + extras_vram:.1f} GB VRAM "
-            f"and ~{ram_base + extras_ram:.0f} GB RAM")
-    ctx, kv, kv_bytes = chosen
+            f"no: needs ~{ram_need:.1f} GB RAM free for the pinned K/V spill at the {_fmt_ctx(floor)} minimum context "
+            f"(this machine has {'?' if free_ram is None else f'{free_ram:.1f} GB'} free); "
+            f"free ~{max(0.0, ram_need - (free_ram or 0.0)):.1f} GB RAM or lower opts['min_ctx']")
+    ctx, kv, _ = got
+    kv_bytes = kv_bytes_map[kv]
     resident = min(ctx, resident_cap)
     host = ctx - resident
-    if ctx < min(ctx_max, _round_ctx(int(desired), step)):
+    if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM / "
                      f"{'?' if free_ram is None else f'{free_ram:.1f} GB'} free RAM")
 
@@ -740,7 +868,8 @@ def _rule_strata(r, t, per, opts):
         lines.append(f"K/V: {resident // 1024}K cells in VRAM + {host // 1024}K streaming from pinned RAM (~{host * kv_bytes / GIB:.1f} GiB)")
     need_vram = weights + resident * kv_bytes / GIB + overhead + extras_vram
     return {"args": args, "env": env, "extra_config": cfg,
-            "plan": {"ctx": ctx, "kv": kv}, "lines": lines, "need_vram": need_vram}
+            "plan": {"ctx": ctx, "kv": kv, "kv_vram": resident if host > 0 else None},
+            "lines": lines, "need_vram": need_vram}
 
 
 _RULES = {
@@ -1011,6 +1140,8 @@ def _run_config(model: dict, variant: dict | None, files_dir: str | os.PathLike,
     summary += lines
     if tuning.get("tokenizer_note"):
         summary.append(f"tokenizer: {tuning['tokenizer_note']} (expected at {cfg['tokenizer']})")
+    if tuning.get("ctx_note"):
+        summary.append(f"context note: {tuning['ctx_note']}")
     if engine == "ds41" and not opts.get("engram") and isinstance(tuning.get("engram"), dict) and tuning["engram"].get("external"):
         summary.append("engram: external tables required - see the repo README / tune opts['engram']=(l1, l14)")
     summary.append(f"fit: ~{result['need_vram']:.1f} GiB VRAM needed of {main.get('vram_free_gb')} GB free on "

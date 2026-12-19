@@ -122,7 +122,7 @@ class TuneBase(unittest.TestCase):
             kvis = _arg(args, "--kv-vram")
             kvis = int(kvis) if kvis is not None else None
             resident = min(ctx, kvis) if kvis else ctx
-            low = kvis is not None
+            low = hw.card_class(card["vram_total_gb"]) == "12"
             vision_vram = 0.6 if (cfg.get("vision", {}).get("in_engine") and not low) else 0.0
             need = weights + resident * kb / GIB + t["vram_overhead_gb"] + extras_vram + vision_vram
             self.assertLessEqual(need, free_vram + 1e-6, msg)
@@ -132,11 +132,25 @@ class TuneBase(unittest.TestCase):
             ctx = int(_arg(args, "--context"))
             kv = _arg(args, "--kv")
             kb = t["kv_bytes_per_token"][kv]
+            res_arg = _arg(args, "--kv-resident")
+            resident = int(res_arg) if res_arg is not None else ctx
+            attn = int(t.get("full_attn_layers", 16))
+            mtp = int(t.get("mtp_layers", 1))
+            total = attn + mtp
+            trunk_frac, mtp_frac = attn / total, mtp / total
+            if res_arg is None:
+                kv_vram = ctx * kb / GIB
+                host = 0.0
+            else:
+                self.assertLess(resident, ctx, msg)
+                frac = resident / ctx
+                kv_vram = ctx * kb * (mtp_frac + trunk_frac * frac) / GIB
+                host = ctx * kb * trunk_frac * (1.0 - frac) / GIB
             vgpu = bool(cfg.get("vision", {}).get("gpu"))
             add = extras_vram if vgpu else extras_vram - vision_extra_vram
-            need = weights + ctx * kb / GIB + t["vram_overhead_gb"] + add
+            need = weights + kv_vram + t["vram_overhead_gb"] + add
             self.assertLessEqual(need, free_vram + 1e-6, msg)
-            self.assertLessEqual(t["ram_base_gb"] + extras_ram, free_ram + 1e-6, msg)
+            self.assertLessEqual(t["ram_base_gb"] + extras_ram + host, free_ram + 1e-6, msg)
         elif engine == "lfm3":
             ctx = int(_arg(args, "--context"))
             kv = t["kv_default"]
@@ -309,16 +323,36 @@ class InklingTuneTests(TuneBase):
         self.assertEqual(_arg(cfg["args"], "--kv-vram"), "32768")
         self.assertIn("3060", lines[0])
 
-    def test_ctx_reduced_when_vram_busy(self):
+    def test_busy_card_keeps_512k_via_kv_vram(self):
+        """A busy 24 GB card (16 GB free) keeps 512K on Inkling via --kv-vram instead of cutting ctx."""
         v = catalog.default_variant(self.model("inkling"))
         busy = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0, free=16.0)])
         cfg, lines = self.run_cfg("inkling", busy)
         self.assertIsNotNone(cfg)
-        ctx = int(_arg(cfg["args"], "--context"))
-        self.assertLess(ctx, 524288)
-        self.assertGreaterEqual(ctx, 8192)
-        self.assertTrue(any("context reduced" in line for line in lines))
+        args = cfg["args"]
+        self.assertEqual(_arg(args, "--context"), "524288")
+        self.assertEqual(_arg(args, "--kv-vram"), "32768")
+        self.assertFalse(any("context reduced" in line for line in lines))
+        self.assertIn("32K on the card, rest in RAM", lines[0])
         self.assert_within_memory("inkling", v, busy, cfg)
+
+    def test_busy_card_8gb_free_cannot_hold_weights(self):
+        """24 GB card with only 8 GB free is below Inkling's 12.98 GiB weights: no-fit with a reason, never a cut."""
+        busy = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0, free=8.0)])
+        cfg, lines = self.run_cfg("inkling", busy)
+        self.assertIsNone(cfg)
+        self.assertIn("VRAM free", lines[0])
+        self.assertIn("64K", lines[0])
+        self.assertIn("free ~", lines[0])
+
+    def test_busy_4090_xqt_spills_on_24gb_card(self):
+        busy = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0, free=14.0)])
+        v = catalog.default_variant(self.model("inkling-xqt"))
+        cfg, lines = self.run_cfg("inkling-xqt", busy)
+        self.assertIsNotNone(cfg)
+        self.assertEqual(_arg(cfg["args"], "--context"), "524288")
+        self.assertEqual(_arg(cfg["args"], "--kv-vram"), "32768")
+        self.assert_within_memory("inkling-xqt", v, busy, cfg)
 
     def test_extras_off(self):
         cfg, _ = self.run_cfg("inkling-xqt", HW_4090,
@@ -335,8 +369,9 @@ class DenseTuneTests(TuneBase):
         cfg, lines = self.run_cfg("qwen3.8-27b", HW_4090)
         self.assertIsNotNone(cfg)
         args = cfg["args"]
-        self.assertEqual(_arg(args, "--context"), "200000")
+        self.assertEqual(_arg(args, "--context"), "262144")
         self.assertEqual(_arg(args, "--kv"), "k8v4")
+        self.assertNotIn("--kv-resident", args)
         self.assertIn("--mtp", args)
         self.assertEqual(_arg(args, "--draft-max"), "3")
         self.assertIn("--ngram-chain", args)
@@ -353,7 +388,8 @@ class DenseTuneTests(TuneBase):
         tight = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0, free=20.0)])
         cfg, lines = self.run_cfg("qwen3.8-27b", tight)
         self.assertIsNotNone(cfg)
-        self.assertEqual(_arg(cfg["args"], "--context"), "200000")
+        self.assertEqual(_arg(cfg["args"], "--context"), "262144")
+        self.assertEqual(_arg(cfg["args"], "--kv"), "q4_0")
         self.assertFalse(cfg["vision"]["gpu"])
         self.assertTrue(any("CPU" in line for line in lines))
         self.assert_within_memory("qwen3.8-27b", v, tight, cfg)
@@ -361,9 +397,25 @@ class DenseTuneTests(TuneBase):
     def test_kv_falls_back_to_q4_0(self):
         v = catalog.default_variant(self.model("qwen3.8-27b"))
         tight = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0, free=14.45)])
-        cfg, _ = self.run_cfg("qwen3.8-27b", tight)
+        cfg, lines = self.run_cfg("qwen3.8-27b", tight)
         self.assertIsNotNone(cfg)
         self.assertEqual(_arg(cfg["args"], "--kv"), "q4_0")
+        self.assertEqual(_arg(cfg["args"], "--context"), "131072")
+        self.assertEqual(_arg(cfg["args"], "--kv-resident"), "8192")
+        self.assertTrue(any("context reduced" in line for line in lines))
+        self.assertIn("8K on the card, rest in RAM", lines[0])
+        self.assert_within_memory("qwen3.8-27b", v, tight, cfg)
+
+    def test_residency_keeps_256k_before_cut(self):
+        """15 GB free: k8v4 with --kv-resident keeps the full 256K context instead of shrinking it."""
+        v = catalog.default_variant(self.model("qwen3.8-27b"))
+        tight = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0, free=15.0)])
+        cfg, lines = self.run_cfg("qwen3.8-27b", tight)
+        self.assertIsNotNone(cfg)
+        self.assertEqual(_arg(cfg["args"], "--context"), "262144")
+        self.assertEqual(_arg(cfg["args"], "--kv"), "k8v4")
+        self.assertEqual(_arg(cfg["args"], "--kv-resident"), "16384")
+        self.assertFalse(any("context reduced" in line for line in lines))
         self.assert_within_memory("qwen3.8-27b", v, tight, cfg)
 
     def test_user_kv_and_ctx_overrides_honoured(self):
@@ -396,7 +448,7 @@ class StrataTuneTests(TuneBase):
         self.assertEqual(_arg(args, "--native"), "/models/qwen4/Qwen4-35B-A3B-XQ-24GB.gguf")
         self.assertEqual(_arg(args, "--ple-gguf"), "/models/qwen4/Qwen4-35B-A3B-XQ-24GB.gguf")
         self.assertEqual(_arg(args, "--expert-profile"), "/models/qwen4/qwen4exp-40x256.bin")
-        self.assertEqual(_arg(args, "--max-context"), "524288")
+        self.assertEqual(_arg(args, "--max-context"), "1048576")
         self.assertEqual(_arg(args, "--kv"), "int8")
         self.assertEqual(_arg(args, "--kv-resident"), "32768")
         self.assertEqual(_arg(args, "--mtp"), "/models/qwen4/mtp-rt")
@@ -406,6 +458,7 @@ class StrataTuneTests(TuneBase):
         self.assertEqual(cfg["tokenizer"], "/models/qwen4/pack/tokenizer")
         self.assertTrue(cfg["fit_max_tokens"])
         self.assertIn("KV int8", lines[0])
+        self.assertIn("32K on the card, rest in RAM", lines[0])
         self.assert_within_memory("qwen4", v, HW_BOTH, cfg)
 
     def test_qwen4_29gb_variant(self):
@@ -476,7 +529,8 @@ class StrataTuneTests(TuneBase):
         h = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0)], ram_free=44.5)
         cfg, lines = self.run_cfg("qwen3.8-flash-next", h, {"data_dir": "/opt/xolotl/data"})
         self.assertIsNotNone(cfg)
-        self.assertEqual(_arg(cfg["args"], "--max-context"), "65536")
+        self.assertEqual(_arg(cfg["args"], "--max-context"), "131072")
+        self.assertEqual(_arg(cfg["args"], "--kv"), "k8v4")   # cheaper KV (b) before the ctx cut (d)
         self.assertTrue(any("context reduced" in line for line in lines))
         self.assert_within_memory("qwen3.8-flash-next", v, h, cfg)
 
@@ -493,7 +547,9 @@ class OtherEngineTuneTests(TuneBase):
         self.assertIsNotNone(cfg)
         args = cfg["args"]
         self.assertEqual(cfg["exe"], "/opt/xolotl/bin/xolotl-lfm3")
-        self.assertEqual(_arg(args, "--context"), "32768")
+        self.assertEqual(_arg(args, "--context"), "131072")
+        self.assertGreaterEqual(int(_arg(args, "--context")), 131072)
+        self.assertEqual(_arg(args, "--kv-type"), "k8v4")
         self.assertEqual(_arg(args, "--ubatch"), "512")
         self.assertIn("--speech-mmproj", args)
         self.assertEqual(_arg(args, "--speech-exe"), "/opt/xolotl/bin/xolotl-lfm3-speech")
@@ -503,6 +559,9 @@ class OtherEngineTuneTests(TuneBase):
         self.assert_within_memory("lfm3", v, HW_3060, cfg)
         cfg2, _ = self.run_cfg("lfm3", HW_3060, variant="xq-3.5")
         self.assertTrue(_arg(cfg2["args"], "--native").endswith("XQ-3.5-Uncensored.gguf"))
+        cfg3, _ = self.run_cfg("lfm3", HW_3060, {"kv": "f16"})
+        self.assertEqual(_arg(cfg3["args"], "--kv-type"), "f16")
+        self.assertEqual(_arg(cfg3["args"], "--context"), "131072")
 
     def test_ernie_dual_and_single(self):
         v = catalog.default_variant(self.model("ernie"))
@@ -513,13 +572,15 @@ class OtherEngineTuneTests(TuneBase):
         self.assertEqual(cfg["gpu"], [1, 0])
         self.assertEqual(cfg["gpu_order"], "as_given")
         self.assertEqual(cfg["arch"], "ernie5_5")
-        self.assertEqual(_arg(args, "--ctx"), "65536")
+        self.assertEqual(_arg(args, "--ctx"), "131072")
+        self.assertEqual(_arg(args, "--kv-mla"), "q8_0")
         self.assertEqual(_arg(args, "--arena-gib"), "80")
         self.assertEqual(_arg(args, "--remote-device"), "1")
         self.assertIn("--vram-lru", args)
         self.assertEqual(_arg(args, "--rank-counts"), "/models/ernie/routes.bin")
         self.assert_within_memory("ernie", v, HW_BOTH, cfg)
         cfg2, _ = self.run_cfg("ernie", HW_4090)
+        self.assertEqual(_arg(cfg2["args"], "--ctx"), "131072")
         self.assertNotIn("--remote-device", cfg2["args"])
         self.assertEqual(cfg2["gpu"], [0])
         self.assertNotIn("--rank-counts", cfg2["args"])
@@ -551,10 +612,16 @@ class OtherEngineTuneTests(TuneBase):
 
 
 class TuneInvariantTests(TuneBase):
+    def ctx_of(self, engine, args):
+        flag = {"ds41": "--ctx", "ernie": "--ctx", "strata": "--max-context", "dense": "--context",
+                "inkling": "--context", "glimmer": "--context", "lfm3": "--context",
+                "hy4": "--max-context"}[engine]
+        return int(_arg(args, flag))
+
     def test_all_models_all_fixtures_never_exceed_free_memory(self):
         """Every config we emit must fit the fixture's free VRAM and free RAM (or we must emit None with a reason)."""
         checked = 0
-        for h in (HW_4090, HW_3060, HW_BOTH, HW_16GB):
+        for h in (HW_4090, HW_3060, HW_BOTH, HW_16GB, HW_LOW_RAM):
             for m in self.cat["models"]:
                 for v in m.get("variants") or []:
                     opts = {"engine_dir": ENGINE_DIR, "port": 9000, "_files_dir": f"/models/{m['id']}"}
@@ -575,7 +642,26 @@ class TuneInvariantTests(TuneBase):
                     for gi in (g if isinstance(g, list) else [g]):
                         self.assertIn(gi, idxs)
                     self.assertFalse(any(p in str(cfg) for p in ("/home/mal", "/media/")))
+                    # Mal's rule: default ctx is the model's max_ctx, never below the 64K floor
+                    ctx = self.ctx_of(m["engine"], cfg["args"])
+                    self.assertEqual(ctx, m["tuning"]["max_ctx"], f"{m['id']} {v['id']} on {hw.classify(h)}")
+                    self.assertGreaterEqual(ctx, tune.MIN_CTX, f"{m['id']} {v['id']} ctx {ctx}")
         self.assertGreater(checked, 30)
+
+    def test_no_config_below_floor_unless_min_ctx_lowers_it(self):
+        tight = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0, free=6.6)])
+        m = self.model("deepseek")
+        v = catalog.default_variant(m)
+        cfg, lines = self.run_cfg("deepseek", tight)
+        self.assertIsNone(cfg)
+        self.assertIn("64K", lines[0])
+        self.assertIn("free ~", lines[0])
+        cfg2, _ = self.run_cfg("deepseek", tight, {"min_ctx": 16384})
+        self.assertIsNotNone(cfg2)
+        self.assertEqual(_arg(cfg2["args"], "--ctx"), "32768")
+        self.assert_within_memory("deepseek", v, tight, cfg2, {"min_ctx": 16384})
+        self.assertTrue(any("context reduced" in line for line in tune.run_config(
+            m, v, "/models/deepseek", tight, {"engine_dir": ENGINE_DIR, "min_ctx": 16384})[1]))
 
     def test_ports_avoid_a_busy_port(self):
         import socket
@@ -602,6 +688,14 @@ class TuneInvariantTests(TuneBase):
             "ctx": 524288, "kv": "fp4", "card": HW_BOTH["gpus"][1], "arena_gib": 80,
             "extras": [{"id": "vision-dspark", "label": "DSpark + vision", "on": True},
                        {"id": "uncensor-lora", "label": "uncensor LoRA", "on": True}]}))
+        res_plan = {"ctx": 524288, "kv": "k8v4", "kv_vram": 32768,
+                    "card": _card(1, "NVIDIA GeForce RTX 4090", 24.0, free=16.0),
+                    "extras": [{"id": "a", "label": "DSpark", "on": True}]}
+        self.assertEqual(tune.explain(res_plan),
+                         "context 512K (NVIDIA GeForce RTX 4090 24 GB card, 16.0 GB free) - KV k8v4, "
+                         "32K on the card, rest in RAM - DSpark on")
+        cfg2, lines2 = self.run_cfg("inkling-xqt", HW_3060)
+        self.assertIn("KV k8v4, 32K on the card, rest in RAM", lines2[0])
 
     def test_bad_kv_and_missing_engine_dir(self):
         with self.assertRaises(tune.TuneError):

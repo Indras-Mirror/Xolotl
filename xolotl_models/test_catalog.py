@@ -108,6 +108,32 @@ class CatalogSchemaTests(unittest.TestCase):
         self.assertIn("12", v["classes"])
         self.assertLessEqual(v["needs"]["vram_gb"], 12)
         self.assertEqual(m["tuning"]["per_class"]["12"]["kv_vram"], 32768)
+        self.assertEqual(m["tuning"]["kv_vram"], 32768)
+
+    def test_default_tuning_maximises_context(self):
+        # Mal's rule: default ctx = max_ctx for every class, cheaper KV defaults; no low-context per-class picks
+        expect = {
+            "lfm3": ("k8v4", 131072),
+            "ernie": ("q8_0", 131072),
+            "ernie-xqt": ("q8_0", 131072),
+            "qwen3.8-27b": ("k8v4", 262144),
+            "qwen4": ("int8", 1048576),
+            "inkling": ("k8v4", 524288),
+            "inkling-xqt": ("k8v4", 524288),
+        }
+        for mid, (kv, ctx) in expect.items():
+            t = catalog.model_by_id(mid, self.cat)["tuning"]
+            self.assertEqual(t["kv_default"], kv, mid)
+            self.assertEqual(t["max_ctx"], ctx, mid)
+            for cls, pc in t["per_class"].items():
+                if "ctx" in pc:
+                    self.assertEqual(pc["ctx"], t["max_ctx"], f"{mid}/{cls}")
+            self.assertIn("q8_0", catalog.model_by_id("ernie", self.cat)["tuning"]["kv_options"])
+            if mid == "lfm3":
+                self.assertIn("f16", t["kv_options"])   # f16 stays available as an option
+        dense = catalog.model_by_id("qwen3.8-27b", self.cat)["tuning"]
+        self.assertEqual(dense["full_attn_layers"], 16)
+        self.assertEqual(dense["mtp_layers"], 1)
 
     def test_sizes_are_sane(self):
         deep = catalog.default_variant(catalog.model_by_id("deepseek", self.cat))

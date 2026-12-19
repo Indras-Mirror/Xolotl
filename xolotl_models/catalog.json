@@ -615,12 +615,13 @@
      "q8_0",
      "q4_0"
     ],
-    "kv_default": "f16",
+    "kv_default": "q8_0",
     "kv_bytes_per_token": {
      "f16": 13100,
      "q8_0": 6550,
      "q4_0": 3300
     },
+    "ctx_note": "ERNIE trains to 1M (native_ctx) but caps at 131072 by default so the q8_0 MLA KV stays ~0.8 GiB and decode stays fast on one card; raise max_ctx to opt into more",
     "kv_basis": "6 MLA layers (7,14,21,28,35,42): (kv_lora 512 + rope 64) K and 512 V at f16 = 2176 B/token/layer -> 13,056 B/token; q8_0 halves, q4_0 quarters; the 37 compressed-HCA layers add little (docs/ERNIE.md)",
     "port": 8140,
     "sampling": {
@@ -637,11 +638,11 @@
     "prefill_chunk": 256,
     "per_class": {
      "24": {
-      "ctx": 65536,
+      "ctx": 131072,
       "arena_gib": 80
      },
      "24+12": {
-      "ctx": 65536,
+      "ctx": 131072,
       "arena_gib": 80
      }
     },
@@ -694,12 +695,13 @@
      "q8_0",
      "q4_0"
     ],
-    "kv_default": "f16",
+    "kv_default": "q8_0",
     "kv_bytes_per_token": {
      "f16": 13100,
      "q8_0": 6550,
      "q4_0": 3300
     },
+    "ctx_note": "ERNIE trains to 1M (native_ctx) but caps at 131072 by default so the q8_0 MLA KV stays ~0.8 GiB and decode stays fast on one card; raise max_ctx to opt into more",
     "kv_basis": "6 MLA layers (7,14,21,28,35,42): (kv_lora 512 + rope 64) K and 512 V at f16 = 2176 B/token/layer -> 13,056 B/token; q8_0 halves, q4_0 quarters; the 37 compressed-HCA layers add little (docs/ERNIE.md)",
     "port": 8141,
     "sampling": {
@@ -716,11 +718,11 @@
     "prefill_chunk": 256,
     "per_class": {
      "24": {
-      "ctx": 65536,
+      "ctx": 131072,
       "arena_gib": 80
      },
      "24+12": {
-      "ctx": 65536,
+      "ctx": 131072,
       "arena_gib": 80
      }
     },
@@ -816,7 +818,7 @@
    "license": "Apache-2.0",
    "status": "ready",
    "engine": "inkling",
-   "about": "26B-A3B looped MoE with in-engine vision and DSpark drafter (13.9 GB XQ): 512K context on one 24 GB card; ~127 tok/s decode (140 with DSpark).",
+   "about": "26B-A3B looped MoE with in-engine vision and DSpark drafter (13.9 GB XQ): 512K context on one 24 GB card (--kv-vram spills past 32K cells to pinned RAM on any card when VRAM is short); ~127 tok/s decode (140 with DSpark).",
    "variants": [
     {
      "id": "xq",
@@ -922,6 +924,7 @@
     "reasoning_budget_tokens": 65536,
     "ram_base_gb": 4.0,
     "vram_overhead_gb": 0.8,
+    "kv_vram": 32768,
     "per_class": {
      "24": {
       "ctx": 524288,
@@ -943,7 +946,7 @@
    "license": "Apache-2.0",
    "status": "ready",
    "engine": "inkling",
-   "about": "26B-A3B looped MoE, trellis-coded 12 GB edition (10.94 GB): whole model + 32K context fit an RTX 3060; --kv-vram streams longer context from RAM.",
+   "about": "26B-A3B looped MoE, trellis-coded 12 GB edition (10.94 GB): whole model + 32K context fit an RTX 3060; --kv-vram keeps 512K available by streaming past 32K cells from pinned RAM on any card.",
    "variants": [
     {
      "id": "xqt",
@@ -1052,6 +1055,7 @@
     "reasoning_budget_tokens": 65536,
     "ram_base_gb": 4.0,
     "vram_overhead_gb": 0.8,
+    "kv_vram": 32768,
     "per_class": {
      "24": {
       "ctx": 524288,
@@ -1060,8 +1064,7 @@
      "12": {
       "ctx": 524288,
       "kv": "k8v4",
-      "kv_vram": 32768,
-      "no_spill_below": 65536
+      "kv_vram": 32768
      },
      "24+12": {
       "ctx": 524288,
@@ -1079,7 +1082,7 @@
    "license": "LFM Open License v1.0",
    "status": "ready",
    "engine": "lfm3",
-   "about": "2B omni model (text + vision + audio + speech) with Q8_0 projector: tiny voice/ears helper and fast small chat; runs on any CUDA card (~3.5 GB VRAM at 32K).",
+   "about": "2B omni model (text + vision + audio + speech) with Q8_0 projector: tiny voice/ears helper and fast small chat; runs on any CUDA card (~3 GB VRAM at 128K, k8v4).",
    "variants": [
     {
      "id": "xq-6.0",
@@ -1241,17 +1244,18 @@
     "max_ctx": 131072,
     "ctx_step": 256,
     "kv_options": [
-     "f16",
+     "k8v4",
      "q8",
-     "k8v4"
+     "f16"
     ],
-    "kv_default": "f16",
+    "kv_default": "k8v4",
     "kv_bytes_per_token": {
      "f16": 10500,
      "q8": 5600,
      "k8v4": 4900
     },
     "kv_basis": "docs/LFM3.md: 128K at f16 = 1.31 GB -> ~10.5 KB/token; q8 about half, k8v4 ~0.47x (scaled)",
+    "ctx_note": "xolotl-lfm3 caps --context at the GGUF context_length (131072); k8v4 is the default KV, f16/q8 stay available via opts['kv']",
     "port": 8132,
     "sampling": {
      "temperature": 0.0,
@@ -1263,16 +1267,16 @@
     "ubatch": 512,
     "per_class": {
      "24": {
-      "ctx": 32768,
-      "kv": "f16"
+      "ctx": 131072,
+      "kv": "k8v4"
      },
      "12": {
-      "ctx": 32768,
-      "kv": "f16"
+      "ctx": 131072,
+      "kv": "k8v4"
      },
      "24+12": {
-      "ctx": 32768,
-      "kv": "f16"
+      "ctx": 131072,
+      "kv": "k8v4"
      }
     },
     "tokenizer": "tokenizer"
@@ -1285,7 +1289,7 @@
    "license": "Indras Mirror XQ License v1.2 + Swift Open License 1.0 + Apache-2.0",
    "status": "ready",
    "engine": "dense",
-   "about": "Dense 27B (qwen35 hybrid attention, 3.82 bpw, MTP included, uncensored, 14.18 GB): 200K context + MTP + vision on one 24 GB card (peak 23.7 GB).",
+   "about": "Dense 27B (qwen35 hybrid attention, 3.82 bpw, MTP included, uncensored, 14.18 GB): 256K context + MTP + vision on one 24 GB card (--kv-resident spills K/V to pinned RAM before any ctx cut).",
    "variants": [
     {
      "id": "swift-xq-14gb",
@@ -1306,7 +1310,7 @@
       "24",
       "24+12"
      ],
-     "notes": "14.18 GB dense file; 200K context (k8v4), MTP and BF16 vision resident fit one 24 GB card. Tokenizer pack is not in the repo: export from the GGUF with tools/strata_tokenizer.py (or use data/packs/qwen3.8-27b/tokenizer from the Xolotl checkout)."
+     "notes": "14.18 GB dense file; 256K context (k8v4), MTP and BF16 vision resident fit one 24 GB card; tighter cards keep 256K via --kv-resident. Tokenizer pack is not in the repo: export from the GGUF with tools/strata_tokenizer.py (or use data/packs/qwen3.8-27b/tokenizer from the Xolotl checkout)."
     }
    ],
    "extras": [
@@ -1407,7 +1411,10 @@
      "k8v4": 28300,
      "q4_0": 19600
     },
-    "kv_basis": "MEASURED @200k context (xol-dense-quetza header): q4_0 3.65 GiB, k8v4 5.27 GiB, int8 6.89 GiB, fp16 ~13 GiB -> bytes/token for the qwen35 hybrid-attention stack",
+    "kv_basis": "MEASURED @200k context (xol-dense-quetza header): q4_0 3.65 GiB, k8v4 5.27 GiB, int8 6.89 GiB, fp16 ~13 GiB -> bytes/token for the qwen35 hybrid-attention stack; 16 full-attention trunk layers + 1 MTP layer (MTP KV stays wholly in VRAM under --kv-resident)",
+    "full_attn_layers": 16,
+    "mtp_layers": 1,
+    "ctx_note": "256K max (200K was a voice-headroom pick); --kv-resident keeps 256K by spilling K/V past N cells to pinned RAM before any ctx cut",
     "port": 8090,
     "sampling": {
      "temperature": 1.0,
@@ -1419,12 +1426,14 @@
     "vram_overhead_gb": 0.9,
     "per_class": {
      "24": {
-      "ctx": 200000,
-      "kv": "k8v4"
+      "ctx": 262144,
+      "kv": "k8v4",
+      "kv_resident": 32768
      },
      "24+12": {
-      "ctx": 200000,
-      "kv": "k8v4"
+      "ctx": 262144,
+      "kv": "k8v4",
+      "kv_resident": 32768
      }
     },
     "tokenizer": "tokenizer"
@@ -1686,7 +1695,7 @@
     "spec": 4,
     "per_class": {
      "24": {
-      "ctx": 524288,
+      "ctx": 1048576,
       "kv": "int8",
       "kv_resident": 32768
      }
