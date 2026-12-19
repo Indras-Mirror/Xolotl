@@ -987,11 +987,16 @@ endpoints are refused with an error that says so.
 | `input` as a string or items | `message` items (`user`, `assistant`, `system`, `developer`; text and images), `reasoning`, `function_call`, `function_call_output`, `custom_tool_call(_output)` |
 | `instructions` | The system message (with leading `developer` messages) |
 | `tools` | `function`, `namespace` and `custom` tools. Hosted tools (`web_search`, `file_search`, ...) are left out because the model cannot run them |
-| `tool_choice` | `"none"` hides the tools; anything else lets the model choose (it cannot be forced) |
+| `tool_choice` | `"auto"` (default) lets the model decide. `"none"` hides the tools. `"required"` starts a call to one of the available tools. You can also name a tool. |
 | `reasoning.effort` | `none`/`minimal`, `low`, `medium`, `high`/`xhigh`; without it the config's `reasoning_effort`, else the model's default |
 | `max_output_tokens` | The output cap, thinking included. Running out ends the response `incomplete`. `0` and `-1` (or leaving it out) mean no cap, as for `max_tokens`; anything below `-1` is a 400 |
 | `text.format` | `json_schema` and `json_object` use the JSON formats above (checked, not constrained) |
 | `client_metadata["x-codex-turn-metadata"]` thread-title request | Opt-in `"codex_thread_titles": true`: answered without the engine as `{"title": "<the user's line, cut to 36 characters>"}` so the conversation keeps the prompt cache |
+
+To pick a specific tool, set `tool_choice` to `{"type":"function","name":"lookup"}` or `{"type":"custom","name":"edit"}`.
+For a function in a namespace, include the namespace, as in `{"type":"function","namespace":"files","name":"lookup"}`.
+The server starts the call and the model supplies the arguments. The server falls back to `"auto"` if it does not recognize
+the choice, the named tool is unavailable, or you set `"required"` without any available tools.
 
 The final event (`response.completed` or `response.incomplete`) and a non-streaming reply carry the same top-level `timings` object as
 `/v1/chat/completions`.
