@@ -65,6 +65,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -1062,6 +1063,8 @@ void usage() {
                  "       [--kv-type f16|q8|k8v4] [--park-idle SECS] [--peer-vram http://127.0.0.1:8099/v1/vram] [--ngram K]\n"
                  "       xolotl-glimmer --dump <muse-glimmer.gguf> --ids a,b,c,... --out logits.f32 [--context N] [--ubatch N]\n"
                  "                      [--stride S]   (write every S-th position's logits, and always the last)\n"
+                 "       xolotl-glimmer --dump <muse-glimmer.gguf> --ids-file rows.txt --out logits.f32 ...  (one sequence a line,\n"
+                 "                      each from position 0 with a fresh state; the rows' logits back to back - KL gates)\n"
                  "  Muse Glimmer 30B behind Xolotl's server protocol; --dump writes logits for the parity check.\n"
                  "  --ngram K: draft up to K tokens by prompt lookup and check them in one pass (0 = off; a request's ngram=K\n"
                  "  overrides, up to the --ngram value).\n"
@@ -1072,7 +1075,7 @@ void usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string gguf_path, ids_arg, out_path;
+    std::string gguf_path, ids_arg, ids_file, out_path;
     bool serve = false, dump = false;
     int64_t ctx = 32768;
     int ubatch = 512, threads = 8, stride = 1, ngram_k = 0, dflash_max = -1;
@@ -1092,6 +1095,7 @@ int main(int argc, char** argv) {
         else if (a == "--park-idle") park_idle_s = std::atof(val().c_str());
         else if (a == "--peer-vram") peer_vram = val();
         else if (a == "--ids") ids_arg = val();
+        else if (a == "--ids-file") ids_file = val();
         else if (a == "--out") out_path = val();
         else if (a == "--stride") stride = std::max(1, std::atoi(val().c_str()));
         else if (a == "--ngram") ngram_k = std::max(0, std::min(16, std::atoi(val().c_str())));
@@ -1139,13 +1143,27 @@ int main(int argc, char** argv) {
                      "layers only see 2048 back, as with the llama.cpp wrapper's 512K)\n", (long long) m.n_ctx, (long long) m.hp.n_ctx_train);
 
     if (dump) {
-        std::vector<int32_t> ids;
-        if (!parse_ids(ids_arg.c_str(), ids)) { usage(); return 2; }
+        std::vector<std::vector<int32_t>> rows;
+        if (!ids_file.empty()) {
+            std::ifstream in(ids_file);
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.empty()) continue;
+                rows.emplace_back();
+                if (!parse_ids(line.c_str(), rows.back())) { std::fprintf(stderr, "bad ids line in %s\n", ids_file.c_str()); return 2; }
+            }
+            if (rows.empty()) { std::fprintf(stderr, "no ids in %s\n", ids_file.c_str()); return 2; }
+        } else {
+            rows.emplace_back();
+            if (!parse_ids(ids_arg.c_str(), rows.back())) { usage(); return 2; }
+        }
         FILE* f = std::fopen(out_path.c_str(), "wb");
         if (!f) { std::fprintf(stderr, "cannot write %s\n", out_path.c_str()); return 1; }
         std::vector<float> lg;
         size_t written = 0;
         try {
+          for (const std::vector<int32_t>& ids : rows) {
+            state_reset(m);                       // each row from position 0 (global K/V is positional, masked by length)
             for (size_t p = 0; p < ids.size(); p += m.ubatch) {
                 const int T = (int) std::min<size_t>(m.ubatch, ids.size() - p);
                 forward(m, ids.data() + p, T, (int64_t) p, T, lg);
@@ -1157,6 +1175,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+          }
         } catch (const std::exception& e) { std::fprintf(stderr, "xolotl-glimmer: %s\n", e.what()); return 1; }
         std::fclose(f);
         std::fprintf(stderr, "xolotl-glimmer: wrote %zu x %d logits to %s (stride %d)\n", written, n_vocab, out_path.c_str(), stride);
