@@ -2559,15 +2559,18 @@ static bool init_user_loras(Ds41Dense::Impl & im, const Ds41DenseConfig & cfg, s
             char wn[96] = {};
             if (std::sscanf(base.c_str(), "blk.%lld.%95[^.].weight", (long long *) &il, wn) != 2 || !ok_w.count(wn)) { ++skipped; continue; }
             if (il < im.layer_lo || il >= im.layer_hi) continue;   // another instance's layer (layer split)
-            ggml_tensor * W = im.BL(il, (std::string(wn) + ".weight").c_str());
+            // the base matrix's shape: from the GGUF tensor, or from its EXL3 record (STRATA_DENSE_EXL3 drops the GGUF copy)
+            int64_t w_in = -1, w_out = -1;
+            if (const Ds41Exl3Mat * xm = im.X3(il, (std::string(wn) + ".weight").c_str())) { w_in = xm->k; w_out = xm->n; }
+            else if (ggml_tensor * W = im.BL(il, (std::string(wn) + ".weight").c_str())) { w_in = W->ne[0]; w_out = W->ne[1]; }
             ggml_tensor * ta = ggml_get_tensor(meta, nm.c_str());
             ggml_tensor * tb = ggml_get_tensor(meta, (base + ".lora_b").c_str());
             const int64_t r = ta->ne[1];
-            if (!W || ta->ne[0] != W->ne[0] || tb->ne[0] != r || tb->ne[1] != W->ne[1] || r < 1) {
+            if (w_in < 0 || ta->ne[0] != w_in || tb->ne[0] != r || tb->ne[1] != w_out || r < 1) {
                 err = "--lora " + path + ": " + base + " does not fit this model (shape)"; std::fclose(f); gguf_free(gg); ggml_free(meta); return false;
             }
             Pend p;
-            p.key = base; p.il = il; p.n_in = W->ne[0]; p.n_out = W->ne[1]; p.r = r;
+            p.key = base; p.il = il; p.n_in = w_in; p.n_out = w_out; p.r = r;
             if (!read_f32(i, p.a) || !read_f32(ib, p.b)) {
                 err = "--lora " + path + ": " + base + " is not F32 / F16 / BF16 (or a short read)"; std::fclose(f); gguf_free(gg); ggml_free(meta); return false;
             }
