@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import mimetypes
 import os
@@ -21,6 +22,10 @@ import urllib.request
 from highlight import StreamHighlighter
 
 
+class StreamError(Exception):
+    """The server failed or disconnected after starting a reply."""
+
+
 def stream(url, messages, think, max_tokens):
     body = {"model": "strata", "messages": messages, "stream": True, "max_tokens": max_tokens,
             "reasoning_effort": think}
@@ -28,10 +33,23 @@ def stream(url, messages, think, max_tokens):
     with urllib.request.urlopen(req, timeout=3600) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data: ") or line == "data: [DONE]":
+            if not line.startswith("data:"):
                 continue
-            d = json.loads(line[6:])["choices"][0]["delta"]
-            yield d.get("reasoning_content") or "", d.get("content") or ""
+            data = line[5:].lstrip()
+            if not data:
+                continue
+            if data == "[DONE]":
+                return
+            try:
+                chunk = json.loads(data)
+                if "error" in chunk:
+                    raise StreamError(chunk["error"]["message"])
+                delta = chunk["choices"][0]["delta"]
+                reasoning, content = delta.get("reasoning_content"), delta.get("content")
+            except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError) as e:
+                raise StreamError("invalid chat stream event") from e
+            yield reasoning or "", content or ""
+    raise StreamError("stream ended before [DONE]")
 
 
 def main() -> int:
@@ -45,7 +63,6 @@ def main() -> int:
     a = ap.parse_args()
     url = f"http://{a.host}:{a.port}/v1/chat/completions"
     gray, reset = ("\033[90m", "\033[0m") if sys.stdout.isatty() else ("", "")
-    hl = StreamHighlighter(color=sys.stdout.isatty())
     messages, pending = [], []
     think = "none" if a.no_think else a.think
     print(f"Strata chat ({url}).  /image <path> = attach a picture, /think none|low|medium|high (now: {think}), "
@@ -87,6 +104,8 @@ def main() -> int:
             pending = []
         else:
             messages.append({"role": "user", "content": user})
+        # A failed reply can leave buffered text or an open code fence.
+        hl = StreamHighlighter(color=sys.stdout.isatty())
         answer, n, t0 = [], 0, time.time()
         print("model> ", end="", flush=True)
         try:
@@ -109,8 +128,8 @@ def main() -> int:
             out = hl.flush()
             if out:
                 print(out, end="")
-        except OSError as e:
-            print(f"\n(could not reach the server at {url}: {e})")
+        except (OSError, http.client.IncompleteRead, StreamError) as e:
+            print(f"{reset}\n(chat request to {url} failed: {e})")
             messages.pop()
             continue
         dt = time.time() - t0
