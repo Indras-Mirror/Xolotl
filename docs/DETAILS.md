@@ -583,8 +583,8 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   retain model state, while a new request always starts its own grammar. Builds without this option retain their
   previous capability and reject GBNF requests. This build option does not change model or sampling defaults.
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
-  must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
-  work and remote ones are refused. Engines without native grammar use schema prompting followed by server validation,
+  must accept only JSON objects at its root (`"type":"object"`, `"type":["object"]`, or `anyOf`/`oneOf` of object schemas).
+  Only local `#` references work. Engines without native grammar use schema prompting followed by server validation,
   with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
   without it the answer is only checked to be one JSON object. Malformed output returns **502** with
   `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.

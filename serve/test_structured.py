@@ -210,7 +210,9 @@ class Structured(unittest.TestCase):
         empty = {"type": "object", "additionalProperties": False, "required": ["outcome"],
                  "properties": {"outcome": {"type": "string", "enum": ["no_substantive_content"]}}}
         schemas = [
+            {**claim, "type": ["object"]},
             {"anyOf": [claim, empty]},
+            {"anyOf": [claim, {**empty, "type": ["object"]}]},
             {"oneOf": [claim, empty]},
             {"allOf": [claim, {"required": ["claim_text"]}]},
             {"$ref": "#/$defs/claim", "$defs": {"claim": claim}},
@@ -227,6 +229,7 @@ class Structured(unittest.TestCase):
         schemas = [
             {"type": "array", "items": obj},
             {"type": "string"},
+            {"type": ["array"]},
             {"type": ["object", "null"]},
             {"anyOf": [obj, {"type": "string"}]},
             {"anyOf": []},
