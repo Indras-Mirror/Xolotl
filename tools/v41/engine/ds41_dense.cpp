@@ -3,6 +3,7 @@
 #include "ds41_embd.hpp"
 
 #include "ds41_engram.hpp"
+#include "ds41_exl3_dense.hpp"
 #include "ds41_ops.hpp"
 #include "ds41_predict.hpp"
 #include "ds41_sys.hpp"
@@ -36,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <set>
 #include <thread>
 #include <cerrno>
@@ -559,10 +561,24 @@ struct Ds41Dense::Impl {
         if (ictx) ggml_free(ictx);
         if (gctx) ggml_free(gctx);
         if (gctx_m) ggml_free(gctx_m);
+        if (x3_ctx) ggml_free(x3_ctx);
         if (own_backend && backend) ggml_backend_free(backend);
     }
     ggml_tensor * W(const std::string & n) const { return w.get(n); }
     ggml_tensor * BL(int64_t il, const std::string & s) const { return w.get("blk." + std::to_string(il) + "." + s); }
+    // STRATA_DENSE_EXL3 (ds41_exl3_dense.hpp): the layer's matrix as an EXL3 record, or nullptr (then BL + ggml_mul_mat)
+    std::unique_ptr<Ds41Exl3Dense> x3;
+    ggml_context * x3_ctx = nullptr;
+    const Ds41Exl3Mat * X3(int64_t il, const char * s) const {
+        return x3 ? x3->find("blk." + std::to_string(il) + "." + s) : nullptr;
+    }
+    // every dense matrix product of a layer weight: EXL3 when the sidecar has the tensor, else the GGUF's (requantized) one
+    ggml_tensor * MM(ggml_context * gc, int64_t il, const char * s, ggml_tensor * x) const {
+#ifdef DS41_HAVE_X3
+        if (const Ds41Exl3Mat * m = X3(il, s)) return ds41_exl3_mm(gc, *m, x);
+#endif
+        return ggml_mul_mat(gc, BL(il, s), x);
+    }
     // the Engram gate weight q_norm * k_norm [D, HC]: an upstream llama.cpp GGUF stores the product (engram_gate)
     ggml_tensor * engram_wqk(ggml_context * gc, int64_t il) const {
         const std::string g = "blk." + std::to_string(il) + ".engram_gate.weight";
@@ -640,8 +656,19 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
         return l >= im.layer_lo && l < im.layer_hi;
     };
     // per_layer_token_embd: an upstream llama.cpp GGUF's Engram tables (~100+ GB) - Ds41Engram reads the tables
+    // STRATA_DENSE_EXL3=<dir>: those tensors come from the EXL3 sidecar (ds41_exl3_dense.hpp), not the GGUF
+    if (const char * xd = std::getenv("STRATA_DENSE_EXL3"); xd && *xd && !im.x3) {
+#ifdef DS41_HAVE_X3
+        im.x3 = std::make_unique<Ds41Exl3Dense>();
+        if (!im.x3->parse(xd, err)) return false;
+#else
+        err = "STRATA_DENSE_EXL3 needs a CUDA build with strata_kernels";
+        return false;
+#endif
+    }
     auto skip = [&](const std::string & n) {
-        return is_routed(n) || n == "token_embd.weight" || n == "per_layer_token_embd.weight" || !in_dense_range(n);
+        return is_routed(n) || n == "token_embd.weight" || n == "per_layer_token_embd.weight" || !in_dense_range(n) ||
+               (im.x3 && im.x3->find(n));
     };
     if (im.cpu) {
         for (size_t s = 0; s < model.size(); ++s) {
@@ -785,9 +812,10 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
             if (want > 0 && ds41_sys::stat_file(mp.c_str(), &st)) {
                 const size_t sl = mp.find_last_of("/\\");     // the bare file name, never the drive or folders (#145)
                 char key[160];
-                std::snprintf(key, sizeof key, ".%llx.%llx.%s.%s.h%d.dense-rq", (unsigned long long) st.size,
+                std::snprintf(key, sizeof key, ".%llx.%llx.%s.%s.h%d%s.dense-rq", (unsigned long long) st.size,
                               (unsigned long long) st.mtime, rq != GGML_TYPE_COUNT ? ggml_type_name(rq) : "none",
-                              pq != GGML_TYPE_COUNT ? ggml_type_name(pq) : "none", rq_head ? 1 : 0);
+                              pq != GGML_TYPE_COUNT ? ggml_type_name(pq) : "none", rq_head ? 1 : 0,
+                              im.x3 ? (".x3-" + std::to_string(im.x3->mats.size()) + "-" + std::to_string(im.x3->total_bytes)).c_str() : "");
                 rq_path = std::string(cd) + "/" + (sl == std::string::npos ? mp : mp.substr(sl + 1)) + key;
                 ds41_sys::FileStat cs;
                 if (ds41_sys::stat_file(rq_path.c_str(), &cs) && (size_t) cs.size == want) {
@@ -868,6 +896,37 @@ static bool load_weights(Ds41Dense::Impl & im, std::string & err) {
         }
         if (pq_n) std::fprintf(stderr, "prediction routers: %zu F32 copies as %s\n", pq_n, ggml_type_name(pq));
     }
+#ifdef DS41_HAVE_X3
+    if (im.x3) {   // the EXL3 dense records: one I8 blob tensor per listed tensor in a buffer of the dense backend
+        size_t n_in = 0;
+        for (auto & kv : im.x3->mats) n_in += in_dense_range(kv.first);
+        ggml_init_params xp = { (n_in + 1) * ggml_tensor_overhead(), nullptr, true };
+        im.x3_ctx = ggml_init(xp);
+        for (auto & kv : im.x3->mats) {
+            if (!in_dense_range(kv.first)) continue;
+            kv.second.blob = ggml_new_tensor_1d(im.x3_ctx, GGML_TYPE_I8, (int64_t) kv.second.bytes);
+            ggml_set_name(kv.second.blob, (kv.first + ".exl3").c_str());
+        }
+        if (n_in) {
+            ggml_backend_buffer_t xb = ggml_backend_alloc_ctx_tensors_from_buft(im.x3_ctx, ggml_backend_get_default_buffer_type(im.backend));
+            if (!xb) { err = "STRATA_DENSE_EXL3: cannot allocate the EXL3 records on the backend"; return false; }
+            w.bufs.push_back(xb);
+            // (upload() skips nothing: tensors outside this stage's range keep blob == nullptr and are never referenced)
+            for (auto it = im.x3->mats.begin(); it != im.x3->mats.end();)
+                it = it->second.blob ? std::next(it) : im.x3->mats.erase(it);
+            if (!im.x3->upload(err)) return false;
+        }
+        if (!im.cpu) {
+            int dev = -1;
+            ggml_backend_dev_t bd = ggml_backend_get_device(im.backend);
+            ggml_backend_reg_t cr = ggml_backend_cuda_reg();
+            for (size_t i = 0; cr && i < ggml_backend_reg_dev_count(cr); ++i)
+                if (ggml_backend_reg_dev_get(cr, i) == bd) dev = (int) i;
+            if (dev < 0) { err = "STRATA_DENSE_EXL3: the dense backend is neither CPU nor CUDA"; return false; }
+            if (!ds41_exl3_dense_init(*im.x3, dev, err)) return false;
+        } else std::fprintf(stderr, "ds41: EXL3 dense on the CPU backend: the host reference (slow; tests only)\n");
+    }
+#endif
     size_t si = 0;
     const TensorInfo * te = model.find("token_embd.weight", &si);
     if (!strata::v41::ds41_embd_type_ok((int) te->type)) { err = "token_embd type has no row reader"; return false; }
@@ -1225,10 +1284,10 @@ static ggml_tensor * attn_core_slab(Ds41Dense::Impl & im, ggml_context * gc, con
         if (L.kv_src) {
             ggml_tensor * latent = nullptr;
             if (r == 1) {
-                latent = ggml_mul_mat(gc, im.BL(il, "attn_compressor_kv.weight"), xn);
+                latent = im.MM(gc, il, "attn_compressor_kv.weight", xn);
             } else {
-                ggml_tensor * skv = ggml_mul_mat(gc, im.BL(il, "attn_compressor_kv.weight"), xn);
-                ggml_tensor * ssc = ggml_mul_mat(gc, im.BL(il, "attn_compressor_gate.weight"), xn);
+                ggml_tensor * skv = im.MM(gc, il, "attn_compressor_kv.weight", xn);
+                ggml_tensor * ssc = im.MM(gc, il, "attn_compressor_gate.weight", xn);
                 ggml_mul_mat_set_prec(skv, GGML_PREC_F32);
                 ggml_mul_mat_set_prec(ssc, GGML_PREC_F32);
                 ggml_tensor * src_kv = ggml_concat(gc, L.st_kv_all, skv, 1);                     // [DH, 2 NS + n]
@@ -1247,7 +1306,7 @@ static ggml_tensor * attn_core_slab(Ds41Dense::Impl & im, ggml_context * gc, con
             latent = b.rms_w(latent, im.BL(il, "attn_compressor_norm.weight"));
             ggml_tensor * cpos = b.v1(im.i_cpos[r], n, 0);
             ggml_tensor * cslot = b.v1(im.i_cslot[r], n, 0);   // slab rows
-            ggml_tensor * ik = b.rms_w(ggml_mul_mat(gc, im.BL(il, "indexer.attn_k.weight"), latent), im.BL(il, "indexer.k_norm.weight"));
+            ggml_tensor * ik = b.rms_w(im.MM(gc, il, "indexer.attn_k.weight", latent), im.BL(il, "indexer.k_norm.weight"));
             ik = ggml_reshape_2d(gc, b.rope(ggml_reshape_3d(gc, ik, im.ID, 1, n), cpos, r), im.ID, n);
             if (im.cfg.act_quant) ik = fake_quant(gc, ggml_cont(gc, ik), Ds41Quant::FP4_POW2_32);
             idxk_w = ggml_set_rows(gc, L.idxk_all, ik, cslot);
@@ -1265,10 +1324,10 @@ static ggml_tensor * attn_core_slab(Ds41Dense::Impl & im, ggml_context * gc, con
             ggml_tensor * idxk = idxk_w ? idxk_w : KS.idxk_all;
             const L_t & IS = L.idx_src ? L : im.ly[(size_t) L.idxl];
             if (L.idx_src) {
-                ggml_tensor * x_iq = ggml_mul_mat(gc, im.BL(il, "indexer.attn_q_b.weight"), qr);
+                ggml_tensor * x_iq = im.MM(gc, il, "indexer.attn_q_b.weight", qr);
                 x_iq = b.rope(ggml_reshape_3d(gc, x_iq, im.ID, im.IH, n), pos, r);
                 if (im.cfg.act_quant) x_iq = fake_quant(gc, ggml_cont(gc, x_iq), Ds41Quant::FP4_POW2_32);
-                ggml_tensor * x_iw = ggml_mul_mat(gc, im.BL(il, "indexer.proj.weight"), xn);
+                ggml_tensor * x_iw = im.MM(gc, il, "indexer.proj.weight", xn);
                 x_iw = ggml_scale(gc, x_iw, 1.0f / std::sqrt((float) (im.ID * im.IH)));
                 // every column's selection mask is -inf past its own group's top-k (graph order: before the groups write)
                 outs.push_back(ggml_cpy(gc, ggml_fill(gc, ggml_new_tensor_2d(gc, GGML_TYPE_F32, Kmax, n), NEG_INF),
@@ -1369,27 +1428,27 @@ static ggml_tensor * shexp_ffn(Ds41Dense::Impl & im, ggml_context * gc, int il, 
     static const bool shexp_glu = env_on("STRATA_SHEXP_GLU", false);
     static const bool passv_fuse = env_on("STRATA_PASSV_FUSE", false);
     if (im.lora_on(il) || im.ua_on(il)) {   // --loop-adapter / --lora: w1 (gate) / w3 (up) LoRA before the clamps, w2 (down) on the activation
-        ggml_tensor * up = loop_lora(im, gc, il, "shexp_w3", ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn), fn);
-        ggml_tensor * gt = loop_lora(im, gc, il, "shexp_w1", ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn), fn);
+        ggml_tensor * up = loop_lora(im, gc, il, "shexp_w3", im.MM(gc, il, "ffn_up_shexp.weight", fn), fn);
+        ggml_tensor * gt = loop_lora(im, gc, il, "shexp_w1", im.MM(gc, il, "ffn_gate_shexp.weight", fn), fn);
         if (lim > 0) {
             up = ggml_clamp(gc, up, -lim, lim);
             gt = ggml_clamp(gc, gt, NEG_INF, lim);
         }
         ggml_tensor * act = ggml_swiglu_split(gc, gt, up);
-        return loop_lora(im, gc, il, "shexp_w2", ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), act), act);
+        return loop_lora(im, gc, il, "shexp_w2", im.MM(gc, il, "ffn_down_shexp.weight", act), act);
     }
     if (shexp_glu && lim > 0 && (fn->ne[1] == 1 || (passv_fuse && fn->ne[1] <= 8))) {
-        ggml_tensor * gt1 = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
-        ggml_tensor * up1 = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
-        return ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_clamp(gc, gt1, up1, lim));
+        ggml_tensor * gt1 = im.MM(gc, il, "ffn_gate_shexp.weight", fn);
+        ggml_tensor * up1 = im.MM(gc, il, "ffn_up_shexp.weight", fn);
+        return im.MM(gc, il, "ffn_down_shexp.weight", ggml_swiglu_clamp(gc, gt1, up1, lim));
     }
-    ggml_tensor * up = ggml_mul_mat(gc, im.BL(il, "ffn_up_shexp.weight"), fn);
-    ggml_tensor * gt = ggml_mul_mat(gc, im.BL(il, "ffn_gate_shexp.weight"), fn);
+    ggml_tensor * up = im.MM(gc, il, "ffn_up_shexp.weight", fn);
+    ggml_tensor * gt = im.MM(gc, il, "ffn_gate_shexp.weight", fn);
     if (lim > 0) {
         up = ggml_clamp(gc, up, -lim, lim);
         gt = ggml_clamp(gc, gt, NEG_INF, lim);
     }
-    return ggml_mul_mat(gc, im.BL(il, "ffn_down_shexp.weight"), ggml_swiglu_split(gc, gt, up));
+    return im.MM(gc, il, "ffn_down_shexp.weight", ggml_swiglu_split(gc, gt, up));
 }
 
 // STRATA_DS41_SHEXP_LATE: shexp[:, 0..n) = the shared expert of o_fn[:, 0..n) (attn_router's columns)
@@ -1600,7 +1659,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     ggml_tensor * x = b.cols3(im.x_state, D, HC, n, col0);
     if (L.eslot >= 0 && im.engram.enabled()) {
         ggml_tensor * rows = b.cols2(im.i_eng[L.eslot], im.EC * im.ED, n, col0);
-        ggml_tensor * kv = ggml_mul_mat(gc, im.BL(il, "engram_kv.weight"), rows);          // [(HC+1) D, n]
+        ggml_tensor * kv = im.MM(gc, il, "engram_kv.weight", rows);          // [(HC+1) D, n]
         ggml_tensor * key = ggml_view_3d(gc, kv, D, HC, n, (size_t) D * 4, kv->nb[1], 0);
         ggml_tensor * val = ggml_view_3d(gc, kv, D, 1, n, (size_t) D * 4, kv->nb[1], (size_t) HC * D * 4);
         // The folded upstream gate uses the reference multiplication order and sign(0)=+1;
@@ -1657,9 +1716,9 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
         }
     }
     // --loop-adapter LoRA: wq_a / wkv on the norm's input (xn), before their norms; wq_b on qr (dsv41_loop plugin hooks)
-    ggml_tensor * qr = b.rms_w(loop_lora(im, gc, il, "wq_a", qa_m ? qa_m : ggml_mul_mat(gc, im.BL(il, "attn_q_a.weight"), xn), xn),
+    ggml_tensor * qr = b.rms_w(loop_lora(im, gc, il, "wq_a", qa_m ? qa_m : im.MM(gc, il, "attn_q_a.weight", xn), xn),
                                im.BL(il, "attn_q_a_norm.weight"));
-    ggml_tensor * q = ggml_reshape_3d(gc, loop_lora(im, gc, il, "wq_b", ggml_mul_mat(gc, im.BL(il, "attn_q_b.weight"), qr), qr), DH, NH, n);
+    ggml_tensor * q = ggml_reshape_3d(gc, loop_lora(im, gc, il, "wq_b", im.MM(gc, il, "attn_q_b.weight", qr), qr), DH, NH, n);
     q = b.rope(q, pos, r);
 
     // ---- the attention core runs per GROUP: the pass's columns of one conversation (one batch slot) on that slot's own
@@ -1676,7 +1735,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     }
 
     // ---- window K (= V) projection (every row); per group: [ring | the group's rows] -> each query's SWA rows
-    ggml_tensor * kv = b.rms_w(loop_lora(im, gc, il, "wkv", kv_m ? kv_m : ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), xn),
+    ggml_tensor * kv = b.rms_w(loop_lora(im, gc, il, "wkv", kv_m ? kv_m : im.MM(gc, il, "attn_kv.weight", xn), xn),
                                im.BL(il, "attn_kv_a_norm.weight"));
     kv = b.rope(ggml_reshape_3d(gc, kv, DH, 1, n), pos, r);
     ggml_tensor * kv2 = ggml_reshape_2d(gc, kv, DH, n);
@@ -1726,12 +1785,12 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
             if (L.kv_src) {
                 ggml_tensor * latent = nullptr;                                                  // [DH, k]
                 if (r == 1) {   // model.py Compressor.forward: ratio 1 = a plain projection, no gate
-                    if (!c_lat) c_lat = ggml_mul_mat(gc, im.BL(il, "attn_compressor_kv.weight"), xn);
+                    if (!c_lat) c_lat = im.MM(gc, il, "attn_compressor_kv.weight", xn);
                     latent = colv(c_lat);
                 } else {        // ratio 2: softmax-gated pooling over the group's 2 states, per dim (fp32)
                     if (!c_skv) {
-                        c_skv = ggml_mul_mat(gc, im.BL(il, "attn_compressor_kv.weight"), xn);
-                        c_ssc = ggml_mul_mat(gc, im.BL(il, "attn_compressor_gate.weight"), xn);
+                        c_skv = im.MM(gc, il, "attn_compressor_kv.weight", xn);
+                        c_ssc = im.MM(gc, il, "attn_compressor_gate.weight", xn);
                         ggml_mul_mat_set_prec(c_skv, GGML_PREC_F32);
                         ggml_mul_mat_set_prec(c_ssc, GGML_PREC_F32);
                     }
@@ -1754,7 +1813,7 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
                 ggml_tensor * cpos = b.v1(im.i_cpos[r], gk, (size_t) gc0 * 4);
                 ggml_tensor * cslot = b.v1(im.i_cslot[r], gk, (size_t) gc0 * 4);
                 // indexer keys from the UNROTATED latent (model.py Indexer.forward, owns_k)
-                ggml_tensor * ik = b.rms_w(ggml_mul_mat(gc, im.BL(il, "indexer.attn_k.weight"), latent), im.BL(il, "indexer.k_norm.weight"));
+                ggml_tensor * ik = b.rms_w(im.MM(gc, il, "indexer.attn_k.weight", latent), im.BL(il, "indexer.k_norm.weight"));
                 ik = ggml_reshape_2d(gc, b.rope(ggml_reshape_3d(gc, ik, im.ID, 1, gk), cpos, r), im.ID, gk);
                 if (im.cfg.act_quant) ik = fake_quant(gc, ggml_cont(gc, ik), Ds41Quant::FP4_POW2_32);
                 idxk_w = ggml_set_rows(gc, SL.idxk, ik, cslot);
@@ -1773,10 +1832,10 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
                 if (L.idx_src) {
                     // ---- indexer (model.py Indexer.forward): scores over the visible rows of the shared index keys
                     if (!x_iq) {
-                        x_iq = ggml_mul_mat(gc, im.BL(il, "indexer.attn_q_b.weight"), qr);
+                        x_iq = im.MM(gc, il, "indexer.attn_q_b.weight", qr);
                         x_iq = b.rope(ggml_reshape_3d(gc, x_iq, im.ID, im.IH, n), pos, r);
                         if (im.cfg.act_quant) x_iq = fake_quant(gc, ggml_cont(gc, x_iq), Ds41Quant::FP4_POW2_32);
-                        x_iw = ggml_mul_mat(gc, im.BL(il, "indexer.proj.weight"), xn);
+                        x_iw = im.MM(gc, il, "indexer.proj.weight", xn);
                         x_iw = ggml_scale(gc, x_iw, 1.0f / std::sqrt((float) (im.ID * im.IH)));         // softmax_scale * heads^-0.5
                     }
                     ggml_tensor * iq = whole ? x_iq : ggml_cont(gc, ggml_view_3d(gc, x_iq, im.ID, im.IH, gk, x_iq->nb[1], x_iq->nb[2], (size_t) rel * x_iq->nb[2]));
@@ -1941,15 +2000,18 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
     o = ggml_permute(gc, ggml_reshape_3d(gc, o, im.OGD, im.OG, n), 0, 2, 1, 3);               // [OGD, n, OG]
     // model.py 1214: act_quant(o, fp8_block_size=32, ue8m0) before the einsum (blocks along OGD, = _window_kv's mode)
     if (im.cfg.act_quant && im.o_fp8) o = fake_quant(gc, ggml_cont(gc, o), Ds41Quant::FP8_POW2_32);
-    ggml_tensor * wo_a = ggml_reshape_3d(gc, im.BL(il, "attn_output_a.weight"), im.OGD, im.OL, im.OG);
-    ggml_tensor * oa_g = ggml_mul_mat(gc, wo_a, o);                                            // [OL, n, OG]
+    ggml_tensor * oa_g = nullptr;                                                              // [OL, n, OG]
+#ifdef DS41_HAVE_X3
+    if (const Ds41Exl3Mat * xm = im.X3(il, "attn_output_a.weight")) oa_g = ds41_exl3_mm(gc, *xm, ggml_cont(gc, o));   // 8 groups
+#endif
+    if (!oa_g) oa_g = ggml_mul_mat(gc, ggml_reshape_3d(gc, im.BL(il, "attn_output_a.weight"), im.OGD, im.OL, im.OG), o);
     if (im.lora_on(il) && im.LW(il, "wo_a", "at")) {   // --loop-adapter: per head group (grouped_wo_a_lora_delta)
         ggml_tensor * og = ggml_cont(gc, o);                                                   // [OGD, n, OG]
         oa_g = ggml_add(gc, oa_g, ggml_mul_mat(gc, im.LW(il, "wo_a", "bt"), ggml_mul_mat(gc, im.LW(il, "wo_a", "at"), og)));
     }
     ggml_tensor * oa = ggml_permute(gc, oa_g, 0, 2, 1, 3);                                     // [OL, OG, n]
     ggml_tensor * oa_flat = b.flat2(oa, im.OL * im.OG, n);
-    ggml_tensor * attn = loop_lora(im, gc, il, "wo_b", ggml_mul_mat(gc, im.BL(il, "attn_output_b.weight"), oa_flat), oa_flat);   // [D, n]
+    ggml_tensor * attn = loop_lora(im, gc, il, "wo_b", im.MM(gc, il, "attn_output_b.weight", oa_flat), oa_flat);   // [D, n]
     attn = ablate(im, gc, attn, Ds41DenseConfig::kAblAttn);
 
     // ---- hc_post(attention) -> FFN hc: its mixes give the next layer's pre-mix; its input uses the attention's
@@ -2189,7 +2251,7 @@ static ggml_cgraph * build_attn_kv_only(Ds41Dense::Impl & im, ggml_context * gc,
     ggml_tensor * x = b.cols3(im.x_state, D, HC, n, col0);
     if (L.eslot >= 0 && im.engram.enabled()) {   // the Engram add still feeds the K/V + compressor projections
         ggml_tensor * rows = b.cols2(im.i_eng[L.eslot], im.EC * im.ED, n, col0);
-        ggml_tensor * kv = ggml_mul_mat(gc, im.BL(il, "engram_kv.weight"), rows);
+        ggml_tensor * kv = im.MM(gc, il, "engram_kv.weight", rows);
         ggml_tensor * key = ggml_view_3d(gc, kv, D, HC, n, (size_t) D * 4, kv->nb[1], 0);
         ggml_tensor * val = ggml_view_3d(gc, kv, D, 1, n, (size_t) D * 4, kv->nb[1], (size_t) HC * D * 4);
         // The folded upstream gate uses the reference multiplication order and sign(0)=+1;
@@ -2213,7 +2275,7 @@ static ggml_cgraph * build_attn_kv_only(Ds41Dense::Impl & im, ggml_context * gc,
     ggml_tensor * xn = b.rms_w(xin, im.BL(il, "attn_norm.weight"));
 
     // ---- window K (= V): the same post-RoPE raw row build_attn writes into the ring
-    ggml_tensor * kv = b.rms_w(ua_lora(im, gc, il, "wkv", ggml_mul_mat(gc, im.BL(il, "attn_kv.weight"), xn), xn),
+    ggml_tensor * kv = b.rms_w(ua_lora(im, gc, il, "wkv", im.MM(gc, il, "attn_kv.weight", xn), xn),
                                im.BL(il, "attn_kv_a_norm.weight"));
     kv = b.rope(ggml_reshape_3d(gc, kv, DH, 1, n), pos, r);
     ggml_tensor * kv2 = ggml_reshape_2d(gc, kv, DH, n);
@@ -2228,10 +2290,10 @@ static ggml_cgraph * build_attn_kv_only(Ds41Dense::Impl & im, ggml_context * gc,
     if (r && L.kv_src) {
         ggml_tensor * latent = nullptr;
         if (r == 1) {
-            latent = ggml_mul_mat(gc, im.BL(il, "attn_compressor_kv.weight"), xn);
+            latent = im.MM(gc, il, "attn_compressor_kv.weight", xn);
         } else {
-            ggml_tensor * skv = ggml_mul_mat(gc, im.BL(il, "attn_compressor_kv.weight"), xn);
-            ggml_tensor * ssc = ggml_mul_mat(gc, im.BL(il, "attn_compressor_gate.weight"), xn);
+            ggml_tensor * skv = im.MM(gc, il, "attn_compressor_kv.weight", xn);
+            ggml_tensor * ssc = im.MM(gc, il, "attn_compressor_gate.weight", xn);
             ggml_mul_mat_set_prec(skv, GGML_PREC_F32);
             ggml_mul_mat_set_prec(ssc, GGML_PREC_F32);
             ggml_tensor * src_kv = ggml_concat(gc, L.st_kv, skv, 1);
@@ -2251,7 +2313,7 @@ static ggml_cgraph * build_attn_kv_only(Ds41Dense::Impl & im, ggml_context * gc,
         latent = b.rms_w(latent, im.BL(il, "attn_compressor_norm.weight"));
         ggml_tensor * cpos = b.v1(im.i_cpos[r], n, (size_t) col0 * 4);
         ggml_tensor * cslot = b.v1(im.i_cslot[r], n, (size_t) col0 * 4);
-        ggml_tensor * ik = b.rms_w(ggml_mul_mat(gc, im.BL(il, "indexer.attn_k.weight"), latent), im.BL(il, "indexer.k_norm.weight"));
+        ggml_tensor * ik = b.rms_w(im.MM(gc, il, "indexer.attn_k.weight", latent), im.BL(il, "indexer.k_norm.weight"));
         ik = ggml_reshape_2d(gc, b.rope(ggml_reshape_3d(gc, ik, im.ID, 1, n), cpos, r), im.ID, n);
         if (im.cfg.act_quant) ik = fake_quant(gc, ggml_cont(gc, ik), Ds41Quant::FP4_POW2_32);
         outs.push_back(ggml_set_rows(gc, L.idxk, ik, cslot));
@@ -2497,15 +2559,18 @@ static bool init_user_loras(Ds41Dense::Impl & im, const Ds41DenseConfig & cfg, s
             char wn[96] = {};
             if (std::sscanf(base.c_str(), "blk.%lld.%95[^.].weight", (long long *) &il, wn) != 2 || !ok_w.count(wn)) { ++skipped; continue; }
             if (il < im.layer_lo || il >= im.layer_hi) continue;   // another instance's layer (layer split)
-            ggml_tensor * W = im.BL(il, (std::string(wn) + ".weight").c_str());
+            // the base matrix's shape: from the GGUF tensor, or from its EXL3 record (STRATA_DENSE_EXL3 drops the GGUF copy)
+            int64_t w_in = -1, w_out = -1;
+            if (const Ds41Exl3Mat * xm = im.X3(il, (std::string(wn) + ".weight").c_str())) { w_in = xm->k; w_out = xm->n; }
+            else if (ggml_tensor * W = im.BL(il, (std::string(wn) + ".weight").c_str())) { w_in = W->ne[0]; w_out = W->ne[1]; }
             ggml_tensor * ta = ggml_get_tensor(meta, nm.c_str());
             ggml_tensor * tb = ggml_get_tensor(meta, (base + ".lora_b").c_str());
             const int64_t r = ta->ne[1];
-            if (!W || ta->ne[0] != W->ne[0] || tb->ne[0] != r || tb->ne[1] != W->ne[1] || r < 1) {
+            if (w_in < 0 || ta->ne[0] != w_in || tb->ne[0] != r || tb->ne[1] != w_out || r < 1) {
                 err = "--lora " + path + ": " + base + " does not fit this model (shape)"; std::fclose(f); gguf_free(gg); ggml_free(meta); return false;
             }
             Pend p;
-            p.key = base; p.il = il; p.n_in = W->ne[0]; p.n_out = W->ne[1]; p.r = r;
+            p.key = base; p.il = il; p.n_in = w_in; p.n_out = w_out; p.r = r;
             if (!read_f32(i, p.a) || !read_f32(ib, p.b)) {
                 err = "--lora " + path + ": " + base + " is not F32 / F16 / BF16 (or a short read)"; std::fclose(f); gguf_free(gg); ggml_free(meta); return false;
             }
