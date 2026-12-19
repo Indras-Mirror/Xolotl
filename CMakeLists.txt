@@ -3311,6 +3311,10 @@ if(STRATA_DENSE AND TARGET ggml-cuda AND TARGET strata_kernels)
   add_executable(xolotl-glimmer src/program/glimmer_main.cpp)
   target_include_directories(xolotl-glimmer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(xolotl-glimmer PRIVATE strata_kernels ggml ggml-cuda ggml-cpu ggml-base ${_strata_gpu_runtime_target})
+  if(TARGET ds41_exl3_dense)   # EXL3 projections (XQ/EXL3 builds): DS4.1's dense-EXL3 GGML_OP_CUSTOM node
+    target_link_libraries(xolotl-glimmer PRIVATE ds41_exl3_dense)
+    target_compile_definitions(xolotl-glimmer PRIVATE GLIMMER_HAVE_X3)
+  endif()
 endif()
 
 # Inkling-2-Mini (thinkingmachines, 26B-A3B looped MoE) behind the serve protocol: the Inkling 2 graph (llama.cpp PR

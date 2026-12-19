@@ -29,7 +29,18 @@
 // ubatch cells (padded to 256).  A request that only appends to what the state has read resumes where it stopped;
 // otherwise the state resumes from the checkpoint taken one token before the end of the previous prompt (the sliding
 // rings, ~100 MiB; global K/V is positional and append-only), or restarts from token 0.
+//
+// EXL3 projections (XQ/EXL3 builds): a sidecar directory <model stem>.exl3/ next to the GGUF (or XOLOTL_GLIMMER_EXL3=<dir>;
+// =0 turns it off) holding dense.exl3 + dense_exl3.txt in DS4.1's dense-EXL3 format (tools/v41/engine/ds41_exl3_dense.hpp)
+// replaces the listed projections (blk.N.attn_q/k/v/output/gate, ffn_gate/up/down) with EXL3 trellis matrices, run as a
+// GGML_OP_CUSTOM node on the CUDA backend.  A listed tensor may be missing from the GGUF (an XQ/EXL3 release writes only
+// the others); if present it is not loaded.  q/k records must be in the GGUF's row order (the converter's rope permute).
 #include "strata/kernels/sampler.hpp"
+#ifdef GLIMMER_HAVE_X3
+#include "ds41_exl3_dense.hpp"
+#include <sys/stat.h>
+#include <unordered_set>
+#endif
 #include <unordered_map>
 
 #include "ggml.h"
@@ -138,6 +149,11 @@ struct Layer {
     ggml_tensor *ffn_gate = nullptr, *ffn_up = nullptr, *ffn_down = nullptr;
     ggml_tensor *k_cache = nullptr, *v_cache = nullptr;
     int64_t cells = 0;             // global: n_ctx; sliding: ring size
+#ifdef GLIMMER_HAVE_X3
+    // EXL3 overrides (nullptr = the GGUF tensor above)
+    const Ds41Exl3Mat *xwq = nullptr, *xwk = nullptr, *xwv = nullptr, *xwo = nullptr, *xgate = nullptr;
+    const Ds41Exl3Mat *xffn_gate = nullptr, *xffn_up = nullptr, *xffn_down = nullptr;
+#endif
 };
 
 struct Model {
@@ -166,7 +182,22 @@ struct Model {
     std::vector<uint8_t> host_state;
     bool parked = false;
     struct Dflash* dft = nullptr;      // --dflash: the block drafter whose K/V each forward pass fills (nullptr = none)
+#ifdef GLIMMER_HAVE_X3
+    std::unique_ptr<Ds41Exl3Dense> x3; // EXL3 projections (see the header); blobs in x3buf (freed on park, re-read on unpark)
+    ggml_context* x3_ctx = nullptr;
+    ggml_backend_buffer_t x3buf = nullptr;
+#endif
 };
+
+// y = W x through the EXL3 record when the projection has one, else ggml's matmul over the GGUF tensor
+#ifdef GLIMMER_HAVE_X3
+inline ggml_tensor* mm(ggml_context* c, ggml_tensor* w, const Ds41Exl3Mat* xm, ggml_tensor* x) {
+    return xm ? ds41_exl3_mm(c, *xm, x) : ggml_mul_mat(c, w, x);
+}
+#define MMW(ctx, lay, f, in) mm(ctx, (lay).f, (lay).x##f, in)
+#else
+#define MMW(ctx, lay, f, in) ggml_mul_mat(ctx, (lay).f, in)
+#endif
 
 // ---- DFlash block drafter (Meta's Muse-Glimmer-30B-assistant, GGUF arch "dflash"; llama.cpp src/models/dflash.cpp).
 // Five sliding-window layers of the target's width.  Every target forward pass taps the residual stream at the input of
@@ -220,6 +251,26 @@ void alloc_gpu_weights(Model& m) {
     m.weight_bytes = total;
 }
 
+#ifdef GLIMMER_HAVE_X3
+// the EXL3 records into one VRAM buffer, read from dense.exl3 (load and unpark); their bytes count as weights
+void x3_alloc(Model& m) {
+    if (!m.x3_ctx) {
+        ggml_init_params xp{(m.x3->mats.size() + 1) * ggml_tensor_overhead(), nullptr, true};
+        m.x3_ctx = ggml_init(xp);
+        for (auto& kv : m.x3->mats) {
+            kv.second.blob = ggml_new_tensor_1d(m.x3_ctx, GGML_TYPE_I8, (int64_t) kv.second.bytes);
+            ggml_set_name(kv.second.blob, (kv.first + ".exl3").c_str());
+        }
+    }
+    m.x3buf = ggml_backend_alloc_ctx_tensors_from_buft(m.x3_ctx, ggml_backend_get_default_buffer_type(m.gpu));
+    if (!m.x3buf) die("cannot allocate the EXL3 records in VRAM (" + std::to_string(m.x3->total_bytes >> 20) + " MiB)");
+    ggml_backend_buffer_set_usage(m.x3buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::string err;
+    if (!m.x3->upload(err)) die(err);
+    m.weight_bytes += ggml_backend_buffer_get_size(m.x3buf);
+}
+#endif
+
 void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
     gguf_init_params gp{true, &m.wctx};
     m.gg.g = gguf_init_from_file(path.c_str(), gp);
@@ -250,6 +301,39 @@ void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
     }
     m.n_ctx = want_ctx > 0 ? want_ctx : h.n_ctx_train;
 
+#ifdef GLIMMER_HAVE_X3
+    {   // the EXL3 sidecar: XOLOTL_GLIMMER_EXL3=<dir> (0 = off), else <stem>.exl3/ next to the GGUF when it has an index
+        std::string xd;
+        const char* e = std::getenv("XOLOTL_GLIMMER_EXL3");
+        if (e && *e) xd = std::strcmp(e, "0") == 0 ? "" : e;
+        else {
+            const size_t dot = path.rfind(".gguf");
+            const std::string cand = (dot == std::string::npos ? path : path.substr(0, dot)) + ".exl3";
+            struct stat st;
+            if (::stat((cand + "/dense_exl3.txt").c_str(), &st) == 0) xd = cand;
+        }
+        if (!xd.empty()) {
+            m.x3 = std::make_unique<Ds41Exl3Dense>();
+            std::string err;
+            if (!m.x3->parse(xd, err)) die(err);
+            std::fprintf(stderr, "xolotl-glimmer: EXL3 sidecar %s: %zu projections, %.2f GiB\n", xd.c_str(),
+                         m.x3->mats.size(), m.x3->total_bytes / 1073741824.0);
+        }
+    }
+    // an EXL3 projection: its record (checked against the model's shape); the GGUF copy, if any, is left unloaded
+    std::unordered_set<ggml_tensor*> x3_skip;
+    auto needx = [&](const std::string& name, const Ds41Exl3Mat*& xm, int64_t k, int64_t n) -> ggml_tensor* {
+        xm = m.x3 ? m.x3->find(name) : nullptr;
+        ggml_tensor* t = ggml_get_tensor(m.wctx, name.c_str());
+        if (!xm) { if (!t) die("tensor missing: " + name); return t; }
+        if (xm->k != k || xm->n != n || xm->groups != 1)
+            die("EXL3 record " + name + ": " + std::to_string(xm->k) + " -> " + std::to_string(xm->n) + " x" +
+                std::to_string(xm->groups) + ", the model wants " + std::to_string(k) + " -> " + std::to_string(n));
+        if (t) x3_skip.insert(t);
+        return t;
+    };
+#endif
+
     m.tok_embd = need(m, "token_embd.weight");
     h.n_vocab = (int) m.tok_embd->ne[1];
     m.output_norm = need(m, "output_norm.weight");
@@ -262,17 +346,39 @@ void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
         y.attn_post_norm = need(m, p + "post_attention_norm.weight");
         y.ffn_norm = need(m, p + "ffn_norm.weight");
         y.ffn_post_norm = need(m, p + "post_ffw_norm.weight");
+        y.q_norm = need(m, p + "attn_q_norm.weight");
+        y.k_norm = need(m, p + "attn_k_norm.weight");
+#ifdef GLIMMER_HAVE_X3
+        const int64_t E = h.n_embd, nq = (int64_t) h.n_head * h.head_dim, nkv = (int64_t) h.n_head_kv * h.head_dim;
+        y.wq = needx(p + "attn_q.weight", y.xwq, E, nq);
+        y.wk = needx(p + "attn_k.weight", y.xwk, E, nkv);
+        y.wv = needx(p + "attn_v.weight", y.xwv, E, nkv);
+        y.wo = needx(p + "attn_output.weight", y.xwo, nq, E);
+        y.gate = needx(p + "attn_gate.weight", y.xgate, E, nq);
+        y.ffn_gate = needx(p + "ffn_gate.weight", y.xffn_gate, E, h.n_ff);
+        y.ffn_up = needx(p + "ffn_up.weight", y.xffn_up, E, h.n_ff);
+        y.ffn_down = needx(p + "ffn_down.weight", y.xffn_down, h.n_ff, E);
+#else
         y.wq = need(m, p + "attn_q.weight");
         y.wk = need(m, p + "attn_k.weight");
         y.wv = need(m, p + "attn_v.weight");
         y.wo = need(m, p + "attn_output.weight");
-        y.q_norm = need(m, p + "attn_q_norm.weight");
-        y.k_norm = need(m, p + "attn_k_norm.weight");
         y.gate = need(m, p + "attn_gate.weight");
         y.ffn_gate = need(m, p + "ffn_gate.weight");
         y.ffn_up = need(m, p + "ffn_up.weight");
         y.ffn_down = need(m, p + "ffn_down.weight");
+#endif
     }
+#ifdef GLIMMER_HAVE_X3
+    if (m.x3) {   // every record must belong to a projection of this model (a typo'd name would silently do nothing)
+        size_t used = 0;
+        for (const Layer& y : m.L)
+            for (const Ds41Exl3Mat* xm : {y.xwq, y.xwk, y.xwv, y.xwo, y.xgate, y.xffn_gate, y.xffn_up, y.xffn_down}) used += xm != nullptr;
+        if (used != m.x3->mats.size())
+            die("EXL3 sidecar lists " + std::to_string(m.x3->mats.size()) + " tensors but only " + std::to_string(used) +
+                " are projections of this model");
+    }
+#endif
     if (h.n_embd != h.n_head * h.head_dim) std::fprintf(stderr, "xolotl-glimmer: note: n_embd %d != n_head*head_dim %d\n", h.n_embd, h.n_head * h.head_dim);
 
     // backends: weights on the GPU but the token table in host RAM (get_rows reads T rows of it); the CPU backend is
@@ -282,7 +388,11 @@ void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
     m.cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(m.cpu, threads);
     for (ggml_tensor* t = ggml_get_first_tensor(m.wctx); t; t = ggml_get_next_tensor(m.wctx, t))
+#ifdef GLIMMER_HAVE_X3
+        if (t != m.tok_embd && !x3_skip.count(t)) m.gpu_w.push_back(t);
+#else
         if (t != m.tok_embd) m.gpu_w.push_back(t);
+#endif
     alloc_gpu_weights(m);
     {
         ggml_backend_buffer_type_t bt = ggml_backend_cpu_buffer_type();
@@ -305,6 +415,9 @@ void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
         std::vector<size_t> at_of(gguf_get_n_tensors(m.gg.g), SIZE_MAX);
         for (int64_t i = 0; i < gguf_get_n_tensors(m.gg.g); ++i) {
             ggml_tensor* t = ggml_get_tensor(m.wctx, gguf_get_tensor_name(m.gg.g, i));
+#ifdef GLIMMER_HAVE_X3
+            if (x3_skip.count(t)) continue;   // replaced by its EXL3 record
+#endif
             const size_t n = ggml_nbytes(t);
             uint8_t* dst = nullptr;
             if (t != m.tok_embd && m.host_w) { dst = m.host_w + at; at_of[i] = at; at += GGML_PAD(n, 64); }
@@ -323,6 +436,14 @@ void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
             }
         }
     }
+
+#ifdef GLIMMER_HAVE_X3
+    if (m.x3) {
+        x3_alloc(m);
+        std::string err;
+        if (!ds41_exl3_dense_init(*m.x3, 0, err)) die(err);
+    }
+#endif
 
     // state: K/V per layer (global = n_ctx cells, sliding = a ring of window + ubatch cells padded to 256: ggml's CUDA
     // flash attention reads K/V in 256-row tiles, llama.cpp pads its caches the same way)
@@ -438,10 +559,10 @@ Step build(Model& m, int T, int64_t p0, int n_out, bool media) {
         }
         ggml_tensor* res = cur;
         ggml_tensor* x = rms(c, cur, y.attn_norm, h.eps);
-        ggml_tensor* q = ggml_reshape_3d(c, ggml_mul_mat(c, y.wq, x), h.head_dim, h.n_head, T);
-        ggml_tensor* k = ggml_reshape_3d(c, ggml_mul_mat(c, y.wk, x), h.head_dim, nkv, T);
-        ggml_tensor* v = ggml_reshape_3d(c, ggml_mul_mat(c, y.wv, x), h.head_dim, nkv, T);
-        ggml_tensor* g = ggml_mul_mat(c, y.gate, x);                                  // [n_head*head_dim, T]
+        ggml_tensor* q = ggml_reshape_3d(c, MMW(c, y, wq, x), h.head_dim, h.n_head, T);
+        ggml_tensor* k = ggml_reshape_3d(c, MMW(c, y, wk, x), h.head_dim, nkv, T);
+        ggml_tensor* v = ggml_reshape_3d(c, MMW(c, y, wv, x), h.head_dim, nkv, T);
+        ggml_tensor* g = MMW(c, y, gate, x);                                  // [n_head*head_dim, T]
         q = rms(c, q, y.q_norm, h.eps);
         k = rms(c, k, y.k_norm, h.eps);
         if (swa) {   // RoPE only on the sliding layers (NORM type); the global layers are NoPE
@@ -477,7 +598,7 @@ Step build(Model& m, int T, int64_t p0, int n_out, bool media) {
         ggml_prec_set_acc(o, GGML_PREC_F32);
         // o: [head_dim, n_head, T] -> [n_head*head_dim, T]; out = wo @ (o * sigmoid(gate))
         o = ggml_mul(c, ggml_reshape_2d(c, o, n_q, T), ggml_sigmoid(c, g));
-        x = ggml_mul_mat(c, y.wo, o);
+        x = MMW(c, y, wo, o);
         x = rms(c, x, y.attn_post_norm, post_eps);
         if (l == h.n_layer - 1 && s.out_ids) {
             x = ggml_get_rows(c, x, s.out_ids);
@@ -485,7 +606,7 @@ Step build(Model& m, int T, int64_t p0, int n_out, bool media) {
         }
         cur = ggml_add(c, x, res);
         ggml_tensor* f = rms(c, cur, y.ffn_norm, h.eps);
-        f = ggml_mul_mat(c, y.ffn_down, ggml_swiglu_split(c, ggml_mul_mat(c, y.ffn_gate, f), ggml_mul_mat(c, y.ffn_up, f)));
+        f = MMW(c, y, ffn_down, ggml_swiglu_split(c, MMW(c, y, ffn_gate, f), MMW(c, y, ffn_up, f)));
         f = rms(c, f, y.ffn_post_norm, post_eps);
         cur = ggml_add(c, f, cur);
     }
@@ -693,6 +814,9 @@ void park(Model& m) {
     ggml_backend_buffer_free(m.wbuf); m.wbuf = nullptr;
     detach(m.sctx);
     for (ggml_tensor* t : m.gpu_w) { t->data = nullptr; t->buffer = nullptr; }   // the token table stays in RAM
+#ifdef GLIMMER_HAVE_X3
+    if (m.x3buf) { ggml_backend_buffer_free(m.x3buf); m.x3buf = nullptr; detach(m.x3_ctx); }   // re-read from dense.exl3 on unpark
+#endif
     ggml_backend_free(m.gpu); m.gpu = nullptr;
     m.parked = true;
 }
@@ -702,6 +826,9 @@ void unpark(Model& m) {
     if (!m.gpu) die("unpark: the CUDA backend failed to start");
     alloc_gpu_weights(m);
     for (size_t i = 0; i < m.gpu_w.size(); ++i) ggml_backend_tensor_set(m.gpu_w[i], m.host_w + m.host_w_at[i], 0, ggml_nbytes(m.gpu_w[i]));
+#ifdef GLIMMER_HAVE_X3
+    if (m.x3) x3_alloc(m);
+#endif
     m.sbuf = ggml_backend_alloc_ctx_tensors(m.sctx, m.gpu);
     if (!m.sbuf) die("unpark: not enough VRAM for the K/V cache");
     size_t at = 0;
