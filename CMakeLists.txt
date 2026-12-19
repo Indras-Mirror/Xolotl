@@ -3333,3 +3333,15 @@ if(CMAKE_CUDA_COMPILER_LOADED)
   add_executable(exl3_gemv_check EXCLUDE_FROM_ALL src/core/exl3_gemv_check.cu src/kernels/cuda/exl3_gemv.cu src/core/exl3_ref.cpp)
   target_include_directories(exl3_gemv_check PRIVATE include)
 endif()
+
+# ---- NemoChonk (Mistral 5 Nano 95B-A7B): vendored Strata engine in third_party/nemochonk ----
+# Off by default so the main build is unchanged.  Builds xolotl-nemochonk (upstream strata-nemochonk: HF safetensors
+# or GGUF dir, CLI/--bench/--serve/OpenAI HTTP), xolotl-ncx (upstream ncx: .strata v3.1 pack runtime) and the
+# upstream unit tests.  NVIDIA CUDA only (the vendored tree has no HIP/SYCL/Metal); see third_party/nemochonk/README.md.
+option(XOLOTL_BUILD_NEMOCHONK "Build xolotl-nemochonk / xolotl-ncx: vendored Strata NemoChonk engine (Mistral 5 Nano, CUDA)" OFF)
+if(XOLOTL_BUILD_NEMOCHONK)
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "XOLOTL_BUILD_NEMOCHONK needs native NVIDIA CUDA: -DSTRATA_ENABLE_CUDA=ON with HIP off")
+  endif()
+  add_subdirectory(third_party/nemochonk)
+endif()
