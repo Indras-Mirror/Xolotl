@@ -28,6 +28,7 @@ Short version; full numbers, PR links and credits in the [changelog](docs/xolotl
 
 | | |
 | --- | --- |
+| **19 Dec** | **[DeepSeek-V4.1-Flash-1214 XQ-EXL3](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) is up** - mixed XQ + EXL3 experts in 126 GiB (12,861 EXL3, 1,512 GPTQ-fitted XQ, 987 native MXFP4), Q8_0 dense served as q6_K. Gates: API NLL 0.7217 / top-1 80.99 %, Gauntlet v3-small **4.50 = the 1214 API** task for task, uncensor LoRA 0/100 refusals chat and think with the Gauntlet still 4.50. Decode ~42-45 tok/s on a 4090 + 3060 with DSpark. The engine side (EXL3 dense projections `STRATA_DENSE_EXL3`, AVX2 / AVX-512 half-rate EXL3 CPU kernels) is merged into main. Kintsugi bands and the dense EXL3 A/B come next. |
 | **18 Dec** | **1214 XQ-EXL3: sensitivity and allocation done, encode running** - a mixed XQ + EXL3 map at 126 GiB (12,861 EXL3 experts, 1,512 GPTQ-fitted XQ experts), ~23 % lower modelled error than EXL3-only at 125 GiB. Realistic upload **Sun 20 Dec** (Mon 21 if a gate sends something back). Also **RTX 20 (sm_75) builds again** with the dense engine and EXL3 on ([#209](https://github.com/Indras-Mirror/Xolotl/issues/209)), and the macOS build is fixed. [HF progress](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) |
 | **17 Dec** | **Our DeepSeek-V4.1-Flash-1214 XQ-EXL3 quant is in the works**: calibration and the EXL3 probe are done, sensitivity is 2 of 4 chains in, encode Fri 18 Dec, target still 19-20 Dec. Also a **2.3-3.4x faster CPU kernel for half-bit EXL3 experts** (most of the CPU lane on 12 GB cards, bit-identical) plus an AVX-512 version. [HF progress](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) |
 | **15 Dec** | **DeepSeek-V4.1-Flash-1214 runs on Xolotl** - same shape as 1017; its new FP8 attention-output rounding is in the engine. **Coming: our 1214 XQ-EXL3 build** (EXL3 experts + EXL3 dense, uncensored at run time), target 19-20 Dec. [Notes](docs/DEEPSEEK_V41.md#latest-2026-12-15-deepseek-v41-flash-1214) · [HF](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) |
@@ -85,6 +86,7 @@ served. Decode is the generation speed during those tasks.
 | **[ERNIE-5.5-Flash XQT 93 GB](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored)** (ours, uncensored, [engine](docs/ERNIE.md); 4090 + 3060) | 280B MoE, 14B active | **5.50** | 21.6 | ~113 | 64K | - |
 | **[Qwen4-35B-A3B XQ 24 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** (ours, uncensored via `--abl-proj`, Loop add-on + DFlash2, [notes](docs/QWEN4.md)) | 35B MoE, 3B active | 5.00 | 198 | 4,995 | 1M | - |
 | **[DeepSeek-V4.1-Flash-1017 V4](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)**     | 552B MoE  |     4.99     |      32.6      |     289-409     |   512K  |    4.49   |
+| **[DeepSeek-V4.1-Flash-1214 XQ-EXL3 126 GiB](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored)** (ours, uncensored via `--lora`; 4090 + 3060) | 552B MoE | **4.50** | 41.9 | 91-95 | 512K | 4.50 |
 | **DeepSeek-V4.1 V4, [fast mode](#fast-mode-deepseek-v41)**                                                        | 552B MoE  |     4.99     |      41.1      |     258-439     |   512K  |     -     |
 | **[Muse Glimmer 30B](docs/GLIMMER.md)** (heretic IQ4_NL)                                                          | 30B dense |     4.89     |      148       |   3,330-3,410   |   512K  |     -     |
 | **[Ternary Bonsai 2.5 27B](docs/bonsai/README.md)** (PrismML Q2_0 + AtomicChat uncensor LoRA x1.25) | 27B dense | 4.50 | 107 | 2,050 | 262K | - |
@@ -123,6 +125,8 @@ ninja -C build-xolotl      # strata + its xolotl name, xolotl-dense, glm_generat
 
 Get a model:
 
+- **DeepSeek-V4.1-Flash-1214:** the **[XQ-EXL3 build](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored)** of the December checkpoint (GGUF + `experts.exl3`
+  sidecar + 1214 Engram + `rank-1214.bin` + MTP / vision sidecar + uncensor LoRA; `SHA256SUMS`, then `reassemble.sh`).
 - **DeepSeek-V4.1-Flash:** the **[1017 builds](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)**
   of the October checkpoint (V4 recommended, with `v4/rank-1017-v4.bin`), or the earlier
   [GSQ build](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-GSQ-Uncensored) (152 GiB, mixed ternary /
