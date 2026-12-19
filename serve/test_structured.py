@@ -122,6 +122,22 @@ class Structured(unittest.TestCase):
         # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
 
+    def test_object_mode_does_not_discard_the_rest_of_an_array(self):
+        fmt = {"type": "json_object"}
+        for script in ('[{"n":1},{"n":2}]', '```json\n[0, {"n":1}]\n```', 'Result: [[{"n":1}]]', '[{"n":1},'):
+            with self.subTest(script=script):
+                code, reply = self.chat(script, response_format=fmt)
+                self.assertEqual(code, 502, reply)
+                self.assertEqual(reply["error"]["code"], "structured_output_failed")
+        _, raw = self.chat('[{"n":1},{"n":2}]', response_format=fmt, stream=True)
+        self.assertIn('"structured_output_failed"', raw)
+        self.assertNotIn('"delta"', raw)
+
+        # A citation before the object and an array inside it are both fine.
+        code, reply = self.chat('See [1] for details. {"rows":[{"n":1}]}', response_format=fmt)
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]), {"rows": [{"n": 1}]})
+
     def test_latex_escape_repair_is_opt_in_and_only_after_a_strict_failure(self):
         # #2893: \alpha is not a JSON escape. Off by default: still a 502. On: one retry after the strict parse failed.
         bad = r'{"answer":"the angle \alpha and \gamma_0"}'
