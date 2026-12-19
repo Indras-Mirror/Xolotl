@@ -2,24 +2,29 @@
 
 <h1 align="center">Xolotl</h1>
 
-<p align="center"><b>DeepSeek-V4.1-Flash, all 552 billion parameters, on one gaming PC at 33 tok/s on real agent tasks (41 in fast mode)</b>, alongside Qwen4-35B-A3B (1M context, 124-264 tok/s on one 4090), ERNIE-5.5-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B and LFM3-Omni, all behind one OpenAI- and Anthropic-compatible server. Linux · NVIDIA · MIT.</p>
+<p align="center"><b>DeepSeek-V4.1-Flash 1214, all 552 billion parameters, on one gaming PC at 42-45 tok/s</b> (RTX 4090 + 3060, DSpark) with the same Gauntlet score as DeepSeek's own API, alongside Qwen4-35B-A3B (214-264 tok/s and the full 1M context on one 4090), ERNIE-5.5-Flash, GLM-5.3-Flash, Hy4-flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B, LFM3-Omni and EXL3 models, all behind one OpenAI- and Anthropic-compatible server. One-line install that tunes itself to your PC. Linux · NVIDIA · MIT.</p>
 
 > **Built from [Strata](https://github.com/Niko1221/Strata), and grown a long way past it.** Niko1221's engine, server
-> and core kernels are still at the heart of it; Xolotl adds more than 70,000 lines on top: its own engines for
-> DeepSeek-V4.1, GLM-5.3-Flash, ERNIE-5.5-Flash, Inkling-2-Mini, LFM3-Omni and the dense Qwen3.8-27B (grown from Mirko
-> Perrone's port), plus the quantisation, expert tiering and serving behind every model here.
+> and core kernels are still at the heart of it; Xolotl adds more than 150,000 lines on top: its own engines for
+> DeepSeek-V4.1, Qwen4-35B-A3B, GLM-5.3-Flash, ERNIE-5.5-Flash, Hy4-flash, Inkling-2-Mini, Muse Glimmer, LFM3-Omni and
+> the dense Qwen3.8-27B (grown from Mirko Perrone's port), native EXL3 (exllamav3's trellis format) beside GGUF, plus the
+> XQ / XQ-EXL3 quantisation, Kintsugi healing, expert tiering, run-time LoRAs and serving behind every model here.
 
-> **Notices (8 Dec)**
-> - **Qwen4-35B-A3B runs at 214-264 tok/s decode and 5.5-8.2K tok/s prefill on one RTX 4090** (5 Dec, MTP with
->   `--mtp-q4 all`, GGUF on NVMe), and **its full 1M context fits the same card**: a 1.02M-token prompt reads at
->   4,456 tok/s, all 8 needles recalled, then decodes at 124 tok/s ([table](docs/QWEN4.md#long-context-the-full-1m-on-one-4090-5-dec)). Our abliterated 24 GB XQ-Abl file is up at
->   [IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored).
->   Keep the GGUF on NVMe and leave `--ple-io` unset (Qwen4 reads PLE rows every token).
->   Status and plan: [docs/QWEN4.md](docs/QWEN4.md).
+> **Notices (20 Dec)**
+> - **One-line installer**: `curl -fsSL https://indrasmirror.au/xolotl/install.sh | sh` checks your cards, RAM and disk,
+>   lists the models that fit, downloads one, builds its engine and writes an `xol-<model>` launcher that re-tunes
+>   context, KV cache and offload to your hardware on every start. See [Install](#install).
+> - **[DeepSeek-V4.1-Flash-1214 XQ-EXL3](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored)**
+>   (126 GiB, mixed XQ + EXL3 experts) is our main DeepSeek release: Gauntlet v3-small 4.50, the same as the 1214 API,
+>   ~42-45 tok/s decode on a 4090 + 3060. A Kintsugi-healed refresh (closer to the API on NLL and top-1) is uploading now.
+> - **Qwen4-35B-A3B**: our [29 GB XQ file](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) with the
+>   Sparkle + Unbound run-time LoRA is the default; 214-264 tok/s and the full 1M context on one 4090. Keep the GGUF on
+>   NVMe and leave `--ple-io` unset. [docs/QWEN4.md](docs/QWEN4.md).
 > - **A second card is an expert tier, not a layer split** (`--remote-device 1`, DeepSeek-V4.1 and ERNIE): keep it free
->   while serving; a 12 GB card already running another model aborts the start.
-> - **XQT files are trellis-coded** (TQP3/4/5/6/7): they need Xolotl's engines, not upstream llama.cpp. Plain XQ files use
->   standard GGUF types.
+>   while serving. `--layer-split` runs, but DSpark drafts are accepted far less often under it
+>   ([#210](https://github.com/Indras-Mirror/Xolotl/issues/210), being fixed).
+> - **XQ, XQT and XQ-EXL3 files need Xolotl's engines**, not upstream llama.cpp / Ollama / LM Studio: XQT is trellis-coded
+>   (TQP3-7), several XQ files use Q2_0 or Xolotl-only types, and XQ-EXL3 keeps its EXL3 experts in a sidecar.
 
 ## Install
 
