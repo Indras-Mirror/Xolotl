@@ -309,6 +309,28 @@ class TestList(CliBase):
         lf = next(l for l in out.splitlines() if l.startswith("lfm3"))
         self.assertIn("fits", lf)
 
+    def test_list_hides_hidden_unless_all(self):
+        rc, out = self.run_cli(["list"], hw_data=HW_4090)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("qwen4-rayn", out)
+        rc, out_all = self.run_cli(["list", "--all"], hw_data=HW_4090)
+        self.assertEqual(rc, 0)
+        self.assertIn("qwen4-rayn", out_all)
+        rc, md = self.run_cli(["list", "--markdown"], hw_data=HW_4090)
+        self.assertNotIn("qwen4-rayn", md)
+        rc, md_all = self.run_cli(["list", "--markdown", "--all"], hw_data=HW_4090)
+        self.assertIn("qwen4-rayn", md_all)
+
+    def test_setup_menu_hides_hidden_but_explicit_id_works(self):
+        rc, out = self.run_cli(["setup"], inp=io.StringIO(""), hw_data=HW_4090)
+        self.assertNotIn("Rayn (qwen4-rayn)", out)
+        rc, out_all = self.run_cli(["setup", "--all"], inp=io.StringIO(""), hw_data=HW_4090)
+        self.assertIn("Rayn (qwen4-rayn)", out_all)
+        rc, out = self.run_cli(["setup", "--model", "qwen4-rayn", "--yes", "--no-download", "--skip-build",
+                                "--models-dir", str(self.root / "models")], hw_data=HW_4090)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("xol-qwen4-rayn", out)
+
 
 class TestGet(CliBase):
     def test_get_downloads_and_records_state(self):
@@ -327,6 +349,11 @@ class TestGet(CliBase):
         self.assertEqual(self.fake_fetch.fetched, [])
         self.assertIn("file(s)", out)
         self.assertEqual(self.state(), {})
+
+    def test_get_hidden_model_by_id_still_works(self):
+        rc, out = self.run_cli(["get", "qwen4-rayn", "--models-dir", str(self.root / "models"), "--dry-run"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("file(s)", out)
 
 
 class TestBuild(CliBase):
@@ -405,9 +432,11 @@ class TestRun(CliBase):
         self.assertEqual(cfg2["args"][cfg2["args"].index("--context") + 1], "65536")
 
     def test_run_no_fit_reports_reason(self):
-        rc, out = self.run_cli(["run", "deepseek", "--dry-run"], hw_data=HW_3060)
+        low = make_hw([_card(0, "NVIDIA GeForce RTX 3060", 12.0, free=11.6)], ram_total=32.0)
+        rc, out = self.run_cli(["run", "deepseek", "--dry-run"], hw_data=low)
         self.assertEqual(rc, 1)
         self.assertIn("cannot tune a run config for deepseek", out)
+        self.assertIn("48 GB RAM", out)
 
     def test_run_unknown_model(self):
         rc, out = self.run_cli(["run", "nope", "--dry-run"])

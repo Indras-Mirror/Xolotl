@@ -123,6 +123,8 @@ def validate(cat: dict | None = None, online: bool = False, token: str | None = 
             errors.append(f"{where}: bad status {status!r} (want one of {STATUSES})")
         if m.get("engine") not in ENGINES:
             errors.append(f"{where}: unknown engine {m.get('engine')!r} (want one of {ENGINES})")
+        if "hidden" in m and not isinstance(m.get("hidden"), bool):
+            errors.append(f"{where}: hidden must be true/false")
 
         variants = m.get("variants")
         if not isinstance(variants, list):
@@ -176,6 +178,26 @@ def validate(cat: dict | None = None, online: bool = False, token: str | None = 
                     errors.append(f"{vw}: needs.nvme must be true/false")
                 if "helper_vram_gb" in needs and (not _is_num(needs["helper_vram_gb"]) or needs["helper_vram_gb"] < 0):
                     errors.append(f"{vw}: needs.helper_vram_gb must be a non-negative number")
+            needs_by_class = v.get("needs_by_class")
+            if needs_by_class is not None:
+                if not isinstance(needs_by_class, dict):
+                    errors.append(f"{vw}: needs_by_class must be an object")
+                else:
+                    for cls, nc in needs_by_class.items():
+                        if cls not in CLASS_TOKENS:
+                            errors.append(f"{vw}: needs_by_class key {cls!r} is not a class")
+                        if not isinstance(nc, dict):
+                            errors.append(f"{vw}: needs_by_class[{cls!r}] must be an object")
+                            continue
+                        for k in ("vram_gb", "ram_gb", "disk_gb", "helper_vram_gb", "min_card_gb"):
+                            if k in nc and (not _is_num(nc[k]) or nc[k] < 0):
+                                errors.append(f"{vw}: needs_by_class[{cls!r}].{k} must be a non-negative number")
+                        if "offload" in nc and not isinstance(nc["offload"], bool):
+                            errors.append(f"{vw}: needs_by_class[{cls!r}].offload must be true/false")
+                        if "offload_note" in nc and not isinstance(nc["offload_note"], str):
+                            errors.append(f"{vw}: needs_by_class[{cls!r}].offload_note must be a string")
+            if "dense_vram_gb" in v and (not _is_num(v["dense_vram_gb"]) or v["dense_vram_gb"] <= 0):
+                errors.append(f"{vw}: dense_vram_gb must be a positive number")
             classes = v.get("classes")
             if not isinstance(classes, list) or not classes:
                 errors.append(f"{vw}: classes must be a non-empty list")
@@ -262,6 +284,8 @@ def validate(cat: dict | None = None, online: bool = False, token: str | None = 
             kv_default = tuning.get("kv_default")
             if kv_options and kv_default not in kv_options:
                 errors.append(f"{where}: tuning.kv_default {kv_default!r} is not in kv_options")
+            if "no_fit_hint" in tuning and not isinstance(tuning["no_fit_hint"], str):
+                errors.append(f"{where}: tuning.no_fit_hint must be a string")
             kv_bytes = tuning.get("kv_bytes_per_token")
             if not isinstance(kv_bytes, dict) or not kv_bytes:
                 errors.append(f"{where}: tuning.kv_bytes_per_token must be a non-empty map")
@@ -413,6 +437,16 @@ def evaluate(model: dict, hw: dict, variant: dict | None = None) -> tuple[str, s
             return NO, f"no: needs a 24 GB class card (largest is {_fmt_num(biggest)} GB)"
         return NO, f"no: needs a {_fmt_num(need)} GB+ card (largest is {_fmt_num(biggest)} GB)"
 
+    min_card = needs.get("min_card_gb")
+    if min_card is not None:
+        biggest = max(card.get("vram_total_gb", 0) for card in cards)
+        if biggest < float(min_card):
+            msg = f"no: needs a {_fmt_num(min_card)} GB+ card (largest is {_fmt_num(biggest)} GB)"
+            hint = (model.get("tuning") or {}).get("no_fit_hint")
+            if hint:
+                msg += f" - {hint}"
+            return NO, msg
+
     candidates = [card for card in cards if card.get("vram_total_gb", 0) >= needs.get("vram_gb", 0)]
     if not candidates:
         biggest = max(card.get("vram_total_gb", 0) for card in cards)
@@ -445,6 +479,9 @@ def evaluate(model: dict, hw: dict, variant: dict | None = None) -> tuple[str, s
     main_free = main.get("vram_free_gb")
     if isinstance(main_free, (int, float)) and main_free < needs.get("vram_gb", 0):
         tight.append(f"{main.get('name', 'GPU ' + str(main.get('index')))} has {_fmt_num(main_free)} GB VRAM free (needs {_fmt_num(needs.get('vram_gb'))} GB)")
+    offload_note = needs.get("offload_note") or ("this class offloads to RAM/NVMe (slower)" if needs.get("offload") else None)
+    if offload_note:
+        tight.append(offload_note)
 
     if tight:
         return TIGHT, "tight: " + "; ".join(tight)
@@ -460,11 +497,16 @@ def evaluate(model: dict, hw: dict, variant: dict | None = None) -> tuple[str, s
     return FITS, "fits: " + ", ".join(parts) + f" (needs {_fmt_num(needs.get('vram_gb'))} GB VRAM, ~{_fmt_num(needs.get('ram_gb'))} GB RAM)"
 
 
-def models_for(hw: dict, cat: dict | None = None) -> list[dict]:
-    """Models ranked for this hardware: fits first, then tight, then no (ready before experimental/manual)."""
+def models_for(hw: dict, cat: dict | None = None, include_hidden: bool = False) -> list[dict]:
+    """Models ranked for this hardware: fits first, then tight, then no (ready before experimental/manual).
+
+    Models marked "hidden" (e.g. an experimental file the maintainer will not use) are left out unless
+    include_hidden=True; they stay reachable by id through model_by_id / `xolotl get|run <id>`."""
     cat = cat if cat is not None else load()
     rows: list[dict] = []
     for idx, m in enumerate(cat.get("models") or []):
+        if m.get("hidden") and not include_hidden:
+            continue
         if m.get("status") == "in_progress" and not (m.get("variants") or []):
             continue
         v = default_variant(m)
@@ -489,9 +531,9 @@ def models_for(hw: dict, cat: dict | None = None) -> list[dict]:
     return rows
 
 
-def default_pick(hw: dict, cat: dict | None = None) -> dict | None:
-    """The best model that fits this machine: first ready 'fits' (else any 'fits'), or None."""
-    rows = models_for(hw, cat)
+def default_pick(hw: dict, cat: dict | None = None, include_hidden: bool = False) -> dict | None:
+    """The best model that fits this machine: first ready 'fits' (else any 'fits'), or None.  Hidden models are skipped."""
+    rows = models_for(hw, cat, include_hidden=include_hidden)
     for r in rows:
         if r["verdict"] == FITS and r["status"] == "ready":
             return r

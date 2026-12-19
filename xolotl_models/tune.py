@@ -286,6 +286,10 @@ def _rule_ds41(r, t, per, opts):
     ctx, kv, _ = got
     if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
+    if r["class"] == "12" and arena < 80:
+        lines.append("12 GB class: the arena is smaller than 80 GiB, so decode reads missing experts from NVMe "
+                     "(expect single-digit tok/s; community: RTX 3060 + 46 GB RAM 8-10 tok/s, RTX 5070 + 64 GB "
+                     "4.7 tok/s on upstream builds); untested on 12 GB with ds41_generate")
 
     engram = opts.get("engram")
     engram_hot = opts.get("engram_hot")
@@ -392,10 +396,12 @@ def _rule_ernie(r, t, per, opts):
     ctx, kv, _ = got
     if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
+    if r["class"] == "12":
+        lines.append("12 GB class: untested on 12 GB; slow (most experts from RAM/NVMe)")
 
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
     args = ["-m", gguf, "--experts", "gpu", "--cuda",
-            "--slots", str(t.get("slots", 2300)), "--threads", str(t.get("threads", 7)),
+            "--slots", str(per.get("slots", t.get("slots", 2300))), "--threads", str(t.get("threads", 7)),
             "--arena-gib", str(arena), "--ds41-decode", "0",
             "--prefill-chunk", str(t.get("prefill_chunk", 256)), "--ctx", str(ctx)]
     if opts.get("routes"):
@@ -446,6 +452,8 @@ def _rule_hy4(r, t, per, opts):
                      f"{_fmt_ctx(floor)} minimum context; free ~{max(0.0, need - free_vram):.1f} GB")
     ctx, kv, _ = got
     lines: list[str] = ["manual: Hy4 needs the external companion shard Hy4-flash-Q3_K-00002-of-00002.gguf (alesha-pro/Hy4-flash-Uncensored-GGUF; pass opts['companion'])"]
+    if r["class"] == "12":
+        lines.append("12 GB class: untested on 12 GB")
     if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
@@ -511,7 +519,59 @@ def _rule_inkling(r, t, per, opts):
         return True
 
     got = _fit_ctx(desired, ctx_max, step, opts, kvs, fits_full, fits_res)
+    budget_mode = False
+    if got is None and is_low:
+        # 12 GB class: --vram-budget-mib splits every layer's experts into a hot VRAM arena and a cold pinned-host
+        # RAM arena (src/program/inkling_main.cpp:545-742).  The budget is TOTAL VRAM: non-expert weights + K/V
+        # (only the --kv-vram resident cells) + a 768 MiB engine reserve + the hot experts; the rest spill to RAM.
+        safety = 0.4
+        reserve = float(t.get("budget_reserve_gb", 0.75))
+        nonexpert = float(t.get("nonexpert_gb", 1.7))
+        min_hot = float(t.get("budget_min_hot_gb", 0.1))
+        budget_gib = free_vram - extras_vram - safety
+
+        def fits_budget(c: int, kv: str) -> bool:
+            if budget_gib <= 0:
+                return False
+            kb2 = kv_bytes_map[kv]
+            res2 = min(c, kv_vram_cells)
+            kv_gib = res2 * kb2 / GIB
+            if budget_gib - nonexpert - kv_gib - reserve < min_hot:
+                return False
+            cold = max(0.0, weights - budget_gib + kv_gib + reserve)
+            if free_ram is not None:
+                host2 = (c - res2) * kb2 / GIB
+                if ram_base + extras_ram + host2 + cold > free_ram:
+                    return False
+            return True
+
+        got_b = _fit_ctx(desired, ctx_max, step, opts, kvs, lambda c, k: False, fits_budget)
+        if got_b is not None:
+            got = got_b
+            budget_mode = True
     if got is None:
+        if is_low:
+            kb = kv_bytes_map[kv0]
+            res = min(floor, kv_vram_cells)
+            kv_gib = res * kb / GIB
+            nonexpert = float(t.get("nonexpert_gb", 1.7))
+            reserve = float(t.get("budget_reserve_gb", 0.75))
+            min_hot = float(t.get("budget_min_hot_gb", 0.1))
+            budget_gib = free_vram - extras_vram - 0.4
+            if budget_gib - nonexpert - kv_gib - reserve < min_hot:
+                need = nonexpert + kv_gib + reserve + min_hot
+                raise _NoFit(
+                    f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; Inkling on 12 GB needs a VRAM budget "
+                    f"for the non-expert weights (~{nonexpert:.1f} GB) + {_fmt_ctx(res)} K/V (~{kv_gib:.1f} GB) + 0.75 GB "
+                    f"reserve + hot experts; free ~{max(0.0, need - budget_gib):.1f} GB VRAM or lower opts['min_ctx']")
+            host = (floor - res) * kb / GIB
+            cold = max(0.0, weights - budget_gib + kv_gib + reserve)
+            ram_need = ram_base + extras_ram + host + cold
+            raise _NoFit(
+                f"no: needs ~{ram_need:.1f} GB RAM free for the {_fmt_ctx(floor)} K/V spill (~{host:.1f} GB) + the cold "
+                f"experts (~{cold:.1f} GB) in budget mode (this machine has "
+                f"{'?' if free_ram is None else f'{free_ram:.1f} GB'} free); "
+                f"free ~{max(0.0, ram_need - (free_ram or 0.0)):.1f} GB RAM or lower opts['min_ctx']")
         kb = kv_bytes_map[kv0]
         res = min(floor, kv_vram_cells)
         vram_need = weights + res * kb / GIB + overhead + extras_vram + vision_vram
@@ -527,8 +587,17 @@ def _rule_inkling(r, t, per, opts):
             f"(this machine has {'?' if free_ram is None else f'{free_ram:.1f} GB'} free); "
             f"free ~{max(0.0, ram_need - (free_ram or 0.0)):.1f} GB RAM or lower opts['min_ctx']")
     ctx, kv, mode = got
-    use_kv_vram = mode == "res" and ctx > kv_vram_cells
-    resident = kv_vram_cells if use_kv_vram else ctx
+    cold_gibs = 0.0
+    budget_gib = 0.0
+    if budget_mode:
+        use_kv_vram = ctx > kv_vram_cells
+        resident = min(ctx, kv_vram_cells)
+        budget_gib = free_vram - extras_vram - 0.4
+        cold_gibs = max(0.0, weights - budget_gib + resident * kv_bytes_map[kv] / GIB
+                        + float(t.get("budget_reserve_gb", 0.75)))
+    else:
+        use_kv_vram = mode == "res" and ctx > kv_vram_cells
+        resident = kv_vram_cells if use_kv_vram else ctx
     host = ctx - resident
     if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM / "
@@ -540,6 +609,8 @@ def _rule_inkling(r, t, per, opts):
         args += ["--kv-vram", str(kv_vram_cells)]
     if opts.get("sparse"):
         args += ["--kv-sparse", str(int(opts["sparse"]))]
+    if budget_mode:
+        args += ["--vram-budget-mib", str(int(budget_gib * 1024))]
     args += r["args_extra"]
     if vision_on and is_low:
         args += ["--vision-device", "cpu"]
@@ -556,9 +627,13 @@ def _rule_inkling(r, t, per, opts):
         cfg["vision"] = {"in_engine": True, "max_tokens": 4096}
     if host > 0:
         lines.append(f"K/V: {resident // 1024}K cells on the card + {host // 1024}K in pinned RAM (~{host * kv_bytes_map[kv] / GIB:.1f} GiB)")
+    if budget_mode:
+        lines.append(f"experts split: hot in VRAM, rest in pinned RAM (budget mode, decode slower; "
+                     f"~{cold_gibs:.1f} GiB of experts cold) - untested on 12 GB GPU")
     return {"args": args, "env": env, "extra_config": cfg,
             "plan": {"ctx": ctx, "kv": kv, "kv_vram": kv_vram_cells if use_kv_vram else None},
-            "lines": lines, "need_vram": need_vram(ctx, kv, resident)}
+            "lines": lines,
+            "need_vram": (budget_gib + extras_vram) if budget_mode else need_vram(ctx, kv, resident)}
 
 
 def _rule_dense(r, t, per, opts):
@@ -617,10 +692,12 @@ def _rule_dense(r, t, per, opts):
         kb = kv_bytes_map[kv0]
         vram_need = weights + floor * kb / GIB + overhead + other_vram
         if vram_need > free_vram:
-            raise _NoFit(
-                f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; the dense engine needs ~{vram_need:.1f} GB "
-                f"at the {_fmt_ctx(floor)} minimum context (weights {weights:.1f} GB + KV + overhead); "
-                f"free ~{max(0.0, vram_need - free_vram):.1f} GB VRAM or lower opts['min_ctx']")
+            msg = (f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; the dense engine needs ~{vram_need:.1f} GB "
+                   f"at the {_fmt_ctx(floor)} minimum context (weights {weights:.1f} GB + KV + overhead); "
+                   f"free ~{max(0.0, vram_need - free_vram):.1f} GB VRAM or lower opts['min_ctx']")
+            if t.get("no_fit_hint"):
+                msg += f" - {t['no_fit_hint']}"
+            raise _NoFit(msg)
         raise _NoFit(f"no: needs ~{ram_base + extras_ram:.1f} GB RAM free for the spilled K/V; "
                      f"this machine has {'?' if free_ram is None else f'{free_ram:.1f} GB'} free")
     ctx, kv, mode = got
@@ -836,6 +913,9 @@ def _rule_strata(r, t, per, opts):
     if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM / "
                      f"{'?' if free_ram is None else f'{free_ram:.1f} GB'} free RAM")
+    elif ctx < int(ctx_max) and int(t.get("native_ctx", ctx_max)) == ctx:
+        lines.append(f"context {_fmt_ctx(ctx)}: native limit on this class (no YaRN; {_fmt_ctx(int(ctx_max))} "
+                     f"would need YaRN + more K/V)")
 
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
     env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
@@ -879,7 +959,11 @@ def _rule_strata(r, t, per, opts):
     if host > 0:
         lines.append(f"K/V: {resident // 1024}K cells in VRAM + {host // 1024}K streaming from pinned RAM (~{host * kv_bytes / GIB:.1f} GiB)")
     if hybrid:
-        lines.append(f"hybrid: dense layers on the GPU, all experts in a {arena:.1f} GiB RAM arena, the hot ones cached in the "
+        if arena:
+            arena_txt = f"all experts in a {arena:.1f} GiB RAM arena"
+        else:
+            arena_txt = f"all experts in RAM (~{ram_base:g} GiB incl. the expert arena)"
+        lines.append(f"hybrid: dense layers on the GPU, {arena_txt}, the hot ones cached in the "
                      f"rest of the VRAM (decode depends on PCIe speed; keep other programs' RAM use low)")
     elif arena:
         lines.append(f"expert arena {arena:.1f} GiB of RAM")

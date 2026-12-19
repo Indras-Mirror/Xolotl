@@ -71,7 +71,8 @@ class CatalogSchemaTests(unittest.TestCase):
         runnable = {m["repo"] for m in self.cat["models"]}
         excluded = {nr["repo"] for nr in self.cat["not_runnable"]}
         self.assertEqual(runnable & excluded, set())
-        self.assertEqual(runnable | excluded, ALL_REPOS)
+        # every IndrasMirror repo is runnable or listed as not_runnable (third-party model repos may also be listed)
+        self.assertTrue(ALL_REPOS <= (runnable | excluded), ALL_REPOS - (runnable | excluded))
         for nr in self.cat["not_runnable"]:
             self.assertTrue(nr["reason"].strip())
 
@@ -211,9 +212,17 @@ class CatalogFitTests(unittest.TestCase):
         rows = self.rows(HW_3060)
         self.assertEqual(rows["inkling-xqt"]["verdict"], "fits")
         self.assertEqual(rows["lfm3"]["verdict"], "fits")
-        self.assertEqual(rows["deepseek"]["verdict"], "no")
-        self.assertIn("24 GB", rows["deepseek"]["reason"])
-        self.assertEqual(rows["inkling"]["verdict"], "no")
+        # 20 Dec: every model is selectable on the 12 GB class; RAM/NVMe-offload models are tight with a note
+        self.assertEqual(rows["deepseek"]["verdict"], "tight")
+        self.assertIn("12 GB class", rows["deepseek"]["reason"])
+        self.assertIn("NVMe", rows["deepseek"]["reason"])
+        self.assertEqual(rows["inkling"]["verdict"], "tight")
+        self.assertIn("budget mode", rows["inkling"]["reason"])
+        self.assertEqual(rows["qwen3.8-flash-next"]["verdict"], "tight")
+        self.assertEqual(rows["bonsai-2.5-27b"]["verdict"], "fits")
+        self.assertEqual(rows["qwen3.8-27b"]["verdict"], "no")      # dense engine has no layer offload
+        self.assertIn("no layer offload", rows["qwen3.8-27b"]["reason"])
+        self.assertIn("Bonsai 2.5 27B", rows["qwen3.8-27b"]["reason"])
         self.assertEqual(rows["qwen4"]["verdict"], "fits")   # hybrid since 20 Dec: experts in RAM, hot ones cached on the card
         self.assertEqual(catalog.default_pick(HW_3060, self.cat)["id"], "inkling-xqt")
 
@@ -230,8 +239,10 @@ class CatalogFitTests(unittest.TestCase):
     def test_16gb_card(self):
         rows = self.rows(HW_16GB)
         self.assertEqual(rows["inkling-xqt"]["verdict"], "fits")
-        self.assertEqual(rows["inkling"]["verdict"], "no")
-        self.assertEqual(rows["deepseek"]["verdict"], "no")
+        self.assertEqual(rows["inkling"]["verdict"], "tight")      # 16 GB: weights fit, K/V past 32K spills to RAM
+        self.assertEqual(rows["deepseek"]["verdict"], "no")        # 32 GB RAM < 48 GB needed
+        self.assertIn("RAM", rows["deepseek"]["reason"])
+        self.assertEqual(rows["qwen3.8-27b"]["verdict"], "tight")  # 16 GB card: runs with --kv-resident
         self.assertEqual(catalog.default_pick(HW_16GB, self.cat)["id"], "inkling-xqt")
 
     def test_cpu_only(self):
@@ -274,6 +285,14 @@ class CatalogFitTests(unittest.TestCase):
         rows = self.rows(busy)
         self.assertEqual(rows["deepseek"]["verdict"], "tight")
         self.assertIn("VRAM free", rows["deepseek"]["reason"])
+
+    def test_hidden_models_skipped_unless_requested(self):
+        rows = self.rows(HW_4090)
+        self.assertNotIn("qwen4-rayn", rows)
+        all_rows = {r["id"]: r for r in catalog.models_for(HW_4090, self.cat, include_hidden=True)}
+        self.assertIn("qwen4-rayn", all_rows)
+        self.assertEqual(catalog.default_pick(HW_4090, self.cat)["id"], "deepseek")
+        self.assertIsNotNone(catalog.model_by_id("qwen4-rayn", self.cat))   # still reachable by id
 
     def test_hw_classify_and_tokens(self):
         self.assertEqual(hw.classify(HW_4090), "24")

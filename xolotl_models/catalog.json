@@ -39,9 +39,19 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "Default DS4.1. 4090 + 3060 pair recommended (expert tier via --remote-device 1); a single 24 GB card also runs it with the 80 GiB arena. Keep the .exl3/ directory next to the GGUF as <stem>.exl3; the uncensor LoRA and the MTP/Vision sidecar are extras."
+     "notes": "Default DS4.1. 4090 + 3060 pair recommended (expert tier via --remote-device 1); a single 24 GB card also runs it with the 80 GiB arena. Keep the .exl3/ directory next to the GGUF as <stem>.exl3; the uncensor LoRA and the MTP/Vision sidecar are extras.",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 48,
+       "offload": true,
+       "offload_note": "12 GB class: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
+       "helper_vram_gb": 0
+      }
+     }
     }
    ],
    "extras": [
@@ -135,6 +145,11 @@
       "ctx": 524288,
       "arena_gib": 80,
       "prompt_batch": 32768
+     },
+     "12": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 4096
      }
     },
     "engram": {
@@ -179,9 +194,19 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "Keep the .exl3/ directory next to the GGUF as <stem>.exl3. Engram tables are not hosted in this repo (see the engram-tables extra)."
+     "notes": "Keep the .exl3/ directory next to the GGUF as <stem>.exl3. Engram tables are not hosted in this repo (see the engram-tables extra).",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 48,
+       "offload": true,
+       "offload_note": "12 GB class: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
+       "helper_vram_gb": 0
+      }
+     }
     }
    ],
    "extras": [
@@ -269,6 +294,11 @@
       "ctx": 524288,
       "arena_gib": 80,
       "prompt_batch": 32768
+     },
+     "12": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 4096
      }
     },
     "engram": {
@@ -310,9 +340,19 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "163 GB build (v4). Needs the external Engram tables (see engram-tables extra). Models/v4-fast shadow and loop/ adapter are opt-in extras."
+     "notes": "163 GB build (v4). Needs the external Engram tables (see engram-tables extra). Models/v4-fast shadow and loop/ adapter are opt-in extras.",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 48,
+       "offload": true,
+       "offload_note": "12 GB class: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
+       "helper_vram_gb": 0
+      }
+     }
     }
    ],
    "extras": [
@@ -430,6 +470,11 @@
       "ctx": 524288,
       "arena_gib": 80,
       "prompt_batch": 32768
+     },
+     "12": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 4096
      }
     },
     "engram": {
@@ -471,9 +516,19 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "16 parts (~163 GB joined). Engram tables are NOT hosted here (see engram-tables extra). Uses rank.bin to seed the VRAM cache and 60 GiB RAM arena."
+     "notes": "16 parts (~163 GB joined). Engram tables are NOT hosted here (see engram-tables extra). Uses rank.bin to seed the VRAM cache and 60 GiB RAM arena.",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 48,
+       "offload": true,
+       "offload_note": "12 GB class: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
+       "helper_vram_gb": 0
+      }
+     }
     }
    ],
    "extras": [
@@ -561,6 +616,11 @@
       "ctx": 524288,
       "arena_gib": 60,
       "prompt_batch": 32768
+     },
+     "12": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 4096
      }
     },
     "engram": {
@@ -600,9 +660,19 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "README needs: Linux, NVIDIA 24 GB, ~96 GB free RAM (80 GiB arena; lower --arena-gib spills to SSD), ~200 GB SSD during a naive cat join (fetch.py joins progressively, so peak is smaller). No reassemble.sh in the repo; no vision or LoRA files."
+     "notes": "README needs: Linux, NVIDIA 24 GB, ~96 GB free RAM (80 GiB arena; lower --arena-gib spills to SSD), ~200 GB SSD during a naive cat join (fetch.py joins progressively, so peak is smaller). No reassemble.sh in the repo; no vision or LoRA files.",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 64,
+       "offload": true,
+       "offload_note": "12 GB class: most experts come from RAM/NVMe (slow; untested on 12 GB)",
+       "helper_vram_gb": 0
+      }
+     }
     }
    ],
    "extras": [],
@@ -644,6 +714,11 @@
      "24+12": {
       "ctx": 131072,
       "arena_gib": 80
+     },
+     "12": {
+      "ctx": 131072,
+      "arena_gib": 80,
+      "slots": 0
      }
     },
     "tokenizer": "tokenizer"
@@ -680,9 +755,19 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "README needs: Linux, NVIDIA 24 GB, ~96 GB free RAM (80 GiB arena; lower --arena-gib spills to SSD), ~200 GB SSD during a naive cat join (fetch.py joins progressively, so peak is smaller). No reassemble.sh in the repo; no vision or LoRA files."
+     "notes": "README needs: Linux, NVIDIA 24 GB, ~96 GB free RAM (80 GiB arena; lower --arena-gib spills to SSD), ~200 GB SSD during a naive cat join (fetch.py joins progressively, so peak is smaller). No reassemble.sh in the repo; no vision or LoRA files.",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 64,
+       "offload": true,
+       "offload_note": "12 GB class: most experts come from RAM/NVMe (slow; untested on 12 GB)",
+       "helper_vram_gb": 0
+      }
+     }
     }
    ],
    "extras": [],
@@ -724,6 +809,11 @@
      "24+12": {
       "ctx": 131072,
       "arena_gib": 80
+     },
+     "12": {
+      "ctx": 131072,
+      "arena_gib": 80,
+      "slots": 0
      }
     },
     "tokenizer": "tokenizer"
@@ -761,9 +851,19 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "MANUAL: companion shard Hy4-flash-Q3_K-00002-of-00002.gguf (~63 GB) from alesha-pro/Hy4-flash-Uncensored-GGUF is not in this repo; xolotl-hy4 --serve --gguf <shard1> --gguf <shard2> --max-context 65536 --chunk 57600 --spec-k 0. RAM figure is an estimate (repo README does not state RAM; the wrapper runs an engram preflight on a 110 GB box)."
+     "notes": "MANUAL: companion shard Hy4-flash-Q3_K-00002-of-00002.gguf (~63 GB) from alesha-pro/Hy4-flash-Uncensored-GGUF is not in this repo; xolotl-hy4 --serve --gguf <shard1> --gguf <shard2> --max-context 65536 --chunk 57600 --spec-k 0. RAM figure is an estimate (repo README does not state RAM; the wrapper runs an engram preflight on a 110 GB box).",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 64,
+       "offload": true,
+       "offload_note": "12 GB class: experts in RAM (slow; untested on 12 GB)",
+       "helper_vram_gb": 0
+      }
+     }
     }
    ],
    "extras": [
@@ -806,6 +906,9 @@
      },
      "24+12": {
       "ctx": 65536
+     },
+     "12": {
+      "ctx": 65536
      }
     },
     "tokenizer": "tokenizer"
@@ -837,9 +940,18 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "13.9 GB file: needs a 24-class card (does not fit 12 GB). 512K k8v4 fits one 24 GB card with DSpark + the image tower loaded (23.4 GB VRAM measured)."
+     "notes": "13.9 GB file: needs a 24-class card (does not fit 12 GB). 512K k8v4 fits one 24 GB card with DSpark + the image tower loaded (23.4 GB VRAM measured).",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 16,
+       "offload": true,
+       "offload_note": "12 GB class: experts split hot in VRAM / rest in pinned RAM (budget mode when weights exceed free VRAM; untested on 12 GB)"
+      }
+     }
     }
    ],
    "extras": [
@@ -933,10 +1045,17 @@
      "24+12": {
       "ctx": 524288,
       "kv": "k8v4"
+     },
+     "12": {
+      "ctx": 524288,
+      "kv": "k8v4",
+      "kv_vram": 32768
      }
     },
     "tokenizer": "tokenizer",
-    "tokenizer_note": "export once with tools/inkling/export_tokenizer.py <HF dir> <pack dir>"
+    "tokenizer_note": "export once with tools/inkling/export_tokenizer.py <HF dir> <pack dir>",
+    "nonexpert_gb": 1.7,
+    "nonexpert_basis": "ink-lowvram spec: dense+output 1.14 GiB + stacked decode projections ~0.45 + controllers ~0.09 = ~1.7 GiB on GPU besides experts (token table is host)"
    }
   },
   {
@@ -1072,7 +1191,9 @@
      }
     },
     "tokenizer": "tokenizer",
-    "tokenizer_note": "export once with tools/inkling/export_tokenizer.py <HF dir> <pack dir>"
+    "tokenizer_note": "export once with tools/inkling/export_tokenizer.py <HF dir> <pack dir>",
+    "nonexpert_gb": 1.7,
+    "nonexpert_basis": "ink-lowvram spec: dense+output 1.14 GiB + stacked decode projections ~0.45 + controllers ~0.09 = ~1.7 GiB on GPU besides experts (token table is host)"
    }
   },
   {
@@ -1308,9 +1429,19 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "14.18 GB dense file; 256K context (k8v4), MTP and BF16 vision resident fit one 24 GB card; tighter cards keep 256K via --kv-resident. Tokenizer pack is not in the repo: export from the GGUF with tools/strata_tokenizer.py (or use data/packs/qwen3.8-27b/tokenizer from the Xolotl checkout)."
+     "notes": "14.18 GB dense file; 256K context (k8v4), MTP and BF16 vision resident fit one 24 GB card; tighter cards keep 256K via --kv-resident. Tokenizer pack is not in the repo: export from the GGUF with tools/strata_tokenizer.py (or use data/packs/qwen3.8-27b/tokenizer from the Xolotl checkout).",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 24,
+       "min_card_gb": 15,
+       "offload": true,
+       "offload_note": "16 GB card: K/V past 32K spills to pinned RAM; a 12 GB card cannot run it (the dense engine has no layer offload)"
+      }
+     }
     }
    ],
    "extras": [
@@ -1434,9 +1565,15 @@
       "ctx": 262144,
       "kv": "k8v4",
       "kv_resident": 32768
+     },
+     "12": {
+      "ctx": 262144,
+      "kv": "k8v4",
+      "kv_resident": 32768
      }
     },
-    "tokenizer": "tokenizer"
+    "tokenizer": "tokenizer",
+    "no_fit_hint": "the dense engine keeps every weight on the card (no layer offload): needs a ~15 GB+ card; on 12 GB pick Bonsai 2.5 27B"
    }
   },
   {
@@ -1475,9 +1612,22 @@
       "nvme": true
      },
      "classes": [
-      "24"
+      "24",
+      "12"
      ],
-     "notes": "Two llama.cpp split shards (--native takes shard 1; shard 2 is found beside it) + pack-qfn45/ (--pack). --ple-io direct streams the PLE table from NVMe. ~50 GiB RAM (arena + pinned KV); wrapper refuses below 55 GiB free. Vision mmproj is not shipped in this repo."
+     "notes": "Two llama.cpp split shards (--native takes shard 1; shard 2 is found beside it) + pack-qfn45/ (--pack). --ple-io direct streams the PLE table from NVMe. ~50 GiB RAM (arena + pinned KV); wrapper refuses below 55 GiB free. Vision mmproj is not shipped in this repo.",
+     "dense_vram_gb": 2.4,
+     "dense_vram_basis": "estimate: pack-qfn45 dense is 1.4 GB on disk + attention/PLE aux (same estimate style as qwen4's dense_vram_gb)",
+     "arena_gib": 0,
+     "arena_basis": "ram_base_gb 43.5 already covers the full expert arena; no separate arena reservation",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 10,
+       "ram_gb": 56,
+       "offload": true,
+       "offload_note": "12 GB class: hybrid - dense layers on the GPU, experts in RAM with the hot ones cached in VRAM (PCIe-bound decode)"
+      }
+     }
     }
    ],
    "extras": [
@@ -1541,6 +1691,11 @@
       "kv": "int8",
       "kv_resident": 32768,
       "yarn": true
+     },
+     "12": {
+      "ctx": 262144,
+      "kv": "int8",
+      "kv_resident": 32768
      }
     },
     "tokenizer": "pack-qfn45/tokenizer"
@@ -1973,7 +2128,148 @@
       "--compat-bf16"
      ]
     }
-   ]
+   ],
+   "hidden": true
+  },
+  {
+   "id": "bonsai-2.5-27b",
+   "name": "Ternary Bonsai 2.5 27B",
+   "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+   "license": "Apache-2.0",
+   "status": "ready",
+   "engine": "dense",
+   "about": "Ternary (Q2_0) 27B dense (qwen35 hybrid attention, MTP inside, 7.9 GB): 90K context k8v4 + MTP ~37 tok/s on an RTX 3060 12 GB, 256K k8v4 + MTP ~150 tok/s on a 4090 (Gauntlet v3-small 4.50); vision projector + uncensor LoRA extras.",
+   "variants": [
+    {
+     "id": "q2-0-mtp",
+     "default": true,
+     "model_file": "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+     "files": [
+      "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf"
+     ],
+     "size_gb": 7.9,
+     "weights_gb": 7.4,
+     "needs": {
+      "vram_gb": 10,
+      "ram_gb": 16,
+      "disk_gb": 10,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "12",
+      "24+12"
+     ],
+     "notes": "7.91 GB file (7,912,178,944 B; MTP inside). 90K (90112) ctx k8v4 + MTP fits an RTX 3060 12 GB all in VRAM (~37 tok/s measured); 262K k8v4 + MTP on a 4090 (~150 tok/s). Same qwen35 architecture as Qwen3.8-27B. Tokenizer pack is not in the repo: export from the GGUF with tools/strata_tokenizer.py (or use data/packs/qwen3.8-27b/tokenizer from the Xolotl checkout)."
+    }
+   ],
+   "extras": [
+    {
+     "id": "mtp",
+     "label": "MTP",
+     "default": true,
+     "about": "MTP speculative decoding with --draft-max 3 (no --ngram-chain: on 12 GB it raises rollback snapshots ~1 GB and turns MTP off at 88K)",
+     "files": [],
+     "adds": {
+      "args": [
+       "--mtp",
+       "--draft-max",
+       "3"
+      ]
+     }
+    },
+    {
+     "id": "vision-mmproj",
+     "label": "vision",
+     "default": true,
+     "about": "Q8_0 vision projector (629 MB) sidecar via xolotl-dense's strata-vision; runs on GPU when VRAM allows, on the CPU on 12 GB cards",
+     "files": [
+      "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--vision"
+      ],
+      "vision": "sidecar",
+      "vision_mmproj": "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf"
+     },
+     "needs": {
+      "vram_gb": 1.5
+     }
+    },
+    {
+     "id": "uncensor-lora",
+     "label": "uncensor LoRA",
+     "default": true,
+     "about": "Uncensored LoRA (8.7 MB) from AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-LoRA-GGUF, loaded at run time with --lora --lora-scale 1.25",
+     "downloads": [
+      {
+       "repo": "AtomicChat/Ternary-Bonsai-2.5-27B-Uncensored-LoRA-GGUF",
+       "subdir": "uncensor-lora",
+       "files": [
+        "Ternary-Bonsai-2.5-27B-Uncensored-LoRA.gguf"
+       ]
+      }
+     ],
+     "adds": {
+      "args": [
+       "--lora",
+       "{dir}/uncensor-lora/Ternary-Bonsai-2.5-27B-Uncensored-LoRA.gguf",
+       "--lora-scale",
+       "1.25"
+      ]
+     }
+    }
+   ],
+   "tuning": {
+    "native_ctx": 262144,
+    "max_ctx": 262144,
+    "ctx_step": 1,
+    "kv_options": [
+     "k8v4",
+     "q4_0",
+     "int8",
+     "fp16"
+    ],
+    "kv_default": "k8v4",
+    "kv_bytes_per_token": {
+     "fp16": 69800,
+     "int8": 37000,
+     "k8v4": 28300,
+     "q4_0": 19600
+    },
+    "kv_basis": "same qwen35 architecture as Qwen3.8-27B (MEASURED @200k context: q4_0 3.65 GiB, k8v4 5.27 GiB, int8 6.89 GiB, fp16 ~13 GiB); 16 full-attention trunk layers + 1 MTP layer",
+    "full_attn_layers": 16,
+    "mtp_layers": 1,
+    "ctx_note": "262K max; 90112 (88K) ctx k8v4 + MTP fits an RTX 3060 12 GB all in VRAM; --kv-resident spills K/V to pinned RAM before any ctx cut",
+    "port": 8135,
+    "sampling": {
+     "temperature": 1,
+     "top_p": 0.95,
+     "top_k": 20
+    },
+    "reasoning_budget_tokens": 65536,
+    "ram_base_gb": 6,
+    "vram_overhead_gb": 0.9,
+    "per_class": {
+     "12": {
+      "ctx": 90112,
+      "kv": "k8v4",
+      "kv_resident": 32768
+     },
+     "24": {
+      "ctx": 262144,
+      "kv": "k8v4",
+      "kv_resident": 32768
+     },
+     "24+12": {
+      "ctx": 262144,
+      "kv": "k8v4",
+      "kv_resident": 32768
+     }
+    },
+    "tokenizer": "tokenizer"
+   }
   },
   {
    "id": "glimmer-1.5",
@@ -1982,7 +2278,7 @@
    "license": "TBD (repo empty)",
    "status": "in_progress",
    "engine": "glimmer",
-   "about": "Muse Glimmer 1.5 30B dense XQ-EXL3 for xolotl-glimmer: repo is empty (README only, 19 Dec 2026) - nothing to download yet.",
+   "about": "Muse Glimmer 1.5 30B dense XQ-EXL3 for xolotl-glimmer: repo is empty (README only, 19 Dec 2026) - nothing to download yet. 16-18 GB files, 24 GB class (or 20 GB+) only: xolotl-glimmer has no offload path, so there is no 12 GB path.",
    "variants": [],
    "extras": [],
    "tuning": {

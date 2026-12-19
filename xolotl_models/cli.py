@@ -434,7 +434,7 @@ def cmd_setup(args, p: _Prompt) -> int:
     _print_hw(p, hw_data)
     p.say("")
 
-    rows = catalog.models_for(hw_data, cat)
+    rows = catalog.models_for(hw_data, cat, include_hidden=bool(getattr(args, "all", False)))
     if not rows:
         p.say("No downloadable models in the catalog.")
         return 1
@@ -697,10 +697,12 @@ def _classes_label(classes) -> str:
     return ", ".join(f"{c} GB" for c in seen) if seen else "-"
 
 
-def _list_markdown(p: _Prompt, cat: dict) -> None:
+def _list_markdown(p: _Prompt, cat: dict, include_hidden: bool = False) -> None:
     p.say("| Model | ID | Engine | Download | Hardware | Status | About |")
     p.say("| --- | --- | --- | --- | --- | --- | --- |")
     for m in cat.get("models") or []:
+        if m.get("hidden") and not include_hidden:
+            continue
         mid = m.get("id", "")
         variants = m.get("variants") or []
         sizes = [v.get("size_gb") for v in variants if isinstance(v.get("size_gb"), (int, float))]
@@ -718,8 +720,9 @@ def _list_markdown(p: _Prompt, cat: dict) -> None:
 
 def cmd_list(args, p: _Prompt) -> int:
     cat = catalog.load()
+    show_hidden = bool(getattr(args, "all", False))
     if getattr(args, "markdown", False):
-        _list_markdown(p, cat)
+        _list_markdown(p, cat, include_hidden=show_hidden)
         return 0
     state = load_state()
     installed = set((state.get("models") or {}).keys())
@@ -728,7 +731,7 @@ def cmd_list(args, p: _Prompt) -> int:
           + (", ".join(f"{g.get('name')} {g.get('vram_total_gb')} GB" for g in hw_data.get("gpus") or [])
              or "no NVIDIA GPU")
           + f", {hw_data.get('ram_total_gb', '?')} GB RAM")
-    rows = catalog.models_for(hw_data, cat)
+    rows = catalog.models_for(hw_data, cat, include_hidden=show_hidden)
     p.say(f"{'ID':<22} {'Fit':<6} {'Status':<13} {'Size':>7}  {'Installed':<9} Name")
     for r in rows:
         mark = "yes" if r["id"] in installed else ""
@@ -1368,11 +1371,13 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--src", dest="src_dir", help="Xolotl source checkout to build from")
     ps.add_argument("--build-dir", help="engine build directory")
     ps.add_argument("--jobs", type=int, default=6, help="parallel build jobs (default 6)")
+    ps.add_argument("--all", action="store_true", help="also offer hidden models (e.g. experimental files)")
     _add_extra_note(ps)
 
     pl = sub.add_parser("list", help="models in the catalog with fit on this PC and installed marks")
     pl.add_argument("--markdown", action="store_true", help="print the catalog as a markdown table (for docs)")
     pl.add_argument("--models-dir", help="disk/space probe path")
+    pl.add_argument("--all", action="store_true", help="also list hidden models (still reachable by id with get/run)")
 
     pg = sub.add_parser("get", help="download a model's files (no build, no launcher)")
     pg.add_argument("id", help="model id")
