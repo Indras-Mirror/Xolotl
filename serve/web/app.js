@@ -116,7 +116,11 @@ function renderEmptyChat() {
 }
 async function loadHealth() {
   try {
-    health = await (await fetch("health")).json();
+    const r = await fetch("health");
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    if (!j || typeof j !== "object") throw new Error("invalid health response");
+    health = j;
     renderEmptyChat();
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
@@ -706,12 +710,14 @@ $("cfg-save").addEventListener("click", async () => {
 // ------------------------------------------------------------------ Markdown (escaped first, then formatted)
 function inline(s) {
   const codes = [];
-  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  let mark = "\u0000CODE";
+  while (s.includes(mark)) mark += "_";
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `${mark}${codes.length - 1}\u0000`; });
   s = esc(s)
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>")
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return s.replace(new RegExp(mark + "(\\d+)\\u0000", "g"), (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
 }
 // An ```svg or ```html block that is complete gets a Preview button (serve/web/preview.js): the block's own code in a sandboxed
 // frame, built when it is first opened and again when the theme changes. The state lives on the box (data-preview), so it
@@ -754,7 +760,7 @@ function blocks(text) {
     let m;
     if (!l.trim()) { flushPara(); flushList(); continue; }
     if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); flushList(); out.push(`<${m[1].length <= 2 ? "h3" : "h4"}>${inline(m[2])}</${m[1].length <= 2 ? "h3" : "h4"}>`); continue; }
-    if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
+    if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
     if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
     if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
       flushPara(); flushList();
@@ -781,15 +787,16 @@ function blocks(text) {
   return out.join("");
 }
 function markdown(text) {
-  let html = "", rest = text;
+  let html = "", rest = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
   for (;;) {
-    const m = rest.match(/(^|\n)```([^\n`]*)\n/);
+    const m = rest.match(/(^|\n)(`{3,})([^\n`]*)\n/);
     if (!m) { html += blocks(rest); break; }
     html += blocks(rest.slice(0, m.index));
+    const fenceLen = m[2].length, lang = m[3].trim();
     rest = rest.slice(m.index + m[0].length);
-    const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
-    if (!end) { html += codeBlock(m[2].trim(), rest, false); break; }  // still streaming: no preview of a half-written block
-    html += codeBlock(m[2].trim(), rest.slice(0, end.index), true);
+    const end = rest.match(new RegExp("(^|\\n)`{" + fenceLen + ",}[ \\t]*(\\n|$)"));
+    if (!end) { html += codeBlock(lang, rest, false); break; }  // still streaming: no preview of a half-written block
+    html += codeBlock(lang, rest.slice(0, end.index), true);
     rest = rest.slice(end.index + end[0].length);
   }
   return html;
@@ -1078,22 +1085,24 @@ function apiMessages() {
 // An answer that used MCP tools goes back as the model wrote it: per round the text before the calls, the calls and
 // their results (as the model read them), then the rest - so the next question can build on what the tools found.
 function assistantMessages(m) {
+  const text = typeof m.text === "string" ? m.text : "";
   const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
   // #1392: a turn with no answer text (only reasoning, a stop before the first content token, or an error) still goes
   // back as an assistant turn, so the history keeps alternating and a reasoning model sees that it already answered.
   // The server leaves such a turn out of the prompt itself (serve/frontend.py, #843); reasoning_content rides along.
   if (!ran.length) {
-    const msg = {role: "assistant", content: m.text || ""};
-    if (!m.text && m.reasoning) msg.reasoning_content = m.reasoning;
+    const msg = {role: "assistant", content: text};
+    if (!text && m.reasoning) msg.reasoning_content = m.reasoning;
     return [msg];
   }
   const out = [];
   let pos = 0;
   for (const r of [...new Set(ran.map((t) => t.round))]) {
     const calls = ran.filter((t) => t.round === r);
-    const at = Math.min(Math.max(pos, calls[0].at || 0), m.text.length);
-    out.push({role: "assistant", content: m.text.slice(pos, at).trim(),
-              tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))});
+    const at = Math.min(Math.max(pos, calls[0].at || 0), text.length);
+    out.push({role: "assistant", content: text.slice(pos, at).trim(),
+              tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name,
+                arguments: typeof t.arguments === "string" ? t.arguments : JSON.stringify(t.arguments || {})}}))});
     for (const t of calls) {
       const pictures = t.vision ? (t.images || []).filter((im) => safeToolMedia(im.url)) : [];
       const content = pictures.length ? [{type: "text", text: t.result}, ...pictures.map((im) =>
@@ -1102,7 +1111,7 @@ function assistantMessages(m) {
     }
     pos = at;
   }
-  const rest = m.text.slice(pos).trim();
+  const rest = text.slice(pos).trim();
   if (rest) out.push({role: "assistant", content: rest});
   return out;
 }
@@ -1251,41 +1260,61 @@ async function generateReply() {
     }
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "";
+    const handleLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) return false;              // ": keep-alive" comments while a long prompt is read
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") return false;
+      let j;
+      try { j = JSON.parse(data); } catch (e) { return false; }
+      if (!j || typeof j !== "object") return false;
+      if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
+      if (j.usage) usage = j.usage;
+      if (j.strata_mcp) {
+        onTool(m, j.strata_mcp);
+        // an interjection waited for a running tool: it has its result now, so the answer can stop
+        if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) {
+          busy.cut = true;
+          m.stopped = true;
+          controller.abort();
+          return true;
+        }
+      }
+      const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
+      const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
+      if (d.reasoning_content) {
+        if (!firstAt) firstAt = performance.now();
+        if (!thinkStart) thinkStart = performance.now();
+        if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += "\n\n";
+        m.reasoning += d.reasoning_content;
+      }
+      if (d.content) {
+        if (!firstAt) firstAt = performance.now();
+        if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+        if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
+        m.text += d.content;
+      }
+      if (!frame) frame = requestAnimationFrame(paint);
+      return false;
+    };
     for (;;) {
       const {value, done} = await reader.read();
-      if (done) break;
+      if (done) {
+        buf += dec.decode();
+        break;
+      }
       buf += dec.decode(value, {stream: true});
-      let nl;
+      let nl, stopped = false;
       while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
+        const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
-        const data = line.slice(5).trim();
-        if (data === "[DONE]") continue;
-        let j;
-        try { j = JSON.parse(data); } catch (e) { continue; }
-        if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
-        if (j.usage) usage = j.usage;
-        if (j.strata_mcp) {
-          onTool(m, j.strata_mcp);
-          // an interjection waited for a running tool: it has its result now, so the answer can stop
-          if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) { busy.cut = true; controller.abort(); }
-        }
-        const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
-        const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
-        if (d.reasoning_content) {
-          if (!firstAt) firstAt = performance.now();
-          if (!thinkStart) thinkStart = performance.now();
-          if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += "\n\n";
-          m.reasoning += d.reasoning_content;
-        }
-        if (d.content) {
-          if (!firstAt) firstAt = performance.now();
-          if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-          if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
-          m.text += d.content;
-        }
-        if (!frame) frame = requestAnimationFrame(paint);
+        if (handleLine(line)) { stopped = true; break; }
+      }
+      if (stopped) break;
+    }
+    if (!busy.cut && buf.trim()) {
+      for (const tail of buf.split("\n")) {
+        if (handleLine(tail)) break;
       }
     }
   } catch (e) {
@@ -1345,11 +1374,13 @@ $("new-btn").onclick = () => {
 };
 $("export-btn").onclick = () => {
   if (!messages.length) { toast("info", tr("export.nothing", "Nothing to save yet")); return; }
+  const model = (health && health.model) || "Assistant";
   const tools = (m) => (m.tools || []).filter((t) => t.result != null).map((t) =>
     `<details><summary>Tool ${t.server ? `${t.server} / ` : ""}${t.tool || t.name}${t.ok ? "" : " (error)"}</summary>\n\n` +
-    `\`\`\`json\n${JSON.stringify(t.arguments || {}, null, 2)}\n\`\`\`\n\n\`\`\`\n${t.result}\n\`\`\`\n\n</details>\n\n`).join("");
-  const md = messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
-    `## ${health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
+    `${fenceBlock(typeof t.arguments === "string" ? t.arguments : JSON.stringify(t.arguments || {}, null, 2), "json")}\n\n` +
+    `${fenceBlock(t.result)}\n\n</details>\n\n`).join("");
+  const md = messages.map((m) => m.role === "user" ? `## You\n\n${userText(m)}\n` :
+    `## ${model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([md], {type: "text/markdown"}));
   a.download = `xolotl-chat-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`;
@@ -1387,11 +1418,15 @@ function addFiles(files) {
     r.readAsText(f);
   }
 }
-// a file's text in the message, fenced with more backticks than it contains itself
-function fileBlock(f) {
-  const longest = Math.max(2, ...(f.text.match(/`+/g) || []).map((s) => s.length));
+// a block of text fenced with more backticks than it contains itself
+function fenceBlock(text, lang = "") {
+  const body = String(text == null ? "" : text);
+  const longest = Math.max(2, ...(body.match(/`+/g) || []).map((s) => s.length));
   const fence = "`".repeat(longest + 1);
-  return `File: ${f.name}\n${fence}\n${f.text}\n${fence}`;
+  return `${fence}${lang}\n${body}\n${fence}`;
+}
+function fileBlock(f) {
+  return `File: ${f.name}\n${fenceBlock(f.text)}`;
 }
 function userText(m) {
   const files = (m.files || []).filter((f) => f.text != null);
