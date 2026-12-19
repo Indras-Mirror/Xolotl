@@ -6,9 +6,12 @@ Anthropic-compatible server. It is built from [Strata](https://github.com/Niko12
 (upstream Strata at the last merge, 31 Oct 2026: Version 0.2.8, engine 0.1.54.). The measured numbers are in the
 [README](README.md#what-one-pc-can-do) and [docs/xolotl/BENCHMARKS.md](docs/xolotl/BENCHMARKS.md).
 
-Xolotl is **built from source**. There is no Xolotl installer: the Strata app and `strata launch` install upstream
-Strata's own engine and models, not Xolotl's. Linux with an NVIDIA GPU is the main platform; DeepSeek-V4.1 also runs
-on Windows 11 ([docs/WINDOWS.md](docs/WINDOWS.md)).
+**Install (20 Dec 2026):** `curl -fsSL https://indrasmirror.au/xolotl/install.sh | sh` (Windows:
+`irm https://indrasmirror.au/xolotl/install.ps1 | iex`) sets up the `xolotl` command, which checks the PC, lets the user pick
+a model that fits, downloads it, builds its engine from source and writes a self-tuning `xol-<model>` launcher
+([docs/XOLOTL_INSTALL.md](docs/XOLOTL_INSTALL.md); code in `xolotl_models/`). The Strata app and `strata launch` install
+upstream Strata's own engine and models, not Xolotl's. Linux with an NVIDIA GPU is the main platform; DeepSeek-V4.1 also
+runs on Windows 11 ([docs/WINDOWS.md](docs/WINDOWS.md)). The manual route below is what the installer automates.
 
 ## Setting Xolotl up for a user
 
