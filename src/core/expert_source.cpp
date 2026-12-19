@@ -4831,6 +4831,32 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+// XOLOTL_EXPERT_OVERLAP=1 (default off): the decode-window copy path.  Read once per process, as the A/B arms set it
+// in the environment at start-up.
+bool xolotl_expert_overlap() {
+    static const bool on = [] {
+        const char* v = std::getenv("XOLOTL_EXPERT_OVERLAP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+// Share of a layer's experts that must be resident in VRAM before its decode misses take the copy path (default 0.35).
+static double ovl_copy_frac() {
+    static const double v = [] {
+        const char* e = std::getenv("XOLOTL_EXPERT_COPY_FRAC");
+        return e != nullptr && e[0] != '\0' ? std::atof(e) : 0.35;
+    }();
+    return v;
+}
+// Ceiling on missed experts per layer-window the copy path admits (default 8; named XOLOTL_EXPERT_COPY_MIN per the plan).
+static int ovl_copy_max_miss() {
+    static const int v = [] {
+        const char* e = std::getenv("XOLOTL_EXPERT_COPY_MIN");
+        return e != nullptr && e[0] != '\0' ? std::atoi(e) : 8;
+    }();
+    return v;
+}
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
@@ -4942,6 +4968,65 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
+        // XOLOTL_EXPERT_OVERLAP=1: the decode-window copy path.  A missed expert of this layer is DMA'd from pinned RAM
+        // into the same layer's least-used resident slot (never one routed in this window) on the copy stream; the plan
+        // lists it with the VRAM groups and the graph waits flag C before launching them.  Off -> `ovl_layer` false and
+        // every line below is the old path byte for byte.
+        const int64_t ovl_bb = (int64_t) lay.blob_bytes(d.layers);
+        bool ovl_layer = false;
+        const float* ovl_usage = nullptr;
+        if (xolotl_expert_overlap() && P.overlap_allow && P.fetch_slots != nullptr && d.cache != nullptr &&
+            d.cache_base != nullptr && d.src != nullptr && d.host_res_mut != nullptr && d.host_res != nullptr &&
+            !d.exl3 && !d.cache->sealed() && d.peer == nullptr && d.remote_count == 0 && d.fs == nullptr &&
+            !(d.ovl_pending_swaps != nullptr && !d.ovl_pending_swaps->empty()) && nmiss > 0 &&
+            nmiss <= ovl_copy_max_miss() && ovl_bb > 0
+#if STRATA_EXPERT_NIBBLE_BUILT
+            && !strata::core::nibble::layer(d.layers).on
+#endif
+            ) {
+            int64_t res_cnt = 0;
+            for (int64_t e = 0; e < d.n_expert; ++e)
+                if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ++res_cnt;
+            if (res_cnt > 0 && (double) res_cnt >= ovl_copy_frac() * (double) d.n_expert) {
+                ovl_layer = true;
+                if (!d.usage.empty() && d.usage.size() >= (size_t) (d.layers + 1) * (size_t) d.n_expert)
+                    ovl_usage = d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
+                ++d.overlap_layers;
+            }
+        }
+        const uint8_t* ovl_src[64];
+        unsigned long long ovl_dst[64];
+        int ovl_n = 0;
+        auto ovl_routed = [&](int32_t e) {
+            for (int q = 0; q < nd; ++q)
+                if (ids[distinct[q]] == e) return true;
+            return false;
+        };
+        // The victim: the least-used resident expert of this layer (d.usage, the adaptive tier's decayed counts) that is
+        // not routed in this window, with a slot big enough for the incoming blob; ties break on the expert id.  Because
+        // candidates are routed in this window while victims are not, a slot is never evicted while this window reads it.
+        auto ovl_dirty = [&](int32_t idx) {
+            if (std::find(d.res_dirty_idx.begin(), d.res_dirty_idx.end(), idx) == d.res_dirty_idx.end())
+                d.res_dirty_idx.push_back(idx);
+        };
+        auto ovl_pick_victim = [&]() -> int32_t {
+            const size_t base = (size_t) d.layers * (size_t) d.n_expert;
+            int32_t best = -1;
+            float best_u = 0.0f;
+            for (int32_t e = 0; e < (int32_t) d.n_expert; ++e) {
+                const int32_t slot = d.host_res_mut[base + (size_t) e];
+                if (slot < 0 || slot >= d.cache->slots()) continue;
+                if (ovl_routed(e)) continue;
+                if (d.cache_slot_off != nullptr) {
+                    if ((int64_t) (d.cache_slot_off[slot + 1] - d.cache_slot_off[slot]) < ovl_bb) continue;
+                } else if (d.cache_blob < ovl_bb) {
+                    continue;
+                }
+                const float u = ovl_usage != nullptr ? ovl_usage[e] : 0.0f;
+                if (best < 0 || u < best_u || (u == best_u && e < best)) { best = e; best_u = u; }
+            }
+            return best;
+        };
         for (int q = 0; q < nd; ++q) {
             const int64_t i0 = distinct[q];
             const int32_t e = ids[i0];
@@ -4966,6 +5051,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
+                    bool took = false;
                     if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
@@ -4973,6 +5059,34 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                             dma_src[fetches] = src;
                             pcie_i0[fetches] = i0;
                             ++fetches;
+                            took = true;
+                        }
+                    }
+                    if (!took && ovl_layer && ovl_n < 64) {
+                        const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                        if (src != nullptr) {
+                            const int32_t vict = ovl_pick_victim();
+                            if (vict >= 0) {
+                                const size_t base = (size_t) d.layers * (size_t) d.n_expert;
+                                const int32_t vslot = d.host_res_mut[base + (size_t) vict];
+                                const unsigned long long vptr = (unsigned long long) (d.cache_base +
+                                    (d.cache_slot_off != nullptr ? (size_t) d.cache_slot_off[vslot]
+                                                                 : (size_t) vslot * (size_t) d.cache_blob));
+                                // evict `vict`, admit `e` into that slot; the changed entries reach the device table
+                                // before the next window (d.res_dirty_idx -> the pre-launch patch / upload)
+                                d.host_res_mut[base + (size_t) vict] = strata::core::kNotResident;
+                                d.host_res_mut[base + (size_t) e] = vslot;
+                                ovl_dirty((int32_t) (base + (size_t) vict));
+                                ovl_dirty((int32_t) (base + (size_t) e));
+                                d.res_dirty = true;
+                                ovl_src[ovl_n] = src;
+                                ovl_dst[ovl_n] = vptr;
+                                ++ovl_n;
+                                ++d.overlap_promoted;
+                                ++d.overlap_evicted;
+                                kd = 0;
+                                ptr = vptr;
+                            }
                         }
                     }
                     ++miss_rank;
@@ -5014,6 +5128,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         pt("publish", fetches);
         if (P.publish) P.publish(P.ctx);
         pt("fetch", fetches);
+        if (P.fetch_slots != nullptr) {   // the promoted misses' slot copies (flag C), then the PCIe staging copies (flag B)
+            P.fetch_slots(P.ctx, ovl_src, ovl_dst, ovl_n, (size_t) ovl_bb);
+            if (P.copy_stream != nullptr)
+                for (int z = 0; z < ovl_n; ++z) d.src->note_async_read(ovl_src[z], P.copy_stream);
+        }
         if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
     } else {
         for (int64_t i = 0; i < n; ++i) {

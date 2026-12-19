@@ -106,6 +106,17 @@ bool window_copy_logits(void* w, int t, float* host);
 
 namespace strata::core {
 namespace {
+// XOLOTL_EXPERT_OVERLAP=1: the decode-window copy path's protocol (flag C, slot DMAs).  Default off.
+bool ovl_env_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("XOLOTL_EXPERT_OVERLAP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+}  // namespace
+
+namespace {
 
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
@@ -600,7 +611,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here
     // reaches them with no API call; UINT32_MAX is past every ring.  (E-6's skip words are device memory, but
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
-    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, hflag_in_h_})   // + an overlapped split's hand-off wait
+    for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, h_flagC_, hflag_in_h_})   // + an overlapped split's hand-off wait
         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
@@ -753,7 +764,7 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_};
+                     h_flagA_, h_plan_, h_flagB_, h_flagC_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -947,6 +958,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
+    if (ovl_env_on()) {   // XOLOTL_EXPERT_OVERLAP: the promoted misses' copies flag (flag C)
+        if (!mapped(64, (void**) &h_flagC_, (void**) &m_flagC_)) {
+            err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint();
+            return false;
+        }
+        *(volatile uint32_t*) h_flagC_ = 0;
+    }
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");
     if (tap_path != nullptr && tap_path[0] == '\0') tap_path = nullptr;
@@ -2667,6 +2685,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
             stamp(l, 19, grp);
+            if (ovl_on_ && !batch_rec_) wait_flag_ge(m_flagC_, ring, cs);   // XOLOTL_EXPERT_OVERLAP: the promoted misses' slot copies landed
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
@@ -3333,6 +3352,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (h_flagC_ != nullptr) *(volatile uint32_t*) h_flagC_ = 0;
     // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise
     if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
     if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
@@ -3723,6 +3743,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             std::atomic_thread_fence(std::memory_order_seq_cst);
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
+            if (ovl_on_) raise_flag_c_ordered(want);   // an empty promoted list stays behind the copies already queued
         }
         // Layer 1's pre(1, 0) copies h_ple_ -> ple_ after Layer 0's wait_flag_ge(m_flag_, 1).
         // By collecting PLE here at k == 0 (after publishing flagA/flagB for Layer 0 so the GPU can run
@@ -3941,6 +3962,10 @@ void Verifier::set_plan_slot(int grp) {
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.staging_cap = per;
+    // XOLOTL_EXPERT_OVERLAP: promotion is allowed only on a single-group serial decode window step, with no other
+    // window in flight on this verifier's slots (the adaptive overlap's gate keeps its own slots in flight).
+    sink_.overlap_allow = (ovl_on_ && G == 1 && !last_batch_ && !batch_rec_ && !last_batch_ &&
+                           !(adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire))) ? 1 : 0;
 }
 
 // Flag B only rises: a host function of an earlier layer may run after a later layer already raised it directly.
@@ -3970,6 +3995,55 @@ void Verifier::raise_flag_b_ordered(uint32_t want) {
         release_gpu_waits(5000);
         std::abort();
     }
+}
+
+// XOLOTL_EXPERT_OVERLAP: flag C for layer `want - 1`, behind every copy queued on the copy stream.  Same ordering
+// rule as flag B: an empty promoted list must not overtake an earlier layer's (or the other group's) slot copies.
+void Verifier::raise_flag_c_ordered(uint32_t want) {
+    FlagSet& fs = flag_c_sets_[(want - 1) % (sizeof flag_c_sets_ / sizeof flag_c_sets_[0])];
+    static const bool drain = [] { const char* v = std::getenv("XOLOTL_FLAGB_DRAIN"); return v == nullptr || std::atoi(v) != 0; }();
+    if (drain && copy_used_ && copy_ != nullptr) {
+        const cudaError_t q = cudaStreamQuery(copy_);
+        if (q == cudaSuccess) copy_used_ = false;
+        else if (q != cudaErrorNotReady) cudaGetLastError();
+    }
+    const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagC_, want);
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "strata DMA: ordered flag C completion failed: %s\n", cudaGetErrorString(e));
+        std::fflush(stderr);
+        release_gpu_waits(5000);
+        std::abort();
+    }
+}
+
+// XOLOTL_EXPERT_OVERLAP: the copy stream's slot DMAs (pinned RAM blobs -> VRAM cache slots of the same layer), then
+// flag C behind them.  Called from the pool thread for every step once the protocol is on (n == 0 included).
+void Verifier::fetch_slot_dma(void* ctx, const uint8_t* const* src, const unsigned long long* dst, int n, size_t bytes) {
+    Verifier* v = (Verifier*) ctx;
+    const uint32_t want = v->cur_layer_ + 1;
+    if (n > 0) {
+        v->copy_used_ = true;
+        for (int i = 0; i < n; ++i) {
+            const cudaError_t e = cudaMemcpyAsync((void*) dst[i], src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "strata DMA: expert slot upload failed: %s\n", cudaGetErrorString(e));
+                std::fflush(stderr);
+                v->release_gpu_waits(5000);
+                std::abort();
+            }
+        }
+    }
+    v->raise_flag_c_ordered(want);
+}
+
+// XOLOTL_EXPERT_OVERLAP=1: turn the copy path's protocol on when this verifier can use it safely.  Off (or not
+// eligible) leaves the capture and the pool exactly as before (no flag C wait, no fetch_slots callback).
+void Verifier::set_expert_overlap(bool on) {
+    ovl_on_ = on && ovl_env_on() && h_flagC_ != nullptr && m_flagC_ != nullptr && copy_ != nullptr && cs_ != nullptr &&
+              !all_resident_ && !device_plan_ && !always_publish_ && next_ == nullptr && !exl3_active() && !ar_on();
+    sink_.fetch_slots = ovl_on_ ? &Verifier::fetch_slot_dma : nullptr;
+    sink_.copy_stream = ovl_on_ ? (void*) copy_ : nullptr;
+    sink_.overlap_allow = 0;   // per step, in set_plan_slot
 }
 
 // Plan v0.3 P6: the PCIe share by DMA.  The copy engine moves the blobs while the CPU computes its own share and the
@@ -4828,6 +4902,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (h_flagC_ != nullptr) *(volatile uint32_t*) h_flagC_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = S;
     for (int t = 0; t < S; ++t) last_rows_[t] = rows[t];
@@ -4933,6 +5008,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             std::atomic_thread_fence(std::memory_order_seq_cst);
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
+            if (ovl_on_) raise_flag_c_ordered(want);   // an empty promoted list stays behind the copies already queued
         }
         *flag = want;
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
@@ -5079,6 +5155,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
+            if (ovl_on_) raise_flag_c_ordered(want);   // an empty promoted list stays behind the copies already queued
         }
         *(volatile uint32_t*) h_flag_ = want;
         ms_pool += ms_since(b);
@@ -5457,6 +5534,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
+            if (ovl_on_) raise_flag_c_ordered(want);   // an empty promoted list stays behind the copies already queued
         }
         if (fl_k_ == 0 && !gather_ple()) return -1;
         *(volatile uint32_t*) h_flag_ = want;

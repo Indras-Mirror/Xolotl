@@ -392,6 +392,11 @@ struct GpuPlanSink {
     void (*publish)(void* ctx) = nullptr;
     /// Starts the DMA copies of `n` host blobs (pinned) into staging slots 0..n-1 and signals the GPU when they land.
     void (*fetch)(void* ctx, const uint8_t* const* src, int n, size_t bytes) = nullptr;
+    /// XOLOTL_EXPERT_OVERLAP=1: starts the DMA copies of `n` pinned expert blobs into VRAM slot addresses `dst[0..n)`
+    /// on the copy stream and signals flag C when they land (null = the copy path is off; byte-identical to before).
+    void (*fetch_slots)(void* ctx, const uint8_t* const* src, const unsigned long long* dst, int n, size_t bytes) = nullptr;
+    void* copy_stream = nullptr;     ///< the copy stream (for ExpertSource::note_async_read after a slot copy)
+    int overlap_allow = 0;           ///< per step: 1 = a decode miss may be promoted into a VRAM slot (set by the verifier)
     void* ctx = nullptr;
     /// Plan v0.3 P6: how a PCIe group reaches the GPU.  0 = the copy engine stages it (DMA, `fetch`); 1 = the grouped
     /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
@@ -567,6 +572,17 @@ struct ExpertDispatch {
     /// of what the device hit path reads.  When set, the pool leaves a resident expert's row at zero (the GPU
     /// computes it) without any `Launch` callback.
     const int32_t* host_res = nullptr;
+    /// XOLOTL_EXPERT_OVERLAP=1: the MUTABLE residency table (same storage as host_res): the copy path evicts and
+    /// admits same-layer entries in place; the driver uploads the changed entries to the device table before the
+    /// next window (drive.d.res_dirty_idx / res_dirty).  Null = the copy path is off.
+    int32_t* host_res_mut = nullptr;
+    /// XOLOTL_EXPERT_OVERLAP=1: the adaptive tier's swaps still in flight (residency index, slot); non-empty
+    /// disables promotion (their slots must not be chosen as victims).  Null = no adaptive tier.
+    const std::vector<std::pair<int32_t, int32_t>>* ovl_pending_swaps = nullptr;
+    /// Copy-path counters (for the serve stats / report, not control flow).
+    int64_t overlap_promoted = 0;   ///< decode misses DMA'd into a VRAM slot instead of the CPU pool
+    int64_t overlap_evicted = 0;    ///< resident experts whose slot a promoted miss took
+    int64_t overlap_layers = 0;     ///< layers where the copy path ran
     /// Plan v0.3 P4: split every expert by rows across the pool's threads (default on; A/B `--no-split-rows`).
     bool split_rows = true;
 
@@ -672,6 +688,10 @@ struct ExpertDispatch {
     int64_t fail_layer = -1;
     int64_t fail_expert = -1;
 };
+
+/// XOLOTL_EXPERT_OVERLAP=1 (default off): the strata decode-window copy path - a missed expert is DMA'd from
+/// pinned RAM into an LRU-victim VRAM slot on the copy stream and computed on the GPU instead of the CPU pool.
+bool xolotl_expert_overlap();
 
 /// `strata::core::PoolFn`, exactly.  Silent on failure BY SIGNATURE - see `ExpertDispatch::fail`.
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,

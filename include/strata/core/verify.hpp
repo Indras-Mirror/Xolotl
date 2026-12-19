@@ -399,6 +399,13 @@ public:
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight).
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.
     void set_pre_launch(std::function<bool(cudaStream_t cs, std::string& err)> f) { pre_launch_ = std::move(f); }
+    /// XOLOTL_EXPERT_OVERLAP=1: the decode-window copy path's protocol on this verifier (a flag C wait before the VRAM
+    /// expert launch; the copy stream's slot DMAs; the pool's `fetch_slots`).  On only when the environment asked for it
+    /// AND this verifier is in the serial single-card decode path (not all-resident / device-planned / layer-split /
+    /// pipeline / batch).  Called before the first run; off leaves every captured graph byte-identical to before.
+    void set_expert_overlap(bool on);
+    bool expert_overlap_on() const { return ovl_on_; }
+
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
 
     /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp
@@ -684,6 +691,7 @@ private:
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
+    uint32_t* h_flagC_ = nullptr; uint32_t* m_flagC_ = nullptr;  // XOLOTL_EXPERT_OVERLAP: the promoted misses' slot copies landed
     // set_pcie_balance: per step (layer x group, stride 2 groups) the GPU's clock as the plan arrives, as the PCIe
     // part starts and as it waits for the CPU rows (4 words a step); the pool's ms, its experts, the PCIe ones, and
     // whether the step had a plan
@@ -699,10 +707,15 @@ private:
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     using FlagSet = strata::core::FlagRaise;
     FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
+    FlagSet flag_c_sets_[2 * 160 * 2] = {};                       // flag C's (XOLOTL_EXPERT_OVERLAP)
+    bool ovl_on_ = false;                                         // XOLOTL_EXPERT_OVERLAP protocol active on this verifier
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
+    static void fetch_slot_dma(void* ctx, const uint8_t* const* src, const unsigned long long* dst, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
     void raise_flag_b_ordered(uint32_t want);
+    /// Flag C for `want`, behind every copy queued on copy_ (same ordering as B, for the promoted slot copies).
+    void raise_flag_c_ordered(uint32_t want);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
     int64_t plan_i32_ = 0;                                        // int32 words in the plan block
     GpuPlanSink sink_;

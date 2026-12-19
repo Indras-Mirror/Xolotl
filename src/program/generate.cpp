@@ -11881,6 +11881,20 @@ int main(int argc, char** argv) {
             }
         }
         drive.d.plan = ver.plan_sink();
+        // XOLOTL_EXPERT_OVERLAP=1 (default off): the decode-window copy path - a missed expert is DMA'd from pinned RAM
+        // into a same-layer LRU-victim VRAM slot on the copy stream (flag C) and computed on the GPU beside the hits.
+        // Needs the serial single-card decode path: no layer split, peer/helper GPU, EXL3, async/pipelined tier or batch.
+        const bool ovl_enabled = strata::core::xolotl_expert_overlap() && n_stages == 1 && stages.empty() && !multi_gpu &&
+                                 !peer.valid() && !remote_opt && o.adapt_async == false && o.pipeline_windows <= 0 && o.batch <= 0 &&
+                                 !exl3_mode && d_res != nullptr && !host_res.empty() && drive.d.cache != nullptr &&
+                                 drive.d.cache_base != nullptr &&
+                                 std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; });
+        ver.set_expert_overlap(ovl_enabled);
+        if (ovl_enabled) drive.d.host_res_mut = host_res.data();
+        if (strata::core::xolotl_expert_overlap())
+            std::fprintf(stderr, "strata serve: expert overlap copy path (XOLOTL_EXPERT_OVERLAP=1): %s\n",
+                         ovl_enabled ? "ON - decode misses DMA into a same-layer LRU-victim VRAM slot on the copy stream"
+                                     : "off - needs the serial single-card decode path with a device residency table");
         // Foresight swap space (STRATA_FS_SLOTS; unset = null and nothing changes)
         std::unique_ptr<strata::core::ForesightSwap> fs_swap;
         {
@@ -12013,6 +12027,7 @@ int main(int argc, char** argv) {
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
+        drive.d.ovl_pending_swaps = &pending;   // XOLOTL_EXPERT_OVERLAP: a swap in flight disables promotion
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
@@ -12157,7 +12172,7 @@ int main(int argc, char** argv) {
         constexpr size_t kResPatchCap = 16384;
         std::vector<int> res_devs{-1};
         for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = drive.d.evict_sync ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
+        int32_t* res_pairs = (drive.d.evict_sync || ovl_enabled) ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
                 const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
@@ -12216,7 +12231,7 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (drive.d.evict_sync || res_checking) {
+        if (drive.d.evict_sync || res_checking || ovl_enabled) {
             ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync)
@@ -19460,6 +19475,17 @@ int main(int argc, char** argv) {
         // kernel needs no host CUDA call there, and costs ~1-3% decode on IQ3_S (45.3 -> 44.8 tok/s, 8 requests).
         ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
         drive.d.plan = ver.plan_sink();
+        // XOLOTL_EXPERT_OVERLAP=1 (default off): the decode-window copy path (see the serve path above).
+        const bool ovl_enabled = strata::core::xolotl_expert_overlap() && !multi_gpu && o.pipeline_windows <= 0 && o.batch <= 0 &&
+                                 !exl3_mode && d_res != nullptr && !host_res.empty() && drive.d.cache != nullptr &&
+                                 drive.d.cache_base != nullptr &&
+                                 std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; });
+        ver.set_expert_overlap(ovl_enabled);
+        if (ovl_enabled) drive.d.host_res_mut = host_res.data();
+        if (strata::core::xolotl_expert_overlap())
+            std::fprintf(stderr, "strata generate: expert overlap copy path (XOLOTL_EXPERT_OVERLAP=1): %s\n",
+                         ovl_enabled ? "ON - decode misses DMA into a same-layer LRU-victim VRAM slot on the copy stream"
+                                     : "off - needs the serial single-card decode path with a device residency table");
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
@@ -19483,7 +19509,7 @@ int main(int argc, char** argv) {
                              adapt_evict_sync();
         // the changed entries by a kernel on the verifier's stream (see the serve path)
         constexpr size_t kResPatchCap = 16384;
-        int32_t* res_pairs = drive.d.evict_sync ? res_pairs_alloc(kResPatchCap, {-1}) : nullptr;
+        int32_t* res_pairs = (drive.d.evict_sync || ovl_enabled) ? res_pairs_alloc(kResPatchCap, {-1}) : nullptr;
         struct PreLaunchOff {
             strata::core::Verifier& v;
             strata::core::ExpertDispatch& d;
@@ -19494,7 +19520,7 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, drive.d, res_pairs};
-        if (drive.d.evict_sync || res_checking)
+        if (drive.d.evict_sync || res_checking || ovl_enabled)
             ver.set_pre_launch([&](cudaStream_t cs, std::string& e) -> bool {
                 if (drive.d.res_dirty) {
                     const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
@@ -19529,6 +19555,7 @@ int main(int argc, char** argv) {
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
+        drive.d.ovl_pending_swaps = &pending;   // XOLOTL_EXPERT_OVERLAP: a swap in flight disables promotion
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
