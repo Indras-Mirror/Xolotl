@@ -1,0 +1,1207 @@
+"""The `xolotl` command: terminal walkthrough (`setup`), catalog (`list`), downloads (`get`), engine builds (`build`),
+self-tuning launches (`run`), server status/stop, source updates (`update`) and launcher writing (`wrap`).
+
+    python3 -m xolotl_models setup
+    python3 -m xolotl_models list [--markdown]
+    python3 -m xolotl_models get lfm3
+    python3 -m xolotl_models build lfm3
+    python3 -m xolotl_models run lfm3 [--ctx N --kv T --card N --port P --no-<extra> --dry-run]
+    python3 -m xolotl_models status
+    python3 -m xolotl_models stop lfm3
+    python3 -m xolotl_models update
+    python3 -m xolotl_models wrap lfm3 [--systemd]
+
+State lives in ~/.config/xolotl/state.json (Windows: %APPDATA%\\Xolotl\\state.json): installed models with their
+variant, extras (off/on) and user overrides (ctx, kv, card, port).  Launchers (`xol-<id>`) call `xolotl run <id>`,
+which self-tunes on the CURRENT hardware at every start.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import catalog, engines, fetch, hw, tune, wrap
+
+APP = "Xolotl"
+
+
+# --- paths / state -----------------------------------------------------------------------------------------------------
+
+def _osn() -> str:
+    return "windows" if os.name == "nt" else "linux"
+
+
+def state_dir(env: dict | None = None) -> Path:
+    env = os.environ if env is None else env
+    if env.get("XOLOTL_STATE_DIR"):
+        return Path(env["XOLOTL_STATE_DIR"]).expanduser()
+    if os.name == "nt":
+        base = env.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "Xolotl"
+    base = env.get("XDG_CONFIG_HOME") or str(Path(env.get("HOME") or str(Path.home())).expanduser() / ".config")
+    return Path(base) / "xolotl"
+
+
+def state_path() -> Path:
+    return state_dir() / "state.json"
+
+
+def default_models_dir(env: dict | None = None) -> Path:
+    env = os.environ if env is None else env
+    if env.get("XOLOTL_MODELS_DIR"):
+        return Path(env["XOLOTL_MODELS_DIR"]).expanduser()
+    if os.name == "nt":
+        base = env.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "Xolotl" / "models"
+    base = env.get("XDG_DATA_HOME") or str(Path(env.get("HOME") or str(Path.home())).expanduser() / ".local" / "share")
+    return Path(base) / "xolotl" / "models"
+
+
+def _run_dir() -> Path:
+    return state_dir() / "run"
+
+
+def _pid_file(model_id: str) -> Path:
+    return _run_dir() / f"{model_id}.pid"
+
+
+def _run_config_path(model_id: str) -> Path:
+    return _run_dir() / f"{model_id}.json"
+
+
+def load_state() -> dict:
+    p = state_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"version": 1, "models": {}}
+    if not isinstance(data, dict):
+        return {"version": 1, "models": {}}
+    if not isinstance(data.get("models"), dict):
+        data["models"] = {}
+    data.setdefault("version", 1)
+    return data
+
+
+def save_state(state: dict) -> None:
+    p = state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _entry(state: dict, model_id: str) -> dict:
+    models = state.setdefault("models", {})
+    e = models.get(model_id)
+    if not isinstance(e, dict):
+        e = {}
+        models[model_id] = e
+    return e
+
+
+# --- small UI helpers ---------------------------------------------------------------------------------------------------
+
+class _Prompt:
+    """Line prompts with an injectable input (tests: io.StringIO), /dev/tty fallback and --yes defaults."""
+
+    def __init__(self, inp=None, out=None, yes: bool = False):
+        self._inp = inp
+        self._tty = None
+        self.out = out if out is not None else sys.stdout
+        self.yes = yes
+
+    def _reader(self):
+        if self._inp is not None:
+            return self._inp
+        if sys.stdin is not None and sys.stdin.isatty():
+            return sys.stdin
+        # curl | sh: stdin is the script/pipeline, answers come from the terminal
+        for name in ("/dev/tty", "CON"):
+            try:
+                self._tty = open(name, "r", encoding="utf-8", errors="replace")
+                return self._tty
+            except OSError:
+                continue
+        return sys.stdin
+
+    def say(self, text: str = "") -> None:
+        print(text, file=self.out)
+
+    def ask(self, question: str, default: str | None = None) -> str:
+        if self.yes:
+            return default if default is not None else ""
+        self.out.write(question)
+        if default is not None:
+            # question already carries its [default] hint when wanted
+            pass
+        self.out.flush()
+        r = self._reader()
+        line = r.readline() if r is not None else ""
+        ans = line.strip()
+        if not ans and default is not None:
+            return default
+        return ans
+
+
+def _human(n: float | int | None) -> str:
+    if n is None:
+        return "?"
+    v = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(v) < 1024.0 or unit == "TB":
+            return f"{v:.1f} {unit}" if unit != "B" else f"{int(v)} B"
+        v /= 1024.0
+    return f"{v:.1f} TB"
+
+
+def _all_extra_ids(cat: dict | None = None) -> set[str]:
+    cat = cat if cat is not None else catalog.load()
+    ids: set[str] = set()
+    for m in cat.get("models") or []:
+        for e in m.get("extras") or []:
+            if isinstance(e, dict) and isinstance(e.get("id"), str):
+                ids.add(e["id"])
+    return ids
+
+
+def _extras_for_download(model: dict, extras_off, extras_on) -> list[dict]:
+    """Extras whose files should be downloaded (default-on unless off; plus explicitly on ones)."""
+    off = set(extras_off or ())
+    on = set(extras_on or ())
+    out = []
+    for e in model.get("extras") or []:
+        if e["id"] in off:
+            continue
+        if e.get("manual"):
+            continue
+        if e.get("default") or e["id"] in on:
+            out.append(e)
+    return out
+
+
+def _wanted_groups(model: dict, variant: dict, extras: list[dict]) -> dict[str, list[str]]:
+    repo = model["repo"]
+    groups: dict[str, list[str]] = {}
+
+    def add(r: str, paths) -> None:
+        lst = groups.setdefault(r, [])
+        for p in paths or []:
+            if p not in lst:
+                lst.append(p)
+
+    add(repo, variant.get("files") or [])
+    for e in extras:
+        add(e.get("repo") or repo, e.get("files") or [])
+    return {r: f for r, f in groups.items() if f}
+
+
+class _ProgressPrinter:
+    """Progress callback for fetch.fetch: one line per event, with an overall percentage when a Plan is given."""
+
+    def __init__(self, out, plan=None):
+        self.out = out
+        self.plan = plan
+        self.done: dict[str, int] = {}
+
+    def __call__(self, ev: dict) -> None:
+        if ev.get("event") in ("bytes", "verified", "done", "joined"):
+            self.done[ev.get("path", "")] = max(self.done.get(ev.get("path", ""), 0), int(ev.get("done") or 0))
+        total = ev.get("total") or 0
+        done = ev.get("done") or 0
+        line = f"  {ev.get('path', '')} {_human(done)}/{_human(total)}"
+        if self.plan is not None and self.plan.total_bytes:
+            pct = 100.0 * sum(self.done.values()) / self.plan.total_bytes
+            line = f"[{min(pct, 100.0):5.1f}%] " + line.strip()
+        if ev.get("event") != "bytes":
+            line += f" [{ev.get('event')}]"
+        if ev.get("error"):
+            line += f" {ev.get('error')}"
+        print(line, file=self.out, flush=True)
+
+
+def _plan_downloads(model: dict, variant: dict, extras: list[dict], dest: Path):
+    """fetch.plan for each repo the model's files live in.  Returns (plans, error_or_None)."""
+    plans = []
+    for repo, files in _wanted_groups(model, variant, extras).items():
+        try:
+            plans.append(fetch.plan(repo, files, str(dest)))
+        except fetch.FetchError as e:
+            return None, str(e)
+    return plans, None
+
+
+def _download(model: dict, variant: dict, extras: list[dict], dest: Path, out, dry_run: bool = False):
+    """Plan, disk-check and download.  Returns (plans, error_or_None)."""
+    plans, err = _plan_downloads(model, variant, extras, dest)
+    if err is not None:
+        return None, err
+    for pl in plans:
+        try:
+            pl.check_disk()
+        except fetch.DiskError as e:
+            return None, str(e)
+    if dry_run:
+        for pl in plans:
+            print(f"  {pl.repo}: {len(pl.downloads)} file(s), {_human(pl.total_bytes)} into {pl.dest}", file=out)
+        return plans, None
+    for pl in plans:
+        try:
+            fetch.fetch(pl, progress=_ProgressPrinter(out, pl))
+        except fetch.FetchError as e:
+            return None, str(e)
+    return plans, None
+
+
+# --- setup (the terminal walkthrough) -----------------------------------------------------------------------------------
+
+def _print_hw(p: _Prompt, hw_data: dict) -> None:
+    cpu = hw_data.get("cpu") or {}
+    p.say(f"Hardware: {hw_data.get('os', '?')}, {cpu.get('cores', '?')} CPU cores, "
+          f"{hw_data.get('ram_total_gb', '?')} GB RAM ({hw_data.get('ram_free_gb', '?')} GB free)")
+    gpus = hw_data.get("gpus") or []
+    if gpus:
+        for g in gpus:
+            p.say(f"  GPU {g.get('index')}: {g.get('name')} - {g.get('vram_total_gb')} GB "
+                  f"({g.get('vram_free_gb')} GB free)")
+    else:
+        p.say("  GPU: none detected (nvidia-smi found no NVIDIA card)")
+    p.say(f"Hardware class: {hw.classify(hw_data)}")
+
+
+def _ask_choice(p: _Prompt, question: str, count: int, default: int) -> int:
+    """1-based numbered choice; Enter takes the default.  Re-asks on bad input."""
+    if p.yes:
+        return default
+    while True:
+        raw = p.ask(f"{question} [1-{count}, default {default}]: ")
+        if raw == "":
+            return default
+        if raw.isdigit() and 1 <= int(raw) <= count:
+            return int(raw)
+        p.say(f"  Please type a number from 1 to {count}.")
+
+
+def _show_models(p: _Prompt, rows: list[dict], recommended: str | None) -> int:
+    default = 1
+    for i, r in enumerate(rows, 1):
+        star = " [recommended]" if r["id"] == recommended else ""
+        if r["id"] == recommended:
+            default = i
+        p.say(f"  {i}){star} {r['name']} ({r['id']})")
+        p.say(f"     {r['verdict']} - {r.get('size_gb', '?')} GB - {r['reason']}")
+    return default
+
+
+def _show_variants(p: _Prompt, model: dict) -> int:
+    variants = model.get("variants") or []
+    default = 1
+    for i, v in enumerate(variants, 1):
+        mark = " (default)" if v.get("default") else ""
+        if v.get("default"):
+            default = i
+        p.say(f"  {i}) {v['id']}{mark} - {v.get('size_gb', '?')} GB - {v.get('notes', '')}")
+    return default
+
+
+def _checklist(p: _Prompt, extras: list[dict], ticked: set[str]) -> set[str]:
+    """Extras checklist: every default-on extra starts ticked; type numbers to toggle; Enter accepts."""
+    if not extras:
+        return ticked
+    p.say("")
+    p.say("Extras - All extras are on by default - untick any you don't want")
+
+    def show() -> None:
+        for i, e in enumerate(extras, 1):
+            mark = "x" if e["id"] in ticked else " "
+            label = e.get("label") or e["id"]
+            manual = " (manual step)" if e.get("manual") else ""
+            p.say(f"  {i}) [{mark}] {label}{manual} - {e.get('about', '')}")
+
+    show()
+    if p.yes:
+        return ticked
+    while True:
+        raw = p.ask("Type numbers to toggle (e.g. 2 or 1,3), Enter to accept: ")
+        if raw == "":
+            return ticked
+        changed = False
+        for tok in re.split(r"[\s,]+", raw.strip()):
+            if not tok:
+                continue
+            if tok.isdigit() and 1 <= int(tok) <= len(extras):
+                eid = extras[int(tok) - 1]["id"]
+                if eid in ticked:
+                    ticked.discard(eid)
+                else:
+                    ticked.add(eid)
+                changed = True
+            else:
+                p.say(f"  ignored {tok!r}")
+        if changed:
+            show()
+
+
+def _window_path_line(bin_dir: Path) -> str | None:
+    """None when `bin_dir` is already on PATH, else the shell line to add."""
+    path = os.environ.get("PATH") or ""
+    parts = [os.path.normpath(x) for x in path.split(os.pathsep) if x]
+    if os.path.normpath(str(bin_dir)) in parts:
+        return None
+    if _osn() == "windows":
+        return f'setx PATH "%PATH%;{bin_dir}"'
+    return f'export PATH="{bin_dir}:$PATH"'
+
+
+def cmd_setup(args, p: _Prompt) -> int:
+    p.say(f"{APP} setup")
+    p.say("=" * 60)
+    p.say("")
+    p.say("Welcome to Xolotl. Pick a model: it downloads, builds the engine if needed, and writes a launcher")
+    p.say("that self-tunes to your hardware on every start.")
+    p.say("")
+
+    cat = catalog.load()
+    probe_dir = os.path.expanduser(args.models_dir) if args.models_dir else None
+    hw_data = hw.probe(probe_dir)
+    _print_hw(p, hw_data)
+    p.say("")
+
+    rows = catalog.models_for(hw_data, cat)
+    if not rows:
+        p.say("No downloadable models in the catalog.")
+        return 1
+    rec = catalog.default_pick(hw_data, cat)
+    rec_id = rec["id"] if rec else None
+
+    if args.model:
+        model = catalog.model_by_id(args.model, cat)
+        if model is None:
+            p.say(f"error: unknown model id {args.model!r} (try: xolotl list)")
+            return 1
+        if not model.get("variants"):
+            p.say(f"error: {model.get('name', args.model)} has nothing downloadable yet "
+                  f"(status {model.get('status', '?')})")
+            return 1
+    else:
+        p.say("Choose a model for this PC:")
+        default_idx = _show_models(p, rows, rec_id)
+        idx = _ask_choice(p, "Model", len(rows), default_idx)
+        model = catalog.model_by_id(rows[idx - 1]["id"], cat)
+
+    if args.variant:
+        variant = catalog.variant_by_id(model, args.variant)
+        if variant is None:
+            ids = ", ".join(v["id"] for v in model.get("variants") or [])
+            p.say(f"error: unknown variant {args.variant!r} for {model['id']} (have: {ids})")
+            return 1
+    else:
+        variant = catalog.default_variant(model)
+        if len(model.get("variants") or []) > 1 and not args.yes:
+            p.say("")
+            p.say(f"Variants of {model.get('name', model['id'])}:")
+            vdef = _show_variants(p, model)
+            vidx = _ask_choice(p, "Variant", len(model["variants"]), vdef)
+            variant = model["variants"][vidx - 1]
+
+    if model is None or variant is None:
+        p.say(f"error: {args.model or 'model'} has no downloadable variant yet")
+        return 1
+
+    extras = model.get("extras") or []
+    ticked = {e["id"] for e in extras if e.get("default")}
+    ticked = _checklist(p, extras, ticked)
+    ticked -= set(args.no_extras or [])
+    extras_off = sorted(e["id"] for e in extras if e.get("default") and e["id"] not in ticked)
+    extras_on = sorted(e["id"] for e in extras if e["id"] in ticked and not e.get("default"))
+
+    p.say("")
+    default_folder = str(Path(args.models_dir).expanduser()) if args.models_dir else str(default_models_dir())
+    if p.yes:
+        folder = default_folder
+    else:
+        raw = p.ask(f"Models folder [{default_folder}]: ")
+        folder = os.path.expanduser(raw) if raw else default_folder
+    folder = os.path.abspath(folder)
+    dest = Path(folder) / model["id"]
+    disk = hw.disk_for(folder)
+    if disk:
+        nvme = {True: ", NVMe", False: ", not NVMe"}.get(disk.get("is_nvme"), "")
+        p.say(f"Disk at {folder}: {disk.get('free_gb')} GB free of {disk.get('total_gb')} GB{nvme}")
+        hw_data["disk"] = disk
+    needs = variant.get("needs") or {}
+    if disk and disk.get("is_nvme") is False and needs.get("nvme"):
+        p.say(f"Warning: {folder} is not on an NVMe SSD, and {model.get('name', model['id'])} wants NVMe for its "
+              f"streaming table; it will run slower.")
+
+    selected_extras = _extras_for_download(model, extras_off, extras_on)
+    eid = model["engine"]
+    info = engines.engine_info(eid, _osn())
+    binary_name = info["primary_binary"]
+
+    plans = None
+    if args.no_download:
+        download_str = "skipped (--no-download)"
+    else:
+        plans, err = _plan_downloads(model, variant, selected_extras, dest)
+        if err is not None:
+            p.say(f"error: cannot plan the download: {err}")
+            return 1
+        total_bytes = sum(pl.total_bytes for pl in plans)
+        download_str = f"~{total_bytes / 1e9:.2f} GB ({len(plans)} repo(s))"
+        for pl in plans:
+            try:
+                pl.check_disk()
+            except fetch.DiskError as e:
+                p.say(f"error: {e}")
+                return 1
+
+    located = engines.locate(eid, [args.src_dir] if args.src_dir else None, os_name=_osn())
+    if located is not None:
+        engine_str = f"{eid} ({binary_name}) - already built at {located}"
+    elif args.skip_build:
+        engine_str = f"{eid} ({binary_name}) - build skipped (--skip-build)"
+    else:
+        if not info.get("buildable", True):
+            p.say(f"error: engine {eid} ({binary_name}) is {info.get('status')} on {info.get('os')}: {model.get('name')} "
+                  f"cannot be built here.")
+            return 1
+        tc = engines.check_toolchain(_osn())
+        if not tc.get("ok"):
+            p.say("")
+            p.say("The build toolchain is missing what this engine needs:")
+            for m in tc.get("missing") or []:
+                p.say(f"  - {m.get('name')}: {m.get('why')}")
+                p.say(f"    install: {m.get('hint')}")
+            p.say("")
+            p.say("Stop: install the missing tools above and re-run `xolotl setup` (nothing was downloaded or built).")
+            return 1
+        engine_str = f"{eid} ({binary_name}) - will build with CMake + CUDA ({tc.get('cmake', {}).get('version') or 'cmake'}, nvcc {tc.get('nvcc', {}).get('version') or '?'})"
+
+    peak_str = "?"
+    if plans is not None:
+        peak_str = f"~{sum(pl.disk_needed for pl in plans) / 1e9:.2f} GB"
+    elif needs.get("disk_gb"):
+        peak_str = f"~{needs.get('disk_gb'):g} GB (catalog estimate)"
+
+    p.say("")
+    p.say("Plan")
+    p.say(f"  model:     {model.get('name', model['id'])} ({model['id']}), variant {variant['id']}")
+    if extras:
+        off_names = [e.get("label") or e["id"] for e in extras if e["id"] in extras_off]
+        on_names = [e.get("label") or e["id"] for e in extras if e["id"] in ticked]
+        p.say(f"  extras:    {len(on_names)} on" + (f", off: {', '.join(off_names)}" if off_names else ""))
+    p.say(f"  download:  {download_str} into {dest}")
+    p.say(f"  disk peak: {peak_str}")
+    p.say(f"  engine:    {engine_str}")
+    if not args.yes:
+        ans = p.ask("Proceed? [Y/n]: ", "y").strip().lower()
+        if ans not in ("", "y", "yes"):
+            p.say("Cancelled.")
+            return 1
+
+    if plans is not None:
+        p.say("")
+        p.say(f"Downloading into {dest} ...")
+        for pl in plans:
+            try:
+                fetch.fetch(pl, progress=_ProgressPrinter(p.out, pl))
+            except fetch.FetchError as e:
+                p.say(f"error: download failed: {e}")
+                return 1
+        p.say(f"Downloaded into {dest}")
+    else:
+        p.say("Download skipped.")
+
+    binary = located
+    if binary is None and not args.skip_build:
+        p.say("")
+        p.say(f"Building engine {eid} ({binary_name}) ...")
+        try:
+            binary = engines.build(eid, archs=args.archs, src_dir=args.src_dir, build_dir=args.build_dir,
+                                   jobs=args.jobs, os_name=_osn(), progress=lambda line: p.say(line))
+        except (engines.EngineError, ValueError) as e:
+            p.say(f"error: build failed: {e}")
+            return 1
+        p.say(f"Built: {binary}")
+    elif binary is None:
+        p.say("Build skipped (--skip-build).")
+    engine_dir = str(Path(binary).parent) if binary is not None else str(engines.default_build_dir(eid, _osn()))
+
+    try:
+        launcher = wrap.write_launcher(
+            model["id"], force=args.force,
+            ask=lambda path: p.ask(f"{path} exists and was not written by xolotl. Overwrite? [y/N]: ", "n").strip().lower()
+            in ("y", "yes"))
+    except wrap.LauncherError as e:
+        p.say(f"error: {e}")
+        return 1
+
+    # record state
+    state = load_state()
+    e = _entry(state, model["id"])
+    overrides = dict(e.get("overrides") or {})
+    if args.port is not None:
+        overrides["port"] = args.port
+    e.update({
+        "id": model["id"],
+        "name": model.get("name", ""),
+        "engine": eid,
+        "variant": variant["id"],
+        "extras_off": extras_off,
+        "extras_on": extras_on,
+        "overrides": overrides,
+        "files_dir": str(dest),
+        "engine_dir": engine_dir,
+        "launcher": str(launcher),
+        "installed": True,
+        "downloaded": not args.no_download,
+        "built": bool(binary),
+        "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    save_state(state)
+
+    port = overrides.get("port") or (model.get("tuning") or {}).get("port")
+    p.say("")
+    p.say(f"Done. Start it with: xol-{model['id']}")
+    p.say("")
+    p.say(f"  OpenAI base URL:    http://127.0.0.1:{port}/v1")
+    p.say(f"  Anthropic base URL: http://127.0.0.1:{port}  (POST /v1/messages)")
+    p.say(f"  It self-tunes on every start (max context for your hardware); overrides: xol-{model['id']} "
+          f"--ctx N --kv T --card N --port P --no-<extra>")
+    path_line = _window_path_line(launcher.parent)
+    if path_line:
+        p.say(f"  {launcher.parent} is not on your PATH; add: {path_line}")
+    return 0
+
+
+# --- list -------------------------------------------------------------------------------------------------------------
+
+def _classes_label(classes) -> str:
+    order = ("24", "12", "24+12", "24+24")
+    seen = [c for c in order if c in set(classes or ())]
+    return ", ".join(f"{c} GB" for c in seen) if seen else "-"
+
+
+def _list_markdown(p: _Prompt, cat: dict) -> None:
+    p.say("| Model | ID | Engine | Download | Hardware | Status | About |")
+    p.say("| --- | --- | --- | --- | --- | --- | --- |")
+    for m in cat.get("models") or []:
+        mid = m.get("id", "")
+        variants = m.get("variants") or []
+        sizes = [v.get("size_gb") for v in variants if isinstance(v.get("size_gb"), (int, float))]
+        if sizes:
+            lo, hi = min(sizes), max(sizes)
+            size = f"{lo:g} GB" if lo == hi else f"{lo:g}-{hi:g} GB"
+        else:
+            size = "-"
+        classes = sorted({c for v in variants for c in (v.get("classes") or [])})
+        about = (m.get("about") or "").replace("|", "\\|").replace("\n", " ")
+        status = m.get("status") or ""
+        p.say(f"| {m.get('name', mid)} | `{mid}` | {m.get('engine', '')} | {size} | "
+              f"{_classes_label(classes)} | {status} | {about} |")
+
+
+def cmd_list(args, p: _Prompt) -> int:
+    cat = catalog.load()
+    if getattr(args, "markdown", False):
+        _list_markdown(p, cat)
+        return 0
+    state = load_state()
+    installed = set((state.get("models") or {}).keys())
+    hw_data = hw.probe(os.path.expanduser(args.models_dir) if args.models_dir else None)
+    p.say(f"Hardware: class {hw.classify(hw_data)}, "
+          + (", ".join(f"{g.get('name')} {g.get('vram_total_gb')} GB" for g in hw_data.get("gpus") or [])
+             or "no NVIDIA GPU")
+          + f", {hw_data.get('ram_total_gb', '?')} GB RAM")
+    rows = catalog.models_for(hw_data, cat)
+    p.say(f"{'ID':<22} {'Fit':<6} {'Status':<13} {'Size':>7}  {'Installed':<9} Name")
+    for r in rows:
+        mark = "yes" if r["id"] in installed else ""
+        p.say(f"{r['id']:<22} {r['verdict']:<6} {str(r['status']):<13} {r['size_gb']:>5} GB  {mark:<9} {r['name']}")
+        p.say(f"    {r['reason']}")
+    return 0
+
+
+# --- get --------------------------------------------------------------------------------------------------------------
+
+def _resolve_model_variant(args, p: _Prompt, cat: dict):
+    model = catalog.model_by_id(args.id, cat)
+    if model is None:
+        p.say(f"error: unknown model id {args.id!r} (try: xolotl list)")
+        return None, None
+    if not model.get("variants"):
+        p.say(f"error: {model.get('name', args.id)} has nothing downloadable yet (status {model.get('status')})")
+        return None, None
+    variant = catalog.variant_by_id(model, args.variant) if args.variant else catalog.default_variant(model)
+    if variant is None:
+        ids = ", ".join(v["id"] for v in model["variants"])
+        p.say(f"error: unknown variant {args.variant!r} for {model['id']} (have: {ids})")
+        return None, None
+    return model, variant
+
+
+def cmd_get(args, p: _Prompt) -> int:
+    cat = catalog.load()
+    model, variant = _resolve_model_variant(args, p, cat)
+    if model is None:
+        return 1
+    base = Path(args.models_dir).expanduser() if args.models_dir else default_models_dir()
+    dest = base / model["id"]
+    no_extras = list(args.no_extras or [])
+    extras_off = sorted(e["id"] for e in model.get("extras") or [] if e["id"] in set(no_extras))
+    selected = _extras_for_download(model, extras_off, [])
+    extras_on = []
+    plans, err = _download(model, variant, selected, dest, p.out, dry_run=args.dry_run)
+    if err is not None:
+        p.say(f"error: {err}")
+        return 1
+    if args.dry_run:
+        return 0
+    state = load_state()
+    e = _entry(state, model["id"])
+    e.update({"id": model["id"], "engine": model["engine"], "variant": variant["id"],
+              "files_dir": str(dest), "extras_off": extras_off, "extras_on": extras_on, "downloaded": True,
+              "updated": time.strftime("%Y-%m-%d %H:%M:%S")})
+    save_state(state)
+    p.say(f"downloaded {model['id']} ({variant['id']}) into {dest}")
+    return 0
+
+
+# --- build ------------------------------------------------------------------------------------------------------------
+
+def cmd_build(args, p: _Prompt) -> int:
+    cat = catalog.load()
+    model = catalog.model_by_id(args.id, cat)
+    if model is None:
+        p.say(f"error: unknown model id {args.id!r} (try: xolotl list)")
+        return 1
+    eid = model["engine"]
+    osn = _osn()
+    if args.dry_run:
+        try:
+            steps = engines.plan_build(eid, args.archs, args.src_dir, args.build_dir, os_name=osn, jobs=args.jobs)
+        except (engines.EngineError, ValueError) as e:
+            p.say(f"error: {e}")
+            return 1
+        for i, cmd in enumerate(steps, 1):
+            p.say(f"[{i}/{len(steps)}] {engines._fmt(cmd, osn)}")
+        return 0
+    try:
+        binary = engines.build(eid, archs=args.archs, src_dir=args.src_dir, build_dir=args.build_dir,
+                               jobs=args.jobs, os_name=osn, progress=lambda line: p.say(line))
+    except (engines.EngineError, ValueError) as e:
+        p.say(f"error: build failed: {e}")
+        return 1
+    state = load_state()
+    e = _entry(state, model["id"])
+    e.update({"id": model["id"], "engine": eid, "engine_dir": str(Path(binary).parent), "built": True})
+    save_state(state)
+    p.say(f"built: {binary}")
+    return 0
+
+
+# --- run --------------------------------------------------------------------------------------------------------------
+
+def _exec_serve(argv: list[str], env: dict) -> None:
+    """Replace this process with the server (patched in tests)."""
+    os.execvpe(argv[0], argv, env)
+
+
+def cmd_run(args, p: _Prompt) -> int:
+    cat = catalog.load()
+    model = catalog.model_by_id(args.id, cat)
+    if model is None:
+        p.say(f"error: unknown model id {args.id!r} (try: xolotl list)")
+        return 1
+    state = load_state()
+    entry = (state.get("models") or {}).get(args.id) or {}
+    vid = args.variant or entry.get("variant")
+    if vid:
+        variant = catalog.variant_by_id(model, vid)
+        if variant is None:
+            p.say(f"error: unknown variant {vid!r} for {args.id}")
+            return 1
+    else:
+        variant = catalog.default_variant(model)
+    if variant is None:
+        p.say(f"error: {model.get('name', args.id)} has no downloadable variant yet (status {model.get('status')})")
+        return 1
+
+    overrides = dict(entry.get("overrides") or {})
+    cli_ov: dict = {}
+    if args.ctx is not None:
+        cli_ov["ctx"] = args.ctx
+    if args.kv is not None:
+        cli_ov["kv"] = args.kv
+    if args.card is not None:
+        cli_ov["card"] = args.card
+    if args.port is not None:
+        cli_ov["port"] = args.port
+    overrides.update(cli_ov)
+
+    extras_off = set(entry.get("extras_off") or [])
+    extras_on = set(entry.get("extras_on") or [])
+    if args.no_extras:
+        extras_off |= set(args.no_extras)
+        extras_on -= set(args.no_extras)
+
+    if args.files_dir:
+        files_dir = os.path.abspath(os.path.expanduser(args.files_dir))
+    elif entry.get("files_dir"):
+        files_dir = entry["files_dir"]
+    else:
+        base = Path(args.models_dir).expanduser() if args.models_dir else default_models_dir()
+        files_dir = str(base / args.id)
+
+    eid = model["engine"]
+    engine_dir = args.engine_dir or entry.get("engine_dir")
+    if not engine_dir:
+        found = engines.locate(eid, os_name=_osn())
+        engine_dir = str(found.parent) if found else str(engines.default_build_dir(eid, _osn()))
+
+    hw_data = hw.probe(files_dir)
+    opts: dict = {"engine_dir": engine_dir, "extras_off": sorted(extras_off), "extras_on": sorted(extras_on)}
+    for k in ("ctx", "kv", "card", "port"):
+        if overrides.get(k) is not None:
+            opts[k] = overrides[k]
+    if args.engram:
+        opts["engram"] = tuple(args.engram)
+
+    try:
+        cfg, summary = tune.run_config(model, variant, files_dir, hw_data, opts)
+    except tune.TuneError as e:
+        p.say(f"error: {e}")
+        return 1
+    if cfg is None:
+        p.say(f"cannot tune a run config for {args.id}:")
+        for line in summary:
+            p.say(f"  {line}")
+        return 1
+    for line in summary:
+        p.say(line)
+    port = cfg["port"]
+    p.say(f"OpenAI base URL: http://127.0.0.1:{port}/v1   Anthropic base URL: http://127.0.0.1:{port}")
+
+    if args.dry_run:
+        p.say("")
+        p.say(json.dumps(cfg, indent=2))
+        return 0
+
+    # persist user overrides given on the command line (and the model's files/engine dirs once known)
+    state = load_state()
+    e = _entry(state, args.id)
+    if cli_ov or args.no_extras:
+        e["overrides"] = overrides
+        e["extras_off"] = sorted(extras_off)
+        e["extras_on"] = sorted(extras_on)
+    e.setdefault("files_dir", files_dir)
+    e["engine_dir"] = engine_dir
+    e["variant"] = variant["id"]
+    e["engine"] = eid
+    e["last_run"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    save_state(state)
+
+    cfg_path = _run_config_path(args.id)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    _pid_file(args.id).write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    p.say(f"Starting {APP} server for {args.id} on port {port} (config {cfg_path}) ...")
+    argv = [sys.executable, "-m", "serve.server", "--engine", "xolotl", "--config", str(cfg_path), "--port", str(port)]
+    env = dict(os.environ)
+    src = str(engines.default_src_dir())
+    env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    _exec_serve(argv, env)
+    return 0
+
+
+# --- status / stop ----------------------------------------------------------------------------------------------------
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                return False
+            code = ctypes.c_ulong()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return bool(ok) and code.value == 259  # STILL_ACTIVE
+        os.kill(pid, 0)
+        if sys.platform.startswith("linux"):
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+                state = stat.rpartition(")")[2].split()[0]
+                if state == "Z":          # zombie: exited, not yet reaped by its parent
+                    return False
+            except (OSError, IndexError):
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def _is_our_server(pid: int) -> bool:
+    """Best-effort: is `pid` a serve.server / xolotl process (never kill an unrelated one)?"""
+    if os.name == "nt":
+        return True
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+    return "serve.server" in cmdline or "xolotl" in cmdline.lower()
+
+
+def _port_open(port: int | None) -> bool:
+    if not port:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def _read_pid(model_id: str) -> int | None:
+    p = _pid_file(model_id)
+    try:
+        return int(p.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def cmd_status(args, p: _Prompt) -> int:
+    cat = catalog.load()
+    state = load_state()
+    hw_data = hw.probe()
+    cards = ", ".join(f"{g.get('name')} {g.get('vram_total_gb')} GB" for g in hw_data.get("gpus") or [])
+    p.say(f"{APP}: hardware class {hw.classify(hw_data)} ({cards or 'no NVIDIA GPU'}, "
+          f"{hw_data.get('ram_total_gb', '?')} GB RAM)")
+    p.say(f"State: {state_path()}")
+    entries = state.get("models") or {}
+    if not entries:
+        p.say("No models installed yet. Run: xolotl setup")
+        return 0
+    for mid in sorted(entries):
+        e = entries[mid] or {}
+        model = catalog.model_by_id(mid, cat) or {}
+        port = (e.get("overrides") or {}).get("port") or (model.get("tuning") or {}).get("port")
+        pid = _read_pid(mid)
+        if pid and _pid_alive(pid):
+            how = f"running (pid {pid}, http://127.0.0.1:{port})"
+        elif _port_open(port):
+            how = f"running (port {port} is listening)"
+        else:
+            how = "stopped"
+        p.say(f"{mid:<22} variant {str(e.get('variant', '?')):<16} port {port:<5} {how}")
+        if e.get("launcher"):
+            p.say(f"    launcher: {e['launcher']}")
+        if e.get("files_dir"):
+            p.say(f"    files:    {e['files_dir']}")
+    return 0
+
+
+def cmd_stop(args, p: _Prompt) -> int:
+    mid = args.id
+    pid_path = _pid_file(mid)
+    pid = _read_pid(mid)
+    if pid is None:
+        if pid_path.exists():
+            pid_path.unlink(missing_ok=True)
+        p.say(f"{mid}: not running (no recorded process)")
+        return 0
+    if not _pid_alive(pid):
+        pid_path.unlink(missing_ok=True)
+        p.say(f"{mid}: not running (stale pid {pid})")
+        return 0
+    if not _is_our_server(pid):
+        p.say(f"{mid}: pid {pid} is not a Xolotl serve.server process; refusing to stop it")
+        return 1
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T"], capture_output=True, text=True, timeout=15)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, subprocess.SubprocessError) as e:
+        p.say(f"{mid}: could not signal pid {pid}: {e}")
+        return 1
+    deadline = time.monotonic() + float(args.timeout or 10)
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            pid_path.unlink(missing_ok=True)
+            p.say(f"{mid}: stopped (pid {pid})")
+            return 0
+        time.sleep(0.1)
+    p.say(f"{mid}: pid {pid} did not exit within {args.timeout:g}s after SIGTERM")
+    return 1
+
+
+# --- update -----------------------------------------------------------------------------------------------------------
+
+_ENGINE_PATHS = {
+    "ds41": ("tools/v41/", "src/dsv41/", "include/", "CMakeLists.txt"),
+    "strata": ("src/", "include/", "CMakeLists.txt", "tools/xolotl/"),
+    "dense": ("src/", "include/", "CMakeLists.txt"),
+    "inkling": ("src/", "include/", "CMakeLists.txt"),
+    "glimmer": ("src/", "include/", "CMakeLists.txt", "tools/glimmer/"),
+    "lfm3": ("src/", "include/", "CMakeLists.txt", "tools/lfm3/"),
+    "hy4": ("src/", "include/", "CMakeLists.txt", "src/hy4f/"),
+    "ernie": ("src/", "include/", "CMakeLists.txt"),
+}
+
+
+def _engine_changed(engine_id: str, changed: list[str]) -> bool:
+    prefixes = _ENGINE_PATHS.get(engine_id, ("src/", "include/", "CMakeLists.txt"))
+    for f in changed:
+        for pre in prefixes:
+            if f == pre or f.startswith(pre):
+                return True
+    return False
+
+
+def _git(src: Path, argv: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(src), *argv], capture_output=True, text=True, timeout=600)
+
+
+def cmd_update(args, p: _Prompt) -> int:
+    src = Path(args.src).expanduser() if args.src else engines.default_src_dir()
+    if not (src / ".git").exists():
+        p.say(f"error: {src} is not a git checkout; cannot update it")
+        return 1
+    before = _git(src, ["rev-parse", "HEAD"])
+    if before.returncode != 0:
+        p.say(f"error: git rev-parse failed in {src}: {before.stderr.strip()}")
+        return 1
+    commit_before = before.stdout.strip()
+    if args.dry_run:
+        p.say(f"would run: git -C {src} pull --ff-only")
+        return 0
+    pull = _git(src, ["pull", "--ff-only"])
+    if pull.returncode != 0:
+        p.say(f"error: git pull --ff-only failed in {src}:")
+        p.say((pull.stderr or pull.stdout).strip())
+        return 1
+    p.say((pull.stdout or "").strip())
+    commit_after = _git(src, ["rev-parse", "HEAD"]).stdout.strip()
+    if commit_after == commit_before:
+        p.say("Already up to date.")
+        return 0
+    diff = _git(src, ["diff", "--name-only", commit_before, commit_after])
+    changed = [x.strip() for x in diff.stdout.splitlines() if x.strip()]
+    p.say(f"Updated {commit_before[:8]}..{commit_after[:8]} ({len(changed)} files changed)")
+
+    state = load_state()
+    models = state.get("models") or {}
+    engines_used = sorted({e.get("engine") for e in models.values() if isinstance(e, dict) and e.get("engine")})
+    rebuilt: list[str] = []
+    for eid in engines_used:
+        if not _engine_changed(eid, changed):
+            continue
+        if args.dry_run:
+            p.say(f"would rebuild engine {eid}")
+            continue
+        p.say(f"Rebuilding engine {eid} ...")
+        try:
+            binary = engines.build(eid, src_dir=src, progress=lambda line: p.say(line))
+        except (engines.EngineError, ValueError) as e:
+            p.say(f"error: rebuild of {eid} failed: {e}")
+            return 1
+        rebuilt.append(eid)
+        for e in models.values():
+            if isinstance(e, dict) and e.get("engine") == eid:
+                e["engine_dir"] = str(Path(binary).parent)
+                e["built"] = True
+    if rebuilt:
+        save_state(state)
+        p.say(f"Rebuilt engine(s): {', '.join(rebuilt)}")
+    else:
+        p.say("No engine rebuild needed.")
+    return 0
+
+
+# --- wrap -------------------------------------------------------------------------------------------------------------
+
+def cmd_wrap(args, p: _Prompt) -> int:
+    cat = catalog.load()
+    model = catalog.model_by_id(args.id, cat)
+    if model is None:
+        p.say(f"error: unknown model id {args.id!r} (try: xolotl list)")
+        return 1
+
+    def ask_overwrite(path) -> bool:
+        return p.ask(f"{path} exists and was not written by xolotl. Overwrite? [y/N]: ", "n").strip().lower() \
+            in ("y", "yes")
+
+    bin_dir = Path(args.bin_dir).expanduser() if args.bin_dir else None
+    try:
+        launcher = wrap.write_launcher(args.id, bin_dir=bin_dir, force=args.force, ask=ask_overwrite, os_name_=args.os)
+    except wrap.LauncherError as e:
+        p.say(f"error: {e}")
+        return 1
+    p.say(f"Wrote launcher: {launcher}")
+    path_line = _window_path_line(launcher.parent)
+    if path_line:
+        p.say(f"Add {launcher.parent} to your PATH: {path_line}")
+
+    unit = None
+    if args.systemd:
+        if (args.os or _osn()) == "windows":
+            p.say("error: --systemd is Linux-only")
+            return 1
+        unit_dir = Path(args.systemd_dir).expanduser() if args.systemd_dir else None
+        try:
+            unit = wrap.write_systemd_unit(args.id, unit_dir=unit_dir, description=f"{APP} model server: {model.get('name', args.id)}",
+                                           force=args.force, ask=ask_overwrite)
+        except wrap.LauncherError as e:
+            p.say(f"error: {e}")
+            return 1
+        p.say(f"Wrote unit: {unit}")
+        p.say("Enable and start it with:")
+        for line in wrap.systemd_commands(args.id).splitlines():
+            p.say(f"  {line}")
+        p.say("(not enabled by xolotl - run the commands above)")
+
+    state = load_state()
+    if args.id in (state.get("models") or {}):
+        e = _entry(state, args.id)
+        e["launcher"] = str(launcher)
+        if unit is not None:
+            e["systemd_unit"] = str(unit)
+        save_state(state)
+    return 0
+
+
+# --- CLI --------------------------------------------------------------------------------------------------------------
+
+def _add_extra_note(ap: argparse.ArgumentParser) -> None:
+    ap.epilog = ("Extras are on by default; turn one off with --no-<extra-id> "
+                 "(ids are listed by `xolotl setup` and in xolotl_models/catalog.json, e.g. --no-vision-mmproj).")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="xolotl",
+                                 description=f"{APP}: pick, download, build and run IndrasMirror models on your PC.")
+    ap.add_argument("--version", action="version", version="xolotl 1.0")
+    sub = ap.add_subparsers(dest="cmd", metavar="command")
+
+    ps = sub.add_parser("setup", help="interactive walkthrough: pick a model, download, build, write launcher")
+    ps.add_argument("--model", help="model id from `xolotl list` (skips the model menu)")
+    ps.add_argument("--variant", help="variant id (default: the model's default variant)")
+    ps.add_argument("--models-dir", help="models folder (default: ~/.local/share/xolotl/models)")
+    ps.add_argument("--yes", action="store_true", help="accept all defaults, no prompts (non-interactive)")
+    ps.add_argument("--no-download", action="store_true", help="skip downloading model files")
+    ps.add_argument("--skip-build", action="store_true", help="skip building the engine")
+    ps.add_argument("--force", action="store_true", help="overwrite a launcher xolotl did not write")
+    ps.add_argument("--port", type=int, help="server port (saved as this model's override)")
+    ps.add_argument("--archs", help="CUDA archs for the engine build, e.g. 86;89 (default: detected cards)")
+    ps.add_argument("--src", dest="src_dir", help="Xolotl source checkout to build from")
+    ps.add_argument("--build-dir", help="engine build directory")
+    ps.add_argument("--jobs", type=int, default=6, help="parallel build jobs (default 6)")
+    _add_extra_note(ps)
+
+    pl = sub.add_parser("list", help="models in the catalog with fit on this PC and installed marks")
+    pl.add_argument("--markdown", action="store_true", help="print the catalog as a markdown table (for docs)")
+    pl.add_argument("--models-dir", help="disk/space probe path")
+
+    pg = sub.add_parser("get", help="download a model's files (no build, no launcher)")
+    pg.add_argument("id", help="model id")
+    pg.add_argument("--variant", help="variant id")
+    pg.add_argument("--models-dir", help="models folder")
+    pg.add_argument("--dry-run", action="store_true", help="print the download plan and check disk only")
+    _add_extra_note(pg)
+
+    pb = sub.add_parser("build", help="build a model's engine")
+    pb.add_argument("id", help="model id")
+    pb.add_argument("--archs", help="CUDA archs, e.g. 86;89")
+    pb.add_argument("--src", dest="src_dir", help="Xolotl source checkout")
+    pb.add_argument("--build-dir", help="engine build directory")
+    pb.add_argument("--jobs", type=int, default=6, help="parallel build jobs (default 6)")
+    pb.add_argument("--dry-run", action="store_true", help="print the build steps only")
+
+    pr = sub.add_parser("run", help="self-tune for the current hardware and start the server")
+    pr.add_argument("id", help="model id")
+    pr.add_argument("--ctx", type=int, help="context tokens override (saved for this model)")
+    pr.add_argument("--kv", help="KV type override (saved for this model)")
+    pr.add_argument("--card", type=int, help="main GPU index override (nvidia-smi numbering, saved)")
+    pr.add_argument("--port", type=int, help="server port override (saved for this model)")
+    pr.add_argument("--variant", help="variant id override")
+    pr.add_argument("--models-dir", help="models folder (when the model is not in state)")
+    pr.add_argument("--files-dir", help="model files folder override")
+    pr.add_argument("--engine-dir", help="folder holding the engine binaries override")
+    pr.add_argument("--engram", nargs="+", help="DeepSeek Engram table paths (l1 l14 [hot])")
+    pr.add_argument("--dry-run", action="store_true", help="print the tuned config and explain(), do not start")
+    _add_extra_note(pr)
+
+    sub.add_parser("status", help="installed models, ports and whether they are running")
+
+    pt = sub.add_parser("stop", help="stop a server started by xolotl run")
+    pt.add_argument("id", help="model id")
+    pt.add_argument("--timeout", type=float, default=10.0, help="seconds to wait for exit (default 10)")
+
+    pu = sub.add_parser("update", help="git pull the source checkout and rebuild changed engines")
+    pu.add_argument("--src", help="Xolotl source checkout (default: the installed checkout)")
+    pu.add_argument("--dry-run", action="store_true", help="show what would happen only")
+
+    pw = sub.add_parser("wrap", help="write the xol-<id> launcher (and optional systemd user unit)")
+    pw.add_argument("id", help="model id")
+    pw.add_argument("--systemd", action="store_true", help="also write xolotl-<id>.service (not enabled)")
+    pw.add_argument("--force", action="store_true", help="overwrite files xolotl did not write")
+    pw.add_argument("--bin-dir", help="launcher folder override (default ~/.local/bin)")
+    pw.add_argument("--systemd-dir", help="systemd user unit folder override")
+    pw.add_argument("--os", dest="os", choices=("linux", "windows"), default=None, help=argparse.SUPPRESS)
+    return ap
+
+
+def _split_no_extras(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Pull `--no-<extra-id>` flags out of argv (argparse cannot declare every catalog extra)."""
+    known = _all_extra_ids()
+    out: list[str] = []
+    no_extras: list[str] = []
+    for tok in argv:
+        if tok.startswith("--no-") and tok[5:] in known:
+            no_extras.append(tok[5:])
+        else:
+            out.append(tok)
+    return out, no_extras
+
+
+def main(argv: list[str] | None = None, *, inp=None, out=None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    filtered, no_extras = _split_no_extras(raw)
+    ap = build_parser()
+    args = ap.parse_args(filtered)
+    args.no_extras = no_extras
+    if not args.cmd:
+        ap.print_help(file=out or sys.stdout)
+        return 0
+    yes = bool(getattr(args, "yes", False))
+    p = _Prompt(inp=inp, out=out, yes=yes)
+    handlers = {
+        "setup": cmd_setup, "list": cmd_list, "get": cmd_get, "build": cmd_build, "run": cmd_run,
+        "status": cmd_status, "stop": cmd_stop, "update": cmd_update, "wrap": cmd_wrap,
+    }
+    try:
+        return handlers[args.cmd](args, p)
+    except KeyboardInterrupt:
+        p.say("")
+        p.say("cancelled.")
+        return 130
+    except EOFError:
+        p.say("")
+        p.say("cancelled (no input).")
+        return 1

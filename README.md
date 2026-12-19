@@ -21,6 +21,24 @@
 > - **XQT files are trellis-coded** (TQP3/4/5/6/7): they need Xolotl's engines, not upstream llama.cpp. Plain XQ files use
 >   standard GGUF types.
 
+## Install
+
+One line on Linux (x86_64, NVIDIA):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Indras-Mirror/Xolotl/main/install.sh | sh
+```
+
+Windows 10/11 (PowerShell 5.1+, x86_64, NVIDIA):
+
+```powershell
+irm https://raw.githubusercontent.com/Indras-Mirror/Xolotl/main/install.ps1 | iex
+```
+
+It sets up the `xolotl` command, walks you through picking a model for your PC, downloads it from Hugging Face, builds
+its engine and writes an `xol-<model>` launcher that re-tunes itself to your hardware on every start. Models, hardware
+classes, launchers, extras and uninstall: [docs/XOLOTL_INSTALL.md](docs/XOLOTL_INSTALL.md).
+
 ## Latest
 
 Short version; full numbers, PR links and credits in the [changelog](docs/xolotl/CHANGELOG.md) and the

@@ -1,0 +1,553 @@
+"""Tests for the `xolotl` CLI: setup walkthrough (scripted input, fake catalog/hw/fetch/build), list/get/build/run/
+status/stop/update/wrap.  Nothing downloads model weights, builds anything or touches a GPU."""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from xolotl_models import catalog, cli, engines, fetch
+
+
+def _card(index: int, name: str, total: float, free: float | None = None) -> dict:
+    return {"index": index, "name": name, "vram_total_gb": total,
+            "vram_free_gb": total if free is None else free, "compute_cap": "8.9", "pci_bus": f"00000000:0{index}:00.0"}
+
+
+def _disk(free: float = 900.0, nvme: bool = True) -> dict:
+    return {"path": "/tmp/models", "free_gb": free, "total_gb": 1000.0, "is_nvme": nvme}
+
+
+def make_hw(gpus, ram_total: float = 110.0, ram_free: float | None = None, disk: dict | None = None) -> dict:
+    return {"os": "linux", "cpu": {"name": "AMD Ryzen 7 5700X", "cores": 16, "avx2": True, "avx512": False},
+            "ram_total_gb": ram_total, "ram_free_gb": ram_total - 5.0 if ram_free is None else ram_free,
+            "gpus": gpus, "cuda_driver": "595.91", "disk": disk if disk is not None else _disk()}
+
+
+HW_4090 = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0)])
+HW_3060 = make_hw([_card(0, "NVIDIA GeForce RTX 3060", 12.0)], ram_total=64.0)
+HW_BOTH = make_hw([_card(0, "NVIDIA GeForce RTX 3060", 12.0), _card(1, "NVIDIA GeForce RTX 4090", 24.0)])
+
+
+def ok_toolchain() -> dict:
+    return {
+        "os": "linux", "ok": True, "missing": [], "warnings": [],
+        "cmake": {"ok": True, "path": "/usr/bin/cmake", "version": "3.28.3", "min": "3.24"},
+        "ninja": {"ok": True, "path": "/usr/bin/ninja", "version": "1.11.1"},
+        "nvcc": {"ok": True, "path": "/usr/local/cuda/bin/nvcc", "version": "12.8", "min": "12.0"},
+        "compiler": {"ok": True, "name": "g++", "path": "/usr/bin/g++", "version": "13.2.0"},
+        "git": {"ok": True, "path": "/usr/bin/git", "version": "2.43.0"},
+        "gpus": [], "archs": [86, 89],
+    }
+
+
+def missing_toolchain() -> dict:
+    tc = ok_toolchain()
+    tc["ok"] = False
+    tc["nvcc"] = {"ok": False, "path": None, "version": None, "min": "12.0"}
+    tc["missing"] = [{"name": "nvcc", "why": "nvcc (the NVIDIA CUDA Toolkit) was not found",
+                      "hint": "Install the NVIDIA CUDA Toolkit 12.x (>= 12.0) and put nvcc on PATH"}]
+    return tc
+
+
+class FakeFetch:
+    def __init__(self):
+        self.plans: list[tuple] = []
+        self.fetched: list[fetch.Plan] = []
+
+    def plan(self, repo, wanted, dest, revision="main"):
+        self.plans.append((repo, list(wanted), str(dest)))
+        pl = fetch.Plan(repo=repo, revision=revision, commit="c0ffee", dest=Path(dest))
+        for f in wanted:
+            pl.downloads.append(fetch.Download(path=f, url="https://example.invalid/" + f, size=1024, sha256=None))
+        return pl
+
+    def fetch(self, pl, workers=4, conns_per_file=1, progress=None, keep_parts=False):
+        self.fetched.append(pl)
+        for d in pl.downloads:
+            if progress:
+                progress({"event": "bytes", "path": d.path, "done": 512, "total": 1024})
+                progress({"event": "done", "path": d.path, "done": 1024, "total": 1024})
+
+
+class CliBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.bin_dir = self.root / "bin"
+        env = {
+            "HOME": str(self.root / "home"),
+            "XDG_CONFIG_HOME": str(self.root / "home" / ".config"),
+            "XDG_DATA_HOME": str(self.root / "home" / ".local" / "share"),
+            "XOLOTL_STATE_DIR": str(self.root / "state"),
+            "XOLOTL_MODELS_DIR": str(self.root / "models"),
+            "XOLOTL_BIN_DIR": str(self.bin_dir),
+            "XOLOTL_SYSTEMD_DIR": str(self.root / "systemd"),
+            "PATH": str(self.bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+        }
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.hw = HW_BOTH
+        self.disk = _disk()
+        self.toolchain = ok_toolchain()
+        self.fake_fetch = FakeFetch()
+        self.builds: list[str] = []
+        self.located = None
+
+    def fake_build(self, engine_id, archs=None, src_dir=None, build_dir=None, os_name=None, jobs=6,
+                   progress=None, **kw):
+        self.builds.append(engine_id)
+        bdir = Path(build_dir) if build_dir else engines.default_build_dir(engine_id, os_name or "linux")
+        bdir.mkdir(parents=True, exist_ok=True)
+        binary = bdir / (engines.ENGINES[engine_id].binaries[0] + (".exe" if os_name == "windows" else ""))
+        binary.write_bytes(b"fake-binary")
+        if progress:
+            progress(f"built {binary}")
+        return binary
+
+    def run_cli(self, argv, inp=None, hw_data=None, disk=None, toolchain=None, fake_fetch=None, located=None):
+        out = io.StringIO()
+        hw_d = copy.deepcopy(hw_data if hw_data is not None else self.hw)
+        dk = disk if disk is not None else self.disk
+        ff = fake_fetch if fake_fetch is not None else self.fake_fetch
+        tc = toolchain if toolchain is not None else self.toolchain
+        loc = located if located is not None else self.located
+        with contextlib.ExitStack() as st:
+            st.enter_context(mock.patch.object(cli.hw, "probe", return_value=hw_d))
+            st.enter_context(mock.patch.object(cli.hw, "disk_for", return_value=dk))
+            st.enter_context(mock.patch.object(cli.fetch, "plan", side_effect=ff.plan))
+            st.enter_context(mock.patch.object(cli.fetch, "fetch", side_effect=ff.fetch))
+            st.enter_context(mock.patch.object(cli.engines, "check_toolchain", return_value=tc))
+            st.enter_context(mock.patch.object(cli.engines, "locate", return_value=loc))
+            st.enter_context(mock.patch.object(cli.engines, "build", side_effect=self.fake_build))
+            rc = cli.main(argv, inp=inp, out=out)
+        return rc, out.getvalue()
+
+    def state(self) -> dict:
+        p = Path(os.environ["XOLOTL_STATE_DIR"]) / "state.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+class TestHelp(CliBase):
+    def test_help_exits_zero_without_probing(self):
+        buf = io.StringIO()
+        with mock.patch.object(cli.hw, "probe", side_effect=AssertionError("probe must not run for --help")):
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.main(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("setup", buf.getvalue())
+
+    def test_unknown_command_rejected(self):
+        with self.assertRaises(SystemExit) as cm:
+            cli.main(["bogus"], out=io.StringIO())
+        self.assertNotEqual(cm.exception.code, 0)
+
+
+class TestSetup(CliBase):
+    def test_non_interactive_defaults(self):
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--models-dir", str(self.root / "models"),
+                                "--skip-build", "--no-download"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Done. Start it with: xol-lfm3", out)
+        self.assertIn("OpenAI base URL:    http://127.0.0.1:8132/v1", out)
+        self.assertIn("Anthropic base URL: http://127.0.0.1:8132", out)
+        self.assertIn("Build skipped (--skip-build).", out)
+        launcher = self.bin_dir / "xol-lfm3"
+        self.assertTrue(launcher.is_file())
+        self.assertIn('exec xolotl run lfm3 "$@"', launcher.read_text())
+        self.assertIn("xolotl-launcher", launcher.read_text())
+        st = self.state()
+        e = st["models"]["lfm3"]
+        self.assertEqual(e["variant"], "xq-6.0")
+        self.assertEqual(e["extras_off"], [])
+        self.assertEqual(e["extras_on"], [])
+        self.assertTrue(e["installed"])
+        self.assertFalse(e["downloaded"])
+        self.assertFalse(e["built"])
+        self.assertEqual(e["files_dir"], str(self.root / "models" / "lfm3"))
+        self.assertEqual(self.fake_fetch.plans, [])
+        self.assertEqual(self.fake_fetch.fetched, [])
+        self.assertEqual(self.builds, [])
+
+    def test_interactive_walkthrough_toggle_extra_download_and_build(self):
+        rows = catalog.models_for(HW_3060)
+        model_idx = next(i for i, r in enumerate(rows, 1) if r["id"] == "lfm3")
+        # model number, variant 2 (xq-5.0), toggle extra 1 off, accept checklist, accept folder, confirm
+        script = io.StringIO(f"{model_idx}\n2\n1\n\n\n\n")
+        rc, out = self.run_cli(["setup"], inp=script, hw_data=HW_3060)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Welcome to Xolotl", out)
+        self.assertIn("Hardware class: 12", out)
+        self.assertIn("[recommended]", out)
+        self.assertIn("Variants of LFM3-Omni-2B XQ:", out)
+        self.assertIn("All extras are on by default - untick any you don't want", out)
+        self.assertIn("[x] vision + speech", out)
+        self.assertIn("[ ] vision + speech", out)
+        self.assertIn("Plan", out)
+        self.assertIn("will build with CMake + CUDA", out)
+        self.assertIn("Downloaded into", out)
+        self.assertIn("Built:", out)
+        st = self.state()["models"]["lfm3"]
+        self.assertEqual(st["variant"], "xq-5.0")
+        self.assertEqual(st["extras_off"], ["vision-mmproj"])
+        self.assertTrue(st["downloaded"])
+        self.assertTrue(st["built"])
+        self.assertEqual(self.builds, ["lfm3"])
+        self.assertEqual(len(self.fake_fetch.fetched), 1)
+        # only the selected variant file was requested (the unticked extra's mmproj is not)
+        planned = [f for _, files, _ in self.fake_fetch.plans for f in files]
+        self.assertEqual(planned, ["LFM3-Omni-2B-XQ-5.0-Uncensored.gguf"])
+        self.assertTrue((self.bin_dir / "xol-lfm3").is_file())
+
+    def test_extras_ticked_by_default_downloaded(self):
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--models-dir", str(self.root / "models"),
+                                "--skip-build"])
+        self.assertEqual(rc, 0, out)
+        planned = [f for _, files, _ in self.fake_fetch.plans for f in files]
+        self.assertIn("mmproj-LFM3-Omni-2B-Q8_0.gguf", planned)
+        self.assertEqual(self.fake_fetch.fetched[0].dest, self.root / "models" / "lfm3")
+
+    def test_no_extra_flag(self):
+        rc, out = self.run_cli(["setup", "--model", "qwen3.8-27b", "--yes", "--skip-build", "--no-download",
+                                "--no-vision-mmproj", "--no-mtp"])
+        self.assertEqual(rc, 0, out)
+        st = self.state()["models"]["qwen3.8-27b"]
+        self.assertEqual(st["extras_off"], ["mtp", "vision-mmproj"])
+        # dry check: tunables agree with the state (extras_off passed through)
+        self.assertTrue(any("off:" in line for line in out.splitlines()))
+        # list now marks it installed
+        rc2, out2 = self.run_cli(["list"])
+        self.assertEqual(rc2, 0)
+        line = next(l for l in out2.splitlines() if l.startswith("qwen3.8-27b"))
+        self.assertIn("yes", line)
+
+    def test_toolchain_missing_stops_before_download(self):
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--models-dir", str(self.root / "models")],
+                               toolchain=missing_toolchain())
+        self.assertEqual(rc, 1)
+        self.assertIn("nvcc", out)
+        self.assertIn("Install the NVIDIA CUDA Toolkit", out)
+        self.assertIn("Stop:", out)
+        self.assertEqual(self.fake_fetch.fetched, [])
+        self.assertEqual(self.builds, [])
+        self.assertFalse((self.bin_dir / "xol-lfm3").exists())
+        self.assertEqual(self.state(), {})
+
+    def test_unsupported_engine_stops(self):
+        rc, out = self.run_cli(["setup", "--model", "hy4", "--yes", "--no-download"])
+        self.assertEqual(rc, 1)
+        self.assertIn("unsupported", out)
+        self.assertEqual(self.builds, [])
+
+    def test_non_nvme_warning(self):
+        rc, out = self.run_cli(["setup", "--model", "qwen4", "--yes", "--skip-build", "--no-download"],
+                               hw_data=HW_4090, disk=_disk(free=900.0, nvme=False))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("not on an NVMe SSD", out)
+
+    def test_foreign_launcher_refused_then_force(self):
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        foreign = self.bin_dir / "xol-lfm3"
+        foreign.write_text("#!/bin/sh\necho custom\n")
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])
+        self.assertEqual(rc, 1)
+        self.assertIn("not written by xolotl", out)
+        self.assertEqual(foreign.read_text(), "#!/bin/sh\necho custom\n")
+        self.assertEqual(self.state(), {})
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download", "--force"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("xolotl-launcher", foreign.read_text())
+
+    def test_path_hint_when_bin_dir_not_on_path(self):
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin"}):
+            rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("is not on your PATH", out)
+        self.assertIn("export PATH=", out)
+
+    def test_port_override_saved(self):
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download", "--port", "9999"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.state()["models"]["lfm3"]["overrides"], {"port": 9999})
+        self.assertIn("http://127.0.0.1:9999/v1", out)
+
+    def test_unknown_model_and_variant(self):
+        rc, out = self.run_cli(["setup", "--model", "nope", "--yes"])
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown model id", out)
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--variant", "nope", "--yes"])
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown variant", out)
+
+
+class TestList(CliBase):
+    def test_markdown_table(self):
+        rc, out = self.run_cli(["list", "--markdown"])
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "| Model | ID | Engine | Download | Hardware | Status | About |")
+        self.assertTrue(any("| `lfm3` | lfm3 | 0.9-1.8 GB |" in l for l in lines))
+        self.assertTrue(any(l.startswith("| ") and l.count("|") == 8 for l in lines[2:]))
+
+    def test_list_fit_marks(self):
+        rc, out = self.run_cli(["list"], hw_data=HW_3060)
+        self.assertEqual(rc, 0)
+        self.assertIn("Hardware: class 12", out)
+        lf = next(l for l in out.splitlines() if l.startswith("lfm3"))
+        self.assertIn("fits", lf)
+
+
+class TestGet(CliBase):
+    def test_get_downloads_and_records_state(self):
+        rc, out = self.run_cli(["get", "lfm3", "--models-dir", str(self.root / "models")])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("downloaded lfm3", out)
+        self.assertEqual(len(self.fake_fetch.fetched), 1)
+        e = self.state()["models"]["lfm3"]
+        self.assertEqual(e["variant"], "xq-6.0")
+        self.assertTrue(e["downloaded"])
+        self.assertEqual(e["files_dir"], str(self.root / "models" / "lfm3"))
+
+    def test_get_dry_run_downloads_nothing(self):
+        rc, out = self.run_cli(["get", "lfm3", "--models-dir", str(self.root / "models"), "--dry-run"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.fake_fetch.fetched, [])
+        self.assertIn("file(s)", out)
+        self.assertEqual(self.state(), {})
+
+
+class TestBuild(CliBase):
+    def test_build_calls_engines_build(self):
+        rc, out = self.run_cli(["build", "lfm3"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.builds, ["lfm3"])
+        self.assertIn("built:", out)
+        e = self.state()["models"]["lfm3"]
+        self.assertTrue(e["built"])
+        self.assertEqual(e["engine"], "lfm3")
+
+    def test_build_dry_run_prints_steps(self):
+        rc, out = self.run_cli(["build", "lfm3", "--dry-run"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.builds, [])
+        self.assertIn("cmake", out)
+        self.assertIn("xolotl-lfm3", out)
+
+
+class TestRun(CliBase):
+    def test_run_dry_run_prints_config_and_explain(self):
+        rc, out = self.run_cli(["run", "lfm3", "--dry-run", "--models-dir", str(self.root / "models")],
+                               hw_data=HW_3060)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("context ", out)
+        self.assertIn("KV ", out)
+        cfg = json.loads(out[out.index("{"):])
+        self.assertEqual(cfg["port"], 8132)
+        self.assertIn("--native", cfg["args"])
+        self.assertEqual(self.state(), {})  # dry-run writes no state
+
+    def test_run_dry_run_honours_overrides(self):
+        rc, out = self.run_cli(["run", "lfm3", "--dry-run", "--ctx", "65536", "--port", "9001",
+                                "--no-vision-mmproj", "--models-dir", str(self.root / "models")],
+                               hw_data=HW_3060)
+        self.assertEqual(rc, 0, out)
+        cfg = json.loads(out[out.index("{"):])
+        self.assertEqual(cfg["port"], 9001)
+        i = cfg["args"].index("--context")
+        self.assertEqual(cfg["args"][i + 1], "65536")
+        self.assertNotIn("--speech-mmproj", cfg["args"])
+        self.assertIn("vision + speech off", out.splitlines()[0])
+
+    def test_run_persists_overrides_and_execs_server(self):
+        calls = []
+
+        def fake_exec(argv, env):
+            calls.append((argv, env))
+
+        with mock.patch.object(cli, "_exec_serve", side_effect=fake_exec):
+            rc, out = self.run_cli(["run", "lfm3", "--ctx", "65536", "--port", "9001", "--no-vision-mmproj",
+                                    "--models-dir", str(self.root / "models")], hw_data=HW_3060)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(calls), 1)
+        argv, env = calls[0]
+        self.assertIn("-m", argv)
+        self.assertIn("serve.server", argv)
+        self.assertEqual(argv[argv.index("--engine") + 1], "xolotl")
+        cfg_path = Path(argv[argv.index("--config") + 1])
+        self.assertEqual(argv[argv.index("--port") + 1], "9001")
+        self.assertTrue(cfg_path.is_file())
+        cfg = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg["port"], 9001)
+        self.assertIn(str(engines.default_src_dir()), env["PYTHONPATH"])
+        pid_path = cli._pid_file("lfm3")
+        self.assertEqual(pid_path.read_text().strip(), str(os.getpid()))
+        st = self.state()["models"]["lfm3"]
+        self.assertEqual(st["overrides"], {"ctx": 65536, "port": 9001})
+        self.assertIn("vision-mmproj", st["extras_off"])
+        # a later dry-run honours the saved overrides
+        rc, out2 = self.run_cli(["run", "lfm3", "--dry-run"], hw_data=HW_3060)
+        self.assertEqual(rc, 0, out2)
+        cfg2 = json.loads(out2[out2.index("{"):])
+        self.assertEqual(cfg2["port"], 9001)
+        self.assertEqual(cfg2["args"][cfg2["args"].index("--context") + 1], "65536")
+
+    def test_run_no_fit_reports_reason(self):
+        rc, out = self.run_cli(["run", "deepseek", "--dry-run"], hw_data=HW_3060)
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot tune a run config for deepseek", out)
+
+    def test_run_unknown_model(self):
+        rc, out = self.run_cli(["run", "nope", "--dry-run"])
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown model id", out)
+
+
+class TestStatusStop(CliBase):
+    def test_status_and_stop_real_process(self):
+        # install state + launcher via setup
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_cli(["status"])
+        self.assertEqual(rc, 0)
+        self.assertIn("lfm3", out)
+        self.assertIn("stopped", out)
+
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "serve.server"])
+        try:
+            pid_path = cli._pid_file("lfm3")
+            pid_path.parent.mkdir(parents=True, exist_ok=True)
+            pid_path.write_text(f"{proc.pid}\n")
+            rc, out = self.run_cli(["status"])
+            self.assertIn("running", out)
+            self.assertIn(str(proc.pid), out)
+            rc, out = self.run_cli(["stop", "lfm3", "--timeout", "5"])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("stopped", out)
+            self.assertFalse(pid_path.exists())
+            self.assertIsNotNone(proc.wait(timeout=5))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def test_stop_stale_pid(self):
+        pid_path = cli._pid_file("lfm3")
+        pid_path.parent.mkdir(parents=True, exist_ok=True)
+        pid_path.write_text("999999999\n")
+        rc, out = self.run_cli(["stop", "lfm3"])
+        self.assertEqual(rc, 0)
+        self.assertIn("not running", out)
+        self.assertFalse(pid_path.exists())
+
+    def test_stop_refuses_non_server_process(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "unrelated"])
+        try:
+            pid_path = cli._pid_file("lfm3")
+            pid_path.parent.mkdir(parents=True, exist_ok=True)
+            pid_path.write_text(f"{proc.pid}\n")
+            rc, out = self.run_cli(["stop", "lfm3"])
+            self.assertEqual(rc, 1)
+            self.assertIn("refusing", out)
+            self.assertIsNone(proc.poll())  # still alive
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+class TestUpdate(CliBase):
+    def _git_fake(self, before: str, after: str, changed: list[str], record: list):
+        def fake_git(src, argv):
+            record.append(list(argv))
+            if argv[:2] == ["rev-parse", "HEAD"]:
+                n = sum(1 for a in record if a[:2] == ["rev-parse", "HEAD"])
+                return subprocess.CompletedProcess(argv, 0, before + "\n" if n == 1 else after + "\n", "")
+            if argv == ["pull", "--ff-only"]:
+                return subprocess.CompletedProcess(argv, 0, "Updating...\n", "")
+            if argv[:1] == ["diff"]:
+                return subprocess.CompletedProcess(argv, 0, "".join(f + "\n" for f in changed), "")
+            return subprocess.CompletedProcess(argv, 1, "", "unexpected")
+        return fake_git
+
+    def test_update_rebuilds_changed_engine(self):
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])
+        self.assertEqual(rc, 0, out)
+        src = self.root / "src"
+        (src / ".git").mkdir(parents=True)
+        record = []
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa1111", "bbbb2222", ["src/kernel.cu"], record)):
+            rc, out = self.run_cli(["update", "--src", str(src)])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Rebuilt engine(s): lfm3", out)
+        self.assertEqual(self.builds, ["lfm3"])
+        self.assertTrue(self.state()["models"]["lfm3"]["built"])
+
+    def test_update_up_to_date(self):
+        src = self.root / "src"
+        (src / ".git").mkdir(parents=True)
+        record = []
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa", "aaaa", [], record)):
+            rc, out = self.run_cli(["update", "--src", str(src)])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Already up to date.", out)
+        self.assertEqual(self.builds, [])
+
+    def test_update_unrelated_change_no_rebuild(self):
+        rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])
+        src = self.root / "src"
+        (src / ".git").mkdir(parents=True)
+        record = []
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa", "bbbb", ["docs/XOLOTL_INSTALL.md"], record)):
+            rc, out = self.run_cli(["update", "--src", str(src)])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("No engine rebuild needed.", out)
+        self.assertEqual(self.builds, [])
+
+
+class TestWrapCommand(CliBase):
+    def test_wrap_writes_launcher(self):
+        rc, out = self.run_cli(["wrap", "lfm3"])
+        self.assertEqual(rc, 0, out)
+        p = self.bin_dir / "xol-lfm3"
+        self.assertTrue(p.is_file())
+        self.assertIn('exec xolotl run lfm3 "$@"', p.read_text())
+        self.assertIn(f"Wrote launcher: {p}", out)
+
+    def test_wrap_systemd_writes_unit_prints_commands(self):
+        rc, out = self.run_cli(["wrap", "lfm3", "--systemd"])
+        self.assertEqual(rc, 0, out)
+        unit = Path(os.environ["XOLOTL_SYSTEMD_DIR"]) / "xolotl-lfm3.service"
+        self.assertTrue(unit.is_file())
+        text = unit.read_text()
+        self.assertIn("ExecStart=xol-lfm3", text)
+        self.assertIn("Restart=on-failure", text)
+        self.assertIn("systemctl --user enable --now xolotl-lfm3.service", out)
+        self.assertIn("not enabled", out)
+
+    def test_wrap_unknown_model(self):
+        rc, out = self.run_cli(["wrap", "nope"])
+        self.assertEqual(rc, 1)
+        self.assertIn("unknown model id", out)
+
+    def test_wrap_foreign_refused(self):
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        foreign = self.bin_dir / "xol-lfm3"
+        foreign.write_text("echo mine\n")
+        rc, out = self.run_cli(["wrap", "lfm3"])
+        self.assertEqual(rc, 1)
+        self.assertIn("not written by xolotl", out)
+        self.assertEqual(foreign.read_text(), "echo mine\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
