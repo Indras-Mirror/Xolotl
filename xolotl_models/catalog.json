@@ -1,0 +1,1865 @@
+{
+ "schema": 1,
+ "about": "Xolotl (IndrasMirror) model catalog: one entry per runnable Hugging Face repo, with variants, extras (default on) and tuning hints read by xolotl_models.tune. Sizes are decimal GB from the HF API; weights_gb is GiB. Pins are not stored here: xolotl_models.fetch pins the commit at download time.",
+ "models": [
+  {
+   "id": "deepseek",
+   "name": "DeepSeek-V4.1-Flash 1214 XQ-EXL3",
+   "repo": "IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored",
+   "license": "MIT + Indras Mirror XQ License v1.2",
+   "status": "ready",
+   "engine": "ds41",
+   "about": "552B MoE DeepSeek-V4.1-Flash 1214 (XQ with an EXL3 expert sidecar, uncensored): 512K context on a 24 GB card + 12 GB expert tier with ~90 GB RAM.",
+   "variants": [
+    {
+     "id": "xq-exl3-1214",
+     "default": true,
+     "model_file": "V41-XQ-EXL3-1214.gguf",
+     "files": [
+      "V41-XQ-EXL3-1214.gguf",
+      "V41-XQ-EXL3-1214.exl3/experts.exl3",
+      "V41-XQ-EXL3-1214.exl3/exl3_experts.txt",
+      "V41-1214-Engram-IQ4NL/engram-L1-iq4nl.gguf",
+      "V41-1214-Engram-IQ4NL/engram-L14-iq4nl.gguf",
+      "V41-1214-Engram-IQ4NL/hot-iq4-2g.bin",
+      "rank-1214.bin",
+      "tokenizer/vocab.json",
+      "tokenizer/merges.txt",
+      "tokenizer/token_type.json",
+      "tokenizer/chat_template.jinja"
+     ],
+     "size_gb": 258.1,
+     "weights_gb": 38.98,
+     "needs": {
+      "vram_gb": 20,
+      "helper_vram_gb": 10,
+      "ram_gb": 90,
+      "disk_gb": 271.0,
+      "nvme": true
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "Default DS4.1. 4090 + 3060 pair recommended (expert tier via --remote-device 1); a single 24 GB card also runs it with the 80 GiB arena. Keep the .exl3/ directory next to the GGUF as <stem>.exl3; the uncensor LoRA and the MTP/Vision sidecar are extras."
+    }
+   ],
+   "extras": [
+    {
+     "id": "vision-dspark",
+     "label": "DSpark + vision",
+     "default": true,
+     "about": "V41-MTP-Vision-1214.Q2_K.gguf (5.66 GB) is both the DSpark speculative drafter (STRATA_SERVE_DSPARK) and the vision tower (--vision, sidecar on the CPU)",
+     "files": [
+      "V41-MTP-Vision-1214.Q2_K.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--vision"
+      ],
+      "env": {
+       "STRATA_SERVE_DSPARK": "{dir}/V41-MTP-Vision-1214.Q2_K.gguf"
+      },
+      "vision": "sidecar",
+      "vision_mmproj": "V41-MTP-Vision-1214.Q2_K.gguf"
+     },
+     "needs": {
+      "ram_gb": 1.0
+     }
+    },
+    {
+     "id": "uncensor-lora",
+     "label": "uncensor LoRA",
+     "default": true,
+     "about": "Rank-2 abliteration LoRA (6.3 MB) loaded at run time with --lora (repo card: 0/100 refusals vs 99/100 base, Gauntlet 4.50)",
+     "files": [
+      "uncensor/abliteration-lora.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--lora",
+       "{dir}/uncensor/abliteration-lora.gguf"
+      ]
+     }
+    }
+   ],
+   "tuning": {
+    "native_ctx": 524288,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "fp4"
+    ],
+    "kv_default": "fp4",
+    "kv_bytes_per_token": {
+     "fp4": 3000
+    },
+    "kv_basis": "V4.1 shares compressed KV across layers: ~1.5 GB at 524288 tokens with --kv-fp4 (xol-deepseek header) -> ~3 KB/token",
+    "port": 8150,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95
+    },
+    "reasoning_budget_tokens": 32768,
+    "vram_base_gb": 5.0,
+    "vram_margin_gb": 1.5,
+    "min_free_vram_gb": 9.5,
+    "ram_overhead_gb": 12.0,
+    "arena_gib": 80,
+    "min_arena_gib": 36,
+    "rank": "rank-1214.bin",
+    "env": {
+     "STRATA_DENSE_REQUANT": "q6_K",
+     "STRATA_RB_PROTECT": "2",
+     "STRATA_CHUNK_CPU": "1",
+     "STRATA_SERVE_REGROW_FREE_GIB": "2.5",
+     "STRATA_D3_DMA_STREAM": "1",
+     "STRATA_EXL3_COOP": "1",
+     "STRATA_WIDE_PROMPT": "1",
+     "STRATA_KV_GATHER": "1",
+     "GGML_CUDA_FA512_NCOLS2": "32",
+     "STRATA_INDEXER_NVIS": "1",
+     "GGML_CUDA_MXFP4_WMMA": "1"
+    },
+    "dual_env": {
+     "STRATA_REMOTE_HEAD": "1",
+     "STRATA_REMOTE_PIPE": "1"
+    },
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 12288
+     },
+     "24+12": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 32768
+     }
+    },
+    "engram": {
+     "l1": "V41-1214-Engram-IQ4NL/engram-L1-iq4nl.gguf",
+     "l14": "V41-1214-Engram-IQ4NL/engram-L14-iq4nl.gguf",
+     "hot": "V41-1214-Engram-IQ4NL/hot-iq4-2g.bin"
+    },
+    "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "deepseek-1017-exl3",
+   "name": "DeepSeek-V4.1-Flash 1017 XQ-EXL3",
+   "repo": "IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-EXL3-Uncensored",
+   "license": "MIT + Indras Mirror XQ License v1.2",
+   "status": "ready",
+   "engine": "ds41",
+   "about": "552B MoE DeepSeek-V4.1-Flash 1017 (XQ + EXL3 expert sidecar, uncensored): the 152 GB release; ~30 tok/s decode on a 4090 + 3060 + 90 GB RAM.",
+   "variants": [
+    {
+     "id": "xq-exl3-1017",
+     "default": true,
+     "model_file": "V41-XQ-EXL3-1017.gguf",
+     "files": [
+      "V41-XQ-EXL3-1017.gguf",
+      "V41-XQ-EXL3-1017.exl3/experts.exl3",
+      "V41-XQ-EXL3-1017.exl3/exl3_experts.txt",
+      "rank-1017-v4.bin",
+      "tokenizer/vocab.json",
+      "tokenizer/merges.txt",
+      "tokenizer/token_type.json",
+      "tokenizer/chat_template.jinja"
+     ],
+     "size_gb": 146.5,
+     "weights_gb": 37.43,
+     "needs": {
+      "vram_gb": 20,
+      "helper_vram_gb": 10,
+      "ram_gb": 90,
+      "disk_gb": 159.0,
+      "nvme": true
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "Keep the .exl3/ directory next to the GGUF as <stem>.exl3. Engram tables are not hosted in this repo (see the engram-tables extra)."
+    }
+   ],
+   "extras": [
+    {
+     "id": "vision-dspark",
+     "label": "DSpark + vision",
+     "default": true,
+     "about": "V41-MTP-Vision-1017.Q2_K.gguf (5.66 GB) is both the DSpark speculative drafter (STRATA_SERVE_DSPARK) and the vision tower (--vision)",
+     "files": [
+      "V41-MTP-Vision-1017.Q2_K.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--vision"
+      ],
+      "env": {
+       "STRATA_SERVE_DSPARK": "{dir}/V41-MTP-Vision-1017.Q2_K.gguf"
+      },
+      "vision": "sidecar",
+      "vision_mmproj": "V41-MTP-Vision-1017.Q2_K.gguf"
+     },
+     "needs": {
+      "ram_gb": 1.0
+     }
+    },
+    {
+     "id": "engram-tables",
+     "label": "Engram tables",
+     "default": true,
+     "manual": true,
+     "about": "Engram tables are NOT in this repo: download the two FP8 shards from dealignai/DeepSeek-V4.1-Flash-UNCENSORED-FP8 (or deepseek-ai/DeepSeek-V4.1-Flash) and extract with tools/v41/extract_engram.py; pass opts['engram']=(l1, l14) to tune",
+     "files": [],
+     "adds": {}
+    }
+   ],
+   "tuning": {
+    "native_ctx": 524288,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "fp4"
+    ],
+    "kv_default": "fp4",
+    "kv_bytes_per_token": {
+     "fp4": 3000
+    },
+    "kv_basis": "V4.1 shares compressed KV across layers: ~1.5 GB at 524288 tokens with --kv-fp4 (xol-deepseek header) -> ~3 KB/token",
+    "port": 8152,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95
+    },
+    "reasoning_budget_tokens": 32768,
+    "vram_base_gb": 5.0,
+    "vram_margin_gb": 1.5,
+    "min_free_vram_gb": 9.5,
+    "ram_overhead_gb": 12.0,
+    "arena_gib": 80,
+    "min_arena_gib": 36,
+    "rank": "rank-1017-v4.bin",
+    "env": {
+     "STRATA_DENSE_REQUANT": "q6_K",
+     "STRATA_RB_PROTECT": "2",
+     "STRATA_CHUNK_CPU": "1",
+     "STRATA_SERVE_REGROW_FREE_GIB": "2.5",
+     "STRATA_D3_DMA_STREAM": "1",
+     "STRATA_EXL3_COOP": "1",
+     "STRATA_WIDE_PROMPT": "1",
+     "STRATA_KV_GATHER": "1",
+     "GGML_CUDA_FA512_NCOLS2": "32",
+     "STRATA_INDEXER_NVIS": "1",
+     "GGML_CUDA_MXFP4_WMMA": "1"
+    },
+    "dual_env": {
+     "STRATA_REMOTE_HEAD": "1",
+     "STRATA_REMOTE_PIPE": "1"
+    },
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 12288
+     },
+     "24+12": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 32768
+     }
+    },
+    "engram": {
+     "external": true
+    },
+    "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "deepseek-1017",
+   "name": "DeepSeek-V4.1-Flash 1017 XQ (v4)",
+   "repo": "IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored",
+   "license": "MIT + Indras Mirror XQ License v1.2",
+   "status": "ready",
+   "engine": "ds41",
+   "about": "552B MoE DeepSeek-V4.1-Flash 1017 XQ (uncensored), the recommended v4 build; older v2/v3 builds in the repo are not offered.",
+   "variants": [
+    {
+     "id": "v4",
+     "default": true,
+     "model_file": "v4/V41-XQ-1017-v4.gguf",
+     "files": [
+      "v4/V41-XQ-1017-v4.gguf",
+      "v4/V41-XQ-1017-v4.gguf.experts.json",
+      "v4/rank-1017-v4.bin",
+      "tokenizer/vocab.json",
+      "tokenizer/merges.txt",
+      "tokenizer/token_type.json",
+      "tokenizer/chat_template.jinja"
+     ],
+     "size_gb": 163.0,
+     "weights_gb": 151.76,
+     "needs": {
+      "vram_gb": 20,
+      "helper_vram_gb": 10,
+      "ram_gb": 90,
+      "disk_gb": 176.0,
+      "nvme": true
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "163 GB build (v4). Needs the external Engram tables (see engram-tables extra). Models/v4-fast shadow and loop/ adapter are opt-in extras."
+    }
+   ],
+   "extras": [
+    {
+     "id": "vision-dspark",
+     "label": "DSpark + vision",
+     "default": true,
+     "about": "V41-MTP-Vision-1017.Q2_K.gguf (5.66 GB) is both the DSpark speculative drafter (STRATA_SERVE_DSPARK) and the vision tower (--vision)",
+     "files": [
+      "V41-MTP-Vision-1017.Q2_K.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--vision"
+      ],
+      "env": {
+       "STRATA_SERVE_DSPARK": "{dir}/V41-MTP-Vision-1017.Q2_K.gguf"
+      },
+      "vision": "sidecar",
+      "vision_mmproj": "V41-MTP-Vision-1017.Q2_K.gguf"
+     },
+     "needs": {
+      "ram_gb": 1.0
+     }
+    },
+    {
+     "id": "loop-adapter",
+     "label": "loop adapter",
+     "default": false,
+     "about": "Optional looped adapter (142 MB): Looped-DeepSeek-V4.1-Flash R5-A@300 as --loop-adapter",
+     "files": [
+      "loop/dsv41-loop-r5a300.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--loop-adapter",
+       "{dir}/loop/dsv41-loop-r5a300.gguf"
+      ]
+     }
+    },
+    {
+     "id": "fast-shadow",
+     "label": "2-bit shadow",
+     "default": false,
+     "manual": true,
+     "about": "Opt-in lossy 2-bit expert shadow (~40 GB on NVMe, XOLOTL_SHADOW): ~+43% decode, top-1 84.5% vs 87.0%; built for the v4 file; the repo ships the .x41s shards but no .fast.list (the wrapper expects <shadow>.list)",
+     "files": [
+      "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s",
+      "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s.g10d143",
+      "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s.g10d42",
+      "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s.g143d10",
+      "v4-fast/V41-XQ-1017-v4.mxfp4-q3k.q2k.im.x41s.g42d10"
+     ],
+     "adds": {}
+    },
+    {
+     "id": "engram-tables",
+     "label": "Engram tables",
+     "default": true,
+     "manual": true,
+     "about": "Engram tables are NOT in this repo: download the two FP8 shards from dealignai/DeepSeek-V4.1-Flash-UNCENSORED-FP8 (or deepseek-ai/DeepSeek-V4.1-Flash) and extract with tools/v41/extract_engram.py; pass opts['engram']=(l1, l14) to tune",
+     "files": [],
+     "adds": {}
+    }
+   ],
+   "tuning": {
+    "native_ctx": 524288,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "fp4"
+    ],
+    "kv_default": "fp4",
+    "kv_bytes_per_token": {
+     "fp4": 3000
+    },
+    "kv_basis": "V4.1 shares compressed KV across layers: ~1.5 GB at 524288 tokens with --kv-fp4 (xol-deepseek header) -> ~3 KB/token",
+    "port": 8153,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95
+    },
+    "reasoning_budget_tokens": 32768,
+    "vram_base_gb": 5.0,
+    "vram_margin_gb": 1.5,
+    "min_free_vram_gb": 9.5,
+    "ram_overhead_gb": 12.0,
+    "arena_gib": 80,
+    "min_arena_gib": 36,
+    "rank": "v4/rank-1017-v4.bin",
+    "env": {
+     "STRATA_DENSE_REQUANT": "q6_K",
+     "STRATA_RB_PROTECT": "2",
+     "STRATA_CHUNK_CPU": "1",
+     "STRATA_SERVE_REGROW_FREE_GIB": "2.5",
+     "STRATA_D3_DMA_STREAM": "1",
+     "STRATA_EXL3_COOP": "1",
+     "STRATA_WIDE_PROMPT": "1",
+     "STRATA_KV_GATHER": "1",
+     "GGML_CUDA_FA512_NCOLS2": "32",
+     "STRATA_INDEXER_NVIS": "1",
+     "GGML_CUDA_MXFP4_WMMA": "1"
+    },
+    "dual_env": {
+     "STRATA_REMOTE_HEAD": "1",
+     "STRATA_REMOTE_PIPE": "1"
+    },
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 12288
+     },
+     "24+12": {
+      "ctx": 524288,
+      "arena_gib": 80,
+      "prompt_batch": 32768
+     }
+    },
+    "engram": {
+     "external": true
+    },
+    "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "deepseek-gsq",
+   "name": "DeepSeek-V4.1-Flash GSQ",
+   "repo": "IndrasMirror/DeepSeek-V4.1-Flash-GSQ-Uncensored",
+   "license": "MIT + Indras Mirror XQ License v1.2",
+   "status": "ready",
+   "engine": "ds41",
+   "about": "552B MoE DeepSeek-V4.1-Flash GSQ (152 GiB mixed ternary/2-/3-bit experts, uncensored): ~250 tok/s prefill, 17-30 tok/s DSpark decode on 4090 + 90 GB RAM + NVMe.",
+   "variants": [
+    {
+     "id": "gsq",
+     "default": true,
+     "model_file": "V41-GSQ.gguf",
+     "files": [
+      "V41-GSQ.gguf",
+      "V41-GSQ.gguf.experts.json",
+      "rank.bin",
+      "tokenizer/vocab.json",
+      "tokenizer/merges.txt",
+      "tokenizer/token_type.json",
+      "tokenizer/chat_template.jinja"
+     ],
+     "size_gb": 163.0,
+     "weights_gb": 151.77,
+     "needs": {
+      "vram_gb": 20,
+      "helper_vram_gb": 10,
+      "ram_gb": 90,
+      "disk_gb": 176.0,
+      "nvme": true
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "16 parts (~163 GB joined). Engram tables are NOT hosted here (see engram-tables extra). Uses rank.bin to seed the VRAM cache and 60 GiB RAM arena."
+    }
+   ],
+   "extras": [
+    {
+     "id": "vision-dspark",
+     "label": "DSpark + vision",
+     "default": true,
+     "about": "V41-MTP-Vision.Q2_K.gguf (5.66 GB, recommended: same acceptance as the 8.42 GB file, frees 2.76 GB VRAM for the expert cache) is the DSpark drafter and vision tower",
+     "files": [
+      "V41-MTP-Vision.Q2_K.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--vision"
+      ],
+      "env": {
+       "STRATA_SERVE_DSPARK": "{dir}/V41-MTP-Vision.Q2_K.gguf"
+      },
+      "vision": "sidecar",
+      "vision_mmproj": "V41-MTP-Vision.Q2_K.gguf"
+     },
+     "needs": {
+      "ram_gb": 1.0
+     }
+    },
+    {
+     "id": "engram-tables",
+     "label": "Engram tables",
+     "default": true,
+     "manual": true,
+     "about": "Engram tables are NOT in this repo: download the two FP8 shards from dealignai/DeepSeek-V4.1-Flash-UNCENSORED-FP8 (or deepseek-ai/DeepSeek-V4.1-Flash) and extract with tools/v41/extract_engram.py; pass opts['engram']=(l1, l14) to tune",
+     "files": [],
+     "adds": {}
+    }
+   ],
+   "tuning": {
+    "native_ctx": 524288,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "fp4"
+    ],
+    "kv_default": "fp4",
+    "kv_bytes_per_token": {
+     "fp4": 3000
+    },
+    "kv_basis": "V4.1 shares compressed KV across layers: ~1.5 GB at 524288 tokens with --kv-fp4 (xol-deepseek header) -> ~3 KB/token",
+    "port": 8154,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95
+    },
+    "reasoning_budget_tokens": 32768,
+    "vram_base_gb": 5.0,
+    "vram_margin_gb": 1.5,
+    "min_free_vram_gb": 9.5,
+    "ram_overhead_gb": 12.0,
+    "arena_gib": 60,
+    "min_arena_gib": 36,
+    "rank": "rank.bin",
+    "env": {
+     "STRATA_DENSE_REQUANT": "q6_K",
+     "STRATA_RB_PROTECT": "2",
+     "STRATA_CHUNK_CPU": "1",
+     "STRATA_SERVE_REGROW_FREE_GIB": "2.5",
+     "STRATA_D3_DMA_STREAM": "1",
+     "STRATA_EXL3_COOP": "1",
+     "STRATA_WIDE_PROMPT": "1",
+     "STRATA_KV_GATHER": "1",
+     "GGML_CUDA_FA512_NCOLS2": "32",
+     "STRATA_INDEXER_NVIS": "1",
+     "GGML_CUDA_MXFP4_WMMA": "1"
+    },
+    "dual_env": {
+     "STRATA_REMOTE_HEAD": "1",
+     "STRATA_REMOTE_PIPE": "1"
+    },
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "arena_gib": 60,
+      "prompt_batch": 12288
+     },
+     "24+12": {
+      "ctx": 524288,
+      "arena_gib": 60,
+      "prompt_batch": 32768
+     }
+    },
+    "engram": {
+     "external": true
+    },
+    "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "ernie",
+   "name": "ERNIE-5.5-Flash XQ",
+   "repo": "IndrasMirror/ERNIE-5.5-Flash-XQ-Uncensored",
+   "license": "Apache-2.0",
+   "status": "ready",
+   "engine": "ernie",
+   "about": "280B latent MoE (ERNIE-5.5-Flash), XQ 100 GB, uncensored; 1M-token context; ~80 GiB RAM arena holds every expert.",
+   "variants": [
+    {
+     "id": "xq",
+     "default": true,
+     "model_file": "ERNIE-5.5-Flash-XQ-Uncensored.gguf",
+     "files": [
+      "ERNIE-5.5-Flash-XQ-Uncensored.gguf",
+      "tokenizer/merges.txt",
+      "tokenizer/token_type.json",
+      "tokenizer/tokenizer.json",
+      "tokenizer/vocab.json"
+     ],
+     "size_gb": 99.9,
+     "weights_gb": 93.04,
+     "needs": {
+      "vram_gb": 20,
+      "helper_vram_gb": 10,
+      "ram_gb": 96,
+      "disk_gb": 113.0,
+      "nvme": true
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "README needs: Linux, NVIDIA 24 GB, ~96 GB free RAM (80 GiB arena; lower --arena-gib spills to SSD), ~200 GB SSD during a naive cat join (fetch.py joins progressively, so peak is smaller). No reassemble.sh in the repo; no vision or LoRA files."
+    }
+   ],
+   "extras": [],
+   "tuning": {
+    "native_ctx": 1048576,
+    "max_ctx": 131072,
+    "ctx_step": 256,
+    "kv_options": [
+     "f16",
+     "q8_0",
+     "q4_0"
+    ],
+    "kv_default": "f16",
+    "kv_bytes_per_token": {
+     "f16": 13100,
+     "q8_0": 6550,
+     "q4_0": 3300
+    },
+    "kv_basis": "6 MLA layers (7,14,21,28,35,42): (kv_lora 512 + rope 64) K and 512 V at f16 = 2176 B/token/layer -> 13,056 B/token; q8_0 halves, q4_0 quarters; the 37 compressed-HCA layers add little (docs/ERNIE.md)",
+    "port": 8140,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95
+    },
+    "engine_silence_s": 600,
+    "vram_base_gb": 6.0,
+    "min_free_vram_gb": 8.0,
+    "ram_overhead_gb": 16.0,
+    "arena_gib": 80,
+    "slots": 2300,
+    "threads": 7,
+    "prefill_chunk": 256,
+    "per_class": {
+     "24": {
+      "ctx": 65536,
+      "arena_gib": 80
+     },
+     "24+12": {
+      "ctx": 65536,
+      "arena_gib": 80
+     }
+    },
+    "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "ernie-xqt",
+   "name": "ERNIE-5.5-Flash XQT",
+   "repo": "IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored",
+   "license": "Apache-2.0",
+   "status": "ready",
+   "engine": "ernie",
+   "about": "280B latent MoE ERNIE-5.5-Flash in the XQT trellis build (TQP5-7, GGUF types 147-149; Xolotl only): 7 GB smaller than XQ.",
+   "variants": [
+    {
+     "id": "xqt",
+     "default": true,
+     "model_file": "ERNIE-5.5-Flash-XQT-Uncensored.gguf",
+     "files": [
+      "ERNIE-5.5-Flash-XQT-Uncensored.gguf",
+      "tokenizer/merges.txt",
+      "tokenizer/token_type.json",
+      "tokenizer/tokenizer.json",
+      "tokenizer/vocab.json"
+     ],
+     "size_gb": 92.9,
+     "weights_gb": 86.53,
+     "needs": {
+      "vram_gb": 20,
+      "helper_vram_gb": 10,
+      "ram_gb": 96,
+      "disk_gb": 106.0,
+      "nvme": true
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "README needs: Linux, NVIDIA 24 GB, ~96 GB free RAM (80 GiB arena; lower --arena-gib spills to SSD), ~200 GB SSD during a naive cat join (fetch.py joins progressively, so peak is smaller). No reassemble.sh in the repo; no vision or LoRA files."
+    }
+   ],
+   "extras": [],
+   "tuning": {
+    "native_ctx": 1048576,
+    "max_ctx": 131072,
+    "ctx_step": 256,
+    "kv_options": [
+     "f16",
+     "q8_0",
+     "q4_0"
+    ],
+    "kv_default": "f16",
+    "kv_bytes_per_token": {
+     "f16": 13100,
+     "q8_0": 6550,
+     "q4_0": 3300
+    },
+    "kv_basis": "6 MLA layers (7,14,21,28,35,42): (kv_lora 512 + rope 64) K and 512 V at f16 = 2176 B/token/layer -> 13,056 B/token; q8_0 halves, q4_0 quarters; the 37 compressed-HCA layers add little (docs/ERNIE.md)",
+    "port": 8141,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95
+    },
+    "engine_silence_s": 600,
+    "vram_base_gb": 6.0,
+    "min_free_vram_gb": 8.0,
+    "ram_overhead_gb": 16.0,
+    "arena_gib": 80,
+    "slots": 2300,
+    "threads": 7,
+    "prefill_chunk": 256,
+    "per_class": {
+     "24": {
+      "ctx": 65536,
+      "arena_gib": 80
+     },
+     "24+12": {
+      "ctx": 65536,
+      "arena_gib": 80
+     }
+    },
+    "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "hy4",
+   "name": "Hy4-flash XQ 60",
+   "repo": "IndrasMirror/Hy4-flash-XQ-Uncensored",
+   "license": "Tencent Hy License",
+   "status": "manual",
+   "engine": "hy4",
+   "about": "Tencent Hy4-flash (~220B latent MoE: 512 experts top-16, MLA, 4 Engram tables), XQ 60 GB, abliteration baked. Needs a 63 GB companion shard hosted outside this repo.",
+   "variants": [
+    {
+     "id": "xq60",
+     "default": true,
+     "model_file": "Hy4-flash-XQ-60.gguf",
+     "files": [
+      "Hy4-flash-XQ-60.gguf",
+      "tokenizer/chat_template.jinja",
+      "tokenizer/merges.txt",
+      "tokenizer/token_type.json",
+      "tokenizer/tokenizer.json",
+      "tokenizer/vocab.json"
+     ],
+     "size_gb": 59.9,
+     "weights_gb": 55.79,
+     "needs": {
+      "vram_gb": 20,
+      "helper_vram_gb": 10,
+      "ram_gb": 64,
+      "disk_gb": 129.0,
+      "nvme": true
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "MANUAL: companion shard Hy4-flash-Q3_K-00002-of-00002.gguf (~63 GB) from alesha-pro/Hy4-flash-Uncensored-GGUF is not in this repo; xolotl-hy4 --serve --gguf <shard1> --gguf <shard2> --max-context 65536 --chunk 57600 --spec-k 0. RAM figure is an estimate (repo README does not state RAM; the wrapper runs an engram preflight on a 110 GB box)."
+    }
+   ],
+   "extras": [
+    {
+     "id": "companion-shard",
+     "label": "companion shard",
+     "default": true,
+     "manual": true,
+     "about": "Hy4-flash-Q3_K-00002-of-00002.gguf (~63 GB) from alesha-pro/Hy4-flash-Uncensored-GGUF - download separately; the model cannot load without it",
+     "files": [],
+     "adds": {}
+    }
+   ],
+   "tuning": {
+    "native_ctx": 65536,
+    "max_ctx": 65536,
+    "ctx_step": 256,
+    "kv_options": [
+     "f16"
+    ],
+    "kv_default": "f16",
+    "kv_bytes_per_token": {
+     "f16": 4096
+    },
+    "kv_basis": "ESTIMATE: compressed MLA KV (ratio 2/1, window 128) - verify against the engine log (repo README gives no KV figure)",
+    "port": 8156,
+    "sampling": {
+     "temperature": 0.9,
+     "top_p": 1.0
+    },
+    "vram_base_gb": 6.0,
+    "min_free_vram_gb": 8.0,
+    "ram_overhead_gb": 8.0,
+    "arena_gib": 0,
+    "chunk": 57600,
+    "spec_k": 0,
+    "per_class": {
+     "24": {
+      "ctx": 65536
+     },
+     "24+12": {
+      "ctx": 65536
+     }
+    },
+    "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "inkling",
+   "name": "Inkling-2-Mini XQ",
+   "repo": "IndrasMirror/Inkling-2-Mini-XQ-Uncensored",
+   "license": "Apache-2.0",
+   "status": "ready",
+   "engine": "inkling",
+   "about": "26B-A3B looped MoE with in-engine vision and DSpark drafter (13.9 GB XQ): 512K context on one 24 GB card; ~127 tok/s decode (140 with DSpark).",
+   "variants": [
+    {
+     "id": "xq",
+     "default": true,
+     "model_file": "Inkling-2-Mini-XQ-Uncensored.gguf",
+     "files": [
+      "Inkling-2-Mini-XQ-Uncensored.gguf"
+     ],
+     "size_gb": 13.9,
+     "weights_gb": 12.98,
+     "needs": {
+      "vram_gb": 20,
+      "ram_gb": 8,
+      "disk_gb": 21,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "13.9 GB file: needs a 24-class card (does not fit 12 GB). 512K k8v4 fits one 24 GB card with DSpark + the image tower loaded (23.4 GB VRAM measured)."
+    }
+   ],
+   "extras": [
+    {
+     "id": "vision-mmproj",
+     "label": "vision",
+     "default": true,
+     "about": "Official F16 vision encoder (0.64 GB) read inside the engine (--mmproj; tower weights stay in host RAM, copied to the card per picture)",
+     "files": [
+      "mmproj-Inkling-2-Mini-XQ-Uncensored-F16.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--mmproj",
+       "{dir}/mmproj-Inkling-2-Mini-XQ-Uncensored-F16.gguf"
+      ],
+      "vision": "in_engine"
+     },
+     "needs": {
+      "ram_gb": 1.0
+     }
+    },
+    {
+     "id": "dspark-drafter",
+     "label": "DSpark",
+     "default": true,
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "about": "The model's own DSpark (MTP) drafter (~0.65 GB, exact rollback): up to 7 drafted tokens per step, ~127 -> 140 tok/s decode",
+     "files": [
+      "Inkling-2-Mini-XQ-Uncensored-DSpark-BF16.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--dspark",
+       "{dir}/Inkling-2-Mini-XQ-Uncensored-DSpark-BF16.gguf"
+      ]
+     },
+     "needs": {
+      "vram_gb": 0.65
+     }
+    },
+    {
+     "id": "think-less",
+     "label": "think-less",
+     "default": true,
+     "about": "Weight-space steering edit (37 KB): 4 attn_output biases on loop layers 10-16; AIME25 x30 24 -> 26 correct, -28% tokens",
+     "files": [
+      "think-less/wsp-inkling-loop.gguf"
+     ],
+     "adds": {
+      "env": {
+       "XOLOTL_INKLING_OVERRIDE": "{dir}/think-less/wsp-inkling-loop.gguf"
+      }
+     }
+    }
+   ],
+   "tuning": {
+    "native_ctx": 1048576,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "k8v4",
+     "q8_0",
+     "f16"
+    ],
+    "kv_default": "k8v4",
+    "kv_bytes_per_token": {
+     "k8v4": 14200,
+     "q8_0": 19000,
+     "f16": 38000
+    },
+    "kv_basis": "docs/INKLING.md: 512K at k8v4 = 6.8 GiB K/V state (~10.5 KB/token global cells + the f16 sliding-window rings) -> ~14.2 KB/token; q8_0/f16 scaled by 1.33/2.67",
+    "port": 8134,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 1.0,
+     "top_k": 64
+    },
+    "reasoning_budget_tokens": 65536,
+    "ram_base_gb": 4.0,
+    "vram_overhead_gb": 0.8,
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "kv": "k8v4"
+     },
+     "24+12": {
+      "ctx": 524288,
+      "kv": "k8v4"
+     }
+    },
+    "tokenizer": "tokenizer",
+    "tokenizer_note": "export once with tools/inkling/export_tokenizer.py <HF dir> <pack dir>"
+   }
+  },
+  {
+   "id": "inkling-xqt",
+   "name": "Inkling-2-Mini XQT",
+   "repo": "IndrasMirror/Inkling-2-Mini-XQT-Uncensored",
+   "license": "Apache-2.0",
+   "status": "ready",
+   "engine": "inkling",
+   "about": "26B-A3B looped MoE, trellis-coded 12 GB edition (10.94 GB): whole model + 32K context fit an RTX 3060; --kv-vram streams longer context from RAM.",
+   "variants": [
+    {
+     "id": "xqt",
+     "default": true,
+     "model_file": "Inkling-2-Mini-XQT-Uncensored.gguf",
+     "files": [
+      "Inkling-2-Mini-XQT-Uncensored.gguf"
+     ],
+     "size_gb": 10.9,
+     "weights_gb": 10.19,
+     "needs": {
+      "vram_gb": 10,
+      "ram_gb": 8,
+      "disk_gb": 15,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "12",
+      "24+12"
+     ],
+     "notes": "12 GB card: k8v4, --kv-vram 32768 (the host part of 512K is ~6.1 GiB pinned RAM), DSpark off and vision tower on CPU at 12 GB; ctx <= 65536 fits the card with no spill. Trellis TQP5-7 types: Xolotl only."
+    }
+   ],
+   "extras": [
+    {
+     "id": "vision-mmproj",
+     "label": "vision",
+     "default": true,
+     "repo": "IndrasMirror/Inkling-2-Mini-XQ-Uncensored",
+     "about": "Official F16 vision encoder (0.64 GB) from the XQ repo, read inside the engine (--mmproj; tower stays in host RAM; CPU device on 12 GB cards)",
+     "files": [
+      "mmproj-Inkling-2-Mini-XQ-Uncensored-F16.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--mmproj",
+       "{dir}/mmproj-Inkling-2-Mini-XQ-Uncensored-F16.gguf"
+      ],
+      "vision": "in_engine"
+     },
+     "needs": {
+      "ram_gb": 1.0
+     }
+    },
+    {
+     "id": "dspark-drafter",
+     "label": "DSpark",
+     "default": true,
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "repo": "IndrasMirror/Inkling-2-Mini-XQ-Uncensored",
+     "about": "The model's own DSpark (MTP) drafter (~0.65 GB) from the XQ repo; off on 12 GB cards where the K/V spill is used",
+     "files": [
+      "Inkling-2-Mini-XQ-Uncensored-DSpark-BF16.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--dspark",
+       "{dir}/Inkling-2-Mini-XQ-Uncensored-DSpark-BF16.gguf"
+      ]
+     },
+     "needs": {
+      "vram_gb": 0.65
+     }
+    },
+    {
+     "id": "think-less",
+     "label": "think-less",
+     "default": true,
+     "about": "Weight-space steering edit (37 KB): 4 attn_output biases on loop layers 10-16; fitted on this XQT file, applies to XQ too",
+     "files": [
+      "think-less/wsp-inkling-loop.gguf"
+     ],
+     "adds": {
+      "env": {
+       "XOLOTL_INKLING_OVERRIDE": "{dir}/think-less/wsp-inkling-loop.gguf"
+      }
+     }
+    }
+   ],
+   "tuning": {
+    "native_ctx": 1048576,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "k8v4",
+     "q8_0",
+     "f16"
+    ],
+    "kv_default": "k8v4",
+    "kv_bytes_per_token": {
+     "k8v4": 14200,
+     "q8_0": 19000,
+     "f16": 38000
+    },
+    "kv_basis": "docs/INKLING.md: 512K at k8v4 = 6.8 GiB K/V state (~10.5 KB/token global cells + the f16 sliding-window rings) -> ~14.2 KB/token; q8_0/f16 scaled by 1.33/2.67",
+    "port": 8133,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 1.0,
+     "top_k": 64
+    },
+    "reasoning_budget_tokens": 65536,
+    "ram_base_gb": 4.0,
+    "vram_overhead_gb": 0.8,
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "kv": "k8v4"
+     },
+     "12": {
+      "ctx": 524288,
+      "kv": "k8v4",
+      "kv_vram": 32768,
+      "no_spill_below": 65536
+     },
+     "24+12": {
+      "ctx": 524288,
+      "kv": "k8v4"
+     }
+    },
+    "tokenizer": "tokenizer",
+    "tokenizer_note": "export once with tools/inkling/export_tokenizer.py <HF dir> <pack dir>"
+   }
+  },
+  {
+   "id": "lfm3",
+   "name": "LFM3-Omni-2B XQ",
+   "repo": "IndrasMirror/LFM3-Omni-2B-XQ-Uncensored",
+   "license": "LFM Open License v1.0",
+   "status": "ready",
+   "engine": "lfm3",
+   "about": "2B omni model (text + vision + audio + speech) with Q8_0 projector: tiny voice/ears helper and fast small chat; runs on any CUDA card (~3.5 GB VRAM at 32K).",
+   "variants": [
+    {
+     "id": "xq-6.0",
+     "default": true,
+     "model_file": "LFM3-Omni-2B-XQ-6.0-Uncensored.gguf",
+     "files": [
+      "LFM3-Omni-2B-XQ-6.0-Uncensored.gguf"
+     ],
+     "size_gb": 1.4,
+     "weights_gb": 1.29,
+     "needs": {
+      "vram_gb": 4,
+      "ram_gb": 8,
+      "disk_gb": 3.0,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "12",
+      "24+12"
+     ],
+     "notes": "Recommended tier (highest XQ quality). 2B omni model: text + vision + audio + speech; joins a card beside a big model (/v1/vram reserve)."
+    },
+    {
+     "id": "xq-5.0",
+     "default": false,
+     "model_file": "LFM3-Omni-2B-XQ-5.0-Uncensored.gguf",
+     "files": [
+      "LFM3-Omni-2B-XQ-5.0-Uncensored.gguf"
+     ],
+     "size_gb": 1.2,
+     "weights_gb": 1.12,
+     "needs": {
+      "vram_gb": 4,
+      "ram_gb": 8,
+      "disk_gb": 3.0,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "12",
+      "24+12"
+     ],
+     "notes": "Smaller XQ tier. 2B omni model: text + vision + audio + speech; joins a card beside a big model (/v1/vram reserve)."
+    },
+    {
+     "id": "xq-4.5",
+     "default": false,
+     "model_file": "LFM3-Omni-2B-XQ-4.5-Uncensored.gguf",
+     "files": [
+      "LFM3-Omni-2B-XQ-4.5-Uncensored.gguf"
+     ],
+     "size_gb": 1.1,
+     "weights_gb": 1.04,
+     "needs": {
+      "vram_gb": 4,
+      "ram_gb": 8,
+      "disk_gb": 3.0,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "12",
+      "24+12"
+     ],
+     "notes": "Smaller XQ tier. 2B omni model: text + vision + audio + speech; joins a card beside a big model (/v1/vram reserve)."
+    },
+    {
+     "id": "xq-4.0",
+     "default": false,
+     "model_file": "LFM3-Omni-2B-XQ-4.0-Uncensored.gguf",
+     "files": [
+      "LFM3-Omni-2B-XQ-4.0-Uncensored.gguf"
+     ],
+     "size_gb": 1.0,
+     "weights_gb": 0.95,
+     "needs": {
+      "vram_gb": 4,
+      "ram_gb": 8,
+      "disk_gb": 3.0,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "12",
+      "24+12"
+     ],
+     "notes": "Smaller XQ tier. 2B omni model: text + vision + audio + speech; joins a card beside a big model (/v1/vram reserve)."
+    },
+    {
+     "id": "xq-3.5",
+     "default": false,
+     "model_file": "LFM3-Omni-2B-XQ-3.5-Uncensored.gguf",
+     "files": [
+      "LFM3-Omni-2B-XQ-3.5-Uncensored.gguf"
+     ],
+     "size_gb": 0.9,
+     "weights_gb": 0.87,
+     "needs": {
+      "vram_gb": 4,
+      "ram_gb": 8,
+      "disk_gb": 3.0,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "12",
+      "24+12"
+     ],
+     "notes": "Smaller XQ tier. 2B omni model: text + vision + audio + speech; joins a card beside a big model (/v1/vram reserve)."
+    },
+    {
+     "id": "q8-0",
+     "default": false,
+     "model_file": "LFM3-Omni-2B-Uncensored-Q8_0.gguf",
+     "files": [
+      "LFM3-Omni-2B-Uncensored-Q8_0.gguf"
+     ],
+     "size_gb": 1.8,
+     "weights_gb": 1.72,
+     "needs": {
+      "vram_gb": 4,
+      "ram_gb": 8,
+      "disk_gb": 4.0,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "12",
+      "24+12"
+     ],
+     "notes": "Smaller XQ tier. 2B omni model: text + vision + audio + speech; joins a card beside a big model (/v1/vram reserve)."
+    }
+   ],
+   "extras": [
+    {
+     "id": "vision-mmproj",
+     "label": "vision + speech",
+     "default": true,
+     "about": "Q8_0 vision/audio projector (0.51 GB): vision block (av) read by xolotl-lfm3-vision + --speech-exe/--speech-mmproj speech sidecar",
+     "files": [
+      "mmproj-LFM3-Omni-2B-Q8_0.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--speech-mmproj",
+       "{dir}/mmproj-LFM3-Omni-2B-Q8_0.gguf"
+      ],
+      "vision": "lfm3",
+      "vision_mmproj": "mmproj-LFM3-Omni-2B-Q8_0.gguf"
+     },
+     "needs": {
+      "vram_gb": 0.6
+     }
+    }
+   ],
+   "tuning": {
+    "native_ctx": 131072,
+    "max_ctx": 131072,
+    "ctx_step": 256,
+    "kv_options": [
+     "f16",
+     "q8",
+     "k8v4"
+    ],
+    "kv_default": "f16",
+    "kv_bytes_per_token": {
+     "f16": 10500,
+     "q8": 5600,
+     "k8v4": 4900
+    },
+    "kv_basis": "docs/LFM3.md: 128K at f16 = 1.31 GB -> ~10.5 KB/token; q8 about half, k8v4 ~0.47x (scaled)",
+    "port": 8132,
+    "sampling": {
+     "temperature": 0.0,
+     "top_p": 1.0,
+     "top_k": 1
+    },
+    "ram_base_gb": 2.0,
+    "vram_overhead_gb": 0.5,
+    "ubatch": 512,
+    "per_class": {
+     "24": {
+      "ctx": 32768,
+      "kv": "f16"
+     },
+     "12": {
+      "ctx": 32768,
+      "kv": "f16"
+     },
+     "24+12": {
+      "ctx": 32768,
+      "kv": "f16"
+     }
+    },
+    "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "qwen3.8-27b",
+   "name": "Qwen3.8-27B Swift-1.5 XQ",
+   "repo": "IndrasMirror/Qwen3.8-27B-Swift-1.5-XQ-Uncensored",
+   "license": "Indras Mirror XQ License v1.2 + Swift Open License 1.0 + Apache-2.0",
+   "status": "ready",
+   "engine": "dense",
+   "about": "Dense 27B (qwen35 hybrid attention, 3.82 bpw, MTP included, uncensored, 14.18 GB): 200K context + MTP + vision on one 24 GB card (peak 23.7 GB).",
+   "variants": [
+    {
+     "id": "swift-xq-14gb",
+     "default": true,
+     "model_file": "Qwen3.8-27B-Swift-1.5-XQ-14GB-Uncensored.gguf",
+     "files": [
+      "Qwen3.8-27B-Swift-1.5-XQ-14GB-Uncensored.gguf"
+     ],
+     "size_gb": 14.2,
+     "weights_gb": 13.21,
+     "needs": {
+      "vram_gb": 20,
+      "ram_gb": 24,
+      "disk_gb": 18,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "14.18 GB dense file; 200K context (k8v4), MTP and BF16 vision resident fit one 24 GB card. Tokenizer pack is not in the repo: export from the GGUF with tools/strata_tokenizer.py (or use data/packs/qwen3.8-27b/tokenizer from the Xolotl checkout)."
+    }
+   ],
+   "extras": [
+    {
+     "id": "mtp",
+     "label": "MTP",
+     "default": true,
+     "about": "MTP speculative decoding + n-gram chain (draft-max 3 measured +10% decode; ~137 -> 183 tok/s with the draft vocab from data/packs/qwen3.8-27b)",
+     "files": [],
+     "adds": {
+      "args": [
+       "--mtp",
+       "--draft-max",
+       "3",
+       "--ngram-chain"
+      ]
+     }
+    },
+    {
+     "id": "vision-mmproj",
+     "label": "vision",
+     "default": true,
+     "about": "BF16 vision projector (0.93 GB) sidecar via xolotl-dense's strata-vision; runs on GPU when VRAM allows, CPU otherwise",
+     "files": [
+      "mmproj-Qwen3.8-27B-BF16.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--vision"
+      ],
+      "vision": "sidecar",
+      "vision_mmproj": "mmproj-Qwen3.8-27B-BF16.gguf"
+     },
+     "needs": {
+      "vram_gb": 1.6
+     }
+    },
+    {
+     "id": "concept-lora",
+     "label": "Concept LoRA",
+     "default": true,
+     "about": "Concept rank-1 think-less LoRA (0.8 MB): AIME25 12/12 vs 11/12 base, 3132 vs 4809 mean thinking tokens",
+     "files": [
+      "think-less/qwen38-27b-concept-r1-lora.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--lora",
+       "{dir}/think-less/qwen38-27b-concept-r1-lora.gguf"
+      ]
+     }
+    },
+    {
+     "id": "wsp-lora",
+     "label": "WSP LoRA",
+     "default": false,
+     "about": "Our own WSP fit of the same think-less recipe (0.8 MB); alternative to Concept LoRA",
+     "files": [
+      "think-less/wsp-swift27b-ours-r1-lora.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--lora",
+       "{dir}/think-less/wsp-swift27b-ours-r1-lora.gguf"
+      ]
+     }
+    },
+    {
+     "id": "looped",
+     "label": "looped",
+     "default": false,
+     "about": "Looped-Qwen3.8-27B v3.1 (282 MB): layers 24-39 run 3 times with per-pass LoRA deltas; stacks with Concept (--looped ... --lora ...)",
+     "files": [
+      "think-less/looped-v31-T3.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--looped",
+       "{dir}/think-less/looped-v31-T3.gguf"
+      ]
+     }
+    }
+   ],
+   "tuning": {
+    "native_ctx": 262144,
+    "max_ctx": 262144,
+    "ctx_step": 1,
+    "kv_options": [
+     "k8v4",
+     "q4_0",
+     "int8",
+     "fp16"
+    ],
+    "kv_default": "k8v4",
+    "kv_bytes_per_token": {
+     "fp16": 69800,
+     "int8": 37000,
+     "k8v4": 28300,
+     "q4_0": 19600
+    },
+    "kv_basis": "MEASURED @200k context (xol-dense-quetza header): q4_0 3.65 GiB, k8v4 5.27 GiB, int8 6.89 GiB, fp16 ~13 GiB -> bytes/token for the qwen35 hybrid-attention stack",
+    "port": 8090,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95,
+     "top_k": 20
+    },
+    "reasoning_budget_tokens": 65536,
+    "ram_base_gb": 6.0,
+    "vram_overhead_gb": 0.9,
+    "per_class": {
+     "24": {
+      "ctx": 200000,
+      "kv": "k8v4"
+     },
+     "24+12": {
+      "ctx": 200000,
+      "kv": "k8v4"
+     }
+    },
+    "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "qwen3.8-flash-next",
+   "name": "Qwen3.8 Flash-Next Swift-1.5 XQ 45 GB",
+   "repo": "IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored",
+   "license": "Indras Mirror XQ License v1.0 + Swift Open License 1.0 + Qwen Community License 1.0",
+   "status": "ready",
+   "engine": "strata",
+   "about": "125B MoE (6B active) as two GGUF shards + the pack-qfn45 engine pack: 256K native / 512K YaRN on one 24 GB card with ~50 GiB RAM; the 28.8 GB PLE table streams from NVMe.",
+   "variants": [
+    {
+     "id": "qfn45",
+     "default": true,
+     "model_file": "Qwen3.8-Flash-Next-Swift-1.5-XQ-45GB-Uncensored-00001-of-00002.gguf",
+     "files": [
+      "Qwen3.8-Flash-Next-Swift-1.5-XQ-45GB-Uncensored-00001-of-00002.gguf",
+      "Qwen3.8-Flash-Next-Swift-1.5-XQ-45GB-Uncensored-00002-of-00002.gguf",
+      "pack-qfn45/compat-bf16.json",
+      "pack-qfn45/conversions.json",
+      "pack-qfn45/dense.bin",
+      "pack-qfn45/index.txt",
+      "pack-qfn45/native_experts.txt",
+      "pack-qfn45/tokenizer/chat_template.jinja",
+      "pack-qfn45/tokenizer/merges.txt",
+      "pack-qfn45/tokenizer/token_type.json",
+      "pack-qfn45/tokenizer/tokenizer.json",
+      "pack-qfn45/tokenizer/vocab.json"
+     ],
+     "size_gb": 75.2,
+     "weights_gb": 22.1,
+     "needs": {
+      "vram_gb": 20,
+      "ram_gb": 64,
+      "disk_gb": 76.0,
+      "nvme": true
+     },
+     "classes": [
+      "24"
+     ],
+     "notes": "Two llama.cpp split shards (--native takes shard 1; shard 2 is found beside it) + pack-qfn45/ (--pack). --ple-io direct streams the PLE table from NVMe. ~50 GiB RAM (arena + pinned KV); wrapper refuses below 55 GiB free. Vision mmproj is not shipped in this repo."
+    }
+   ],
+   "extras": [
+    {
+     "id": "wsp-control-vector",
+     "label": "think-less WSP",
+     "default": true,
+     "about": "Think-less control vector on layers 24-36 (72 KB, Concept method): --control-vector-scaled ...:1.0 --control-vector-layer-range 1 47 --cvec-mode add",
+     "files": [
+      "think-less/wsp-qfn-b07.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--control-vector-scaled",
+       "{dir}/think-less/wsp-qfn-b07.gguf:1.0",
+       "--control-vector-layer-range",
+       "1",
+       "47",
+       "--cvec-mode",
+       "add"
+      ]
+     }
+    }
+   ],
+   "tuning": {
+    "strata_layout": "qfn",
+    "native_ctx": 262144,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "int8",
+     "k8v4",
+     "q4_0"
+    ],
+    "kv_default": "int8",
+    "kv_bytes_per_token": {
+     "fp16": 27500,
+     "int8": 13700,
+     "k8v4": 10600,
+     "q4_0": 7500
+    },
+    "kv_basis": "setup.py UD_FIT_KV_BYTES per token per attention layer x 13 layers: fp16 2112, int8 1056, q4_0 576, k8v4 816 bytes -> 27.5 / 13.7 / 7.5 / 10.6 KB/token",
+    "port": 8131,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95,
+     "top_k": 20
+    },
+    "fit_max_tokens": true,
+    "reasoning_budget_tokens": 32768,
+    "vram_elastic": true,
+    "ram_base_gb": 43.5,
+    "vram_overhead_gb": 0.7,
+    "route_resident": {
+     "STRATA_ROUTE_RESIDENT": "0.8",
+     "STRATA_ROUTE_RESIDENT_RANKS": "5-9"
+    },
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "kv": "int8",
+      "kv_resident": 32768,
+      "yarn": true
+     }
+    },
+    "tokenizer": "pack-qfn45/tokenizer"
+   }
+  },
+  {
+   "id": "qwen4",
+   "name": "Qwen4-35B-A3B XQ",
+   "repo": "IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored",
+   "license": "Apache-2.0",
+   "status": "ready",
+   "engine": "strata",
+   "about": "35B-A3B (qwen4exp) MoE with the PLE table read from NVMe: one 24 GB card, 512K context (1M native), MTP drafting, --abl-proj uncensor sidecar.",
+   "variants": [
+    {
+     "id": "xq-24gb",
+     "default": true,
+     "model_file": "Qwen4-35B-A3B-XQ-24GB.gguf",
+     "files": [
+      "Qwen4-35B-A3B-XQ-24GB.gguf",
+      "qwen4exp-40x256.bin"
+     ],
+     "size_gb": 36.3,
+     "weights_gb": 20.8,
+     "needs": {
+      "vram_gb": 20,
+      "ram_gb": 32,
+      "disk_gb": 37.0,
+      "nvme": true
+     },
+     "classes": [
+      "24"
+     ],
+     "notes": "36.3 GB file: the fastest 24 GB core (dense 3.13 GB + routed experts 21.66 GB) + PLE table streamed from disk. Pack it once: STRATA_GGUF_PY=<llama.cpp>/gguf-py python tools/iq_pack.py --gguf <file> --out pack --compat-bf16."
+    },
+    {
+     "id": "xq-29gb",
+     "default": false,
+     "model_file": "Qwen4-35B-A3B-XQ-29GB.gguf",
+     "files": [
+      "Qwen4-35B-A3B-XQ-29GB.gguf",
+      "qwen4exp-40x256.bin"
+     ],
+     "size_gb": 51.2,
+     "weights_gb": 21.7,
+     "needs": {
+      "vram_gb": 20,
+      "ram_gb": 32,
+      "disk_gb": 52.0,
+      "nvme": true
+     },
+     "classes": [
+      "24"
+     ],
+     "notes": "51.2 GB file: adds Q8_0 layers 0-11 + PLE Q8_0 (+4.6 GB over the 24 GB file); Mal's wrapper default. Same pack step (tools/iq_pack.py)."
+    }
+   ],
+   "extras": [
+    {
+     "id": "mtp",
+     "label": "MTP",
+     "default": true,
+     "about": "MTP sidecar (mtp-rt/) with the 40K-token draft-head subset (--mtp <dir> --mtp-q4 all; pass the directory, not a .gguf)",
+     "files": [
+      "mtp-rt/dense.bin",
+      "mtp-rt/experts.bin",
+      "mtp-rt/draft_vocab.bin",
+      "mtp-rt/dense.txt"
+     ],
+     "adds": {
+      "args": [
+       "--mtp",
+       "{dir}/mtp-rt",
+       "--mtp-q4",
+       "all"
+      ]
+     }
+    },
+    {
+     "id": "uncensor-abl",
+     "label": "uncensor abl-proj",
+     "default": true,
+     "about": "Abliteration projection sidecar (656 KB): no flag = stock, --abl-proj = uncensored; scale with :0.8 etc.",
+     "files": [
+      "Qwen4-35B-A3B-uncensor.abl2"
+     ],
+     "adds": {
+      "args": [
+       "--abl-proj",
+       "{dir}/Qwen4-35B-A3B-uncensor.abl2"
+      ]
+     }
+    },
+    {
+     "id": "lora-stack",
+     "label": "Sparkle+Unbound LoRA",
+     "default": true,
+     "about": "In-situ LoRA stack Sparkle-2.1 + Qwen4-35B-A3B-Unbound v1.2 (rank <= 64, ~284 MB) via XOLOTL_LORA_STACK; no merge, no requant",
+     "files": [
+      "Qwen4-35B-A3B-Sparkle-Unbound-r64.lst"
+     ],
+     "adds": {
+      "env": {
+       "XOLOTL_LORA_STACK": "{dir}/Qwen4-35B-A3B-Sparkle-Unbound-r64.lst"
+      }
+     }
+    },
+    {
+     "id": "swift-override",
+     "label": "Swift attention override",
+     "default": false,
+     "about": "Runtime-exact Swift attention override (1.37 GB) via XOLOTL_TENSOR_OVERRIDE; opt-in (needs the matching engine build)",
+     "files": [
+      "Qwen4-35B-A3B-Swift-attn.override.gguf"
+     ],
+     "adds": {
+      "env": {
+       "XOLOTL_TENSOR_OVERRIDE": "{dir}/Qwen4-35B-A3B-Swift-attn.override.gguf"
+      }
+     }
+    }
+   ],
+   "tuning": {
+    "strata_layout": "qwen4",
+    "native_ctx": 1048576,
+    "max_ctx": 1048576,
+    "ctx_step": 1,
+    "kv_options": [
+     "int8",
+     "k8v4",
+     "q4_0"
+    ],
+    "kv_default": "int8",
+    "kv_bytes_per_token": {
+     "int8": 10500,
+     "k8v4": 8200,
+     "q4_0": 6500
+    },
+    "kv_basis": "docs/QWEN4.md: int8 K/V costs ~11 GB of RAM at 1M tokens (only the 10 sparse-attention layers keep KV) -> ~10.5 KB/token; k8v4/q4_0 scaled 0.78/0.62",
+    "port": 8164,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95,
+     "top_k": 20
+    },
+    "fit_max_tokens": true,
+    "reasoning_budget_tokens": 32000,
+    "ram_base_gb": 12.0,
+    "vram_overhead_gb": 0.7,
+    "conversation_cache_mib": 8192,
+    "expert_cache": "auto",
+    "spec": 4,
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "kv": "int8",
+      "kv_resident": 32768
+     }
+    },
+    "tokenizer": "pack/tokenizer",
+    "tokenizer_note": "pack/tokenizer is built with tools/iq_pack.py; needs the pack folder next to the GGUF"
+   }
+  },
+  {
+   "id": "qwen4-rayn",
+   "name": "Qwen4-35B-A3B XQT EXP Rayn",
+   "repo": "IndrasMirror/Qwen4-35B-A3B-XQT-EXP-TrellisMix-1.6bit",
+   "license": "Apache-2.0",
+   "status": "experimental",
+   "engine": "strata",
+   "about": "EXPERIMENTAL research file (not the recommended Qwen4 quant): XQ+XQT TQP3 mix, ~10 GB core on the GPU + ~7 GB experts; runs on 24 GB or streams on 12 GB.",
+   "variants": [
+    {
+     "id": "xqt-rayn",
+     "default": true,
+     "model_file": "Qwen4-35B-A3B-XQT-Rayn-10GB.gguf",
+     "files": [
+      "Qwen4-35B-A3B-XQT-Rayn-10GB.gguf"
+     ],
+     "size_gb": 22.5,
+     "weights_gb": 10.3,
+     "needs": {
+      "vram_gb": 10,
+      "ram_gb": 24,
+      "disk_gb": 28,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "12",
+      "24+12"
+     ],
+     "notes": "Experimental: take the 24/29 GB XQ files for normal use. Heal LoRA (Qwen4-35B-A3B-XQT-Rayn-heal-r16.lst) fits only this file. On a 12 GB card K/V past 32K streams from pinned RAM (~5 GiB at 512K)."
+    }
+   ],
+   "extras": [
+    {
+     "id": "heal-lora",
+     "label": "heal LoRA",
+     "default": true,
+     "about": "Heal LoRA stack (82 MB) that fits only the Rayn file, via XOLOTL_LORA_STACK",
+     "files": [
+      "Qwen4-35B-A3B-XQT-Rayn-heal-r16.lst"
+     ],
+     "adds": {
+      "env": {
+       "XOLOTL_LORA_STACK": "{dir}/Qwen4-35B-A3B-XQT-Rayn-heal-r16.lst"
+      }
+     }
+    }
+   ],
+   "tuning": {
+    "strata_layout": "qwen4",
+    "native_ctx": 524288,
+    "max_ctx": 524288,
+    "ctx_step": 1,
+    "kv_options": [
+     "int8",
+     "k8v4",
+     "q4_0"
+    ],
+    "kv_default": "int8",
+    "kv_bytes_per_token": {
+     "int8": 10500,
+     "k8v4": 8200,
+     "q4_0": 6500
+    },
+    "kv_basis": "docs/QWEN4.md: int8 K/V ~11 GB at 1M tokens for the qwen4exp geometry -> ~10.5 KB/token; k8v4/q4_0 scaled 0.78/0.62",
+    "port": 8166,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95,
+     "top_k": 20
+    },
+    "fit_max_tokens": true,
+    "reasoning_budget_tokens": 32000,
+    "ram_base_gb": 8.0,
+    "vram_overhead_gb": 0.7,
+    "conversation_cache_mib": 4096,
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "kv": "int8",
+      "kv_resident": 32768
+     },
+     "12": {
+      "ctx": 524288,
+      "kv": "int8",
+      "kv_resident": 32768
+     },
+     "24+12": {
+      "ctx": 524288,
+      "kv": "int8",
+      "kv_resident": 32768
+     }
+    },
+    "tokenizer": "pack/tokenizer"
+   }
+  },
+  {
+   "id": "glimmer-1.5",
+   "name": "Muse Glimmer 1.5 30B XQ-EXL3",
+   "repo": "IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored",
+   "license": "TBD (repo empty)",
+   "status": "in_progress",
+   "engine": "glimmer",
+   "about": "Muse Glimmer 1.5 30B dense XQ-EXL3 for xolotl-glimmer: repo is empty (README only, 19 Dec 2026) - nothing to download yet.",
+   "variants": [],
+   "extras": [],
+   "tuning": {
+    "native_ctx": 524288,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "q8",
+     "f16"
+    ],
+    "kv_default": "q8",
+    "kv_bytes_per_token": {
+     "q8": 6600,
+     "f16": 13200
+    },
+    "kv_basis": "xol-glimmer config comment: q8 6.6 KB/token (13 global NoPE layers hold the context K/V + 39 sliding layers at 2560 cells each); f16 2x",
+    "port": 8133,
+    "sampling": {
+     "temperature": 0.6,
+     "top_p": 0.9,
+     "top_k": 20
+    },
+    "vram_overhead_gb": 0.8,
+    "per_class": {
+     "24": {
+      "ctx": 524288,
+      "kv": "q8"
+     }
+    },
+    "tokenizer": "tokenizer"
+   }
+  }
+ ],
+ "not_runnable": [
+  {
+   "repo": "IndrasMirror/Swift-Qwen3.8-27B-Uncensored-W4A16",
+   "reason": "HF Transformers W4A16 quantisation as model-*.safetensors, not GGUF; no Xolotl engine reads safetensors"
+  },
+  {
+   "repo": "IndrasMirror/QuetzaCOaTl-3B-Instruct-Q8",
+   "reason": "engine unconfirmed: generic llama.cpp GGUF with no Xolotl engine/run section; verify with --inspect before cataloguing"
+  },
+  {
+   "repo": "IndrasMirror/AmalgamationXL-V0.4",
+   "reason": "image-generation checkpoint (safetensors), not an LLM / Xolotl-runnable model"
+  },
+  {
+   "repo": "IndrasMirror/AmalgamationXL-V2-X",
+   "reason": "image-generation checkpoint (safetensors), not an LLM / Xolotl-runnable model"
+  },
+  {
+   "repo": "IndrasMirror/AmalgamationXL-V2-X-Tau-Lightning2",
+   "reason": "image-generation checkpoint (.gitattributes only), not an LLM / Xolotl-runnable model"
+  },
+  {
+   "repo": "IndrasMirror/Qwen4-27B-XQ-Uncensored",
+   "reason": "reserved name: README only, no weights yet (Qwen4-27B is not released)"
+  },
+  {
+   "repo": "IndrasMirror/Qwen4-Flash-Next-XQ-Uncensored",
+   "reason": "reserved name: README only, no weights yet"
+  }
+ ]
+}

@@ -1,0 +1,376 @@
+"""Hardware probe for the Xolotl model hub: OS, CPU, RAM, NVIDIA cards and a disk path.
+
+Standard library only; runs on Linux and Windows.  `probe(path=None)` never raises: a machine without `nvidia-smi`
+gets `gpus: []`, missing /proc or ctypes paths give `None` fields.  Run it directly to see this machine's JSON:
+
+    python3 -c "from xolotl_models import hw; import json; print(json.dumps(hw.probe(), indent=1))"
+
+Card numbers are nvidia-smi's (PCI bus order unless the driver orders otherwise), listed sorted by `index`.
+All sizes are GiB (1 unit = 2**30 bytes) rounded to 2 decimals; RAM GiB from MemTotal / `MemAvailable` on Linux,
+`GlobalMemoryStatusEx` on Windows.
+
+Hardware classes (v1): a card with >= 20 GiB VRAM is a "24" card, 10-16 GiB is a "12" card (the `--kv-vram` /
+12 GB edition paths).  `classify(hw)` names the machine: "24", "12", "24+12", "24+24", "cpu-only" or "small".
+"""
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+GIB = 1 << 30
+CARD_24_GB = 20.0   # >= this total VRAM => "24" class
+CARD_12_GB = 10.0   # 10 .. <20 total VRAM => "12" class
+
+
+# --- small helpers -----------------------------------------------------------------------------------------------------
+
+def _round2(x: float) -> float:
+    return round(float(x), 2)
+
+
+def _run(cmd: list[str], timeout: float = 10.0) -> str | None:
+    """Run a command and return stdout, or None when it is missing, times out or fails."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    return p.stdout or ""
+
+
+# --- NVIDIA ------------------------------------------------------------------------------------------------------------
+
+def _nvidia_smi_gpus() -> list[dict]:
+    """Query nvidia-smi for every card.  Returns [] when nvidia-smi is absent or unsupported."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return []
+    # compute_cap exists on newer drivers; pci.bus_id everywhere; retry without the newer fields on failure.
+    queries = [
+        ("index,name,memory.total,memory.free,compute_cap,pci.bus_id,driver_version", True),
+        ("index,name,memory.total,memory.free,pci.bus_id,driver_version", False),
+        ("index,name,memory.total,memory.free", False),
+    ]
+    for fields, has_cc in queries:
+        out = _run([exe, f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
+        if out is None:
+            continue
+        gpus: list[dict] = []
+        driver = None
+        try:
+            for line in out.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 4:
+                    raise ValueError(line)
+                idx = int(parts[0])
+                name = parts[1]
+                total_mib = float(parts[2])
+                free_mib = float(parts[3])
+                i = 4
+                cc = None
+                pci = None
+                if has_cc:
+                    cc = parts[i] if i < len(parts) and parts[i] else None
+                    i += 1
+                if i < len(parts) and ":" in parts[i]:
+                    pci = parts[i]
+                    i += 1
+                if i < len(parts) and parts[i]:
+                    driver = parts[i]
+                gpus.append({
+                    "index": idx,
+                    "name": name,
+                    "vram_total_gb": _round2(total_mib / 1024.0),
+                    "vram_free_gb": _round2(free_mib / 1024.0),
+                    "compute_cap": cc,
+                    "pci_bus": pci,
+                })
+        except (ValueError, IndexError):
+            continue
+        if gpus:
+            gpus.sort(key=lambda g: g["index"])
+            if driver:
+                gpus[0]["driver_version"] = driver
+            return gpus
+    return []
+
+
+def _cuda_driver(gpus: list[dict]) -> str | None:
+    if gpus and gpus[0].get("driver_version"):
+        return str(gpus[0]["driver_version"])
+    out = _run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], timeout=6)
+    if out:
+        first = out.strip().splitlines()[0].strip() if out.strip() else ""
+        if first:
+            return first
+    return None
+
+
+# --- RAM ---------------------------------------------------------------------------------------------------------------
+
+def _ram_linux() -> tuple[float | None, float | None]:
+    try:
+        info: dict[str, float] = {}
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, rest = line.partition(":")
+                toks = rest.split()
+                if toks:
+                    try:
+                        info[k.strip()] = float(toks[0]) / (1024.0 * 1024.0)  # kB -> GiB
+                    except ValueError:
+                        pass
+        total = info.get("MemTotal")
+        avail = info.get("MemAvailable", info.get("MemFree"))
+        return (_round2(total) if total is not None else None,
+                _round2(avail) if avail is not None else None)
+    except OSError:
+        return None, None
+
+
+def _ram_windows() -> tuple[float | None, float | None]:
+    try:
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):  # type: ignore[attr-defined]
+            return None, None
+        return _round2(st.ullTotalPhys / GIB), _round2(st.ullAvailPhys / GIB)
+    except Exception:
+        return None, None
+
+
+def _ram_macos() -> tuple[float | None, float | None]:
+    out = _run(["sysctl", "-n", "hw.memsize"])
+    total = None
+    if out and out.strip().isdigit():
+        total = _round2(int(out.strip()) / GIB)
+    return total, None
+
+
+# --- CPU ---------------------------------------------------------------------------------------------------------------
+
+def _cpu_linux() -> dict:
+    name = None
+    flags: set[str] = set()
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                k = k.strip().lower()
+                if k == "model name" and name is None:
+                    name = v.strip()
+                elif k == "flags":
+                    flags.update(v.split())
+    except OSError:
+        pass
+    return {
+        "name": name or platform.processor() or None,
+        "cores": os.cpu_count() or 0,
+        "avx2": ("avx2" in flags) if flags else None,
+        "avx512": ("avx512f" in flags) if flags else None,
+    }
+
+
+def _cpu_windows() -> dict:
+    avx2 = None
+    avx512 = None
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        # PROCESSOR_FEATURE_ID: PF_AVX2_INSTRUCTIONS_AVAILABLE = 40, PF_AVX512F_INSTRUCTIONS_AVAILABLE = 41
+        avx2 = bool(k32.IsProcessorFeaturePresent(40))
+        avx512 = bool(k32.IsProcessorFeaturePresent(41))
+    except Exception:
+        pass
+    return {
+        "name": platform.processor() or platform.machine() or None,
+        "cores": os.cpu_count() or 0,
+        "avx2": avx2,
+        "avx512": avx512,
+    }
+
+
+def _cpu_macos() -> dict:
+    out = _run(["sysctl", "-n", "machdep.cpu.brand_string"])
+    return {
+        "name": (out.strip() if out and out.strip() else platform.processor() or None),
+        "cores": os.cpu_count() or 0,
+        "avx2": None,
+        "avx512": None,
+    }
+
+
+# --- disk --------------------------------------------------------------------------------------------------------------
+
+def _mounts() -> list[tuple[str, str]]:
+    """(mount_point, source_device) pairs from /proc/mounts, longest mount first."""
+    if not sys.platform.startswith("linux"):
+        return []
+    out: list[tuple[str, str]] = []
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    src = parts[0].replace("\\040", " ")
+                    mnt = parts[1].replace("\\040", " ")
+                    out.append((mnt, src))
+    except OSError:
+        pass
+    out.sort(key=lambda m: len(m[0]), reverse=True)
+    return out
+
+
+def _is_nvme(path: str) -> bool | None:
+    """Best-effort: is the filesystem holding `path` an NVMe device?  None when it cannot be told."""
+    mounts = _mounts()
+    if not mounts:
+        return None
+    real = os.path.realpath(path)
+    for mnt, src in mounts:
+        if mnt == "/" or real == mnt or real.startswith(mnt.rstrip("/") + "/"):
+            if not src.startswith("/dev/"):
+                return None  # overlay, tmpfs, fuse, network...
+            dev = os.path.basename(src)
+            if dev.startswith("nvme"):
+                return True
+            if dev.startswith(("sd", "hd", "vd", "xvd", "mmcblk")):
+                return False
+            return None
+    return None
+
+
+def disk_for(path: str | os.PathLike | None = None) -> dict | None:
+    """Free/total space on the filesystem holding `path` (the nearest existing parent), NVMe best-effort."""
+    if path is None:
+        path = os.getcwd()
+    probe = Path(path)
+    try:
+        probe = probe.resolve()
+    except OSError:
+        pass
+    target = probe
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    try:
+        usage = shutil.disk_usage(str(target))
+    except OSError:
+        return None
+    return {
+        "path": str(probe),
+        "free_gb": _round2(usage.free / GIB),
+        "total_gb": _round2(usage.total / GIB),
+        "is_nvme": _is_nvme(str(target)),
+    }
+
+
+# --- probe -------------------------------------------------------------------------------------------------------------
+
+def probe(path: str | os.PathLike | None = None) -> dict:
+    """Probe this machine.  Never raises: unknown fields are None, no NVIDIA cards gives gpus [].
+
+    `path` is the directory whose disk is reported under `disk` (defaults to the current directory)."""
+    system = platform.system().lower()
+    if system == "windows":
+        os_name = "windows"
+        cpu = _cpu_windows()
+        ram_total, ram_free = _ram_windows()
+    elif system == "darwin":
+        os_name = "macos"
+        cpu = _cpu_macos()
+        ram_total, ram_free = _ram_macos()
+    else:
+        os_name = "linux"
+        cpu = _cpu_linux()
+        ram_total, ram_free = _ram_linux()
+    gpus = _nvidia_smi_gpus()
+    return {
+        "os": os_name,
+        "cpu": cpu,
+        "ram_total_gb": ram_total,
+        "ram_free_gb": ram_free,
+        "gpus": gpus,
+        "cuda_driver": _cuda_driver(gpus),
+        "disk": disk_for(path),
+    }
+
+
+# --- classification ----------------------------------------------------------------------------------------------------
+
+def card_class(vram_total_gb: float | None) -> str | None:
+    """'24' for >= 20 GiB, '12' for 10..<20 GiB, None below 10 GiB."""
+    if vram_total_gb is None:
+        return None
+    if vram_total_gb >= CARD_24_GB:
+        return "24"
+    if vram_total_gb >= CARD_12_GB:
+        return "12"
+    return None
+
+
+def card_classes(hw: dict) -> list[str]:
+    """Class token of every usable card, in PCI (nvidia-smi) order: ['12', '24'] for a 3060 + 4090 box."""
+    out: list[str] = []
+    for g in sorted(hw.get("gpus") or [], key=lambda c: c.get("index", 0)):
+        c = card_class(g.get("vram_total_gb"))
+        if c:
+            out.append(c)
+    return out
+
+
+def class_tokens(hw: dict) -> set[str]:
+    """Every hardware class this machine can serve: {'24'} / {'12'} / {'24', '12', '24+12'} / ..."""
+    classes = card_classes(hw)
+    tokens: set[str] = set(classes)
+    if "24" in classes and "12" in classes:
+        tokens.add("24+12")
+    if classes.count("24") >= 2:
+        tokens.add("24+24")
+    return tokens
+
+
+def classify(hw: dict) -> str:
+    """Name this machine's hardware class: '24', '12', '24+12', '24+24', 'cpu-only' or 'small'."""
+    classes = card_classes(hw)
+    if not classes:
+        return "small" if hw.get("gpus") else "cpu-only"
+    if "24" in classes and "12" in classes:
+        return "24+12"
+    if classes.count("24") >= 2:
+        return "24+24"
+    if "24" in classes:
+        return "24"
+    return "12"
+
+
+def main() -> int:
+    import json
+    print(json.dumps(probe(), indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
