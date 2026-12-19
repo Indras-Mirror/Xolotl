@@ -911,7 +911,6 @@ def engine_exe(engine_id: str, engine_dir: str | os.PathLike) -> str:
 
 def _choose_card_and_class(model: dict, variant: dict, hw: dict, tuning: dict, opts: dict) -> dict:
     """Resolve the hardware class, main card and helper card for this variant/opts (or raise _NoFit)."""
-    needs = variant.get("needs") or {}
     cards = sorted([g for g in (hw.get("gpus") or []) if hwmod.card_class(g.get("vram_total_gb")) is not None],
                    key=lambda c: c.get("index", 0))
     tokens = hwmod.class_tokens(hw)
@@ -921,15 +920,19 @@ def _choose_card_and_class(model: dict, variant: dict, hw: dict, tuning: dict, o
         raise _NoFit("no: no NVIDIA card with 10 GB+ VRAM was found (gpus: []); these engines need a CUDA card")
     vclasses = set(classes)
     if not (vclasses & tokens):
+        needs = catalog_mod.class_needs(variant, None)
         biggest = max((c.get("vram_total_gb", 0) for c in cards), default=0)
         need = float(needs.get("vram_gb", 0))
         want = "a 24 GB class card" if need >= hwmod.CARD_24_GB else f"a {need:g} GB+ card"
         raise _NoFit(f"no: {model.get('name', model.get('id'))} needs {want} (classes {classes}); "
                      f"this machine is {hwmod.classify(hw)} (largest card {biggest:g} GB)")
-    need_vram = float(needs.get("vram_gb", 0))
     ram_total = hw.get("ram_total_gb")
-    if ram_total is not None and ram_total < float(needs.get("ram_gb", 0)):
-        raise _NoFit(f"no: needs ~{needs.get('ram_gb')} GB RAM (this machine has {ram_total:g} GB)")
+
+    def ram_short(cls: str) -> str | None:
+        need = float(catalog_mod.class_needs(variant, cls).get("ram_gb", 0))
+        if ram_total is not None and ram_total < need:
+            return f"no: needs ~{need:g} GB RAM on a {cls} class card (this machine has {ram_total:g} GB)"
+        return None
 
     override = opts.get("card")
     if override is not None:
@@ -942,8 +945,12 @@ def _choose_card_and_class(model: dict, variant: dict, hw: dict, tuning: dict, o
             raise _NoFit(f"no: card {override} ({main.get('vram_total_gb')} GB) is a {card_cls} class card; "
                          f"{model.get('id')} supports {classes}")
         cls = card_cls
-        if main.get("vram_total_gb", 0) < need_vram:
-            raise _NoFit(f"no: card {override} has {main.get('vram_total_gb')} GB; needs {need_vram:g} GB")
+        needs = catalog_mod.class_needs(variant, cls)
+        if main.get("vram_total_gb", 0) < float(needs.get("vram_gb", 0)):
+            raise _NoFit(f"no: card {override} has {main.get('vram_total_gb')} GB; needs {float(needs.get('vram_gb', 0)):g} GB")
+        short = ram_short(cls)
+        if short:
+            raise _NoFit(short)
         rest = [c for c in cards if c is not main]
         helper = None
         if opts.get("dual") and needs.get("helper_vram_gb"):
@@ -954,28 +961,42 @@ def _choose_card_and_class(model: dict, variant: dict, hw: dict, tuning: dict, o
         return {"class": cls, "main": main, "helper": helper}
 
     # enumerate every supported (class, main card, helper card) option, then pick the freest main card
-    hneed = needs.get("helper_vram_gb")
     options: list[tuple[tuple, str, dict, dict | None]] = []
+    shorts: list[str] = []
     pref_rank = {"24+12": 0, "24": 1, "12": 2, "24+24": 3}
+    n24 = catalog_mod.class_needs(variant, "24+12")
+    hneed = n24.get("helper_vram_gb")
     if "24+12" in vclasses and "24+12" in tokens and "24+12" in per_class and hneed:
-        for main in cards:
-            if hwmod.card_class(main.get("vram_total_gb")) != "24" or main.get("vram_total_gb", 0) < need_vram:
-                continue
-            hs = [c for c in cards if c is not main and hwmod.card_class(c.get("vram_total_gb")) == "12"
-                  and c.get("vram_total_gb", 0) >= float(hneed)]
-            if hs:
-                helper = max(hs, key=lambda c: c.get("vram_total_gb", 0))
-                options.append(((float(main.get("vram_free_gb", 0)), -pref_rank["24+12"]), "24+12", main, helper))
+        short = ram_short("24+12")
+        if short:
+            shorts.append(short)
+        else:
+            for main in cards:
+                if hwmod.card_class(main.get("vram_total_gb")) != "24" or main.get("vram_total_gb", 0) < float(n24.get("vram_gb", 0)):
+                    continue
+                hs = [c for c in cards if c is not main and hwmod.card_class(c.get("vram_total_gb")) == "12"
+                      and c.get("vram_total_gb", 0) >= float(hneed)]
+                if hs:
+                    helper = max(hs, key=lambda c: c.get("vram_total_gb", 0))
+                    options.append(((float(main.get("vram_free_gb", 0)), -pref_rank["24+12"]), "24+12", main, helper))
     for tok in ("24", "12"):
         if tok not in vclasses or tok not in tokens or tok not in per_class:
             continue
+        short = ram_short(tok)
+        if short:
+            shorts.append(short)
+            continue
+        need_vram = float(catalog_mod.class_needs(variant, tok).get("vram_gb", 0))
         for main in cards:
             if hwmod.card_class(main.get("vram_total_gb")) != tok or main.get("vram_total_gb", 0) < need_vram:
                 continue
             options.append(((float(main.get("vram_free_gb", 0)), -pref_rank[tok]), tok, main, None))
     if not options:
+        if shorts:
+            raise _NoFit(shorts[0])
+        needs = catalog_mod.class_needs(variant, None)
         biggest = max(c.get("vram_total_gb", 0) for c in cards)
-        raise _NoFit(f"no: no card can hold {model.get('name', model.get('id'))} (needs {need_vram:g} GB VRAM; "
+        raise _NoFit(f"no: no card can hold {model.get('name', model.get('id'))} (needs {float(needs.get('vram_gb', 0)):g} GB VRAM; "
                      f"classes {classes}; this machine is {hwmod.classify(hw)}, largest card {biggest:g} GB)")
     options.sort(key=lambda o: o[0], reverse=True)
     _, cls, main, helper = options[0]
@@ -1097,10 +1118,6 @@ def _run_config(model: dict, variant: dict | None, files_dir: str | os.PathLike,
 
     # free-RAM shortfall is reported by the engine rule (inside _NoFit)
     free_vram = float(main.get("vram_free_gb", 0))
-    if free_vram < float((variant.get("needs") or {}).get("vram_gb", 0)) and opts.get("card") is None:
-        # the variant's minimum is gross; the engine rule computes the real budget and its own reason
-        pass
-
     data_dir = opts.get("data_dir") or os.path.normpath(os.path.join(str(engine_dir), "..", "data"))
     r = {
         "model": model, "variant": variant, "files_dir": str(files_dir), "hw": hw, "opts": opts,

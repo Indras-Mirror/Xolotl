@@ -362,6 +362,20 @@ def _validate_online(models: list[dict], token: str | None = None) -> list[str]:
 
 # --- fit verdicts ------------------------------------------------------------------------------------------------------
 
+CLASS_PREFERENCE = ("24+12", "24", "12", "24+24")
+
+
+def class_needs(variant: dict, cls: str | None) -> dict:
+    """The variant's needs on one hardware class: ``needs`` overlaid with ``needs_by_class[cls]``.
+
+    ``needs`` is the 24 GB class (or only) requirement; a 12 GB class run with the experts or K/V in RAM can need
+    less VRAM and a different amount of RAM, so it carries its own entry."""
+    out = dict(variant.get("needs") or {})
+    if cls:
+        out.update((variant.get("needs_by_class") or {}).get(cls) or {})
+    return out
+
+
 def _usable_cards(hw: dict) -> list[dict]:
     cards = [g for g in (hw.get("gpus") or []) if hwmod.card_class(g.get("vram_total_gb")) is not None]
     return sorted(cards, key=lambda c: c.get("index", 0))
@@ -378,9 +392,10 @@ def evaluate(model: dict, hw: dict, variant: dict | None = None) -> tuple[str, s
     v = variant or default_variant(model)
     if v is None:
         return NO, "no: no downloadable variant yet"
-    needs = v.get("needs") or {}
     classes = set(v.get("classes") or [])
     tokens = hwmod.class_tokens(hw)
+    cls = next((c for c in CLASS_PREFERENCE if c in classes and c in tokens), None)
+    needs = class_needs(v, cls)
     cards = _usable_cards(hw)
     ram_total = hw.get("ram_total_gb")
     ram_free = hw.get("ram_free_gb")
