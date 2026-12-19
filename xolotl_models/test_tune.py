@@ -163,10 +163,13 @@ class TuneBase(unittest.TestCase):
             kv = _arg(args, "--kv")
             kb = t["kv_bytes_per_token"][kv]
             resident = min(ctx, int(_arg(args, "--kv-resident", "32768") or 32768))
+            if variant.get("dense_vram_gb") and weights + t["vram_overhead_gb"] + extras_vram > free_vram:
+                weights = float(variant["dense_vram_gb"]) + float(t.get("min_expert_cache_gb", 2.0))   # hybrid
             need = weights + resident * kb / GIB + t["vram_overhead_gb"] + extras_vram
             self.assertLessEqual(need, free_vram + 1e-6, msg)
             host = (ctx - resident) * kb / GIB
-            self.assertLessEqual(t["ram_base_gb"] + extras_ram + host, free_ram + 1e-6, msg)
+            arena = float(variant.get("arena_gib") or 0.0)
+            self.assertLessEqual(t["ram_base_gb"] + arena + extras_ram + host, free_ram + 1e-6, msg)
         else:
             self.fail(f"unhandled engine {engine}")
 
@@ -468,16 +471,30 @@ class StrataTuneTests(TuneBase):
         self.assertEqual(_arg(cfg["args"], "--native"), "/models/qwen4/Qwen4-35B-A3B-XQ-29GB.gguf")
         self.assert_within_memory("qwen4", v, HW_4090, cfg)
 
-    def test_qwen4_12gb_refused(self):
+    def test_qwen4_12gb_hybrid(self):
+        # 20 Dec: a 12 GB card runs the XQ file with the experts in RAM (measured: RTX 3060 + 31 GB cap, 33-53 tok/s)
         cfg, lines = self.run_cfg("qwen4", HW_3060)
-        self.assertIsNone(cfg)
-        self.assertIn("24 GB", lines[0])
+        self.assertIsNotNone(cfg, lines)
+        self.assertTrue(any(line.startswith("hybrid:") for line in lines), lines)
+        self.assertEqual(_arg(cfg["args"], "--max-context"), "1048576")   # 64 GB RAM: the K/V spill fits
+        self.assertIn("--draft", cfg["args"])
 
-    def test_qwen4_vram_tight_refused(self):
+    def test_qwen4_12gb_32gb_ram_cuts_context_not_the_arena(self):
+        zac = make_hw([_card(0, "NVIDIA GeForce RTX 4070", 12.0, free=11.2)], ram_total=31.8, ram_free=25.0)
+        cfg, lines = self.run_cfg("qwen4", zac)
+        self.assertIsNotNone(cfg, lines)
+        self.assertLess(int(_arg(cfg["args"], "--max-context")), 524288)
+        self.assertGreaterEqual(int(_arg(cfg["args"], "--max-context")), 131072)
+        low = make_hw([_card(0, "NVIDIA GeForce RTX 4070", 12.0, free=11.2)], ram_total=31.8, ram_free=20.0)
+        cfg2, lines2 = self.run_cfg("qwen4", low)
+        self.assertIsNone(cfg2)
+        self.assertIn("expert arena", lines2[0])
+
+    def test_qwen4_vram_tight_goes_hybrid(self):
         tight = make_hw([_card(0, "NVIDIA GeForce RTX 4090", 24.0, free=21.0)])
         cfg, lines = self.run_cfg("qwen4", tight)
-        self.assertIsNone(cfg)
-        self.assertIn("VRAM free", lines[0])
+        self.assertIsNotNone(cfg, lines)
+        self.assertTrue(any(line.startswith("hybrid:") for line in lines), lines)
 
     def test_qwen4_extras_off_and_overrides(self):
         cfg, _ = self.run_cfg("qwen4", HW_4090, {"extras_off": ["mtp", "uncensor-abl", "lora-stack"],
@@ -644,7 +661,9 @@ class TuneInvariantTests(TuneBase):
                     self.assertFalse(any(p in str(cfg) for p in ("/home/mal", "/media/")))
                     # Mal's rule: default ctx is the model's max_ctx, never below the 64K floor
                     ctx = self.ctx_of(m["engine"], cfg["args"])
-                    self.assertEqual(ctx, m["tuning"]["max_ctx"], f"{m['id']} {v['id']} on {hw.classify(h)}")
+                    if ctx != m["tuning"]["max_ctx"]:     # only when the fit itself cut it (RAM/VRAM), and it says so
+                        self.assertTrue(any("context reduced" in line for line in lines),
+                                        f"{m['id']} {v['id']} on {hw.classify(h)}: {ctx} without a reason: {lines}")
                     self.assertGreaterEqual(ctx, tune.MIN_CTX, f"{m['id']} {v['id']} ctx {ctx}")
         self.assertGreater(checked, 30)
 
@@ -709,7 +728,8 @@ class TuneInvariantTests(TuneBase):
         self.assertEqual(cfg["gpu"], 0)
         self.assertEqual(_arg(cfg["args"], "--kv-vram"), "32768")
         cfg2, _ = self.run_cfg("qwen4", HW_BOTH, {"card": 0})
-        self.assertIsNone(cfg2)  # 3060 is a 12 class card; qwen4 supports 24 only
+        self.assertIsNotNone(cfg2)  # 3060 = 12 class: qwen4 runs hybrid (experts in RAM) since 20 Dec
+        self.assertEqual(cfg2["gpu"], 0)
 
     def test_port_override(self):
         cfg, _ = self.run_cfg("qwen4", HW_4090, {"port": 9123})

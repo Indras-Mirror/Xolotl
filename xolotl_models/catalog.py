@@ -211,10 +211,19 @@ def validate(cat: dict | None = None, online: bool = False, token: str | None = 
                 errors.append(f"{ew}: about is required (one-line description for the checkbox)")
             if not isinstance(e.get("default"), bool):
                 errors.append(f"{ew}: default must be true/false")
-            files = e.get("files")
+            files = e.get("files", [] if e.get("downloads") else None)
             if not isinstance(files, list) or not all(isinstance(x, str) and x for x in files):
                 errors.append(f"{ew}: files must be a list of paths")
                 files = []
+            for d in e.get("downloads") or []:      # files from another repo into a subfolder: {repo, subdir, files}
+                if not isinstance(d, dict) or not isinstance(d.get("repo"), str) or not d.get("files") or \
+                        not all(isinstance(x, str) and x for x in d["files"]):
+                    errors.append(f"{ew}: downloads entries need repo + files")
+                else:
+                    files = files + list(d["files"])
+            for st in (e.get("prepare") or []) + ([] if e is not None else []):
+                if not isinstance(st, dict) or not st.get("creates") or not isinstance(st.get("cmd"), list):
+                    errors.append(f"{ew}: prepare steps need creates + cmd")
             adds = e.get("adds")
             if not isinstance(adds, dict):
                 errors.append(f"{ew}: adds must be an object")

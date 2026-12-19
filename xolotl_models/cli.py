@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -28,7 +29,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import catalog, engines, fetch, hw, tune, wrap
+from . import catalog, engines, fetch, hw, prepare, scan, tune, wrap
 
 APP = "Xolotl"
 
@@ -63,6 +64,24 @@ def default_models_dir(env: dict | None = None) -> Path:
         return Path(base) / "Xolotl" / "models"
     base = env.get("XDG_DATA_HOME") or str(Path(env.get("HOME") or str(Path.home())).expanduser() / ".local" / "share")
     return Path(base) / "xolotl" / "models"
+
+
+def _auto_models_dir(variant: dict | None, p=None) -> str:
+    """XOLOTL_MODELS_DIR, else the fastest local drive (NVMe > SSD > HDD) with room for the variant, else the
+    per-user default.  Models that stream weights from disk every token (Qwen4's PLE table, DeepSeek's experts)
+    run several times slower from a SATA SSD or a hard disk, so the drive matters more than the folder."""
+    if os.environ.get("XOLOTL_MODELS_DIR"):
+        return str(Path(os.environ["XOLOTL_MODELS_DIR"]).expanduser())
+    need = float((variant or {}).get("size_gb") or 60.0) + 2.0
+    pick = hw.pick_models_dir(need)
+    if pick is None:
+        return str(default_models_dir())
+    if p is not None:
+        p.say(f"Fastest drive with room ({need:.0f} GB): {pick['root']} ({pick['kind'].upper()}, {pick['free_gb']:.0f} GB free)")
+    return pick["dir"]
+
+
+_LAST_TUNED: dict | None = None
 
 
 def _run_dir() -> Path:
@@ -188,20 +207,35 @@ def _extras_for_download(model: dict, extras_off, extras_on) -> list[dict]:
     return out
 
 
-def _wanted_groups(model: dict, variant: dict, extras: list[dict]) -> dict[str, list[str]]:
+def _wanted_groups(model: dict, variant: dict, extras: list[dict]) -> dict[tuple[str, str], list[str]]:
+    """{(repo, subdir): [paths]}.  An extra may carry "downloads": [{"repo", "subdir", "files"}] (files from another repo,
+    into <dest>/<subdir>), besides the plain "files" (+ optional "repo") that land in <dest>."""
     repo = model["repo"]
-    groups: dict[str, list[str]] = {}
+    groups: dict[tuple[str, str], list[str]] = {}
 
-    def add(r: str, paths) -> None:
-        lst = groups.setdefault(r, [])
+    def add(r: str, sub: str, paths) -> None:
+        lst = groups.setdefault((r, sub or ""), [])
         for p in paths or []:
             if p not in lst:
                 lst.append(p)
 
-    add(repo, variant.get("files") or [])
+    add(repo, "", variant.get("files") or [])
     for e in extras:
-        add(e.get("repo") or repo, e.get("files") or [])
-    return {r: f for r, f in groups.items() if f}
+        add(e.get("repo") or repo, "", e.get("files") or [])
+        for d in e.get("downloads") or []:
+            add(d.get("repo") or repo, d.get("subdir") or "", d.get("files") or [])
+    return {k: f for k, f in groups.items() if f}
+
+
+def _missing_groups(model: dict, variant: dict, extras: list[dict], dest: Path) -> dict[tuple[str, str], list[str]]:
+    """The wanted files not on disk yet (a part-file target counts as present when the joined file is there)."""
+    out: dict[tuple[str, str], list[str]] = {}
+    for (repo, sub), files in _wanted_groups(model, variant, extras).items():
+        base = dest / sub if sub else dest
+        miss = [f for f in files if not (base / f).exists()]
+        if miss:
+            out[(repo, sub)] = miss
+    return out
 
 
 class _ProgressPrinter:
@@ -231,12 +265,37 @@ class _ProgressPrinter:
 def _plan_downloads(model: dict, variant: dict, extras: list[dict], dest: Path):
     """fetch.plan for each repo the model's files live in.  Returns (plans, error_or_None)."""
     plans = []
-    for repo, files in _wanted_groups(model, variant, extras).items():
+    for (repo, sub), files in _wanted_groups(model, variant, extras).items():
         try:
-            plans.append(fetch.plan(repo, files, str(dest)))
+            plans.append(fetch.plan(repo, files, str(dest / sub if sub else dest)))
         except fetch.FetchError as e:
             return None, str(e)
     return plans, None
+
+
+def _fetch_missing(model: dict, variant: dict, extras: list[dict], dest: Path, out) -> str | None:
+    """Download only what is missing (an install that predates an extra, or an extra switched on later)."""
+    for (repo, sub), files in _missing_groups(model, variant, extras, dest).items():
+        try:
+            pl = fetch.plan(repo, files, str(dest / sub if sub else dest))
+            pl.check_disk()
+            print(f"fetching {len(files)} missing file(s) from {repo}: {', '.join(files)}", file=out, flush=True)
+            fetch.fetch(pl, progress=_ProgressPrinter(out, pl))
+        except (fetch.FetchError, fetch.DiskError) as e:
+            return str(e)
+    return None
+
+
+def _prepare(model: dict, variant: dict, dest, extras: list[dict], p) -> bool:
+    """Run the model's / extras' one-time prepare steps (pack build, drafter pack).  False (and a message) on failure."""
+    try:
+        n = prepare.ensure(model, variant, str(dest), [e["id"] for e in extras], say=p.say)
+    except prepare.PrepareError as e:
+        p.say(f"error: preparing {model['id']} failed: {e}")
+        return False
+    if n:
+        p.say(f"prepared {n} step(s) for {model['id']}")
+    return True
 
 
 def _download(model: dict, variant: dict, extras: list[dict], dest: Path, out, dry_run: bool = False):
@@ -424,14 +483,34 @@ def cmd_setup(args, p: _Prompt) -> int:
     extras_on = sorted(e["id"] for e in extras if e["id"] in ticked and not e.get("default"))
 
     p.say("")
-    default_folder = str(Path(args.models_dir).expanduser()) if args.models_dir else str(default_models_dir())
-    if p.yes:
-        folder = default_folder
+    # a copy already on this PC (downloaded by hand, an older wrapper, the HF cache ...): reuse it, fetch only extras
+    existing = None
+    if not args.models_dir and not args.no_download and not getattr(args, "no_scan", False) \
+            and not os.environ.get("XOLOTL_NO_SCAN"):
+        p.say("Looking for a copy of this model already on this PC (up to ~20 s) ...")
+        hits = scan.find_existing({"models": [model]}, budget_s=20.0)
+        hit = scan.find_for(model, variant, hits) or (hits[0] if hits else None)
+        if hit and os.access(hit["dir"], os.W_OK):
+            ans = "y" if p.yes else p.ask(f"Found {hit['variant']} ({hit['size_gb']} GB) in {hit['dir']}. Use it instead of "
+                                           f"downloading? [Y/n]: ", "y")
+            if ans.strip().lower() in ("", "y", "yes"):
+                existing = hit
+                if hit["variant"] != variant["id"]:
+                    variant = catalog.variant_by_id(model, hit["variant"]) or variant
+        elif hit:
+            p.say(f"Found {hit['path']}, but its folder is not writable (the engine pack is built next to it); downloading.")
+    if existing:
+        folder = existing["dir"]
+        dest = Path(folder)
     else:
-        raw = p.ask(f"Models folder [{default_folder}]: ")
-        folder = os.path.expanduser(raw) if raw else default_folder
-    folder = os.path.abspath(folder)
-    dest = Path(folder) / model["id"]
+        default_folder = str(Path(args.models_dir).expanduser()) if args.models_dir else _auto_models_dir(variant, p)
+        if p.yes:
+            folder = default_folder
+        else:
+            raw = p.ask(f"Models folder [{default_folder}]: ")
+            folder = os.path.expanduser(raw) if raw else default_folder
+        folder = os.path.abspath(folder)
+        dest = Path(folder) / model["id"]
     disk = hw.disk_for(folder)
     if disk:
         nvme = {True: ", NVMe", False: ", not NVMe"}.get(disk.get("is_nvme"), "")
@@ -451,7 +530,16 @@ def cmd_setup(args, p: _Prompt) -> int:
     if args.no_download:
         download_str = "skipped (--no-download)"
     else:
-        plans, err = _plan_downloads(model, variant, selected_extras, dest)
+        if existing:      # only what the found copy lacks (extras, sidecars)
+            plans, err = [], None
+            for (repo, sub), files in _missing_groups(model, variant, selected_extras, dest).items():
+                try:
+                    plans.append(fetch.plan(repo, files, str(dest / sub if sub else dest)))
+                except fetch.FetchError as e:
+                    err = str(e)
+                    break
+        else:
+            plans, err = _plan_downloads(model, variant, selected_extras, dest)
         if err is not None:
             p.say(f"error: cannot plan the download: {err}")
             return 1
@@ -536,6 +624,11 @@ def cmd_setup(args, p: _Prompt) -> int:
         p.say("Build skipped (--skip-build).")
     engine_dir = str(Path(binary).parent) if binary is not None else str(engines.default_build_dir(eid, _osn()))
 
+    # one-time prepare steps (engine pack, drafter pack): after the build, which fetches llama.cpp's gguf-py the
+    # packers read.  A failure here is not fatal: the launcher retries them at every start.
+    if not args.no_download and binary is not None:
+        _prepare(model, variant, dest, selected_extras, p)
+
     try:
         launcher = wrap.write_launcher(
             model["id"], force=args.force,
@@ -580,6 +673,19 @@ def cmd_setup(args, p: _Prompt) -> int:
     path_line = _window_path_line(launcher.parent)
     if path_line:
         p.say(f"  {launcher.parent} is not on your PATH; add: {path_line}")
+    # coding agents: OpenCode reads ~/.config/opencode/opencode.json; offer to add this model as a provider
+    oc = opencode_config_path()
+    # only a real interactive terminal is asked (--yes and scripted/test input never edit another app's config)
+    if (oc.exists() or shutil.which("opencode")) and not p.yes and p._inp is None \
+            and sys.stdin is not None and sys.stdin.isatty():
+        p.say("")
+        ans = p.ask(f"Add {model['id']} to OpenCode as provider 'xolotl' (with the tuned context)? [Y/n]: ", "y")
+        if ans.strip().lower() in ("", "y", "yes"):
+            ns = argparse.Namespace(id=model["id"], config=None, ctx=None, default=False, retune=True)
+            cmd_opencode(ns, p)
+    else:
+        p.say(f"  Coding agents: `xolotl opencode {model['id']}` adds it to OpenCode; any OpenAI-compatible tool can use "
+              f"the base URL above.")
     return 0
 
 
@@ -654,7 +760,7 @@ def cmd_get(args, p: _Prompt) -> int:
     model, variant = _resolve_model_variant(args, p, cat)
     if model is None:
         return 1
-    base = Path(args.models_dir).expanduser() if args.models_dir else default_models_dir()
+    base = Path(args.models_dir).expanduser() if args.models_dir else Path(_auto_models_dir(variant, p))
     dest = base / model["id"]
     no_extras = list(args.no_extras or [])
     extras_off = sorted(e["id"] for e in model.get("extras") or [] if e["id"] in set(no_extras))
@@ -768,6 +874,31 @@ def cmd_run(args, p: _Prompt) -> int:
         found = engines.locate(eid, os_name=_osn())
         engine_dir = str(found.parent) if found else str(engines.default_build_dir(eid, _osn()))
 
+    run_extras = _extras_for_download(model, extras_off, extras_on)
+    dry_notes: list[str] = []
+    if args.dry_run:
+        for st in prepare.pending(model, variant, files_dir, [e["id"] for e in run_extras]):
+            dry_notes.append(f"would prepare {st['id']}: {st.get('why', '')}")
+        for (repo, sub), miss in _missing_groups(model, variant, run_extras, Path(files_dir)).items():
+            dry_notes.append(f"would fetch from {repo}: {', '.join(miss)}")
+    else:
+        miss = _missing_groups(model, variant, [e for e in run_extras], Path(files_dir))
+        main_missing = any(f in (variant.get("files") or []) for (r, sub), fs in miss.items() if not sub for f in fs)
+        if miss and not main_missing:          # extras added since the install (e.g. the DFlash2 drafter): fetch them
+            err = _fetch_missing(model, variant, run_extras, Path(files_dir), p.out)
+            if err:
+                p.say(f"warning: could not fetch extras ({err}); starting without them")
+        if not main_missing:
+            if not _prepare(model, variant, files_dir, [], p):
+                return 1
+            for ex in run_extras:            # an extra that cannot be prepared is switched off for this run
+                if prepare.pending(model, variant, files_dir, [ex["id"]]) and \
+                        (_missing_groups(model, variant, [ex], Path(files_dir)) or
+                         not _prepare({**model, "prepare": []}, variant, files_dir, [ex], p)):
+                    p.say(f"warning: extra {ex['id']} is not ready; starting without it")
+                    extras_off.add(ex["id"])
+                    extras_on.discard(ex["id"])
+
     hw_data = hw.probe(files_dir)
     opts: dict = {"engine_dir": engine_dir, "extras_off": sorted(extras_off), "extras_on": sorted(extras_on)}
     for k in ("ctx", "kv", "card", "port"):
@@ -791,7 +922,11 @@ def cmd_run(args, p: _Prompt) -> int:
     port = cfg["port"]
     p.say(f"OpenAI base URL: http://127.0.0.1:{port}/v1   Anthropic base URL: http://127.0.0.1:{port}")
 
+    global _LAST_TUNED
+    _LAST_TUNED = cfg
     if args.dry_run:
+        for note in dry_notes:
+            p.say(note)
         p.say("")
         p.say(json.dumps(cfg, indent=2))
         return 0
@@ -821,6 +956,126 @@ def cmd_run(args, p: _Prompt) -> int:
     src = str(engines.default_src_dir())
     env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     _exec_serve(argv, env)
+    return 0
+
+
+# --- opencode -----------------------------------------------------------------------------------------------------------
+
+def opencode_config_path(env: dict | None = None) -> Path:
+    """OpenCode's global config: $OPENCODE_CONFIG, else ~/.config/opencode/opencode.json (same place on Windows:
+    %USERPROFILE%\\.config\\opencode)."""
+    env = os.environ if env is None else env
+    if env.get("OPENCODE_CONFIG"):
+        return Path(env["OPENCODE_CONFIG"]).expanduser()
+    base = env.get("XDG_CONFIG_HOME") if os.name != "nt" else None
+    return Path(base or (Path.home() / ".config")) / "opencode" / "opencode.json"
+
+
+def _strip_jsonc(text: str) -> str:
+    """Drop // and /* */ comments and trailing commas outside strings (opencode.json may be JSONC)."""
+    out, i, n, in_str = [], 0, len(text), False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1]); i += 2; continue
+            if ch == '"':
+                in_str = False
+            i += 1; continue
+        if ch == '"':
+            in_str = True; out.append(ch); i += 1; continue
+        if text.startswith("//", i):
+            j = text.find("\n", i); i = n if j < 0 else j; continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2); i = n if j < 0 else j + 2; continue
+        out.append(ch); i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def opencode_entry(model_name: str, port: int, ctx: int, output: int = 32768) -> dict:
+    return {"npm": "@ai-sdk/openai-compatible", "name": "Xolotl (local)",
+            "options": {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "xolotl"},
+            "models": {model_name: {"name": f"{model_name} (Xolotl, {ctx // 1024}K)",
+                                    "limit": {"context": int(ctx), "output": int(min(output, ctx // 2))}}}}
+
+
+def write_opencode(path: Path, model_name: str, port: int, ctx: int, make_default: bool = False) -> Path | None:
+    """Merge the Xolotl provider into OpenCode's config (other providers/settings kept; a .bak-xolotl copy first).
+    Returns the backup path (None when the file did not exist)."""
+    data: dict = {}
+    bak = None
+    if path.exists():
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(_strip_jsonc(raw)) if raw.strip() else {}
+        bak = path.with_name(path.name + ".bak-xolotl")
+        bak.write_text(raw, encoding="utf-8")
+    data.setdefault("$schema", "https://opencode.ai/config.json")
+    prov = data.setdefault("provider", {})
+    entry = opencode_entry(model_name, port, ctx)
+    old = prov.get("xolotl") or {}
+    models = dict(old.get("models") or {})
+    models.update(entry["models"])
+    entry["models"] = models
+    prov["xolotl"] = entry
+    if make_default:
+        data["model"] = f"xolotl/{model_name}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return bak
+
+
+def cmd_opencode(args, p: _Prompt) -> int:
+    """Add this model's local server to OpenCode as provider "xolotl" with the context the tuner picks right now."""
+    cfg_path = _run_config_path(args.id)
+    cfg = None
+    if not args.retune and cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except ValueError:
+            cfg = None
+    if cfg is None:      # tune now (same path as `xolotl run --dry-run`), quietly
+        buf = _Prompt(inp=None, out=open(os.devnull, "w"), yes=True)
+        ns = argparse.Namespace(id=args.id, ctx=None, kv=None, card=None, port=None, variant=None, models_dir=None,
+                                files_dir=None, engine_dir=None, engram=None, dry_run=True, no_extras=[])
+        global _LAST_TUNED
+        _LAST_TUNED = None
+        if cmd_run(ns, buf) != 0 or _LAST_TUNED is None:
+            p.say(f"error: could not tune {args.id} on this PC (try: xolotl run {args.id} --dry-run)")
+            return 1
+        cfg = _LAST_TUNED
+    a = cfg.get("args") or []
+    ctx = args.ctx
+    for flag in ("--max-context", "--ctx", "--context", "-c"):
+        if ctx is None and flag in a:
+            try:
+                ctx = int(a[a.index(flag) + 1])
+            except (ValueError, IndexError):
+                pass
+    ctx = int(ctx or 131072)
+    name = cfg.get("model_name") or args.id
+    port = int(cfg.get("port") or 8080)
+    path = Path(args.config).expanduser() if args.config else opencode_config_path()
+    try:
+        bak = write_opencode(path, name, port, ctx, make_default=args.default)
+    except (OSError, ValueError) as e:
+        p.say(f"error: cannot update {path}: {e}")
+        return 1
+    try:     # tell the user about other local servers already wired into OpenCode (LM Studio, Ollama, llama.cpp ...)
+        prov = json.loads(_strip_jsonc(path.read_text(encoding="utf-8"))).get("provider") or {}
+        local = [k for k, v in prov.items() if k != "xolotl" and isinstance(v, dict)
+                 and re.search(r"//(127\.0\.0\.1|localhost|0\.0\.0\.0)[:/]", str((v.get("options") or {}).get("baseURL", "")))]
+        if local:
+            p.say(f"OpenCode already has local provider(s): {', '.join(local)} (kept as they are)")
+    except (OSError, ValueError, AttributeError):
+        pass
+    p.say(f"OpenCode: provider 'xolotl' -> http://127.0.0.1:{port}/v1, model {name}, context {ctx:,} tokens ({path})")
+    if bak:
+        p.say(f"  previous config saved as {bak}")
+    p.say(f"  start the server first (xol-{args.id}), then pick 'xolotl/{name}' in OpenCode (/models)"
+          + ("; set as the default model" if args.default else ""))
     return 0
 
 
@@ -1104,6 +1359,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--variant", help="variant id (default: the model's default variant)")
     ps.add_argument("--models-dir", help="models folder (default: ~/.local/share/xolotl/models)")
     ps.add_argument("--yes", action="store_true", help="accept all defaults, no prompts (non-interactive)")
+    ps.add_argument("--no-scan", action="store_true", help="do not look for a copy of the model already on this PC")
     ps.add_argument("--no-download", action="store_true", help="skip downloading model files")
     ps.add_argument("--skip-build", action="store_true", help="skip building the engine")
     ps.add_argument("--force", action="store_true", help="overwrite a launcher xolotl did not write")
@@ -1157,6 +1413,13 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("--src", help="Xolotl source checkout (default: the installed checkout)")
     pu.add_argument("--dry-run", action="store_true", help="show what would happen only")
 
+    po = sub.add_parser("opencode", help="add the model's local server to OpenCode (provider 'xolotl', tuned context)")
+    po.add_argument("id", help="model id")
+    po.add_argument("--config", help="opencode.json path (default ~/.config/opencode/opencode.json or $OPENCODE_CONFIG)")
+    po.add_argument("--ctx", type=int, help="context to declare (default: what the tuner picks on this PC)")
+    po.add_argument("--default", action="store_true", help="also make it OpenCode's default model")
+    po.add_argument("--retune", action="store_true", help="tune now instead of reading the last run config")
+
     pw = sub.add_parser("wrap", help="write the xol-<id> launcher (and optional systemd user unit)")
     pw.add_argument("id", help="model id")
     pw.add_argument("--systemd", action="store_true", help="also write xolotl-<id>.service (not enabled)")
@@ -1193,7 +1456,7 @@ def main(argv: list[str] | None = None, *, inp=None, out=None) -> int:
     p = _Prompt(inp=inp, out=out, yes=yes)
     handlers = {
         "setup": cmd_setup, "list": cmd_list, "get": cmd_get, "build": cmd_build, "run": cmd_run,
-        "status": cmd_status, "stop": cmd_stop, "update": cmd_update, "wrap": cmd_wrap,
+        "status": cmd_status, "stop": cmd_stop, "update": cmd_update, "wrap": cmd_wrap, "opencode": cmd_opencode,
     }
     try:
         return handlers[args.cmd](args, p)

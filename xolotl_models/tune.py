@@ -779,13 +779,25 @@ def _rule_strata(r, t, per, opts):
     kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
     kvs = _preference(kv0, t, kv_explicit)
     kv_bytes_map = t["kv_bytes_per_token"]
-    weights = float(r["variant"]["weights_gb"])
+    variant = r["variant"]
+    weights = float(variant["weights_gb"])
     overhead = float(t.get("vram_overhead_gb", 0.7))
     ram_base = float(t.get("ram_base_gb", 12.0))
     resident_cap = int(per.get("kv_resident", t.get("kv_resident", 32768)))
     lines: list[str] = []
-    if free_ram is not None and ram_base + extras_ram > free_ram:
-        raise _NoFit(f"no: needs ~{ram_base + extras_ram:.0f} GB RAM free; this machine has {free_ram:.1f} GB free")
+    # The engine keeps every routed expert in a RAM arena and caches the hot ones on the GPU (--expert-cache auto), so
+    # RAM must hold the arena + the process + the K/V spill; a starved arena reads experts from disk every token
+    # (10x slower).  On a card too small for the whole core (12 GB class) only the dense part + a minimum expert cache
+    # must fit VRAM: "hybrid" (measured 20 Dec on an RTX 3060 + 31 GB RAM cap, 29 GB file: 33-53 tok/s, PCIe 3.0 x4).
+    arena = float(variant.get("arena_gib") or 0.0)
+    hybrid = bool(variant.get("dense_vram_gb")) and weights + overhead + extras_vram > free_vram
+    if hybrid:
+        weights = float(variant["dense_vram_gb"]) + float(t.get("min_expert_cache_gb", 2.0))
+    ram_fixed = ram_base + arena
+    if free_ram is not None and ram_fixed + extras_ram > free_ram:
+        raise _NoFit(f"no: needs ~{ram_fixed + extras_ram:.0f} GB RAM free ({arena:.1f} GiB expert arena + "
+                     f"{ram_base:.1f} GiB for the engine); this machine has {free_ram:.1f} GB free - close other programs "
+                     f"or pick a smaller variant")
     target = _round_ctx(min(ctx_max, int(desired)), step)
     floor = _min_ctx(opts, target)
 
@@ -799,7 +811,7 @@ def _rule_strata(r, t, per, opts):
             return False
         if free_ram is not None:
             host = (ctx - resident) * kv_bytes_map[kv] / GIB
-            if ram_base + extras_ram + host > free_ram:
+            if ram_fixed + extras_ram + host > free_ram:
                 return False
         return True
 
@@ -812,7 +824,7 @@ def _rule_strata(r, t, per, opts):
             raise _NoFit(
                 f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; the {layout} engine needs ~{vram_need:.1f} GB "
                 f"VRAM at the {_fmt_ctx(floor)} minimum context; free ~{max(0.0, vram_need - free_vram):.1f} GB or lower opts['min_ctx']")
-        ram_need = ram_base + extras_ram + (floor - res) * kb / GIB
+        ram_need = ram_fixed + extras_ram + (floor - res) * kb / GIB
         raise _NoFit(
             f"no: needs ~{ram_need:.1f} GB RAM free for the pinned K/V spill at the {_fmt_ctx(floor)} minimum context "
             f"(this machine has {'?' if free_ram is None else f'{free_ram:.1f} GB'} free); "
@@ -866,6 +878,11 @@ def _rule_strata(r, t, per, opts):
         cfg["model_name"] = "Qwen4-35B-A3B-Xolotl"
     if host > 0:
         lines.append(f"K/V: {resident // 1024}K cells in VRAM + {host // 1024}K streaming from pinned RAM (~{host * kv_bytes / GIB:.1f} GiB)")
+    if hybrid:
+        lines.append(f"hybrid: dense layers on the GPU, all experts in a {arena:.1f} GiB RAM arena, the hot ones cached in the "
+                     f"rest of the VRAM (decode depends on PCIe speed; keep other programs' RAM use low)")
+    elif arena:
+        lines.append(f"expert arena {arena:.1f} GiB of RAM")
     need_vram = weights + resident * kv_bytes / GIB + overhead + extras_vram
     return {"args": args, "env": env, "extra_config": cfg,
             "plan": {"ctx": ctx, "kv": kv, "kv_vram": resident if host > 0 else None},

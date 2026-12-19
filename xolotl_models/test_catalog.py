@@ -214,7 +214,7 @@ class CatalogFitTests(unittest.TestCase):
         self.assertEqual(rows["deepseek"]["verdict"], "no")
         self.assertIn("24 GB", rows["deepseek"]["reason"])
         self.assertEqual(rows["inkling"]["verdict"], "no")
-        self.assertEqual(rows["qwen4"]["verdict"], "no")
+        self.assertEqual(rows["qwen4"]["verdict"], "fits")   # hybrid since 20 Dec: experts in RAM, hot ones cached on the card
         self.assertEqual(catalog.default_pick(HW_3060, self.cat)["id"], "inkling-xqt")
 
     def test_4090_plus_3060_110gb(self):

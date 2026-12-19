@@ -68,11 +68,24 @@ an expert tier. The probe reads `nvidia-smi`, RAM and the target disk, and shows
 | Class | Cards | Models that fit |
 | --- | --- | --- |
 | `24` | one 20 GiB+ card (e.g. RTX 4090 24 GB) | Inkling, Inkling XQT, Qwen3.8-27B, Qwen3.8 Flash-Next, Qwen4, Qwen4 Rayn, LFM3, ERNIE, DeepSeek (with enough RAM) |
-| `12` | one 10-20 GiB card (e.g. RTX 3060 12 GB) | LFM3, Inkling XQT, Qwen4 Rayn |
+| `12` | one 10-20 GiB card (e.g. RTX 3060 / 4070 12 GB) | LFM3, Inkling XQT, Qwen4 XQ (hybrid, see below), Qwen4 Rayn |
 | `24+12` | a 24 GB card plus a 12 GB expert-tier card | DeepSeek-V4.1 (all variants), ERNIE, plus everything a single 24 GB card runs |
 
 DeepSeek-V4.1 and ERNIE keep the 12 GB card as an expert tier; models that want NVMe (DeepSeek, ERNIE, Qwen4,
 Qwen3.8 Flash-Next, Hy4) stream a table from SSD and warn if the models folder is not on an NVMe drive.
+
+**Models folder = the fastest drive.** Unless you pass `--models-dir` (or set `XOLOTL_MODELS_DIR`), setup and
+`xolotl get` put the models on the fastest local drive with room for them: NVMe first, then SATA SSD, then a hard disk
+(Linux: `/sys/block/*/queue/rotational` + the device name; Windows: the Storage cmdlets' BusType / MediaType). The
+system drive uses the per-user folder, any other drive `<drive>/Xolotl/models`.
+
+**Qwen4 XQ on a 12 GB card (hybrid).** The engine keeps every routed expert in a RAM arena and caches the hot ones on
+the GPU, so the 24 GB XQ file runs on a 12 GB card when the arena fits in RAM: the dense layers + K/V + an expert cache
+go on the card, the experts (~19.5 GiB for the 24 GB file, 23.7 GiB for the 29 GB file) live in RAM. The launcher cuts
+the context (and picks a cheaper KV type) before it would ever starve the arena: a starved arena reads experts from
+disk every token and runs ~10x slower. Rough guide for the 24 GB file: 32 GB of RAM with ~25 GB free gives ~256K,
+~27 GB free gives 512K; close browsers/downloads before starting for the most context. Measured on an RTX 3060
+(PCIe 3.0 x4) with a 31 GB RAM cap: 33-53 tok/s decode, ~490 tok/s prefill; a 4070 on PCIe 4.0 x16 is faster.
 
 ## Models
 
@@ -92,7 +105,7 @@ Generated from `xolotl_models/catalog.json` by `python3 -m xolotl_models list --
 | LFM3-Omni-2B XQ | `lfm3` | lfm3 | 0.9-1.8 GB | 24 GB, 12 GB, 24+12 GB | ready | 2B omni model (text + vision + audio + speech) with Q8_0 projector: tiny voice/ears helper and fast small chat; runs on any CUDA card (~3 GB VRAM at 128K, k8v4). |
 | Qwen3.8-27B Swift-1.5 XQ | `qwen3.8-27b` | dense | 14.2 GB | 24 GB, 24+12 GB | ready | Dense 27B (qwen35 hybrid attention, 3.82 bpw, MTP included, uncensored, 14.18 GB): 256K context + MTP + vision on one 24 GB card (--kv-resident spills K/V to pinned RAM before any ctx cut). |
 | Qwen3.8 Flash-Next Swift-1.5 XQ 45 GB | `qwen3.8-flash-next` | strata | 75.2 GB | 24 GB | ready | 125B MoE (6B active) as two GGUF shards + the pack-qfn45 engine pack: 256K native / 512K YaRN on one 24 GB card with ~50 GiB RAM; the 28.8 GB PLE table streams from NVMe. |
-| Qwen4-35B-A3B XQ | `qwen4` | strata | 36.3-51.2 GB | 24 GB | ready | 35B-A3B (qwen4exp) MoE with the PLE table read from NVMe: one 24 GB card, 512K context (1M native), MTP drafting, --abl-proj uncensor sidecar. |
+| Qwen4-35B-A3B XQ | `qwen4` | strata | 36.3-51.2 GB | 24 GB, 12 GB, 24+12 GB | ready | 35B-A3B (qwen4exp) MoE: one 24 GB card at 512K-1M context, or a 12 GB card with the experts in RAM (hybrid: hot experts cached on the GPU; 32 GB RAM fits ~400-500K context), DFlash2 drafting, PLE table read from NVMe, --abl-proj uncensor sidecar. |
 | Qwen4-35B-A3B XQT EXP Rayn | `qwen4-rayn` | strata | 22.5 GB | 24 GB, 12 GB, 24+12 GB | experimental | EXPERIMENTAL research file (not the recommended Qwen4 quant): XQ+XQT TQP3 mix, ~10 GB core on the GPU + ~7 GB experts; runs on 24 GB or streams on 12 GB. |
 | Muse Glimmer 1.5 30B XQ-EXL3 | `glimmer-1.5` | glimmer | - | - | in_progress | Muse Glimmer 1.5 30B dense XQ-EXL3 for xolotl-glimmer: repo is empty (README only, 19 Dec 2026) - nothing to download yet. |
 
@@ -118,6 +131,18 @@ Override per model (saved in `state.json` and used on later starts):
 
 Endpoints once running: OpenAI `http://127.0.0.1:<port>/v1`, Anthropic `http://127.0.0.1:<port>` (`POST /v1/messages`).
 
+**OpenCode:** `xolotl opencode <id>` adds the model to OpenCode's global config (`~/.config/opencode/opencode.json`,
+or `$OPENCODE_CONFIG`) as provider `xolotl` (`@ai-sdk/openai-compatible`, base URL above) with the context the
+launcher tunes on this PC as `limit.context`; other providers and settings are kept and the old file is saved as
+`opencode.json.bak-xolotl`. `--default` also makes it OpenCode's default model; `--ctx N` declares another context.
+Setup offers this step when OpenCode is installed. Start the server (`xol-<id>`), then pick `xolotl/<model>` in
+OpenCode's `/models`.
+
+**One-time prepare steps.** Some models need a file built from the download once: Qwen4's engine pack + tokenizer
+(`tools/iq_pack.py`) and the DFlash2 drafter pack (`tools/dflash2_pack.py`). Setup runs them after the engine build;
+every launch re-checks and builds whatever is missing (an install that predates a new extra catches up by itself,
+fetching the extra's files first).
+
 Optional systemd user unit (written, never enabled by xolotl):
 
 ```sh
@@ -133,6 +158,9 @@ edits where the model has them. The setup walkthrough shows each extra as a tick
 default - untick any you don't want"); untick by typing its number, Enter accepts. Turn one off from a launcher with
 `--no-<extra id>` (ids are listed in `xolotl_models/catalog.json` and the setup checklist, e.g. `--no-vision-mmproj`,
 `--no-mtp`, `--no-uncensor-lora`).
+
+Qwen4 (both files) gets RadixArk's DFlash2 drafter (Apache-2.0) as an extra: downloaded once, packed into the small
+~212 MB form, up to 8 drafted tokens with exact verification (RTX 3060: 48.9 -> 81.3 tok/s decode).
 
 Opt-in extras that start unticked: DeepSeek loop adapter and 2-bit shadow, Qwen3.8 WSP LoRA and looped edit, Qwen4
 Swift attention override.

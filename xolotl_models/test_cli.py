@@ -88,6 +88,8 @@ class CliBase(unittest.TestCase):
             "HOME": str(self.root / "home"),
             "XDG_CONFIG_HOME": str(self.root / "home" / ".config"),
             "XDG_DATA_HOME": str(self.root / "home" / ".local" / "share"),
+            "XOLOTL_NO_SCAN": "1",                                     # never look at the real machine's drives
+            "OPENCODE_CONFIG": str(self.root / "home" / ".config" / "opencode" / "opencode.json"),
             "XOLOTL_STATE_DIR": str(self.root / "state"),
             "XOLOTL_MODELS_DIR": str(self.root / "models"),
             "XOLOTL_BIN_DIR": str(self.bin_dir),

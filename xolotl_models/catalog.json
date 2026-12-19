@@ -1553,7 +1553,7 @@
    "license": "Apache-2.0",
    "status": "ready",
    "engine": "strata",
-   "about": "35B-A3B (qwen4exp) MoE with the PLE table read from NVMe: one 24 GB card, 512K context (1M native), MTP drafting, --abl-proj uncensor sidecar.",
+   "about": "35B-A3B (qwen4exp) MoE: one 24 GB card at 512K-1M context, or a 12 GB card with the experts in RAM (hybrid: hot experts cached on the GPU; 32 GB RAM fits ~400-500K context), DFlash2 drafting, PLE table read from NVMe, --abl-proj uncensor sidecar.",
    "variants": [
     {
      "id": "xq-24gb",
@@ -1566,15 +1566,20 @@
      "size_gb": 36.3,
      "weights_gb": 20.8,
      "needs": {
-      "vram_gb": 20,
-      "ram_gb": 32,
+      "vram_gb": 10,
+      "ram_gb": 30,
       "disk_gb": 37.0,
       "nvme": true
      },
      "classes": [
-      "24"
+      "24",
+      "12",
+      "24+12"
      ],
-     "notes": "36.3 GB file: the fastest 24 GB core (dense 3.13 GB + routed experts 21.66 GB) + PLE table streamed from disk. Pack it once: STRATA_GGUF_PY=<llama.cpp>/gguf-py python tools/iq_pack.py --gguf <file> --out pack --compat-bf16."
+     "notes": "36.3 GB file: the fastest 24 GB core (dense 3.13 GB + routed experts 21.66 GB) + PLE table streamed from disk. Pack it once: STRATA_GGUF_PY=<llama.cpp>/gguf-py python tools/iq_pack.py --gguf <file> --out pack --compat-bf16.",
+     "arena_gib": 19.5,
+     "arena_basis": "estimate: the 29 GB file's measured 23.69 GiB arena minus its +4.6 GB of Q8_0 layer 0-11 experts",
+     "dense_vram_gb": 3.6
     },
     {
      "id": "xq-29gb",
@@ -1587,15 +1592,20 @@
      "size_gb": 51.2,
      "weights_gb": 21.7,
      "needs": {
-      "vram_gb": 20,
-      "ram_gb": 32,
+      "vram_gb": 10,
+      "ram_gb": 30,
       "disk_gb": 52.0,
       "nvme": true
      },
      "classes": [
-      "24"
+      "24",
+      "12",
+      "24+12"
      ],
-     "notes": "51.2 GB file: adds Q8_0 layers 0-11 + PLE Q8_0 (+4.6 GB over the 24 GB file); Mal's wrapper default. Same pack step (tools/iq_pack.py)."
+     "notes": "51.2 GB file: adds Q8_0 layers 0-11 + PLE Q8_0 (+4.6 GB over the 24 GB file); Mal's wrapper default. Same pack step (tools/iq_pack.py).",
+     "arena_gib": 23.7,
+     "arena_basis": "measured 20 Dec (strata: 'the expert arena needs 23.69 GiB of RAM')",
+     "dense_vram_gb": 3.6
     }
    ],
    "extras": [
@@ -1661,6 +1671,67 @@
        "XOLOTL_TENSOR_OVERRIDE": "{dir}/Qwen4-35B-A3B-Swift-attn.override.gguf"
       }
      }
+    },
+    {
+     "id": "dflash2-drafter",
+     "label": "DFlash2 drafter",
+     "default": true,
+     "about": "RadixArk's DFlash2 drafter for Qwen4 (Apache-2.0, ~0.8 GB download) packed once into the small drafter (~212 MB: Q4 matrices + draft-vocab codebooks; exact verify, up to 8 drafted tokens). Measured: RTX 3060 12 GB decode 48.9 -> 81.3 tok/s, RTX 4090 ~213 -> 228-259 tok/s. The MTP layer stays loaded only as the fallback.",
+     "downloads": [
+      {
+       "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+       "subdir": "dflash2",
+       "files": [
+        "model.safetensors",
+        "config.json",
+        "LICENSE"
+       ]
+      },
+      {
+       "repo": "IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored",
+       "subdir": "dflash2",
+       "files": [
+        "mtp-rt/draft_vocab.bin"
+       ]
+      }
+     ],
+     "prepare": [
+      {
+       "id": "dflash2-pack",
+       "why": "pack the DFlash2 drafter (small form, ~1 min)",
+       "creates": "{dir}/dflash2/qwen4-dflash2-small.pack",
+       "cmd": [
+        "{python}",
+        "{src}/tools/dflash2_pack.py",
+        "{dir}/dflash2/model.safetensors",
+        "{dir}/dflash2/config.json",
+        "{dir}/dflash2/qwen4-dflash2-small.pack",
+        "--q4",
+        "--draft-vocab",
+        "{dir}/dflash2/mtp-rt/draft_vocab.bin"
+       ]
+      }
+     ],
+     "adds": {
+      "args": [
+       "--draft",
+       "dflash2",
+       "--draft-model",
+       "{dir}/dflash2/qwen4-dflash2-small.pack",
+       "--draft-q4",
+       "head",
+       "--draft-tap",
+       "block-input",
+       "--draft-conf",
+       "0.35"
+      ],
+      "env": {
+       "XOLOTL_DF2_RING": "2064"
+      }
+     },
+     "needs": {
+      "vram_gb": 0.35
+     }
     }
    ],
    "tuning": {
@@ -1688,21 +1759,47 @@
     },
     "fit_max_tokens": true,
     "reasoning_budget_tokens": 32000,
-    "ram_base_gb": 12.0,
+    "ram_base_gb": 3.5,
     "vram_overhead_gb": 0.7,
     "conversation_cache_mib": 8192,
     "expert_cache": "auto",
-    "spec": 4,
+    "spec": 8,
     "per_class": {
      "24": {
+      "ctx": 1048576,
+      "kv": "int8",
+      "kv_resident": 32768
+     },
+     "12": {
+      "kv": "int8",
+      "kv_resident": 32768
+     },
+     "24+12": {
       "ctx": 1048576,
       "kv": "int8",
       "kv_resident": 32768
      }
     },
     "tokenizer": "pack/tokenizer",
-    "tokenizer_note": "pack/tokenizer is built with tools/iq_pack.py; needs the pack folder next to the GGUF"
-   }
+    "tokenizer_note": "pack/tokenizer is built with tools/iq_pack.py; needs the pack folder next to the GGUF",
+    "min_expert_cache_gb": 2.0
+   },
+   "prepare": [
+    {
+     "id": "pack",
+     "why": "build the engine pack + tokenizer from the GGUF (one time, ~1-3 min)",
+     "creates": "{dir}/pack/tokenizer/chat_template.jinja",
+     "cmd": [
+      "{python}",
+      "{src}/tools/iq_pack.py",
+      "--gguf",
+      "{dir}/{model_file}",
+      "--out",
+      "{dir}/pack",
+      "--compat-bf16"
+     ]
+    }
+   ]
   },
   {
    "id": "qwen4-rayn",
@@ -1726,7 +1823,7 @@
       "vram_gb": 10,
       "ram_gb": 24,
       "disk_gb": 28,
-      "nvme": false
+      "nvme": true
      },
      "classes": [
       "24",
@@ -1749,6 +1846,67 @@
       "env": {
        "XOLOTL_LORA_STACK": "{dir}/Qwen4-35B-A3B-XQT-Rayn-heal-r16.lst"
       }
+     }
+    },
+    {
+     "id": "dflash2-drafter",
+     "label": "DFlash2 drafter",
+     "default": true,
+     "about": "RadixArk's DFlash2 drafter for Qwen4 (Apache-2.0, ~0.8 GB download) packed once into the small drafter (~212 MB: Q4 matrices + draft-vocab codebooks; exact verify, up to 8 drafted tokens). Measured: RTX 3060 12 GB decode 48.9 -> 81.3 tok/s, RTX 4090 ~213 -> 228-259 tok/s. The MTP layer stays loaded only as the fallback.",
+     "downloads": [
+      {
+       "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+       "subdir": "dflash2",
+       "files": [
+        "model.safetensors",
+        "config.json",
+        "LICENSE"
+       ]
+      },
+      {
+       "repo": "IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored",
+       "subdir": "dflash2",
+       "files": [
+        "mtp-rt/draft_vocab.bin"
+       ]
+      }
+     ],
+     "prepare": [
+      {
+       "id": "dflash2-pack",
+       "why": "pack the DFlash2 drafter (small form, ~1 min)",
+       "creates": "{dir}/dflash2/qwen4-dflash2-small.pack",
+       "cmd": [
+        "{python}",
+        "{src}/tools/dflash2_pack.py",
+        "{dir}/dflash2/model.safetensors",
+        "{dir}/dflash2/config.json",
+        "{dir}/dflash2/qwen4-dflash2-small.pack",
+        "--q4",
+        "--draft-vocab",
+        "{dir}/dflash2/mtp-rt/draft_vocab.bin"
+       ]
+      }
+     ],
+     "adds": {
+      "args": [
+       "--draft",
+       "dflash2",
+       "--draft-model",
+       "{dir}/dflash2/qwen4-dflash2-small.pack",
+       "--draft-q4",
+       "head",
+       "--draft-tap",
+       "block-input",
+       "--draft-conf",
+       "0.35"
+      ],
+      "env": {
+       "XOLOTL_DF2_RING": "2064"
+      }
+     },
+     "needs": {
+      "vram_gb": 0.35
      }
     }
    ],
@@ -1797,8 +1955,25 @@
       "kv_resident": 32768
      }
     },
-    "tokenizer": "pack/tokenizer"
-   }
+    "tokenizer": "pack/tokenizer",
+    "spec": 8
+   },
+   "prepare": [
+    {
+     "id": "pack",
+     "why": "build the engine pack + tokenizer from the GGUF (one time, ~1-3 min)",
+     "creates": "{dir}/pack/tokenizer/chat_template.jinja",
+     "cmd": [
+      "{python}",
+      "{src}/tools/iq_pack.py",
+      "--gguf",
+      "{dir}/{model_file}",
+      "--out",
+      "{dir}/pack",
+      "--compat-bf16"
+     ]
+    }
+   ]
   },
   {
    "id": "glimmer-1.5",

@@ -287,6 +287,118 @@ def disk_for(path: str | os.PathLike | None = None) -> dict | None:
     }
 
 
+# --- picking the models folder ----------------------------------------------------------------------------------------
+
+_SKIP_MNT = ("/boot", "/snap", "/proc", "/sys", "/dev", "/run", "/var/lib/docker", "/var/snap")
+
+
+def _sys_block(dev: str) -> str | None:
+    """The /sys/block name of a partition device: nvme0n1p2 -> nvme0n1, sda3 -> sda."""
+    base = os.path.basename(os.path.realpath(dev))
+    for cand in (base, base.rstrip("0123456789").rstrip("p") if base.startswith(("nvme", "mmcblk")) else base.rstrip("0123456789")):
+        if os.path.isdir(f"/sys/block/{cand}"):
+            return cand
+    return None
+
+
+def _rotational(dev: str) -> bool | None:
+    blk = _sys_block(dev)
+    if not blk:
+        return None
+    try:
+        return Path(f"/sys/block/{blk}/queue/rotational").read_text().strip() == "1"
+    except OSError:
+        return None
+
+
+def _windows_drives() -> list[dict]:
+    """Fixed drives with bus/media type (PowerShell Storage cmdlets).  [] when PowerShell is unavailable."""
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | ForEach-Object {"
+          " $p = Get-Partition -DriveLetter $_.DriveLetter; $d = Get-Disk -Number $p.DiskNumber;"
+          " $pd = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq [string]$d.Number };"
+          " [pscustomobject]@{L=[string]$_.DriveLetter; Free=[int64]$_.SizeRemaining; Size=[int64]$_.Size;"
+          " Bus=[string]$d.BusType; Media=[string]$pd.MediaType} } | ConvertTo-Json -Compress")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=30).stdout
+        import json as _json
+        data = _json.loads(out) if out.strip() else []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    res = []
+    for d in data:
+        bus, media = (d.get("Bus") or "").lower(), (d.get("Media") or "").lower()
+        kind = "nvme" if bus == "nvme" else ("ssd" if media == "ssd" else ("hdd" if media == "hdd" else
+                                                                            ("usb" if bus == "usb" else "unknown")))
+        res.append({"root": f"{d.get('L')}:\\", "free_gb": _round2((d.get("Free") or 0) / GIB),
+                    "total_gb": _round2((d.get("Size") or 0) / GIB), "kind": kind})
+    return res
+
+
+def _linux_drives() -> list[dict]:
+    res, seen = [], set()
+    for mnt, src in _mounts():
+        if not src.startswith("/dev/") or src.startswith("/dev/loop") or mnt.startswith(_SKIP_MNT):
+            continue
+        real = os.path.realpath(src)
+        if real in seen:
+            continue
+        seen.add(real)
+        try:
+            u = shutil.disk_usage(mnt)
+        except OSError:
+            continue
+        dev = os.path.basename(real)
+        rot = _rotational(real)
+        kind = "nvme" if dev.startswith("nvme") else ("hdd" if rot else ("ssd" if rot is False else "unknown"))
+        res.append({"root": mnt, "free_gb": _round2(u.free / GIB), "total_gb": _round2(u.total / GIB), "kind": kind})
+    return res
+
+
+_KIND_RANK = {"nvme": 0, "ssd": 1, "unknown": 2, "hdd": 3, "usb": 4}
+
+
+def drives() -> list[dict]:
+    """Every local fixed drive: {root, free_gb, total_gb, kind: nvme|ssd|hdd|usb|unknown}, fastest kind first, then the
+    most free space."""
+    ds = _windows_drives() if platform.system().lower() == "windows" else _linux_drives()
+    return sorted(ds, key=lambda d: (_KIND_RANK.get(d["kind"], 2), -(d["free_gb"] or 0)))
+
+
+def models_dir_on(root: str, home: str | None = None, appdata: str | None = None) -> str:
+    """Where the models folder goes on a drive: the per-user default on the system drive, <root>/Xolotl/models elsewhere."""
+    home = home or str(Path.home())
+    if platform.system().lower() == "windows":
+        sysdrive = (os.environ.get("SystemDrive") or "C:").rstrip("\\") + "\\"
+        if root.lower() == sysdrive.lower():
+            return str(Path(appdata or os.environ.get("LOCALAPPDATA") or str(Path(home) / "AppData" / "Local")) / "Xolotl" / "models")
+        return str(Path(root) / "Xolotl" / "models")
+    if root == "/" or home.startswith(root.rstrip("/") + "/"):
+        return str(Path(os.environ.get("XDG_DATA_HOME") or Path(home) / ".local" / "share") / "xolotl" / "models")
+    return str(Path(root) / "Xolotl" / "models")
+
+
+def _writable(path: str) -> bool:
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return os.access(str(p), os.W_OK)
+
+
+def pick_models_dir(need_gb: float = 60.0) -> dict | None:
+    """The fastest local drive with room for `need_gb` (+10 % headroom) that this user can write to:
+    {"dir", "root", "kind", "free_gb"}, or None (then the caller keeps its per-user default)."""
+    for d in drives():
+        if (d["free_gb"] or 0) < need_gb * 1.1:
+            continue
+        target = models_dir_on(d["root"])
+        if _writable(target):
+            return {"dir": target, "root": d["root"], "kind": d["kind"], "free_gb": d["free_gb"]}
+    return None
+
+
 # --- probe -------------------------------------------------------------------------------------------------------------
 
 def probe(path: str | os.PathLike | None = None) -> dict:
