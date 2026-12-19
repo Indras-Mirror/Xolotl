@@ -182,8 +182,10 @@ def strata(m: dict, out: list, lab: str):
     for state in ("idle", "reading", "generating"):
         slots = live.get("slots")
         if isinstance(slots, list) and slots:
+            # StrataEngine.slots_view() calls generating slots "decoding". Keep the existing Prometheus label.
+            names = ("generating", "decoding") if state == "generating" else (state,)
             metric("live_slots", "gauge", "The batch slots in each state (live.slots).",
-                   sum(1 for x in slots if isinstance(x, dict) and x.get("state") == state), f',state="{state}"')
+                   sum(1 for x in slots if isinstance(x, dict) and x.get("state") in names), f',state="{state}"')
     metric("engine_max_context", "gauge", "The engine's context (engine.max_context).", eng.get("max_context"))
     metric("totals_prompt_seconds_total", "counter", "Time spent reading prompts (totals.prompt_ms).",
            round(_num(totals.get("prompt_ms"), 0) / 1000, 3))
