@@ -364,6 +364,94 @@ class TestFetch(FetchTestBase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(len(self.fake.requests_for("once.bin")), 1)
 
+    def test_skip_verified_joined_file_skips_parts(self):
+        p1, p2, p3 = b"1" * 20_000, b"2" * 20_000, b"3" * 10_000
+        parts = ("m.gguf.part-01-of-03", "m.gguf.part-02-of-03", "m.gguf.part-03-of-03")
+        for name, data in zip(parts, (p1, p2, p3)):
+            self.fake.add(name, data)
+        whole = p1 + p2 + p3
+        sums = "\n".join([
+            f"{_sha(p1)}  {parts[0]}",
+            f"{_sha(p2)}  {parts[1]}",
+            f"{_sha(p3)}  {parts[2]}",
+            f"{_sha(whole)}  m.gguf",
+        ]).encode()
+        self.fake.add("SHA256SUMS", sums, lfs=False)
+        extra = b"e" * 4_096
+        self.fake.add("extra.bin", extra)
+
+        pl = fetch.plan(self.fake.repo, ["m.gguf"], self.dest)
+        fetch.fetch(pl, workers=2)
+        self.assertEqual((self.dest / "m.gguf").read_bytes(), whole)
+        for part in parts:
+            self.assertEqual(len(self.fake.requests_for(part)), 1)
+            self.assertFalse((self.dest / part).exists())
+
+        # Re-run must skip all parts without re-hashing or recreating orphan part files.
+        orig = fetch._sha256_file
+
+        def boom(path):
+            raise AssertionError(f"re-hashed verified joined file {path}")
+
+        fetch._sha256_file = boom
+        try:
+            events = []
+            fetch.fetch(pl, progress=events.append)
+        finally:
+            fetch._sha256_file = orig
+        for part in parts:
+            self.assertEqual(len(self.fake.requests_for(part)), 1, f"{part} should not be re-downloaded")
+            self.assertFalse((self.dest / part).exists(), f"{part} should not be left orphaned")
+        self.assertIn("done", [e["event"] for e in events if e["path"] == "m.gguf"])
+        session = json.loads((self.dest / ".xolotl-fetch.json").read_text())
+        self.assertIn("m.gguf", session)
+        for part in parts:
+            self.assertNotIn(part, session)
+
+        # mtime change invalidates the session record -> re-hash joined file once, still skip parts,
+        # while downloading any remaining files in the plan.
+        st = (self.dest / "m.gguf").stat()
+        os.utime(self.dest / "m.gguf", (st.st_atime, st.st_mtime + 100))
+        pl2 = fetch.plan(self.fake.repo, ["m.gguf", "extra.bin"], self.dest)
+        calls = []
+        fetch._sha256_file = lambda p: (calls.append(p), orig(p))[1]
+        try:
+            fetch.fetch(pl2)
+        finally:
+            fetch._sha256_file = orig
+        self.assertEqual(calls, [self.dest / "m.gguf"])
+        for part in parts:
+            self.assertEqual(len(self.fake.requests_for(part)), 1)
+            self.assertFalse((self.dest / part).exists())
+        self.assertEqual((self.dest / "extra.bin").read_bytes(), extra)
+
+    def test_corrupt_joined_file_redownloads_parts(self):
+        p1, p2 = b"a" * 5_000, b"b" * 5_000
+        parts = ("c.gguf.part-01-of-02", "c.gguf.part-02-of-02")
+        for name, data in zip(parts, (p1, p2)):
+            self.fake.add(name, data)
+        whole = p1 + p2
+        sums = f"{_sha(p1)}  {parts[0]}\n{_sha(p2)}  {parts[1]}\n{_sha(whole)}  c.gguf\n".encode()
+        self.fake.add("SHA256SUMS", sums, lfs=False)
+
+        pl = fetch.plan(self.fake.repo, ["c.gguf"], self.dest)
+        fetch.fetch(pl)
+        self.assertEqual((self.dest / "c.gguf").read_bytes(), whole)
+
+        # Corrupt the joined file (same length, different content and mtime) -> must re-download and rejoin.
+        bad = bytearray(whole)
+        bad[0] ^= 0xFF
+        target = self.dest / "c.gguf"
+        st = target.stat()
+        target.write_bytes(bytes(bad))
+        os.utime(target, (st.st_atime, st.st_mtime + 100))
+
+        fetch.fetch(pl)
+        self.assertEqual(target.read_bytes(), whole)
+        for part in parts:
+            self.assertEqual(len(self.fake.requests_for(part)), 2)
+            self.assertFalse((self.dest / part).exists())
+
     def test_dry_run_disk_check_failure(self):
         self.fake.add("big.bin", b"x" * 10_000)
         pl = fetch.plan(self.fake.repo, ["big.bin"], self.dest)

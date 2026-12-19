@@ -649,6 +649,7 @@ def fetch(pl: Plan, workers: int = 4, conns_per_file: int = 1, progress=None, ke
     skip_download: set[str] = set()
     for j in pl.joins:
         if _skip_or_clean(dest, sess, j.path, j.size, j.sha256):
+            skip_download.update(j.parts)
             reporter.emit("done", j.path, j.size or 0, j.size or 0)
             continue
         inc_join = dest / (j.path + ".incomplete-join")
