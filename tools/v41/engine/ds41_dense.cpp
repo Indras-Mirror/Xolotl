@@ -5110,8 +5110,16 @@ bool Ds41Dense::begin_continued(const int * tids, int n, int pos0) {
     im.pos0 = pos0;
     im.n = n;
     im.batch = 0;
+    im.rows_mode = false;
+    im.set_loop_pass(0);   // --loop-adapter: as begin()
     im.span_cap.clear();
-    return im.upload_inputs(tids, n, pos0);
+    if (!im.upload_inputs(tids, n, pos0)) return false;
+    // #210: a continued pass (a pipeline stage > 0 after the handoff) ranks over the same visible compressed rows as
+    // begin()'s pass.  begin() sets pass_cap; without it the stage kept a stale cap (0 after load, or whatever its
+    // last layer-major span left), so its compressed attention was skipped or truncated and the split diverged from
+    // the single-stage model on the first one-token / small-m step (STRATA_DUMP_MAIN, DSpark's pass_v seed).
+    span_pass_caps(im, pos0, n, im.pass_cap);
+    return true;
 }
 
 bool Ds41Dense::begin_batch_continued(const int * tids, int B, int pos0) {
