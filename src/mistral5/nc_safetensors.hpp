@@ -1,7 +1,7 @@
 // engine/src/nemochonk/nc_safetensors.hpp - Fast multi-shard safetensors reader reusing Strata safetensors_lite.hpp.
 #pragma once
 
-#include "../image/vae/safetensors_lite.hpp"
+#include "support/image/vae/safetensors_lite.hpp"
 
 #include <algorithm>
 #include <climits>

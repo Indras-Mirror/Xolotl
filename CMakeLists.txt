@@ -3334,14 +3334,17 @@ if(CMAKE_CUDA_COMPILER_LOADED)
   target_include_directories(exl3_gemv_check PRIVATE include)
 endif()
 
-# ---- NemoChonk (Mistral 5 Nano 95B-A7B): vendored Strata engine in third_party/nemochonk ----
-# Off by default so the main build is unchanged.  Builds xolotl-nemochonk (upstream strata-nemochonk: HF safetensors
-# or GGUF dir, CLI/--bench/--serve/OpenAI HTTP), xolotl-ncx (upstream ncx: .strata v3.1 pack runtime) and the
-# upstream unit tests.  NVIDIA CUDA only (the vendored tree has no HIP/SYCL/Metal); see third_party/nemochonk/README.md.
-option(XOLOTL_BUILD_NEMOCHONK "Build xolotl-nemochonk / xolotl-ncx: vendored Strata NemoChonk engine (Mistral 5 Nano, CUDA)" OFF)
-if(XOLOTL_BUILD_NEMOCHONK)
-  if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906)
-    message(FATAL_ERROR "XOLOTL_BUILD_NEMOCHONK needs native NVIDIA CUDA: -DSTRATA_ENABLE_CUDA=ON with HIP off")
+# ---- Mistral 5 (NemoChonk Nano-95B-A7B / Flash-422B-A24B): Xolotl's Mistral engine in src/mistral5 ----
+# xolotl-mistral reads HF safetensors (or GGUF) directly, MTP from the same files; xolotl-mistral-fast is the .strata pack
+# runtime.  NVIDIA CUDA only (no HIP/SYCL/Metal lane).  ON for native CUDA builds; -DXOLOTL_BUILD_MISTRAL=OFF skips it.
+set(_xolotl_mistral_default OFF)
+if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+  set(_xolotl_mistral_default ON)
+endif()
+option(XOLOTL_BUILD_MISTRAL "Build xolotl-mistral / xolotl-mistral-fast: Xolotl's Mistral 5 NemoChonk engine (CUDA)" ${_xolotl_mistral_default})
+if(XOLOTL_BUILD_MISTRAL)
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+    message(FATAL_ERROR "XOLOTL_BUILD_MISTRAL needs native NVIDIA CUDA: -DSTRATA_ENABLE_CUDA=ON with HIP off")
   endif()
-  add_subdirectory(third_party/nemochonk)
+  add_subdirectory(src/mistral5)
 endif()

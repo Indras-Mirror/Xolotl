@@ -2574,7 +2574,7 @@ int main(int argc, char** argv) {
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
-        std::printf("strata-nemochonk %s (ncx runtime, NemoChonk .strata v3.1, CUDA)\n", NCX_VERSION);
+        std::printf("xolotl-mistral-fast %s (Mistral 5 NemoChonk .strata v3.1 pack runtime, CUDA)\n", NCX_VERSION);
         return 0;
     }
     int arg_start = 2;

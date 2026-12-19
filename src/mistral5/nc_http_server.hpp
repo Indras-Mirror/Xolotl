@@ -1,4 +1,4 @@
-// engine/src/nemochonk/nc_http_server.hpp - Lightweight cross-platform OpenAI-compatible HTTP+SSE server for strata-nemochonk.
+// src/mistral5/nc_http_server.hpp - Lightweight cross-platform OpenAI-compatible HTTP+SSE server for xolotl-mistral.
 // Connects directly to Strata Web UI (app/host openai-chat provider), strata bench, and any OpenAI client with zero third-party deps.
 #pragma once
 
@@ -780,7 +780,7 @@ inline int run_openai_http_server(NcEngine& eng,
         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
             std::ostringstream oss;
             oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_id)
-                << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
+                << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"xolotl\"}]}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
             nc_close_sock(cli);
             continue;

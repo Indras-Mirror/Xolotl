@@ -1,4 +1,5 @@
-// engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
+// src/mistral5/nc_main.cpp - `xolotl-mistral`: Xolotl's Mistral 5 engine (NemoChonk Nano-95B / Flash-422B) - CLI, benchmark
+// runner and --serve protocol.  Derived from Strata's NemoChonk engine (MIT, see LICENSE and NOTICE.md beside this file).
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
 #include "nc_tekken.hpp"
@@ -96,15 +97,15 @@ int sample_logits(const std::vector<float>& logits, float temp, float top_p, flo
 
 void print_usage() {
     std::fprintf(stderr,
-        "strata-nemochonk %s - Native Strata engine for Mistral 5 NemoChonk (Nano-95B & Flash-422B)\n\n"
+        "xolotl-mistral %s - Xolotl engine for Mistral 5 (NemoChonk Nano-95B & Flash-422B)\n\n"
         "Usage:\n"
-        "  strata-nemochonk --info --model DIR\n"
-        "  strata-nemochonk --model DIR (--chat TEXT | --prompt TEXT | --ids 1,2,3) [--gen N] [options]\n"
-        "  strata-nemochonk --model DIR --bench [--pp 512,2048,4096] [--tg 128] [--repeats 1] [options]\n"
-        "  strata-nemochonk --model DIR --serve [options]\n"
-        "  strata-nemochonk --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
+        "  xolotl-mistral --info --model DIR\n"
+        "  xolotl-mistral --model DIR (--chat TEXT | --prompt TEXT | --ids 1,2,3) [--gen N] [options]\n"
+        "  xolotl-mistral --model DIR --bench [--pp 512,2048,4096] [--tg 128] [--repeats 1] [options]\n"
+        "  xolotl-mistral --model DIR --serve [options]\n"
+        "  xolotl-mistral --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
         "Options:\n"
-        "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected, native Strata)\n"
+        "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
@@ -152,8 +153,8 @@ void print_usage() {
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
         "  --repeats N            Benchmark repeats (default: 1)\n"
-        "  --serve                Run Strata engine line protocol (stdin/stdout)\n"
-        "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (Strata Web UI & bench)\n"
+        "  --serve                Run the Xolotl engine line protocol (stdin/stdout, serve/server.py)\n"
+        "  --port N               Run OpenAI-compatible HTTP+SSE server on port N (web UI & bench)\n"
         "  --host ADDR            Bind address for --port server (default: 127.0.0.1)\n"
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
         "  --version              Print version\n",
@@ -188,7 +189,7 @@ int run_info(const std::string& model_dir) {
     }
     std::printf("architecture:       MistralLarge5 / NemoChonk\n");
     std::printf("format:             %s (%zu shard(s), %zu tensors)\n",
-                is_gguf ? "Native GGUF (native Strata)" : "Safetensors", n_shards, n_tensors);
+                is_gguf ? "Native GGUF" : "Safetensors", n_shards, n_tensors);
     std::printf("sublayers:          %d -> %d fused blocks (%d GDP, %d DSA, %d MoE, %d Dense)\n",
                 cfg.n_sublayers, cfg.num_blocks(), cfg.num_gdp_layers, cfg.num_dsa_layers,
                 cfg.num_moe_layers, cfg.num_dense_layers);
@@ -213,7 +214,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
+    std::printf("INFO engine=xolotl-mistral-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
                 "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
@@ -752,7 +753,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
-        else if (a == "--version") { std::printf("strata-nemochonk %s\n", NEMOCHONK_VERSION); return 0; }
+        else if (a == "--version") { std::printf("xolotl-mistral %s\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
