@@ -189,6 +189,23 @@ struct Model {
     std::vector<uint8_t> host_state;
     bool parked = false;
     struct Dflash* dft = nullptr;      // --dflash: the block drafter whose K/V each forward pass fills (nullptr = none)
+    // --abl-proj FILE[:SCALE] (the strata ABLQ/ABL2/ABL3/ABL4 sidecar): y -= s Q (Q^T y) on the attention output (site 0)
+    // and the FFN output (site 1) of each layer, after their post norms and before the residual add.  Off = no node.
+    struct Abl {
+        bool on = false;
+        int E = 0, k = 0;
+        ggml_context* ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;   // a few MiB in VRAM; kept across park (too small to matter)
+        std::vector<ggml_tensor*> qa, qb;      // per layer: [E, k] (Q^T y) and [k, E] (Q t); nullptr = layer off
+        std::vector<ggml_tensor*> m0, m1;      // ABL4: per layer [k, k] (t = M c), else nullptr
+        std::vector<float> s0, s1;             // per layer strengths (site 0 / site 1); ABL4: 1 (M carries the scale)
+        std::string summary;
+    } abl;
+    // --abl-capture: the residual reads of the LAST row of every forward pass, [n_layer][2][n_embd] float32:
+    // slot 0 = the input of layer l (the attention read), slot 1 = after the attention add (the FFN read), the layout of
+    // strata --abl-capture / llama.cpp tools/abl-capture that the ABL2 fitters read
+    bool cap_on = false;
+    std::vector<float> cap;
 #ifdef GLIMMER_HAVE_X3
     std::unique_ptr<Ds41Exl3Dense> x3; // EXL3 projections (see the header); blobs in x3buf (freed on park, re-read on unpark)
     ggml_context* x3_ctx = nullptr;
@@ -484,6 +501,7 @@ struct Step {
     ggml_cgraph* gf = nullptr;
     ggml_tensor *tokens = nullptr, *pos = nullptr, *mask_full = nullptr, *mask_swa = nullptr, *out_ids = nullptr, *logits = nullptr;
     ggml_tensor *media = nullptr, *media_sel = nullptr;   // image rows from the encoder, and where they go
+    std::vector<ggml_tensor*> cap;     // --abl-capture: 2 per layer, [n_embd] copies of the last row
     int64_t n_kv_full = 0;
     int64_t n_kv_swa = 0;      // sliding layers read ring cells [0, n_kv_swa): the used ones, padded to 256 (llama.cpp's n_kv)
 };
@@ -518,6 +536,118 @@ void dflash_inject(ggml_context* c, ggml_cgraph* gf, const Dflash& d, const std:
         ring_store(c, gf, k, y.k_cache, d.ring, p0, T);
         ring_store(c, gf, v, y.v_cache, d.ring, p0, T);
     }
+}
+
+// --abl-proj on one block output x [E, T]: x - s Q (Q^T x)  (ABL4: x - Q M (Q^T x))
+ggml_tensor* abl_apply(ggml_context* c, const Model& m, ggml_tensor* x, int l, int site) {
+    const Model::Abl& a = m.abl;
+    if (!a.on || l >= (int) a.qa.size() || !a.qa[l]) return x;
+    const float sl = site ? a.s1[l] : a.s0[l];
+    ggml_tensor* M = site ? a.m1[l] : a.m0[l];
+    if (sl == 0.0f && !M) return x;
+    ggml_tensor* t = ggml_mul_mat(c, a.qa[l], x);                  // [k, T] = Q^T x
+    if (M) t = ggml_mul_mat(c, M, t);                              // M c
+    ggml_tensor* d = ggml_mul_mat(c, a.qb[l], t);                  // [E, T] = Q t
+    if (!M) d = ggml_scale(c, d, sl);
+    return ggml_sub(c, x, d);
+}
+
+// --abl-capture: a contiguous copy of the last column of x [E, n] (an output of the graph)
+void cap_push(ggml_context* c, ggml_cgraph* gf, Step& s, ggml_tensor* x) {
+    ggml_tensor* v = ggml_view_1d(c, x, x->ne[0], (size_t) (x->ne[1] - 1) * x->nb[1]);
+    ggml_tensor* o = ggml_cont(c, v);
+    ggml_set_output(o);
+    ggml_build_forward_expand(gf, o);
+    s.cap.push_back(o);
+}
+
+// load the strata ABL sidecar (abl_proj.cu's reader, same formats and meaning) into per-layer VRAM tensors
+void abl_load(Model& m, const std::string& spec) {
+    std::string path = spec;
+    float scale = 1.0f;
+    const size_t cpos = spec.rfind(':');
+    if (cpos != std::string::npos && cpos + 1 < spec.size()) {
+        char* end = nullptr;
+        const float v = std::strtof(spec.c_str() + cpos + 1, &end);
+        if (end && *end == '\0') { scale = v; path = spec.substr(0, cpos); }
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) die("--abl-proj: cannot open " + path);
+    char magic[4];
+    int32_t E = 0, k = 0, nl = 0;
+    f.read(magic, 4); f.read((char*) &E, 4);
+    const int L = m.hp.n_layer;
+    if (!f || E != m.hp.n_embd) die("--abl-proj: " + path + ": n_embd " + std::to_string(E) + " != model " + std::to_string(m.hp.n_embd));
+    std::vector<float> q;                       // [nl][E][k]
+    std::vector<float> mm;                      // ABL4 [nl][2][k][k]
+    std::vector<int> kl;
+    std::vector<float> s0, s1;
+    const bool v4 = std::memcmp(magic, "ABL4", 4) == 0;
+    if (std::memcmp(magic, "ABLQ", 4) == 0) {
+        f.read((char*) &k, 4);
+        if (!f || k < 1 || k > 8) die("--abl-proj: bad ABLQ header in " + path);
+        std::vector<float> one((size_t) E * k);
+        f.read((char*) one.data(), (std::streamsize) (one.size() * sizeof(float)));
+        nl = L;
+        for (int l = 0; l < L; ++l) { q.insert(q.end(), one.begin(), one.end()); kl.push_back(k); s0.push_back(scale); s1.push_back(scale); }
+    } else if (std::memcmp(magic, "ABL2", 4) == 0 || std::memcmp(magic, "ABL3", 4) == 0 || v4) {
+        const bool v3 = magic[3] == '3';
+        f.read((char*) &nl, 4); f.read((char*) &k, 4);
+        if (!f || k < 1 || k > 8 || nl < 1 || nl > 4096) die("--abl-proj: bad header in " + path);
+        q.assign((size_t) nl * E * k, 0.0f);
+        if (v4) mm.assign((size_t) nl * 2 * k * k, 0.0f);
+        for (int l = 0; l < nl; ++l) {
+            int32_t kk = 0; float a = 0.0f, b = 0.0f;
+            f.read((char*) &kk, 4);
+            if (v4) {
+                f.read((char*) (mm.data() + (size_t) l * 2 * k * k), (std::streamsize) ((size_t) 2 * k * k * sizeof(float)));
+                for (int i = 0; i < 2 * k * k; ++i) mm[(size_t) l * 2 * k * k + i] *= scale;
+                a = b = kk > 0 ? 1.0f : 0.0f;
+            } else {
+                f.read((char*) &a, 4);
+                if (v3) f.read((char*) &b, 4); else b = a;
+                a *= scale; b *= scale;
+            }
+            f.read((char*) (q.data() + (size_t) l * E * k), (std::streamsize) ((size_t) E * k * sizeof(float)));
+            if (!f || kk < 0 || kk > k) die("--abl-proj: bad layer record " + std::to_string(l) + " in " + path);
+            kl.push_back(kk); s0.push_back(a); s1.push_back(b);
+        }
+    } else die("--abl-proj: " + path + " is not an ABLQ/ABL2/ABL3/ABL4 file");
+    if (nl != L) std::fprintf(stderr, "xolotl-glimmer: --abl-proj: %s has %d layers, the model %d (extra layers ignored, missing ones off)\n",
+                              path.c_str(), nl, L);
+    Model::Abl& A = m.abl;
+    A.E = E; A.k = k;
+    A.qa.assign(L, nullptr); A.qb.assign(L, nullptr); A.m0.assign(L, nullptr); A.m1.assign(L, nullptr);
+    A.s0.assign(L, 0.0f); A.s1.assign(L, 0.0f);
+    ggml_init_params ip{(size_t) (4 * L + 4) * ggml_tensor_overhead(), nullptr, true};
+    A.ctx = ggml_init(ip);
+    int active = 0;
+    for (int l = 0; l < std::min(L, nl); ++l) {
+        if (kl[l] <= 0 || (!v4 && s0[l] == 0.0f && s1[l] == 0.0f)) continue;
+        A.qa[l] = ggml_new_tensor_2d(A.ctx, GGML_TYPE_F32, E, k);
+        A.qb[l] = ggml_new_tensor_2d(A.ctx, GGML_TYPE_F32, k, E);
+        if (v4) { A.m0[l] = ggml_new_tensor_2d(A.ctx, GGML_TYPE_F32, k, k); A.m1[l] = ggml_new_tensor_2d(A.ctx, GGML_TYPE_F32, k, k); }
+        A.s0[l] = s0[l]; A.s1[l] = s1[l];
+        ++active;
+    }
+    A.buf = ggml_backend_alloc_ctx_tensors(A.ctx, m.gpu);
+    if (active > 0 && !A.buf) die("--abl-proj: cannot allocate the projection bases in VRAM");
+    std::vector<float> tr((size_t) E * k);
+    for (int l = 0; l < std::min(L, nl); ++l) {
+        if (!A.qa[l]) continue;
+        const float* ql = q.data() + (size_t) l * E * k;           // file: Q[i][j], i < E, j < k  (= ggml [k, E])
+        for (int i = 0; i < E; ++i) for (int j = 0; j < k; ++j) tr[(size_t) j * E + i] = ql[(size_t) i * k + j];
+        ggml_backend_tensor_set(A.qb[l], ql, 0, (size_t) E * k * sizeof(float));
+        ggml_backend_tensor_set(A.qa[l], tr.data(), 0, tr.size() * sizeof(float));
+        if (v4) {   // file M[site][j][q] row-major = ggml [k(q), k(j)]: mul_mat(M, c) = M c
+            ggml_backend_tensor_set(A.m0[l], mm.data() + (size_t) l * 2 * k * k, 0, (size_t) k * k * sizeof(float));
+            ggml_backend_tensor_set(A.m1[l], mm.data() + ((size_t) l * 2 + 1) * k * k, 0, (size_t) k * k * sizeof(float));
+        }
+    }
+    A.on = active > 0;
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "%.4s rank <= %d, %d of %d layers, scale x%.3f, attention + FFN outputs", magic, k, active, L, scale);
+    A.summary = buf;
 }
 
 // T tokens at positions p0 .. p0+T-1; logits for the last `n_out` of them
@@ -565,6 +695,7 @@ Step build(Model& m, int T, int64_t p0, int n_out, bool media) {
             if (taps.size() == m.dft->taps.size()) dflash_inject(c, s.gf, *m.dft, taps, s.pos, p0, T);
         }
         ggml_tensor* res = cur;
+        if (m.cap_on) cap_push(c, s.gf, s, cur);                  // slot 0: the attention read
         ggml_tensor* x = rms(c, cur, y.attn_norm, h.eps);
         ggml_tensor* q = ggml_reshape_3d(c, MMW(c, y, wq, x), h.head_dim, h.n_head, T);
         ggml_tensor* k = ggml_reshape_3d(c, MMW(c, y, wk, x), h.head_dim, nkv, T);
@@ -607,14 +738,17 @@ Step build(Model& m, int T, int64_t p0, int n_out, bool media) {
         o = ggml_mul(c, ggml_reshape_2d(c, o, n_q, T), ggml_sigmoid(c, g));
         x = MMW(c, y, wo, o);
         x = rms(c, x, y.attn_post_norm, post_eps);
+        x = abl_apply(c, m, x, l, 0);                             // --abl-proj site 0 (no node when off)
         if (l == h.n_layer - 1 && s.out_ids) {
             x = ggml_get_rows(c, x, s.out_ids);
             res = ggml_get_rows(c, res, s.out_ids);
         }
         cur = ggml_add(c, x, res);
+        if (m.cap_on) cap_push(c, s.gf, s, cur);                  // slot 1: the FFN read
         ggml_tensor* f = rms(c, cur, y.ffn_norm, h.eps);
         f = MMW(c, y, ffn_down, ggml_swiglu_split(c, MMW(c, y, ffn_gate, f), MMW(c, y, ffn_up, f)));
         f = rms(c, f, y.ffn_post_norm, post_eps);
+        f = abl_apply(c, m, f, l, 1);                             // --abl-proj site 1
         cur = ggml_add(c, f, cur);
     }
     cur = rms(c, cur, m.output_norm, h.eps);
@@ -682,6 +816,11 @@ void forward(Model& m, const int32_t* ids, int T, int64_t p0, int n_out, std::ve
     if (ggml_backend_sched_graph_compute(m.sched, s.gf) != GGML_STATUS_SUCCESS) { ggml_free(s.ctx); die("graph compute failed"); }
     logits.resize((size_t) n_out * m.hp.n_vocab);
     ggml_backend_tensor_get(s.logits, logits.data(), 0, logits.size() * sizeof(float));
+    if (m.cap_on && s.cap.size() == (size_t) 2 * m.hp.n_layer) {
+        const size_t E = (size_t) m.hp.n_embd;
+        m.cap.resize(s.cap.size() * E);
+        for (size_t i = 0; i < s.cap.size(); ++i) ggml_backend_tensor_get(s.cap[i], m.cap.data() + i * E, 0, E * sizeof(float));
+    }
     ggml_free(s.ctx);
 }
 
@@ -1075,7 +1214,11 @@ void usage() {
                  "  --ngram K: draft up to K tokens by prompt lookup and check them in one pass (0 = off; a request's ngram=K\n"
                  "  overrides, up to the --ngram value).\n"
                  "  --dflash <dflash.gguf> [--dflash-max K]: Meta's DFlash block drafter (up to block_size-1 = 15 drafts a pass;\n"
-                 "  a request's dflash=K lowers it, 0 turns it off; n-gram drafting is used when it is off).\n");
+                 "  a request's dflash=K lowers it, 0 turns it off; n-gram drafting is used when it is off).\n"
+                 "  --abl-proj FILE[:SCALE]: opt-in runtime uncensor sidecar (strata ABLQ/ABL2/ABL3/ABL4): y -= s Q (Q^T y) on the\n"
+                 "  attention and FFN outputs of every layer (no flag = the stock model, no extra graph nodes).\n"
+                 "  --abl-capture OUT (with --dump --ids-file): per row, the residual reads of its last token,\n"
+                 "  [n_layer][2][n_embd] float32 (slot 0 = layer input, slot 1 = after the attention add); --out is optional.\n");
 }
 
 }  // namespace
@@ -1083,6 +1226,7 @@ void usage() {
 int main(int argc, char** argv) {
     std::string gguf_path, ids_arg, ids_file, out_path;
     bool serve = false, dump = false;
+    std::string abl_spec, abl_cap_path;   // --abl-proj FILE[:SCALE], --abl-capture OUT (with --dump)
     int64_t ctx = 32768;
     int ubatch = 512, threads = 8, stride = 1, ngram_k = 0, dflash_max = -1;
     std::string dflash_path;
@@ -1108,6 +1252,8 @@ int main(int argc, char** argv) {
         else if (a == "--ngram") ngram_k = std::max(0, std::min(16, std::atoi(val().c_str())));
         else if (a == "--dflash") dflash_path = val();
         else if (a == "--dflash-max") dflash_max = std::max(0, std::atoi(val().c_str()));
+        else if (a == "--abl-proj") abl_spec = val();
+        else if (a == "--abl-capture") abl_cap_path = val();
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else std::fprintf(stderr, "xolotl-glimmer: ignoring unknown option %s\n", a.c_str());
     }
@@ -1142,6 +1288,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     const int n_vocab = m.hp.n_vocab;
+    if (!abl_spec.empty()) {
+        try {
+            abl_load(m, abl_spec);
+        } catch (const std::exception& e) {
+            std::printf("ERR %s\n", e.what());
+            std::fflush(stdout);
+            return 1;
+        }
+        std::fprintf(stderr, "xolotl-glimmer: abl projection %s: %s\n", abl_spec.c_str(), m.abl.summary.c_str());
+    }
+    if (!abl_cap_path.empty() && !dump) { std::fprintf(stderr, "xolotl-glimmer: --abl-capture needs --dump\n"); return 2; }
+    m.cap_on = !abl_cap_path.empty();
     Dflash dft;
     if (!dflash_path.empty() && !dump) {
         try {
@@ -1176,8 +1334,12 @@ int main(int argc, char** argv) {
             rows.emplace_back();
             if (!parse_ids(ids_arg.c_str(), rows.back())) { usage(); return 2; }
         }
-        FILE* f = std::fopen(out_path.c_str(), "wb");
-        if (!f) { std::fprintf(stderr, "cannot write %s\n", out_path.c_str()); return 1; }
+        FILE* f = out_path.empty() ? nullptr : std::fopen(out_path.c_str(), "wb");
+        if (!f && !out_path.empty()) { std::fprintf(stderr, "cannot write %s\n", out_path.c_str()); return 1; }
+        if (!f && !m.cap_on) { std::fprintf(stderr, "--dump needs --out (or --abl-capture)\n"); return 2; }
+        FILE* fc = m.cap_on ? std::fopen(abl_cap_path.c_str(), "wb") : nullptr;
+        if (m.cap_on && !fc) { std::fprintf(stderr, "cannot write %s\n", abl_cap_path.c_str()); return 1; }
+        size_t n_cap = 0;
         std::vector<float> lg;
         size_t written = 0;
         try {
@@ -1186,7 +1348,7 @@ int main(int argc, char** argv) {
             for (size_t p = 0; p < ids.size(); p += m.ubatch) {
                 const int T = (int) std::min<size_t>(m.ubatch, ids.size() - p);
                 forward(m, ids.data() + p, T, (int64_t) p, T, lg);
-                for (int t = 0; t < T; ++t) {
+                for (int t = 0; t < T && f; ++t) {
                     const size_t at = p + t;
                     if (at % stride == 0 || at + 1 == ids.size()) {
                         std::fwrite(lg.data() + (size_t) t * n_vocab, sizeof(float), n_vocab, f);
@@ -1194,10 +1356,18 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (fc) { std::fwrite(m.cap.data(), sizeof(float), m.cap.size(), fc); ++n_cap; }   // the row's last token
           }
         } catch (const std::exception& e) { std::fprintf(stderr, "xolotl-glimmer: %s\n", e.what()); return 1; }
-        std::fclose(f);
-        std::fprintf(stderr, "xolotl-glimmer: wrote %zu x %d logits to %s (stride %d)\n", written, n_vocab, out_path.c_str(), stride);
+        if (f) {
+            std::fclose(f);
+            std::fprintf(stderr, "xolotl-glimmer: wrote %zu x %d logits to %s (stride %d)\n", written, n_vocab, out_path.c_str(), stride);
+        }
+        if (fc) {
+            std::fclose(fc);
+            std::fprintf(stderr, "xolotl-glimmer: wrote %zu capture records [%d][2][%d] float32 to %s\n", n_cap, m.hp.n_layer,
+                         m.hp.n_embd, abl_cap_path.c_str());
+        }
         return 0;
     }
 
