@@ -382,16 +382,16 @@ EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None,
                    "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
 _EFFORT_QWEN = dict(EFFORT)
 _NUMERIC_EFFORT = False
-_FRACTION_EFFORT = False   # Inkling 2: its template's own number, 0.0 (off) .. 0.99 (as llama.cpp / SGLang take it)
+_INKLING = False
 
 
 def use_family(family: str | None) -> None:
-    """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER)."""
-    global _NUMERIC_EFFORT, _FRACTION_EFFORT
+    """Prompt settings for the model family this server runs (module state, like ENV_TO_USER)."""
+    global _NUMERIC_EFFORT, _INKLING
     EFFORT.clear()
     EFFORT.update(EFFORT_DEEPSEEK if family in ("deepseek41", "hy4") else _EFFORT_QWEN)   # hy4: low / medium / high / max words
     _NUMERIC_EFFORT = family == "deepseek41"
-    _FRACTION_EFFORT = family in ("inkling2", "inkling2_loop")
+    _INKLING = family in ("inkling2", "inkling2_loop")
 
 
 def effort_kwargs(value) -> dict:
@@ -404,7 +404,8 @@ def effort_kwargs(value) -> dict:
         if not 1 <= value <= 100:
             raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high, max or 1..100")
         return {"reasoning_effort": value}
-    if _FRACTION_EFFORT and isinstance(value, (int, float)) and not isinstance(value, bool):
+    # Inkling 2 takes its template's own number, 0.0 (off) .. 0.99 (as llama.cpp / SGLang take it).
+    if _INKLING and isinstance(value, (int, float)) and not isinstance(value, bool):
         if not 0.0 <= float(value) <= 0.99:
             raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or 0.0..0.99")
         # 0 is the template's own effort 0 (as llama.cpp / SGLang send it): the model opens its reply itself, the
@@ -857,6 +858,23 @@ def require_messages(messages: list) -> None:
         raise ValueError("messages must be a non-empty list: send at least one message")
 
 
+def _name_inkling_results(calls: list[dict], results: list[dict]) -> None:
+    """Inkling puts the function name in the result header. Resolve it before dropping the call IDs."""
+    if not _INKLING:
+        return
+    names = {}
+    for call in calls:
+        cid = call.get("_call_id")
+        if isinstance(cid, str) and cid:
+            # A repeated ID cannot identify which call the result answers.
+            names[cid] = None if cid in names else call["function"].get("name")
+    for result in results:
+        cid = result.get("_call_id")
+        name = names.get(cid) if isinstance(cid, str) else None
+        if isinstance(name, str) and name:
+            result["name"] = name
+
+
 def _order_chat_tool_results(messages: list[dict]) -> None:
     """The template pairs results by position, so restore call order while IDs are still available.
 
@@ -872,7 +890,9 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
         while j < len(messages) and messages[j]["role"] == "tool":
             j += 1
         prev = messages[i - 1] if i else {}
-        calls = [c.get("_call_id") for c in prev.get("tool_calls") or []] if prev.get("role") == "assistant" else []
+        turn = (prev.get("tool_calls") or []) if prev.get("role") == "assistant" else []
+        _name_inkling_results(turn, messages[i:j])
+        calls = [c.get("_call_id") for c in turn]
         results = [m.get("_call_id") for m in messages[i:j]]
         if len(calls) == len(results) and all(isinstance(cid, str) and cid for cid in calls + results):
             if len(set(calls)) == len(calls) and len(set(results)) == len(results) and set(calls) == set(results):

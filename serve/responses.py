@@ -27,7 +27,8 @@ import json
 import time
 import uuid
 
-from serve.frontend import Event, _late_system_to_user, _parts_of, _stable_tool_order, effort_kwargs, tool_choice_of
+from serve.frontend import (Event, _late_system_to_user, _name_inkling_results, _parts_of, _stable_tool_order,
+                            effort_kwargs, tool_choice_of)
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -247,7 +248,9 @@ def _order_tool_results(messages):
         while j < len(messages) and messages[j]["role"] == "tool":
             j += 1
         prev = messages[i - 1] if i else {}
-        order = [c.get("_call_id") for c in prev.get("tool_calls") or []] if prev.get("role") == "assistant" else []
+        turn = (prev.get("tool_calls") or []) if prev.get("role") == "assistant" else []
+        _name_inkling_results(turn, messages[i:j])
+        order = [c.get("_call_id") for c in turn]
         valid_calls = [cid for cid in order if isinstance(cid, str) and cid]
         if valid_calls and len(valid_calls) == len(set(valid_calls)):
             rank = {cid: k for k, cid in enumerate(order) if isinstance(cid, str) and cid}

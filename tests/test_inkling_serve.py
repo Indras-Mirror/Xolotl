@@ -408,6 +408,10 @@ class ForceTest(unittest.TestCase):
 
 
 class FamilyHookTest(unittest.TestCase):
+    def tearDown(self):
+        from serve.frontend import use_family
+        use_family(None)
+
     def service(self, family):
         svc = Service.__new__(Service)
         svc.tok = type("Tok", (), {"special_ids": {"eos": 200006}})()
