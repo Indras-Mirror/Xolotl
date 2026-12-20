@@ -634,6 +634,55 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
     return {};
 }
 
+// OpenAI chat request -> v15 chat messages + tools JSON + reasoning effort.  Shared by the HTTP server and
+// --render-jsonl (the calibration corpus renderer), so a calibration row is tokenised exactly as a served request.
+static inline void chat_request_to_v15(const JVal& jreq, const std::string& default_effort,
+                                       std::vector<TekkenTokenizer::ChatMessage>& msgs, std::string& tools_json,
+                                       std::string& reasoning_effort, std::vector<std::string>* image_urls = nullptr) {
+    msgs.clear();
+    tools_json.clear();
+    if (const JVal* jmsgs = jreq.get("messages"); jmsgs && jmsgs->type == JVal::Arr) {
+        msgs.reserve(jmsgs->arr.size());
+        for (const auto& jm : jmsgs->arr) {
+            if (jm.type != JVal::Obj) continue;
+            TekkenTokenizer::ChatMessage m;
+            if (const auto* r = jm.get("role")) m.role = r->as_str("user");
+            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, image_urls);
+            if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
+            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
+                for (const auto& jtc : tcs->arr) {
+                    if (jtc.type != JVal::Obj) continue;
+                    const JVal* jfn = jtc.get("function");
+                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
+                    TekkenTokenizer::ToolCall tc;
+                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
+                    if (const auto* ar = src->get("arguments")) {
+                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
+                    }
+                    if (tc.arguments.empty()) tc.arguments = "{}";
+                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
+                }
+            }
+            msgs.push_back(std::move(m));
+        }
+    }
+    const JVal* jtc_choice = jreq.get("tool_choice");
+    const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
+    if (!tools_disabled) {
+        if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
+            tools_json = jtools->dump();
+        }
+    }
+    reasoning_effort = default_effort;
+    if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
+    if (const auto* ctk = jreq.get("chat_template_kwargs")) {
+        if (const auto* et = ctk->get("enable_thinking")) {
+            if (et->type == JVal::Bool && !et->b) reasoning_effort = "none";
+        }
+        if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
+    }
+}
+
 } // namespace http_detail
 
 inline int run_openai_http_server(NcEngine& eng,
@@ -819,38 +868,8 @@ inline int run_openai_http_server(NcEngine& eng,
 
         std::vector<TekkenTokenizer::ChatMessage> msgs;
         std::vector<std::string> image_urls;
-        msgs.reserve(jmsgs->arr.size());
-        for (const auto& jm : jmsgs->arr) {
-            if (jm.type != JVal::Obj) continue;
-            TekkenTokenizer::ChatMessage m;
-            if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &image_urls);
-            if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
-            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
-                for (const auto& jtc : tcs->arr) {
-                    if (jtc.type != JVal::Obj) continue;
-                    const JVal* jfn = jtc.get("function");
-                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
-                    TekkenTokenizer::ToolCall tc;
-                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
-                    if (const auto* ar = src->get("arguments")) {
-                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
-                    }
-                    if (tc.arguments.empty()) tc.arguments = "{}";
-                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
-                }
-            }
-            msgs.push_back(std::move(m));
-        }
-
-        std::string tools_json;
-        const JVal* jtc_choice = jreq.get("tool_choice");
-        const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
-        if (!tools_disabled) {
-            if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
-                tools_json = jtools->dump();
-            }
-        }
+        std::string tools_json, reasoning_effort;
+        chat_request_to_v15(jreq, scfg.default_reasoning_effort, msgs, tools_json, reasoning_effort, &image_urls);
 
         bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
         int max_tokens = scfg.default_max_tokens;
@@ -863,15 +882,6 @@ inline int run_openai_http_server(NcEngine& eng,
         float min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
         int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
         uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
-
-        std::string reasoning_effort = scfg.default_reasoning_effort;
-        if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
-        if (const auto* ctk = jreq.get("chat_template_kwargs")) {
-            if (const auto* et = ctk->get("enable_thinking")) {
-                if (et->type == JVal::Bool && !et->b) reasoning_effort = "none";
-            }
-            if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
-        }
 
         std::vector<std::string> stop_seqs;
         if (const auto* js = jreq.get("stop")) {

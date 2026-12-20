@@ -95,6 +95,101 @@ int sample_logits(const std::vector<float>& logits, float temp, float top_p, flo
     return nc_sample_logits(logits.data(), (int)logits.size(), NcSamplingParams{temp, top_p, min_p, top_k}, rng);
 }
 
+// Rows file (--render-jsonl output / --ids-file input): per row int32 n, then n int32 token ids.
+static bool read_rows_file(const std::string& path, std::vector<std::vector<int>>& rows, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { err = "cannot open " + path; return false; }
+    while (true) {
+        int32_t n = 0;
+        if (!f.read(reinterpret_cast<char*>(&n), 4)) break;
+        if (n < 0 || n > (1 << 24)) { err = "bad row length in " + path; return false; }
+        std::vector<int> r((size_t)n);
+        static_assert(sizeof(int) == 4, "int must be 32-bit");
+        if (n && !f.read(reinterpret_cast<char*>(r.data()), (std::streamsize)n * 4)) { err = "truncated " + path; return false; }
+        rows.push_back(std::move(r));
+    }
+    return true;
+}
+
+// --render-jsonl IN --out ROWS.bin: each IN line is an OpenAI-style chat request ({"messages": [...], "tools": [...],
+// "reasoning_effort": "low"|"high"|...}) or {"text": "..."} (BOS + plain BPE).  Rendered with the SAME code path as
+// the HTTP server (chat_request_to_v15 + encode_chat_v15_messages), so calibration rows match served prompts exactly.
+// Rows longer than --ctx are truncated to --ctx tokens.  No weights are loaded.
+static int run_render_jsonl(const std::string& model_dir, const std::string& in, const std::string& out, int max_ctx) {
+    using namespace http_detail;
+    if (out.empty()) { std::fprintf(stderr, "ERROR: --render-jsonl needs --out ROWS.bin\n"); return 2; }
+    TekkenTokenizer tok;
+    std::string err;
+    if (!tok.load_auto(model_dir, err)) { std::fprintf(stderr, "ERROR loading tokenizer: %s\n", err.c_str()); return 1; }
+    std::ifstream fi(in);
+    if (!fi) { std::fprintf(stderr, "ERROR: cannot open %s\n", in.c_str()); return 1; }
+    std::ofstream fo(out, std::ios::binary);
+    if (!fo) { std::fprintf(stderr, "ERROR: cannot write %s\n", out.c_str()); return 1; }
+    std::string line;
+    long n_rows = 0, n_bad = 0, n_trunc = 0;
+    uint64_t n_tok = 0;
+    while (std::getline(fi, line)) {
+        if (line.empty()) continue;
+        JVal j;
+        JParser p{line, 0};
+        if (!p.parse_value(j) || j.type != JVal::Obj) { ++n_bad; continue; }
+        std::vector<int> ids;
+        if (const JVal* t = j.get("text"); t && t->type == JVal::Str) {
+            ids.push_back(TekkenTokenizer::ID_BOS);
+            auto e = tok.encode_plain(t->s);
+            ids.insert(ids.end(), e.begin(), e.end());
+        } else {
+            std::vector<TekkenTokenizer::ChatMessage> msgs;
+            std::string tools_json, effort;
+            chat_request_to_v15(j, "low", msgs, tools_json, effort, nullptr);
+            if (msgs.empty()) { ++n_bad; continue; }
+            ids = tok.encode_chat_v15_messages(msgs, effort, tools_json);
+        }
+        if (max_ctx > 0 && (int)ids.size() > max_ctx) { ids.resize((size_t)max_ctx); ++n_trunc; }
+        const int32_t n = (int32_t)ids.size();
+        fo.write(reinterpret_cast<const char*>(&n), 4);
+        fo.write(reinterpret_cast<const char*>(ids.data()), (std::streamsize)n * 4);
+        ++n_rows; n_tok += (uint64_t)n;
+    }
+    std::fprintf(stderr, "[nc] render: %ld rows, %llu tokens (%ld truncated to %d, %ld unparsable) -> %s\n",
+                 n_rows, (unsigned long long)n_tok, n_trunc, max_ctx, n_bad, out.c_str());
+    return n_rows > 0 ? 0 : 1;
+}
+
+// --capture-moe DIR --ids-file ROWS.bin: prefill every row from an empty state (no logits, no generation) so the
+// engine appends each MoE block's routed-expert inputs to DIR (see Impl::capture_moe_rows); rows.txt records each
+// row's token count in capture order (per block, rows are contiguous and in this order).
+static int run_capture_rows(NcEngine& eng, const std::string& ids_file, int max_rows, const NcEngineOpts& opts) {
+    if (opts.capture_moe_dir.empty()) { std::fprintf(stderr, "ERROR: --ids-file needs --capture-moe DIR\n"); return 2; }
+    std::vector<std::vector<int>> rows;
+    std::string err;
+    if (!read_rows_file(ids_file, rows, err)) { std::fprintf(stderr, "ERROR: %s\n", err.c_str()); return 1; }
+    if (max_rows > 0 && (int)rows.size() > max_rows) rows.resize((size_t)max_rows);
+    std::ofstream man(opts.capture_moe_dir + "/rows.txt", std::ios::app);
+    uint64_t done_tok = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t r = 0; r < rows.size(); ++r) {
+        auto& ids = rows[r];
+        if ((int)ids.size() > opts.max_ctx) ids.resize((size_t)opts.max_ctx);
+        if (ids.empty()) continue;
+        eng.reset_state();
+        int next_id = 0;
+        if (!eng.forward_tokens(ids.data(), (int)ids.size(), false, nullptr, &next_id, err)) {
+            std::fprintf(stderr, "ERROR in capture row %zu: %s\n", r, err.c_str());
+            return 1;
+        }
+        man << r << " " << ids.size() << "\n";
+        man.flush();
+        done_tok += ids.size();
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[nc] capture row %zu/%zu: %zu tok (%.0f tok/s overall)\n", r + 1, rows.size(), ids.size(),
+                     s > 0 ? done_tok / s : 0.0);
+    }
+    std::fprintf(stderr, "[nc] capture done: %zu rows, %llu tokens -> %s\n", rows.size(), (unsigned long long)done_tok,
+                 opts.capture_moe_dir.c_str());
+    return 0;
+}
+
 void print_usage() {
     std::fprintf(stderr,
         "xolotl-mistral %s - Xolotl engine for Mistral 5 (NemoChonk Nano-95B & Flash-422B)\n\n"
@@ -103,7 +198,9 @@ void print_usage() {
         "  xolotl-mistral --model DIR (--chat TEXT | --prompt TEXT | --ids 1,2,3) [--gen N] [options]\n"
         "  xolotl-mistral --model DIR --bench [--pp 512,2048,4096] [--tg 128] [--repeats 1] [options]\n"
         "  xolotl-mistral --model DIR --serve [options]\n"
-        "  xolotl-mistral --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
+        "  xolotl-mistral --model DIR --port 8080 [--host 127.0.0.1] [options]\n"
+        "  xolotl-mistral --model DIR --render-jsonl IN.jsonl --out ROWS.bin   (tokenizer only, no weights loaded)\n"
+        "  xolotl-mistral --model DIR --capture-moe OUTDIR --ids-file ROWS.bin [--capture-max-rows N] [--mtp 1] [options]\n\n"
         "Options:\n"
         "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
@@ -731,6 +828,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string render_in, render_out, ids_file;
+    int capture_max_rows = 0;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -816,6 +915,11 @@ int main(int argc, char** argv) {
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
+        else if (a == "--render-jsonl") render_in = nx();
+        else if (a == "--out") render_out = nx();
+        else if (a == "--capture-moe") opts.capture_moe_dir = nx();
+        else if (a == "--ids-file") ids_file = nx();
+        else if (a == "--capture-max-rows") capture_max_rows = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
     }
 
@@ -871,6 +975,7 @@ int main(int argc, char** argv) {
     // Load tokenizer when needed
     TekkenTokenizer tok;
     std::string err;
+    if (!render_in.empty()) return run_render_jsonl(opts.model_dir, render_in, render_out, opts.max_ctx);
     if (!do_serve && (http_port > 0 || do_bench || !chat_msg.empty() || !prompt_txt.empty() || gen_n > 0)) {
         auto tt0 = std::chrono::steady_clock::now();
         if (!tok.load_auto(opts.model_dir, err)) {
@@ -887,6 +992,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (!ids_file.empty()) return run_capture_rows(eng, ids_file, capture_max_rows, opts);
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {
         http_cfg.port = http_port;

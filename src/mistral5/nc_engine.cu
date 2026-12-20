@@ -134,6 +134,7 @@ struct HostExpertSlice {
 };
 
 struct MoeLayerWeights {
+    int capture_id = -1;           // --capture-moe: moe_idx (0..27), MTP = num_moe_layers; -1 = not captured
     float*         d_shortcut_read_logit = nullptr;
     __nv_bfloat16* shortcut_pre_norm = nullptr;
     NcLinearWeight gate;
@@ -652,6 +653,39 @@ struct NcEngine::Impl {
     bool p2p_ok = false;
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
+    // --capture-moe DIR: every MoE block's routed-expert inputs, appended in forward order (one row per token):
+    //   moe_LL.lat  bf16 [T][expert_latent_dim]  (= the experts' input: routed_expert_down_proj output, pre-norm)
+    //   moe_LL.ids  int16 [T][K]   moe_LL.wts  f32 [T][K]   (router top-K ids and final weights, routed_scale applied)
+    std::string capture_dir;
+    std::vector<FILE*> cap_files;   // 3 per capture id
+    uint64_t cap_rows_written = 0;
+    void capture_moe_rows(const MoeLayerWeights& m, const int32_t* ids, const float* wts, const float* lat,
+                          int T, int K, int L) {
+        if (capture_dir.empty() || m.capture_id < 0 || T <= 0) return;
+        const size_t base = (size_t)m.capture_id * 3;
+        if (cap_files.size() < base + 3) cap_files.resize(base + 3, nullptr);
+        if (!cap_files[base]) {
+            char fn[64];
+            const char* ext[3] = {"lat", "ids", "wts"};
+            for (int i = 0; i < 3; ++i) {
+                std::snprintf(fn, sizeof(fn), "/moe_%02d.%s", m.capture_id, ext[i]);
+                cap_files[base + i] = std::fopen((capture_dir + fn).c_str(), "ab");
+                if (!cap_files[base + i]) { std::fprintf(stderr, "[nc] --capture-moe: cannot open %s%s\n", capture_dir.c_str(), fn); std::abort(); }
+            }
+        }
+        std::vector<uint16_t> lb((size_t)T * L);
+        for (size_t i = 0; i < lb.size(); ++i) { uint32_t u; std::memcpy(&u, lat + i, 4); lb[i] = (uint16_t)(u >> 16); }   // exact: lat is a bf16 widened to f32
+        std::vector<int16_t> ib((size_t)T * K);
+        for (size_t i = 0; i < ib.size(); ++i) ib[i] = (int16_t)ids[i];
+        bool ok = std::fwrite(lb.data(), 2, lb.size(), cap_files[base]) == lb.size()
+               && std::fwrite(ib.data(), 2, ib.size(), cap_files[base + 1]) == ib.size()
+               && std::fwrite(wts, 4, (size_t)T * K, cap_files[base + 2]) == (size_t)T * K;
+        if (!ok) { std::fprintf(stderr, "[nc] --capture-moe: write failed (disk full?)\n"); std::abort(); }
+        if (m.capture_id == 0) cap_rows_written += (uint64_t)T;
+    }
+    void capture_close() {
+        for (auto*& f : cap_files) if (f) { std::fclose(f); f = nullptr; }
+    }
     bool record_gdp_hist = false;
     bool seg_graphs_on = false;     // --cuda-graph / STRATA_NC_CUDA_GRAPH
     bool capturing = false;         // a segment is being captured on the current GPU's stream
@@ -2366,6 +2400,7 @@ struct NcEngine::Impl {
         const int32_t* h_tids = single_d2h ? reinterpret_cast<const int32_t*>(g.h_router_d2h) : g.h_topk_ids;
         const float*   h_twts = single_d2h ? reinterpret_cast<const float*>(g.h_router_d2h + ids_b) : g.h_topk_wts;
         const float*   h_latf = single_d2h ? reinterpret_cast<const float*>(g.h_router_d2h + ids_b + wts_b) : g.h_latent_in;
+        capture_moe_rows(m, h_tids, h_twts, h_latf, T, K, L);
 
         if (T <= GpuCtx::SINGLE_D2H_MAX_T && promote_thresh > 0 && !m.expert_hits.empty()) {
             if ((m.heat_rows / 128u) != ((m.heat_rows + (uint64_t)T) / 128u)) {
@@ -3062,6 +3097,7 @@ NcEngine::~NcEngine() { unload(); }
 
 void NcEngine::unload() {
     if (!impl_) return;
+    impl_->capture_close();
     if (!impl_->eprof_path.empty() && cfg_.num_moe_layers > 0 && cfg_.num_experts > 0) {
         std::vector<uint64_t> merged((size_t)cfg_.num_moe_layers * cfg_.num_experts, 0);
         Impl::read_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
@@ -3275,6 +3311,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         impl_->peer_direct_signal = (env_ds != nullptr && std::atoi(env_ds) != 0);
     }
     impl_->taps_dumped = false;
+    impl_->capture_dir = opts.capture_moe_dir;
+    if (!impl_->capture_dir.empty()) std::filesystem::create_directories(impl_->capture_dir);
     impl_->fp8_linear_count = 0;
     impl_->kquant_linear_count = 0;
     impl_->kquant_expert_count = 0;
@@ -3586,6 +3624,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         auto& bw = impl_->blocks[(size_t)b];
         bw.gpu_slot = gi;
         bw.spec = spec;
+        if (spec.ffn == FfnKind::MOE) bw.moe.capture_id = spec.moe_idx;
         if (impl_->is_gguf) {
             std::string bpref = "blk." + std::to_string(b);
             if (!impl_->gguf_upload_bf16(g, bpref + ".attn_norm.weight", H, bw.attn_norm, err)) return false;
@@ -3753,6 +3792,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             impl_->max_eb_total = std::max(impl_->max_eb_total, m.moe.eb.total());
             m.loaded = true;
             placement_.mtp_loaded = true;
+            m.moe.capture_id = cfg_.num_moe_layers;   // --capture-moe: the MTP block (teacher-forced during prefill catch-up)
         }
 
         size_t fb1 = 0;
