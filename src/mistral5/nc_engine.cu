@@ -178,6 +178,7 @@ struct MoeLayerWeights {
     uint8_t* d_exl3_pool = nullptr;
     size_t exl3_vram_bytes = 0;
     int exl3_vram_count = 0;
+    ExpertFmt base_fmt = ExpertFmt::MXFP4;   // the layer's non-EXL3 expert format (was slices[0].fmt: expert 0 may be EXL3)
 
     std::vector<int> expert_to_slot;
     std::vector<int> slot_to_expert;
@@ -1389,6 +1390,7 @@ struct NcEngine::Impl {
         }
         m.exl3.assign((size_t)E, nullptr);
         m.exl3_dev.assign((size_t)E, nullptr);
+        m.base_fmt = m.slices.empty() ? ExpertFmt::MXFP4 : m.slices[0].fmt;
         if (exl3_sc.loaded()) {
             for (int e = 0; e < E; ++e) {
                 if (const NcExl3Expert* x = exl3_sc.find(m.capture_id, e)) {
@@ -2006,6 +2008,7 @@ struct NcEngine::Impl {
         }
 
         m.slices.assign((size_t)E, HostExpertSlice{});
+        m.base_fmt = m.is_kquant ? ExpertFmt::KQUANT : ExpertFmt::MXFP4;
         for (int e = 0; e < E; ++e) {
             m.slices[(size_t)e].fmt = m.is_kquant ? ExpertFmt::KQUANT : ExpertFmt::MXFP4;
             m.slices[(size_t)e].nbytes = m.eb.total();
@@ -2723,7 +2726,7 @@ struct NcEngine::Impl {
                 }
                 for (const auto& kv : hot) plan.promote_candidates.push_back(kv.second);
             }
-            const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
+            const bool mxfp4_tc_shape = (!m.slices.empty() && m.base_fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
             const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
@@ -2757,7 +2760,7 @@ struct NcEngine::Impl {
             const bool use_pcie_cold =
                 (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_tc_ok(g.sm_version) &&
                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
-                (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
+                (m.base_fmt == ExpertFmt::MXFP4 || m.base_fmt == ExpertFmt::KQUANT);
             for (int e = 0; e < E; ++e) {
                 const auto& xb = x3_buckets[(size_t)e];
                 if (!xb.empty() && (int)xb.size() >= nc_exl3_rows_min()) {
@@ -2959,7 +2962,7 @@ struct NcEngine::Impl {
                         peer.d_latent_in, p_grps, plan.n_peer_groups,
                         p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                        (T >= 32 && nc_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                        (T >= 32 && nc_tc_ok(peer.sm_version) && !m.slices.empty() && m.base_fmt == ExpertFmt::MXFP4));
                 }
             }
             if (peer_direct_signal) {
@@ -3040,7 +3043,7 @@ struct NcEngine::Impl {
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.base_fmt == ExpertFmt::MXFP4));
             }
         }
 
