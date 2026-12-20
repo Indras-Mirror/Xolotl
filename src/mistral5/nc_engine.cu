@@ -4614,6 +4614,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
     reset_state();
 
+    if (impl_->trunk_x3.loaded()) {
+        int used = 0;
+        for (const auto& g : impl_->gpus) used += g.x3_count;
+        if ((size_t)used != impl_->trunk_x3.size())
+            std::fprintf(stderr, "[nc] WARNING --trunk-x3: %d of %zu records used - the rest match no trunk linear key (see --trunk-manifest)\n",
+                         used, impl_->trunk_x3.size());
+    }
     if (impl_->trunk_manifest_on) {
         std::ofstream mf(opts.trunk_manifest);
         mf << "# key N K (N = out rows, K = in; '|' joins the parts of a stacked linear, rows in that order)\n";
