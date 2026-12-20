@@ -666,6 +666,20 @@ class OverHttp(Server):
             code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
             self.assertNotIn("another origin", json.dumps(r))
 
+    def test_json_failure_closes_reasoning_before_the_error(self):
+        # The budget runs out while the model is still thinking. There is no answer text to validate.
+        req = {"model": "m", "input": "hi", "max_output_tokens": 5, "text": {"format": {"type": "json_object"}}}
+        code, events = self.post({**req, "stream": True})
+        self.assertEqual(code, 200)
+        self.assertEqual([e["sequence_number"] for e in events], list(range(len(events))))
+        self.assertEqual([e["type"] for e in events[-3:]],
+                         ["response.reasoning_text.done", "response.output_item.done", "response.failed"])
+        final = events[-1]["response"]
+        self.assertEqual(final["error"]["code"], "structured_output_failed")
+        self.assertEqual(final["output"], [events[-2]["item"]])
+        self.assertEqual(final["output"][0]["status"], "incomplete")
+        self.assertNotIn("response.output_text.delta", [e["type"] for e in events])
+
     def test_json_schema_rejects_an_array_even_when_each_item_matches(self):
         self.engine.scripts = [self.tok.encode('</think>\n\n[{"n":1},{"n":2}]<|im_end|>', parse_special=True)]
         self.engine.script = self.engine.scripts[0]
