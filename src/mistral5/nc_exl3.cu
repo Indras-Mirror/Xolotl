@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -167,6 +168,100 @@ __global__ void k_scatter(const float* __restrict__ y, const int32_t* __restrict
 void NcExl3GpuScratch::release() {
     cudaFree(x); cudaFree(h); cudaFree(y); cudaFree(lin); cudaFree(tok); cudaFree(wt); cudaFree(jobs);
     x = h = y = lin = nullptr; tok = nullptr; wt = nullptr; jobs = nullptr; nb = 0; lin_floats = 0;
+    cudaFree(rx); cudaFree(rr); cudaFree(rw); cudaFree(rz); cudaFree(rh); cudaFree(rtok); cudaFree(rwt);
+    rx = rz = rh = rwt = nullptr; rr = rw = nullptr; rtok = nullptr; rmax = rtot = 0;
+}
+
+bool NcExl3GpuScratch::ensure_rows(int want_max, int want_tot, int latent, int hidden, std::string& err) {
+    auto al = [&](void** p, size_t b) {
+        cudaFree(*p);
+        *p = nullptr;
+        if (cudaMalloc(p, b) != cudaSuccess) { err = "EXL3 rows lane: cudaMalloc " + std::to_string(b) + " B failed"; return false; }
+        return true;
+    };
+    if (want_max > rmax) {
+        const int r = std::max(want_max, 64);
+        if (!al((void**) &rx, (size_t) r * latent * 4) || !al((void**) &rr, (size_t) r * hidden * 2) ||
+            !al((void**) &rz, (size_t) r * hidden * 4) || !al((void**) &rh, (size_t) r * hidden * 4))
+            return false;
+        if (!rw && !al((void**) &rw, (size_t) latent * hidden * 2)) return false;
+        rmax = r;
+    }
+    if (want_tot > rtot) {
+        const int r = std::max(want_tot, 256);
+        if (!al((void**) &rtok, (size_t) r * 4) || !al((void**) &rwt, (size_t) r * 4)) return false;
+        rtot = r;
+    }
+    return true;
+}
+
+int nc_exl3_rows_min() {
+    static const int v = [] {
+        const char* e = std::getenv("XOLOTL_NC_EXL3_ROWS");
+        return e && std::atoi(e) > 0 ? std::atoi(e) : 24;
+    }();
+    return v;
+}
+
+namespace {
+__global__ void k_gather_idx(const __nv_bfloat16* __restrict__ lat, const int32_t* __restrict__ tok, int L, float* __restrict__ x) {
+    const int r = blockIdx.y;
+    const __nv_bfloat16* src = lat + (size_t) tok[r] * L;
+    for (int i = threadIdx.x; i < L; i += blockDim.x) x[(size_t) r * L + i] = __bfloat162float(src[i]);
+}
+__global__ void k_scatter_idx(const float* __restrict__ y, const int32_t* __restrict__ tok, const float* __restrict__ wt, int L,
+                              float* __restrict__ out) {
+    const int r = blockIdx.y;
+    const float w = wt[r];
+    float* dst = out + (size_t) tok[r] * L;
+    for (int i = threadIdx.x; i < L; i += blockDim.x) atomicAdd(dst + i, w * y[(size_t) r * L + i]);
+}
+}  // namespace
+
+bool nc_exl3_experts_rows(const NcExl3RowsJob* jobs, int n_jobs, const int32_t* tok, const float* wt, int total,
+                          const __nv_bfloat16* latent_in, float* latent_accum, int L, int I, float clamp_scale,
+                          cublasHandle_t cublas, NcExl3GpuScratch& s, cudaStream_t stream, std::string& err) {
+    if (n_jobs <= 0) return true;
+    int rmax = 0;
+    for (int i = 0; i < n_jobs; ++i) rmax = std::max(rmax, jobs[i].rows);
+    if (!s.ensure_rows(rmax, total, L, I, err)) return false;
+    cudaMemcpyAsync(s.rtok, tok, (size_t) total * 4, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(s.rwt, wt, (size_t) total * 4, cudaMemcpyHostToDevice, stream);
+    cublasSetStream(cublas, stream);
+    const float one = 1.0f, zero = 0.0f;
+    auto linear = [&](const uint8_t* blob, const NcExl3Mat& m, const float* xin, int rows, float* yout) -> bool {
+        // xin [rows][m.k] f32 -> yout [rows][m.n] f32 = x W (EXL3: H(H(x * suh) W') * svh)
+        cudaError_t e = x3::rows_in(xin, 2, nullptr, m.k, (const __half*) (blob + m.suh), x3::HeadMap{}, m.k, rows,
+                                    (__half*) s.rr, m.k, stream);
+        if (e == cudaSuccess)
+            e = x3::decode_matrix((const uint16_t*) (blob + m.trellis), m.k, m.n, m.k2, m.cb, (__half*) s.rw, stream, true);
+        if (e != cudaSuccess) { err = std::string("EXL3 rows lane: ") + cudaGetErrorString(e); return false; }
+        // Z (row-major [rows][n]) = Xr [rows][k] . Wt^T, Wt = rw [n][k]  ->  col-major Z^T (n x rows) = Wt (n x k) . Xr^T
+        const cublasStatus_t cs = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, m.n, rows, m.k, &one, s.rw, CUDA_R_16F, m.k,
+                                               s.rr, CUDA_R_16F, m.k, &zero, s.rz, CUDA_R_32F, m.n, CUBLAS_COMPUTE_32F,
+                                               CUBLAS_GEMM_DEFAULT);
+        if (cs != CUBLAS_STATUS_SUCCESS) { err = "EXL3 rows lane: cublasGemmEx failed " + std::to_string((int) cs); return false; }
+        e = x3::rows_out(s.rz, m.n, (const __half*) (blob + m.svh), x3::HeadMap{}, m.n, rows, yout, m.n, stream);
+        if (e != cudaSuccess) { err = std::string("EXL3 rows lane: ") + cudaGetErrorString(e); return false; }
+        return true;
+    };
+    for (int i = 0; i < n_jobs; ++i) {
+        const NcExl3RowsJob& J = jobs[i];
+        if (J.rows <= 0) continue;
+        for (int r0 = 0; r0 < J.rows; r0 += 65535) {
+            const int rows = std::min(65535, J.rows - r0);
+            const int32_t* dtok = s.rtok + J.row0 + r0;
+            k_gather_idx<<<dim3(1, rows), 256, 0, stream>>>(latent_in, dtok, L, s.rx);
+            if (!linear(J.blob, J.meta->w1, s.rx, rows, s.rh)) return false;
+            const size_t nh = (size_t) rows * I;
+            k_act<<<(unsigned) std::min<size_t>((nh + 255) / 256, 8192), 256, 0, stream>>>(s.rh, nh, clamp_scale, 1.0f / clamp_scale);
+            if (!linear(J.blob, J.meta->w2, s.rh, rows, s.rx)) return false;
+            k_scatter_idx<<<dim3(1, rows), 256, 0, stream>>>(s.rx, dtok, s.rwt + J.row0 + r0, L, latent_accum);
+        }
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { err = std::string("EXL3 rows lane: ") + cudaGetErrorString(e); return false; }
+    return true;
 }
 
 bool NcExl3GpuScratch::ensure(int want, int latent, int hidden, std::string& err) {

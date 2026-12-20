@@ -2382,6 +2382,9 @@ struct NcEngine::Impl {
         bool cpu_async_started = false;
         std::vector<CpuExpertGroup> cpu_groups;
         std::vector<NcExl3GpuGroup> exl3_groups;   // EXL3 experts in VRAM, run by the EXL3 lane in finish_moe_routed
+        std::vector<NcExl3RowsJob> exl3_rows;      // ... those with many rows (prompt chunks): decode once + cuBLAS GEMMs
+        std::vector<int32_t> exl3_rtok;
+        std::vector<float> exl3_rwt;
         std::vector<std::pair<int, std::vector<std::pair<int32_t, float>>>> cold_pcie;
         std::vector<int> promote_candidates;
         uint64_t pre_chunk_lru = 0;
@@ -2474,6 +2477,9 @@ struct NcEngine::Impl {
 
         plan.cpu_groups.clear();
         plan.exl3_groups.clear();
+        plan.exl3_rows.clear();
+        plan.exl3_rtok.clear();
+        plan.exl3_rwt.clear();
         plan.cold_pcie.clear();
         plan.promote_candidates.clear();
         plan.pre_chunk_lru = m.lru_clock;
@@ -2747,7 +2753,16 @@ struct NcEngine::Impl {
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
             for (int e = 0; e < E; ++e) {
                 const auto& xb = x3_buckets[(size_t)e];
-                for (size_t i = 0; i < xb.size(); i += 8) {
+                if (!xb.empty() && (int)xb.size() >= nc_exl3_rows_min()) {
+                    NcExl3RowsJob J;
+                    J.blob = m.exl3_dev[(size_t)e];
+                    J.meta = m.exl3[(size_t)e];
+                    J.row0 = (int)plan.exl3_rtok.size();
+                    J.rows = (int)xb.size();
+                    for (const auto& tw : xb) { plan.exl3_rtok.push_back(tw.first); plan.exl3_rwt.push_back(tw.second); }
+                    plan.exl3_rows.push_back(J);
+                }
+                for (size_t i = 0; i < xb.size() && (int)xb.size() < nc_exl3_rows_min(); i += 8) {
                     NcExl3GpuGroup G;
                     G.blob = m.exl3_dev[(size_t)e];
                     G.meta = m.exl3[(size_t)e];
@@ -3027,6 +3042,15 @@ struct NcEngine::Impl {
             std::string xerr;
             if (!nc_exl3_experts_gpu(plan.exl3_groups.data(), (int)plan.exl3_groups.size(), g.d_latent_in, g.d_latent_accum,
                                      L, I, cfg.clamp_scale, g.exl3_scratch, g.stream, xerr)) {
+                std::fprintf(stderr, "[nc] %s\n", xerr.c_str());
+                std::abort();
+            }
+        }
+        if (!plan.exl3_rows.empty()) {
+            std::string xerr;
+            if (!nc_exl3_experts_rows(plan.exl3_rows.data(), (int)plan.exl3_rows.size(), plan.exl3_rtok.data(),
+                                      plan.exl3_rwt.data(), (int)plan.exl3_rtok.size(), g.d_latent_in, g.d_latent_accum,
+                                      L, I, cfg.clamp_scale, g.cublas, g.exl3_scratch, g.stream, xerr)) {
                 std::fprintf(stderr, "[nc] %s\n", xerr.c_str());
                 std::abort();
             }

@@ -22,6 +22,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cublas_v2.h>
 
 namespace strata::nemochonk {
 
@@ -82,9 +83,33 @@ struct NcExl3GpuScratch {
     float* wt = nullptr;    // [NB][8]
     void* jobs = nullptr;   // device Job array [2 * NB]
     int nb = 0;
+    // the prompt path (nc_exl3_experts_rows): sized for `rmax` rows of one expert / `rtot` rows in all
+    float* rx = nullptr;      // [rmax][latent] gathered latents, then the w2 outputs
+    uint16_t* rr = nullptr;   // [rmax][hidden] f16 rotated rows (w1 in, then w2 in)
+    uint16_t* rw = nullptr;   // [latent * hidden] f16 decoded weight (one matrix at a time)
+    float* rz = nullptr;      // [rmax][hidden] GEMM out
+    float* rh = nullptr;      // [rmax][hidden] w1 out / activations
+    int32_t* rtok = nullptr;  // [rtot]
+    float* rwt = nullptr;     // [rtot]
+    int rmax = 0, rtot = 0;
     bool ensure(int nb, int latent, int hidden, std::string& err);
+    bool ensure_rows(int rmax, int rtot, int latent, int hidden, std::string& err);
     void release();
 };
+
+/// The prompt path: one expert over many rows (a prompt chunk's tokens routed to it): its matrices decoded once to F16,
+/// the rows rotated (H(x * suh)), cuBLAS tensor-core GEMMs, the output rotation (H(z) * svh), clamped relu2 between.
+/// jobs[i] owns rows [row0, row0 + rows) of the concatenated host lists tok / wt (total entries in all).
+struct NcExl3RowsJob {
+    const uint8_t* blob = nullptr;   // device
+    const NcExl3Expert* meta = nullptr;
+    int row0 = 0, rows = 0;
+};
+bool nc_exl3_experts_rows(const NcExl3RowsJob* jobs, int n_jobs, const int32_t* tok, const float* wt, int total,
+                          const __nv_bfloat16* latent_in, float* latent_accum, int latent, int hidden, float clamp_scale,
+                          cublasHandle_t cublas, NcExl3GpuScratch& s, cudaStream_t stream, std::string& err);
+/// Rows at or above which the engine sends an expert to nc_exl3_experts_rows (env XOLOTL_NC_EXL3_ROWS, default 24).
+int nc_exl3_rows_min();
 
 /// out (F32 [T][latent], accumulated) += sum over groups of the weighted expert outputs; x = the bf16 latents [T][latent].
 /// Returns false (and err) on a launch failure.

@@ -107,6 +107,33 @@ int main(int argc, char** argv) {
     cudaMemcpy(og.data(), d_out, og.size() * 4, cudaMemcpyDeviceToHost);
     if (cudaGetLastError() != cudaSuccess) { std::fprintf(stderr, "FAIL cuda\n"); return 1; }
     std::ofstream(dir + "/gpu.f32", std::ios::binary).write((const char*) og.data(), (std::streamsize) (og.size() * 4));
+    // the prompt path: every group as one rows job (decode once + cuBLAS)
+    {
+        cublasHandle_t cb;
+        cublasCreate(&cb);
+        std::vector<NcExl3RowsJob> rj;
+        std::vector<int32_t> rt;
+        std::vector<float> rw;
+        for (const auto& g : gs) {
+            NcExl3RowsJob J;
+            J.blob = devb[{g.b, g.e}];
+            J.meta = sc.find(g.b, g.e);
+            J.row0 = (int) rt.size();
+            J.rows = (int) g.tw.size();
+            for (const auto& tw : g.tw) { rt.push_back(tw.first); rw.push_back(tw.second); }
+            rj.push_back(J);
+        }
+        cudaMemset(d_out, 0, (size_t) T * L * 4);
+        if (!nc_exl3_experts_rows(rj.data(), (int) rj.size(), rt.data(), rw.data(), (int) rt.size(), d_x, d_out, L, I, clamp, cb,
+                                  s, st, err)) {
+            std::fprintf(stderr, "FAIL rows: %s\n", err.c_str());
+            return 1;
+        }
+        cudaStreamSynchronize(st);
+        std::vector<float> orr((size_t) T * L);
+        cudaMemcpy(orr.data(), d_out, orr.size() * 4, cudaMemcpyDeviceToHost);
+        std::ofstream(dir + "/rows.f32", std::ios::binary).write((const char*) orr.data(), (std::streamsize) (orr.size() * 4));
+    }
     // CPU lane through the real pool (bf16-rounded latents, as the engine hands them over)
     std::vector<float> xr(x.size());
     for (size_t i = 0; i < x.size(); ++i) {
