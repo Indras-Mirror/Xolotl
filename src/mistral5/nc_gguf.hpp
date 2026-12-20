@@ -43,6 +43,7 @@ enum class NcQuantType : uint8_t {
     Q4_1      = 25,  // 32 elems, 20 B
     Q5_0      = 26,  // 32 elems, 22 B
     Q5_1      = 27,  // 32 elems, 24 B
+    EXL3      = 200, // XQ-EXL3 trellis record (nc_exl3.hpp NcExl3Dense; NcLinearWeight.raw = the device record, x3 = its layout)
     UNKNOWN   = 255
 };
 

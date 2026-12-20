@@ -356,6 +356,161 @@ bool nc_exl3_experts_gpu(const NcExl3GpuGroup* groups, int n_groups, const __nv_
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------- dense trunk
+NcExl3Dense::~NcExl3Dense() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+bool NcExl3Dense::load(const std::string& dir, std::string& err) {
+    const std::string tpath = dir + "/exl3_dense.txt", bpath = dir + "/dense.exl3";
+    std::ifstream tf(tpath);
+    if (!tf) { err = "--trunk-x3: cannot open " + tpath; return false; }
+    fd_ = ::open(bpath.c_str(), O_RDONLY);
+    if (fd_ < 0) { err = "--trunk-x3: cannot open " + bpath; return false; }
+    const off_t fsize = ::lseek(fd_, 0, SEEK_END);
+    std::string line;
+    int ln = 0;
+    while (std::getline(tf, line)) {
+        ++ln;
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream is(line);
+        std::string key;
+        unsigned long long off, bytes;
+        int k, n, k2, cb;
+        if (!(is >> key >> off >> bytes >> k >> n >> k2 >> cb) || off + bytes > (unsigned long long) fsize) {
+            err = "--trunk-x3: bad line " + std::to_string(ln) + " in " + tpath;
+            return false;
+        }
+        uint8_t h[16];
+        Rec r;
+        size_t rb = 0;
+        std::string perr;
+        if (::pread(fd_, h, 16, (off_t) off) != 16 || !parse_mat(h, 0, k, n, k2, cb, r.m, rb, perr) || rb != bytes) {
+            err = "--trunk-x3: line " + std::to_string(ln) + " (" + key + "): " + (perr.empty() ? "size mismatch" : perr);
+            return false;
+        }
+        r.off = off;
+        r.bytes = bytes;
+        keys_.push_back(key);
+        recs_.push_back(r);
+    }
+    path_ = dir;
+    return true;
+}
+
+const NcExl3Dense::Rec* NcExl3Dense::find(const std::string& key) const {
+    for (size_t i = 0; i < keys_.size(); ++i)
+        if (keys_[i] == key) return &recs_[i];
+    return nullptr;
+}
+
+bool NcExl3Dense::read(const Rec& r, void* dst, std::string& err) const {
+    size_t done = 0;
+    while (done < r.bytes) {
+        const ssize_t g = ::pread(fd_, (uint8_t*) dst + done, r.bytes - done, (off_t) (r.off + done));
+        if (g <= 0) { err = "--trunk-x3: read failed"; return false; }
+        done += (size_t) g;
+    }
+    return true;
+}
+
+namespace {
+struct LinScratch {
+    float *xs = nullptr, *ys = nullptr, *lin = nullptr, *z = nullptr;
+    uint16_t *xr = nullptr, *w = nullptr;
+    int max_m = 0, max_k = 0, max_n = 0, max_ng = 0;
+    size_t nk = 0, lin_floats = 0;
+};
+LinScratch g_lin[16];
+
+__global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ a, float* __restrict__ b, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        b[i] = __bfloat162float(a[i]);
+}
+__global__ void k_f32_to_out(const float* __restrict__ a, void* __restrict__ c, size_t n, bool f32) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        if (f32) ((float*) c)[i] = a[i];
+        else ((__nv_bfloat16*) c)[i] = __float2bfloat16(a[i]);
+    }
+}
+inline unsigned nblk(size_t n) { return (unsigned) std::min<size_t>((n + 255) / 256, 8192); }
+}  // namespace
+
+size_t nc_exl3_linear_scratch_floats(const NcExl3Mat& m) {
+    x3::Job j;
+    j.k = m.k; j.n = m.n; j.k2 = m.k2; j.cb = m.cb;
+    return x3::assign_scratch(&j, 1, 8);
+}
+
+bool nc_exl3_linear_reserve(int max_m, int max_k, int max_n, int max_n_gemm, size_t max_nk_gemm, size_t max_lin_floats,
+                            std::string& err) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    LinScratch& S = g_lin[dev & 15];
+    auto al = [&](void** p, size_t b) {
+        cudaFree(*p);
+        *p = nullptr;
+        if (b == 0) return true;
+        if (cudaMalloc(p, b) != cudaSuccess) { err = "--trunk-x3: cudaMalloc " + std::to_string(b >> 20) + " MiB failed"; return false; }
+        return true;
+    };
+    const int mm = std::max(max_m, 8);
+    // small path: <= 8 rows of any record; GEMM path: up to mm rows of records with n <= max_n_gemm, n k <= max_nk_gemm
+    const size_t ys = std::max((size_t) 8 * max_n, (size_t) mm * max_n_gemm);
+    if (!al((void**) &S.xs, (size_t) 8 * max_k * 4) || !al((void**) &S.ys, ys * 4) ||
+        !al((void**) &S.lin, max_lin_floats * 4) || !al((void**) &S.xr, max_nk_gemm ? (size_t) mm * max_k * 2 : 0) ||
+        !al((void**) &S.z, (size_t) mm * max_n_gemm * 4) || !al((void**) &S.w, max_nk_gemm * 2))
+        return false;
+    S.max_m = mm; S.max_k = max_k; S.max_n = max_n; S.max_ng = max_n_gemm; S.nk = max_nk_gemm; S.lin_floats = max_lin_floats;
+    return true;
+}
+
+void nc_exl3_linear(cublasHandle_t cublas, const __nv_bfloat16* A, const uint8_t* rec, const NcExl3Mat& m, void* C, bool c_f32,
+                    int M, cudaStream_t stream) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    LinScratch& S = g_lin[dev & 15];
+    if (M <= 0) return;
+    if (M > S.max_m || m.k > S.max_k || m.n > S.max_n) {
+        std::fprintf(stderr, "[nc] --trunk-x3: linear %dx%d M %d exceeds the reserved scratch\n", m.k, m.n, M);
+        std::abort();
+    }
+    const bool gemm = M > 8 && (size_t) m.n * m.k <= S.nk && m.n <= S.max_ng;
+    if (!gemm) {
+        for (int r0 = 0; r0 < M; r0 += 8) {
+            const int rows = std::min(8, M - r0);
+            k_bf16_to_f32<<<nblk((size_t) rows * m.k), 256, 0, stream>>>(A + (size_t) r0 * m.k, S.xs, (size_t) rows * m.k);
+            x3::Job j;
+            j.trellis = (const uint16_t*) (rec + m.trellis);
+            j.suh = (const __half*) (rec + m.suh);
+            j.svh = (const __half*) (rec + m.svh);
+            j.k = m.k; j.n = m.n; j.k2 = m.k2; j.cb = m.cb;
+            j.xf = S.xs; j.x_stride = m.k;
+            j.yf = S.ys; j.y_stride = m.n;
+            x3::assign_scratch(&j, 1, rows);
+            x3::grouped_linear_v(&j, 1, rows, S.lin, stream);
+            k_f32_to_out<<<nblk((size_t) rows * m.n), 256, 0, stream>>>(
+                S.ys, c_f32 ? (void*) ((float*) C + (size_t) r0 * m.n) : (void*) ((__nv_bfloat16*) C + (size_t) r0 * m.n),
+                (size_t) rows * m.n, c_f32);
+        }
+        return;
+    }
+    const float one = 1.0f, zero = 0.0f;
+    cublasSetStream(cublas, stream);
+    x3::decode_matrix((const uint16_t*) (rec + m.trellis), m.k, m.n, m.k2, m.cb, (__half*) S.w, stream, true);
+    for (int r0 = 0; r0 < M; r0 += 65535) {
+        const int rows = std::min(65535, M - r0);
+        x3::rows_in(A + (size_t) r0 * m.k, 1, nullptr, m.k, (const __half*) (rec + m.suh), x3::HeadMap{}, m.k, rows, (__half*) S.xr,
+                    m.k, stream);
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, m.n, rows, m.k, &one, S.w, CUDA_R_16F, m.k, S.xr, CUDA_R_16F, m.k, &zero,
+                     S.z, CUDA_R_32F, m.n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        x3::rows_out(S.z, m.n, (const __half*) (rec + m.svh), x3::HeadMap{}, m.n, rows, S.ys, m.n, stream);
+        k_f32_to_out<<<nblk((size_t) rows * m.n), 256, 0, stream>>>(
+            S.ys, c_f32 ? (void*) ((float*) C + (size_t) r0 * m.n) : (void*) ((__nv_bfloat16*) C + (size_t) r0 * m.n),
+            (size_t) rows * m.n, c_f32);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------- CPU lane
 static xc::Exl3Part part_of(const uint8_t* blob, const NcExl3Mat& m) {
     xc::Exl3Part p;

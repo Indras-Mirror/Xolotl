@@ -63,6 +63,35 @@ private:
     std::vector<NcExl3Expert> tab_;
 };
 
+/// Dense trunk linears in XQ-EXL3 (--trunk-x3 DIR): dense.exl3 (records, the same layout) + exl3_dense.txt
+/// "key offset bytes k n k2 cb" - key = the HF weight name, or the '|'-joined names of a stacked linear (the engine's fused
+/// GDP / DSA input projections; --trunk-manifest prints every key with its N K).
+class NcExl3Dense {
+public:
+    struct Rec { uint64_t off = 0, bytes = 0; NcExl3Mat m; };
+    bool load(const std::string& dir, std::string& err);
+    bool loaded() const { return !path_.empty(); }
+    const Rec* find(const std::string& key) const;
+    bool read(const Rec& r, void* dst, std::string& err) const;
+    size_t size() const { return keys_.size(); }
+    ~NcExl3Dense();
+private:
+    std::string path_;
+    int fd_ = -1;
+    std::vector<std::string> keys_;
+    std::vector<Rec> recs_;
+};
+
+/// C [M][m.n] (bf16, or f32 when c_f32) = A [M][m.k] (bf16) x W for an EXL3 record in VRAM.  M <= 8: one grouped_linear
+/// job by value (CUDA-graph safe); larger M: rows_in + decode once to F16 + cuBLAS + rows_out when the reserved scratch
+/// holds the weight, else runs of 8.  nc_exl3_linear_reserve (once per device, at load, before any graph capture)
+/// sizes the per-device scratch for the largest record and prompt chunk.
+bool nc_exl3_linear_reserve(int max_m, int max_k, int max_n, int max_n_gemm, size_t max_nk_gemm, size_t max_lin_floats,
+                            std::string& err);
+size_t nc_exl3_linear_scratch_floats(const NcExl3Mat& m);
+void nc_exl3_linear(cublasHandle_t cublas, const __nv_bfloat16* A, const uint8_t* rec, const NcExl3Mat& m, void* C, bool c_f32,
+                    int M, cudaStream_t stream);
+
 /// The GPU lane: one routed expert over 1..8 tokens (a group), its blob in VRAM.
 struct NcExl3GpuGroup {
     const uint8_t* blob = nullptr;   // device

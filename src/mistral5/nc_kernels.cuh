@@ -120,6 +120,7 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         __nv_bfloat16* sm75_scratch = nullptr);
 
 // Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K
+struct NcExl3Mat;
 struct NcLinearWeight {
     NcQuantType    qtype  = NcQuantType::BF16;
     __nv_bfloat16* bf16   = nullptr;      // [N, K] BF16 when qtype == BF16
@@ -131,6 +132,9 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    const NcExl3Mat* x3   = nullptr;      // qtype == EXL3: the record layout (offsets from raw)
+    float*         h_acc  = nullptr;      // --capture-h: device [K][K] f32 += A^T A on every call (nullptr = off)
+    unsigned long long* h_rows = nullptr; // --capture-h: device row counter
 };
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
