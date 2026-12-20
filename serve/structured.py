@@ -280,9 +280,8 @@ def prepare_format(response_format, messages, with_tools=False):
 
 
 def extract_json(text: str) -> str:
-    """The first JSON object in `text`: a ```-fenced block's inside when there is one, else the text
-    from its first `{`.  Empty when there is nothing to take.  The server's json_schema logprobs
-    alignment reads the model's own JSON form with it."""
+    """Extract an object from prose or a code fence. Keep a surrounding array for validation.
+    The server's json_schema logprobs alignment reads the model's own JSON form with it."""
     s = (text or "").strip()
     if not s:
         return ""
@@ -301,6 +300,19 @@ def extract_json(text: str) -> str:
     start = s.find("{")
     if start == -1:
         return s
+    # A citation like [1] can precede the answer. An array containing the first object
+    # must reach the object check intact, or the rest of the answer is silently lost.
+    pos = s.find("[", 0, start)
+    while pos != -1:
+        try:
+            _, end = json.JSONDecoder().raw_decode(s, pos)
+        except (ValueError, RecursionError):
+            if not s[pos + 1:start].strip():  # even an unfinished [{...}, is not an object
+                return s[pos:]
+            end = pos + 1
+        if end > start:
+            return s[pos:end]
+        pos = s.find("[", end, start)
     depth = 0
     in_str = False
     esc = False

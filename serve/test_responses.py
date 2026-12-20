@@ -645,6 +645,19 @@ class OverHttp(Server):
             code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
             self.assertNotIn("another origin", json.dumps(r))
 
+    def test_json_schema_rejects_an_array_even_when_each_item_matches(self):
+        self.engine.scripts = [self.tok.encode('</think>\n\n[{"n":1},{"n":2}]<|im_end|>', parse_special=True)]
+        self.engine.script = self.engine.scripts[0]
+        fmt = {"type": "json_schema", "name": "num", "schema": {"type": "object", "required": ["n"]}}
+        req = {"model": "m", "input": "a number", "text": {"format": fmt}}
+        code, reply = self.post(req)
+        self.assertEqual(code, 502, reply)
+        self.assertEqual(reply["error"]["code"], "structured_output_failed")
+        _, events = self.post({**req, "stream": True})
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertEqual(events[-1]["response"]["error"]["code"], "structured_output_failed")
+        self.assertNotIn("response.output_text.delta", [e["type"] for e in events])
+
     def test_json_schema_text_format(self):
         self.engine.scripts = [self.tok.encode("</think>\n\n{\"n\": 3}<|im_end|>", parse_special=True)]
         self.engine.script = self.engine.scripts[0]
