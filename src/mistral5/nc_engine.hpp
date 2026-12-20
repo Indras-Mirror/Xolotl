@@ -51,6 +51,8 @@ struct NcEngineOpts {
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string abl_proj;               // --abl-proj FILE[:SCALE]: runtime uncensor sidecar (nc_abl.hpp)
     bool abl_capture = false;           // --abl-capture: stage each forward's last-token wide reads (abl_capture_append)
+    std::string logits_dump;            // --logits-dump OUT: append f32 [vocab] logits at every position p % stride == stride-1
+    int logits_stride = 32;             // --logits-stride N
     std::string exl3_dir;               // --exl3 DIR: XQ-EXL3 routed-expert sidecar (nc_exl3.hpp); unlisted experts keep MXFP4
     std::string capture_moe_dir;        // --capture-moe DIR: append every MoE block's routed-expert inputs (XQ calibration)
     bool quiet = false;

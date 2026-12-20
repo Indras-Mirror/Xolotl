@@ -161,8 +161,8 @@ static int run_render_jsonl(const std::string& model_dir, const std::string& in,
 // row's token count in capture order (per block, rows are contiguous and in this order).
 static int run_capture_rows(NcEngine& eng, const std::string& ids_file, int max_rows, const NcEngineOpts& opts,
                             const std::string& abl_out) {
-    if (opts.capture_moe_dir.empty() && abl_out.empty()) {
-        std::fprintf(stderr, "ERROR: --ids-file needs --capture-moe DIR and/or --abl-capture OUT\n");
+    if (opts.capture_moe_dir.empty() && abl_out.empty() && opts.logits_dump.empty()) {
+        std::fprintf(stderr, "ERROR: --ids-file needs --capture-moe DIR, --abl-capture OUT and/or --logits-dump OUT\n");
         return 2;
     }
     std::vector<std::vector<int>> rows;
@@ -233,6 +233,7 @@ void print_usage() {
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --abl-proj FILE[:S]    runtime uncensor sidecar (ABLQ/ABL2/ABL3): y -= s Q (Q^T y) on the mixer + FFN outputs\n"
         "  --abl-capture OUT      with --ids-file: append each row's last-token wide reads, f32 [n_blocks][2][dim]\n"
+        "  --logits-dump OUT     with --ids-file: append f32 [vocab] logits at positions p %% S == S-1 (--logits-stride S, 32)\n"
         "  --exl3 DIR             XQ-EXL3 routed-expert sidecar (experts.exl3 + exl3_experts.txt); unlisted experts stay MXFP4\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
@@ -936,6 +937,8 @@ int main(int argc, char** argv) {
         else if (a == "--ids-file") ids_file = nx();
         else if (a == "--abl-capture") { abl_out = nx(); opts.abl_capture = true; }
         else if (a == "--abl-proj") opts.abl_proj = nx();
+        else if (a == "--logits-dump") opts.logits_dump = nx();
+        else if (a == "--logits-stride") opts.logits_stride = std::atoi(nx().c_str());
         else if (a == "--capture-max-rows") capture_max_rows = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
     }

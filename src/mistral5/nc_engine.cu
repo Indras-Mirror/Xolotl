@@ -5003,6 +5003,24 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
 
+        // --logits-dump (quality gates: KL of a quant vs the MXFP4 parent): full logits of the rows at positions
+        // p % stride == stride - 1 of this chunk, appended to the dump file in order
+        if (!opts_.logits_dump.empty() && opts_.logits_stride > 0) {
+            const int p0 = cur_pos_ - chunk;
+            std::vector<float> lg((size_t)cfg_.vocab_size);
+            FILE* lf = nullptr;
+            for (int r = 0; r < chunk; ++r) {
+                if ((p0 + r) % opts_.logits_stride != opts_.logits_stride - 1) continue;
+                if (!lf && !(lf = std::fopen(opts_.logits_dump.c_str(), "ab"))) { err = "--logits-dump: cannot open " + opts_.logits_dump; return false; }
+                nc_linear_f32(gl.cublas, gl.d_final_h + (size_t)r * H, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr,
+                              gl.d_act_q8, gl.fp8_deq_elems);
+                NC_CUDA_CHECK(cudaMemcpyAsync(lg.data(), gl.d_logits, lg.size() * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                if (std::fwrite(lg.data(), sizeof(float), lg.size(), lf) != lg.size()) { std::fclose(lf); err = "--logits-dump: short write"; return false; }
+            }
+            if (lf) std::fclose(lf);
+        }
+
         // Always save last trunk hidden state of this chunk (for next chunk MTP boundary + next decode step)
         const __nv_bfloat16* last_h = gl.d_final_h + (size_t)(chunk - 1) * H;
         cudaMemcpyAsync(gl.d_saved_last_h, last_h, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
