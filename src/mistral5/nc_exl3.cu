@@ -273,7 +273,7 @@ bool NcExl3GpuScratch::ensure(int want, int latent, int hidden, std::string& err
     };
     const size_t g8 = (size_t) want * 8;
     if (!al((void**) &x, g8 * latent * 4) || !al((void**) &h, g8 * hidden * 4) || !al((void**) &y, g8 * latent * 4) ||
-        !al((void**) &tok, g8 * 4) || !al((void**) &wt, g8 * 4) || !al(&jobs, (size_t) 2 * want * sizeof(x3::Job)))
+        !al((void**) &tok, g8 * 4) || !al((void**) &wt, g8 * 4) || !al(&jobs, (size_t) 2 * want * sizeof(x3::Job) + (size_t) want * 8 * 8))
         return false;
     nb = want;
     return true;
@@ -291,6 +291,7 @@ bool nc_exl3_experts_gpu(const NcExl3GpuGroup* groups, int n_groups, const __nv_
     std::vector<x3::Job> j1, j2;
     std::vector<int32_t> htok;
     std::vector<float> hwt;
+    std::vector<uint8_t> pack;
     for (size_t p = 0; p < order.size();) {
         const int rows = groups[order[p]].count;
         size_t q = p;
@@ -326,13 +327,18 @@ bool nc_exl3_experts_gpu(const NcExl3GpuGroup* groups, int n_groups, const __nv_
             if (cudaMalloc((void**) &s.lin, need * 4) != cudaSuccess) { err = "EXL3 lane: scratch alloc failed"; return false; }
             s.lin_floats = need;
         }
+        // one H2D copy: [jobs1 nb][jobs2 nb][tok nb*8][wt nb*8] packed in the device job buffer
         x3::Job* dj1 = (x3::Job*) s.jobs;
-        x3::Job* dj2 = dj1 + s.nb;
-        cudaMemcpyAsync(s.tok, htok.data(), htok.size() * 4, cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(s.wt, hwt.data(), hwt.size() * 4, cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(dj1, j1.data(), (size_t) nb * sizeof(x3::Job), cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(dj2, j2.data(), (size_t) nb * sizeof(x3::Job), cudaMemcpyHostToDevice, stream);
-        k_gather<<<dim3(1, nb, rows), 256, 0, stream>>>(latent_in, s.tok, rows, latent, s.x);
+        x3::Job* dj2 = dj1 + nb;
+        int32_t* dtok = (int32_t*) (dj2 + nb);
+        float* dwt = (float*) (dtok + (size_t) nb * 8);
+        pack.resize((size_t) 2 * nb * sizeof(x3::Job) + (size_t) nb * 8 * 8);
+        std::memcpy(pack.data(), j1.data(), (size_t) nb * sizeof(x3::Job));
+        std::memcpy(pack.data() + (size_t) nb * sizeof(x3::Job), j2.data(), (size_t) nb * sizeof(x3::Job));
+        std::memcpy(pack.data() + (size_t) 2 * nb * sizeof(x3::Job), htok.data(), (size_t) nb * 8 * 4);
+        std::memcpy(pack.data() + (size_t) 2 * nb * sizeof(x3::Job) + (size_t) nb * 8 * 4, hwt.data(), (size_t) nb * 8 * 4);
+        cudaMemcpyAsync(s.jobs, pack.data(), pack.size(), cudaMemcpyHostToDevice, stream);
+        k_gather<<<dim3(1, nb, rows), 256, 0, stream>>>(latent_in, dtok, rows, latent, s.x);
         cudaError_t e = x3::grouped_linear(j1.data(), dj1, nb, rows, s.lin, stream);
         if (e == cudaSuccess) {
             const size_t nh = (size_t) nb * rows * hidden;
@@ -340,7 +346,7 @@ bool nc_exl3_experts_gpu(const NcExl3GpuGroup* groups, int n_groups, const __nv_
             e = x3::grouped_linear(j2.data(), dj2, nb, rows, s.lin, stream);
         }
         if (e == cudaSuccess) {
-            k_scatter<<<dim3(1, nb, rows), 256, 0, stream>>>(s.y, s.tok, s.wt, rows, latent, latent_accum);
+            k_scatter<<<dim3(1, nb, rows), 256, 0, stream>>>(s.y, dtok, dwt, rows, latent, latent_accum);
             e = cudaGetLastError();
         }
         if (e != cudaSuccess) { err = std::string("EXL3 lane: ") + cudaGetErrorString(e); return false; }

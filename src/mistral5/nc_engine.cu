@@ -4350,6 +4350,21 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
 
+    if (impl_->exl3_sc.loaded()) {   // --exl3 placement summary
+        int nv = 0, nh = 0;
+        double bv = 0, bh = 0;
+        auto add = [&](const MoeLayerWeights& m) {
+            nv += m.exl3_vram_count;
+            bv += (double)m.exl3_vram_bytes;
+            for (size_t e = 0; e < m.slices.size(); ++e)
+                if (m.slices[e].fmt == ExpertFmt::EXL3 && !m.exl3_dev[e]) { ++nh; bh += (double)m.slices[e].nbytes; }
+        };
+        for (const auto& bw : impl_->blocks) if (bw.spec.ffn == FfnKind::MOE) add(bw.moe);
+        if (impl_->mtp.loaded) add(impl_->mtp.moe);
+        std::fprintf(stderr, "[nc] --exl3: %d EXL3 experts in VRAM (%.2f GiB), %d on the CPU lane (%.2f GiB)\n", nv,
+                     bv / 1073741824.0, nh, bh / 1073741824.0);
+    }
+
     // --abl-proj / --abl-capture (nc_abl.hpp)
     {
         const int NB = (int)impl_->blocks.size();
