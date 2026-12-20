@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <map>
@@ -159,5 +160,50 @@ int main(int argc, char** argv) {
     }
     std::ofstream(dir + "/cpu.f32", std::ios::binary).write((const char*) oc.data(), (std::streamsize) (oc.size() * 4));
     std::printf("OK T %d groups %zu (gpu %zu): wrote gpu.f32 cpu.f32\n", T, gs.size(), gg.size());
+    // NC_EXL3_BENCH=1: CPU lane speed, EXL3 vs MXFP4 (mx_e0.bin = block 0 expert 0's MXFP4 bytes, w1 p|s w2 p|s), weights
+    // cycled over 96 copies (~300 MB, out of L3) as decode reads them from DRAM; 10 experts x cnt tokens per call
+    if (std::getenv("NC_EXL3_BENCH")) {
+        const int NCOPY = 96, thr = nc_auto_cpu_threads();
+        CpuMxfp4Pool pool(thr);
+        std::vector<float> acc((size_t) T * L);
+        auto bench = [&](const char* name, ExpertFmt fmt, const std::vector<std::vector<uint8_t>>& copies, const NcExl3Expert* meta,
+                         size_t w1p, size_t w1s, size_t w2p, int cnt) {
+            std::vector<CpuExpertGroup> gs2(10);
+            int ci = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            const int iters = 60;
+            for (int it = 0; it < iters; ++it) {
+                for (auto& c : gs2) {
+                    const uint8_t* b = copies[(size_t) (ci++ % NCOPY)].data();
+                    c = CpuExpertGroup{};
+                    c.fmt = fmt;
+                    c.exl3 = meta;
+                    c.w1_packed = b;
+                    if (fmt == ExpertFmt::MXFP4) { c.w1_scale = b + w1p; c.w2_packed = b + w1p + w1s; c.w2_scale = b + w1p + w1s + w2p; }
+                    c.count = cnt;
+                    for (int j = 0; j < cnt; ++j) { c.token_idx[j] = j % T; c.weight[j] = 0.1f; }
+                }
+                pool.run_groups(gs2.data(), 10, xr.data(), acc.data(), T, L, I, clamp);
+            }
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+            std::printf("BENCH %-10s cnt %d: %8.1f us / 10 experts (%6.1f us each), %d threads\n", name, cnt, us, us / 10, thr);
+        };
+        std::vector<uint8_t> mx;
+        {
+            std::ifstream f(dir + "/mx_e0.bin", std::ios::binary | std::ios::ate);
+            mx.resize((size_t) f.tellg());
+            f.seekg(0);
+            f.read((char*) mx.data(), (std::streamsize) mx.size());
+        }
+        std::vector<std::vector<uint8_t>> mxc(NCOPY, mx);
+        for (int cnt : {1, 4}) bench("mxfp4", ExpertFmt::MXFP4, mxc, nullptr, (size_t) I * L / 2, (size_t) I * L / 32, (size_t) I * L / 2, cnt);
+        for (const auto& g : gs) {
+            const NcExl3Expert* m = sc.find(g.b, g.e);
+            std::vector<std::vector<uint8_t>> xc(NCOPY, host[{g.b, g.e}]);
+            char nm[32];
+            std::snprintf(nm, sizeof nm, "x3 k2 %d/%d", m->w1.k2, m->w2.k2);
+            for (int cnt : {1, 4}) bench(nm, ExpertFmt::EXL3, xc, m, 0, 0, 0, cnt);
+        }
+    }
     return 0;
 }
