@@ -5,6 +5,9 @@
 //   groups.txt "block expert tok:wt ..."; writes gpu.f32, cpu.f32)
 #include "nc_exl3.hpp"
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_abl.hpp"
+#include <cmath>
+#include <random>
 
 #include <cstdio>
 #include <cstring>
@@ -159,6 +162,48 @@ int main(int argc, char** argv) {
         pool.run_groups(cg.data(), (int) cg.size(), xr.data(), oc.data(), T, L, I, clamp);
     }
     std::ofstream(dir + "/cpu.f32", std::ios::binary).write((const char*) oc.data(), (std::streamsize) (oc.size() * 4));
+    // abl projection: Q (H x 2, orthonormal columns), s = 1 -> Q^T y' ~ 0 and y' - y in span(Q)
+    {
+        const int H = 4096, K = 2, TT = 3;
+        std::mt19937 rng(5);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> q((size_t) H * K), y((size_t) TT * H);
+        for (auto& v : q) v = nd(rng);
+        for (auto& v : y) v = nd(rng);
+        for (int j = 0; j < K; ++j) {   // Gram-Schmidt on the columns
+            for (int i = 0; i < j; ++i) {
+                double d = 0;
+                for (int h = 0; h < H; ++h) d += q[(size_t) h * K + j] * q[(size_t) h * K + i];
+                for (int h = 0; h < H; ++h) q[(size_t) h * K + j] -= (float) d * q[(size_t) h * K + i];
+            }
+            double n = 0;
+            for (int h = 0; h < H; ++h) n += (double) q[(size_t) h * K + j] * q[(size_t) h * K + j];
+            for (int h = 0; h < H; ++h) q[(size_t) h * K + j] /= (float) std::sqrt(n);
+        }
+        std::vector<uint16_t> yb(y.size());
+        for (size_t i = 0; i < y.size(); ++i) { yb[i] = f2bf(y[i]); uint32_t u = (uint32_t) yb[i] << 16; std::memcpy(&y[i], &u, 4); }
+        float* dq; __nv_bfloat16* dy;
+        cudaMalloc(&dq, q.size() * 4); cudaMalloc(&dy, yb.size() * 2);
+        cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dy, yb.data(), yb.size() * 2, cudaMemcpyHostToDevice);
+        nc_abl_proj_bf16(dy, TT, H, dq, K, 1.0f, st);
+        cudaStreamSynchronize(st);
+        std::vector<uint16_t> ob(yb.size());
+        cudaMemcpy(ob.data(), dy, ob.size() * 2, cudaMemcpyDeviceToHost);
+        double worst = 0, ynorm = 0;
+        for (int t = 0; t < TT; ++t)
+            for (int j = 0; j < K; ++j) {
+                double c = 0, c0 = 0;
+                for (int h = 0; h < H; ++h) {
+                    uint32_t u = (uint32_t) ob[(size_t) t * H + h] << 16; float v; std::memcpy(&v, &u, 4);
+                    c += v * q[(size_t) h * K + j];
+                    c0 += y[(size_t) t * H + h] * q[(size_t) h * K + j];
+                }
+                worst = std::max(worst, std::fabs(c));
+                ynorm = std::max(ynorm, std::fabs(c0));
+            }
+        std::printf("ABL proj: max |Q^T y| before %.3f after %.4f %s\n", ynorm, worst, worst < 0.05 * ynorm + 0.05 ? "PASS" : "FAIL");
+    }
     std::printf("OK T %d groups %zu (gpu %zu): wrote gpu.f32 cpu.f32\n", T, gs.size(), gg.size());
     // NC_EXL3_BENCH=1: CPU lane speed, EXL3 vs MXFP4 (mx_e0.bin = block 0 expert 0's MXFP4 bytes, w1 p|s w2 p|s), weights
     // cycled over 96 copies (~300 MB, out of L3) as decode reads them from DRAM; 10 experts x cnt tokens per call

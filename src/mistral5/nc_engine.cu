@@ -4,6 +4,7 @@
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_exl3.hpp"
+#include "nc_abl.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -642,6 +643,12 @@ struct PeerCtx {
 struct NcEngine::Impl {
     SafetensorsDir st;
     NcExl3Sidecar exl3_sc;   // --exl3 DIR
+    // --abl-proj: per block the device basis [dim][k] on the block's GPU (nullptr = off), rank, strengths
+    std::vector<float*> abl_q;
+    std::vector<int> abl_k;
+    std::vector<float> abl_s0, abl_s1;
+    // --abl-capture: per GPU a device staging [n_blocks][2][dim] (each GPU fills its own blocks' slots)
+    std::vector<float*> abl_cap;
     NcGgufDir gguf;
     NcGgufDir mtp_gguf;
     NcMmprojEncoder mmproj;
@@ -3272,6 +3279,31 @@ struct NcEngine::Impl {
 NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
 NcEngine::~NcEngine() { unload(); }
 
+bool NcEngine::abl_capture_append(const std::string& path, std::string& err) {
+    if (impl_->abl_cap.empty() || !impl_->abl_cap[0]) { err = "--abl-capture is not on"; return false; }
+    const int NB = (int)impl_->blocks.size(), H = cfg_.dim;
+    std::vector<float> rec((size_t)NB * 2 * H, 0.0f), tmp((size_t)NB * 2 * H);
+    for (size_t gi = 0; gi < impl_->gpus.size(); ++gi) {
+        auto& g = impl_->gpus[gi];
+        cudaSetDevice(g.dev_id);
+        cudaStreamSynchronize(g.stream);
+        if (cudaMemcpy(tmp.data(), impl_->abl_cap[gi], tmp.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "--abl-capture: D2H failed";
+            return false;
+        }
+        for (int b = 0; b < NB; ++b) {
+            if (impl_->blocks[(size_t)b].gpu_slot != (int)gi) continue;
+            std::memcpy(rec.data() + (size_t)b * 2 * H, tmp.data() + (size_t)b * 2 * H, (size_t)2 * H * sizeof(float));
+        }
+    }
+    FILE* f = std::fopen(path.c_str(), "ab");
+    if (!f) { err = "--abl-capture: cannot open " + path; return false; }
+    const size_t w = std::fwrite(rec.data(), sizeof(float), rec.size(), f);
+    std::fclose(f);
+    if (w != rec.size()) { err = "--abl-capture: short write to " + path; return false; }
+    return true;
+}
+
 void NcEngine::unload() {
     if (!impl_) return;
     impl_->capture_close();
@@ -4318,6 +4350,44 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
 
+    // --abl-proj / --abl-capture (nc_abl.hpp)
+    {
+        const int NB = (int)impl_->blocks.size();
+        impl_->abl_q.assign((size_t)NB, nullptr);
+        impl_->abl_k.assign((size_t)NB, 0);
+        impl_->abl_s0.assign((size_t)NB, 0.0f);
+        impl_->abl_s1.assign((size_t)NB, 0.0f);
+        if (!opts.abl_proj.empty()) {
+            NcAblFile af;
+            if (!af.load(opts.abl_proj, NB, cfg_.dim, err)) return false;
+            for (int b = 0; b < NB; ++b) {
+                const auto& B = af.blocks[(size_t)b];
+                if (B.k <= 0 || (B.s0 == 0.0f && B.s1 == 0.0f)) continue;
+                auto& g = impl_->gpus[(size_t)impl_->blocks[(size_t)b].gpu_slot];
+                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                float* d = g.dev_alloc<float>(B.q.size(), err);
+                if (!d) return false;
+                NC_CUDA_CHECK(cudaMemcpy(d, B.q.data(), B.q.size() * sizeof(float), cudaMemcpyHostToDevice));
+                impl_->abl_q[(size_t)b] = d;
+                impl_->abl_k[(size_t)b] = B.k;
+                impl_->abl_s0[(size_t)b] = B.s0;
+                impl_->abl_s1[(size_t)b] = B.s1;
+            }
+            std::fprintf(stderr, "[nc] --abl-proj %s (mixer + FFN outputs)\n", af.summary.c_str());
+        }
+        impl_->abl_cap.assign(impl_->gpus.size(), nullptr);
+        if (opts.abl_capture) {
+            for (size_t gi = 0; gi < impl_->gpus.size(); ++gi) {
+                auto& g = impl_->gpus[gi];
+                NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+                float* d = g.dev_alloc<float>((size_t)NB * 2 * cfg_.dim, err);
+                if (!d) return false;
+                NC_CUDA_CHECK(cudaMemset(d, 0, (size_t)NB * 2 * cfg_.dim * sizeof(float)));
+                impl_->abl_cap[gi] = d;
+            }
+        }
+    }
+
     // Opportunistic BF16 dense prefill cache in leftover VRAM (never steals expert/KV headroom).
     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
     for (int gi = 0; gi < n_gpus; ++gi) {
@@ -4828,6 +4898,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     }
 
                     uint8_t* attn_q8 = dec_q8 ? g.d_act_q8 : nullptr;
+                    float* abl_cap = impl_->abl_cap.empty() ? nullptr : impl_->abl_cap[(size_t)gi];
+                    if (abl_cap) nc_abl_read_last(g.d_streams, bw.attn_conn.d_read_logit, chunk, H, R, pb,
+                                                  abl_cap + ((size_t)b * 2 + 0) * H, g.stream);
                     nc_wide_read_rmsnorm(g.d_streams, bw.attn_conn.d_read_logit,
                                          bw.attn_norm, g.d_normed,
                                          chunk, H, R, cfg_.norm_eps, g.stream, pb, attn_q8);
@@ -4839,9 +4912,16 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                              cfg_, g.d_normed, g.d_mixer_out, cur_pos_, chunk, attn_q8);
                     }
 
+                    const float* abl_q = impl_->abl_q.empty() ? nullptr : impl_->abl_q[(size_t)b];
+                    if (abl_q && impl_->abl_s0[(size_t)b] != 0.0f)
+                        nc_abl_proj_bf16(g.d_mixer_out, chunk, H, abl_q, impl_->abl_k[(size_t)b], impl_->abl_s0[(size_t)b], g.stream);
                     nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                                   bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                    const bool abl_ffn = abl_q && impl_->abl_s1[(size_t)b] != 0.0f;
+                    if (abl_cap && spec.ffn != FfnKind::NONE)
+                        nc_abl_read_last(g.d_streams, bw.ffn_conn.d_read_logit, chunk, H, R, pb,
+                                         abl_cap + ((size_t)b * 2 + 1) * H, g.stream);
 
                     if (spec.ffn == FfnKind::DENSE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
@@ -4852,6 +4932,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         uint8_t* dinter_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w2.qtype)) ? g.d_act_q8 : nullptr;
                         nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)chunk * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8, cfg_.hidden_dim);
                         nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, chunk, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8, g.fp8_deq_elems);
+                        if (abl_ffn) nc_abl_proj_bf16(g.d_ffn_out, chunk, H, abl_q, impl_->abl_k[(size_t)b], impl_->abl_s1[(size_t)b], g.stream);
                         nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
                                       bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                       cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
@@ -4861,6 +4942,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                              bw.ffn_norm, g.d_ffn_in,
                                              chunk, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
                         impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out, chunk, ffn_q8);
+                        if (abl_ffn) nc_abl_proj_bf16(g.d_shared_out, chunk, H, abl_q, impl_->abl_k[(size_t)b], impl_->abl_s1[(size_t)b], g.stream);
                     }
                 };
                 // GDP blocks do not depend on the position, so their decode / verify segment is the same work every
@@ -4879,6 +4961,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                                  opts_.shortcut_overlap, opts_.promote_thresh,
                                                  stats_, moe_plan);
                     impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, moe_plan);
+                    if (!impl_->abl_q.empty() && impl_->abl_q[(size_t)b] && impl_->abl_s1[(size_t)b] != 0.0f)
+                        nc_abl_proj_bf16(g.d_routed_out, chunk, H, impl_->abl_q[(size_t)b], impl_->abl_k[(size_t)b],
+                                         impl_->abl_s1[(size_t)b], g.stream);
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);

@@ -159,13 +159,18 @@ static int run_render_jsonl(const std::string& model_dir, const std::string& in,
 // --capture-moe DIR --ids-file ROWS.bin: prefill every row from an empty state (no logits, no generation) so the
 // engine appends each MoE block's routed-expert inputs to DIR (see Impl::capture_moe_rows); rows.txt records each
 // row's token count in capture order (per block, rows are contiguous and in this order).
-static int run_capture_rows(NcEngine& eng, const std::string& ids_file, int max_rows, const NcEngineOpts& opts) {
-    if (opts.capture_moe_dir.empty()) { std::fprintf(stderr, "ERROR: --ids-file needs --capture-moe DIR\n"); return 2; }
+static int run_capture_rows(NcEngine& eng, const std::string& ids_file, int max_rows, const NcEngineOpts& opts,
+                            const std::string& abl_out) {
+    if (opts.capture_moe_dir.empty() && abl_out.empty()) {
+        std::fprintf(stderr, "ERROR: --ids-file needs --capture-moe DIR and/or --abl-capture OUT\n");
+        return 2;
+    }
     std::vector<std::vector<int>> rows;
     std::string err;
     if (!read_rows_file(ids_file, rows, err)) { std::fprintf(stderr, "ERROR: %s\n", err.c_str()); return 1; }
     if (max_rows > 0 && (int)rows.size() > max_rows) rows.resize((size_t)max_rows);
-    std::ofstream man(opts.capture_moe_dir + "/rows.txt", std::ios::app);
+    std::ofstream man;
+    if (!opts.capture_moe_dir.empty()) man.open(opts.capture_moe_dir + "/rows.txt", std::ios::app);
     uint64_t done_tok = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t r = 0; r < rows.size(); ++r) {
@@ -178,8 +183,14 @@ static int run_capture_rows(NcEngine& eng, const std::string& ids_file, int max_
             std::fprintf(stderr, "ERROR in capture row %zu: %s\n", r, err.c_str());
             return 1;
         }
-        man << r << " " << ids.size() << "\n";
-        man.flush();
+        if (!abl_out.empty() && !eng.abl_capture_append(abl_out, err)) {
+            std::fprintf(stderr, "ERROR in capture row %zu: %s\n", r, err.c_str());
+            return 1;
+        }
+        if (man.is_open()) {
+            man << r << " " << ids.size() << "\n";
+            man.flush();
+        }
         done_tok += ids.size();
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[nc] capture row %zu/%zu: %zu tok (%.0f tok/s overall)\n", r + 1, rows.size(), ids.size(),
@@ -220,6 +231,8 @@ void print_usage() {
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
+        "  --abl-proj FILE[:S]    runtime uncensor sidecar (ABLQ/ABL2/ABL3): y -= s Q (Q^T y) on the mixer + FFN outputs\n"
+        "  --abl-capture OUT      with --ids-file: append each row's last-token wide reads, f32 [n_blocks][2][dim]\n"
         "  --exl3 DIR             XQ-EXL3 routed-expert sidecar (experts.exl3 + exl3_experts.txt); unlisted experts stay MXFP4\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
@@ -829,7 +842,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
-    std::string render_in, render_out, ids_file;
+    std::string render_in, render_out, ids_file, abl_out;
     int capture_max_rows = 0;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
@@ -921,6 +934,8 @@ int main(int argc, char** argv) {
         else if (a == "--capture-moe") opts.capture_moe_dir = nx();
         else if (a == "--exl3") opts.exl3_dir = nx();
         else if (a == "--ids-file") ids_file = nx();
+        else if (a == "--abl-capture") { abl_out = nx(); opts.abl_capture = true; }
+        else if (a == "--abl-proj") opts.abl_proj = nx();
         else if (a == "--capture-max-rows") capture_max_rows = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
     }
@@ -994,7 +1009,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!ids_file.empty()) return run_capture_rows(eng, ids_file, capture_max_rows, opts);
+    if (!ids_file.empty()) return run_capture_rows(eng, ids_file, capture_max_rows, opts, abl_out);
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {
         http_cfg.port = http_port;

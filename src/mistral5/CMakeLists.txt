@@ -33,6 +33,7 @@ set(_nc_core_srcs
   ${_nc_src}/nc_kquant_kernels.cu
   ${_nc_src}/nc_engine.cu
   ${_nc_src}/nc_exl3.cu
+  ${_nc_src}/nc_abl.cu
   ${_nc_root}/src/kernels/cuda/exl3_gemv.cu   # strata::kernels::exl3 (EXL3 GPU decode kernels, the Glimmer / 1214 path)
   ${_nc_root}/src/dsv41/vendor/exl3_cpu.cpp   # strata::dsv41k::cpu (EXL3 CPU band kernels, AVX2 / AVX-512)
 )
