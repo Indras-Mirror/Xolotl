@@ -1,6 +1,10 @@
 // tools/v41/engine/ds41_dense.cpp - see ds41_dense.hpp.  Line references are to DeepSeek's inference/model.py.
 #include "ds41_dense.hpp"
 #include "ds41_embd.hpp"
+#include "ds41_attn_dispatch.hpp"
+#ifdef DS41_HAVE_FUSED_ATTN
+#include "ds41_attn_fused.cuh"
+#endif
 
 #include "ds41_engram.hpp"
 #include "ds41_exl3_dense.hpp"
@@ -1191,6 +1195,14 @@ bool Ds41Dense::Impl::compute(ggml_cgraph * gf, bool cached, bool async) {
     if ((async ? ggml_backend_graph_compute_async(backend, gf) : ggml_backend_graph_compute(backend, gf)) != GGML_STATUS_SUCCESS) {
         err = "graph compute failed"; return false;
     }
+    if (ds41_attn::stats_active) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            const auto * node = ggml_graph_node(gf, i);
+            if (node->op == GGML_OP_FLASH_ATTN_EXT) ds41_attn::record(false, node->src[0]->ne[3]);
+            if (node->op == GGML_OP_CUSTOM && std::strcmp(node->name, "ds41_fused_attention") == 0)
+                ds41_attn::record(true, node->src[0]->ne[2]);
+        }
+    }
     // Opt-in input fixtures, one per indexer layer. No model outputs are changed.
     if (const char * dir = std::getenv("STRATA_INDEXER_DUMP")) {
         if (async) ggml_backend_synchronize(backend);   // xolotl: an async compute (STRATA_DENSE_ASYNC) is still running
@@ -1542,6 +1554,35 @@ static ggml_tensor * ffn_write(const Ds41Dense::Impl & im, ggml_context * gc, gg
     return ggml_add(gc, ablate(im, gc, se, Ds41DenseConfig::kAblShexp), ablate(im, gc, ro, Ds41DenseConfig::kAblRouted));
 }
 
+static bool fused_prefill(const Ds41Dense::Impl & im, bool prefill, int64_t rows) {
+#ifdef DS41_HAVE_FUSED_ATTN
+    return ds41_attn::eligible(ds41_attn::min_rows(), prefill && !im.rows_mode && !im.cpu, rows);
+#else
+    return false;
+#endif
+}
+
+#ifdef DS41_HAVE_FUSED_ATTN
+static bool fused_device_ready(int device) {
+    // CUDA function attributes are per device.
+    static thread_local std::map<int, bool> configured;
+    const auto it = configured.find(device);
+    if (it != configured.end()) return it->second;
+    int previous = -1, major = 0, minor = 0;
+    if (device < 0 || cudaGetDevice(&previous) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+        major * 10 + minor < 75 || cudaSetDevice(device) != cudaSuccess) {
+        return configured.emplace(device, false).first->second;
+    }
+    const bool ready = ds41_attn::configure_fused(false) == cudaSuccess;
+    if (!ready) (void) cudaGetLastError();
+    const auto restored = cudaSetDevice(previous);
+    GGML_ASSERT(restored == cudaSuccess);
+    return configured.emplace(device, ready).first->second;
+}
+#endif
+
 // tail: build_attn without the FFN hc mixes, the shared expert and their writes (post_f / comb_f / shexp / pre_state)
 // - STRATA_ATTN_TAIL's single-token graphs, completed by build_attn_tail (=3: by the same ops at this graph's end)
 // ---- --loop-adapter: y + scale * ((x @ A) @ B) in F32 (dsv41_loop math_ops.lora_delta; scale folded into bt), when
@@ -1641,7 +1682,7 @@ static ggml_cgraph * build_loop_cd(Ds41Dense::Impl & im, ggml_context * gc, int6
 }
 
 static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il, int64_t n, int64_t col0 = 0,
-                                bool late_shexp = false, bool tail = false) {
+                                bool late_shexp = false, bool tail = false, bool prefill = false) {
     // tail (STRATA_ATTN_TAIL): build_attn without the FFN hc mixes, the shared expert and their writes (post_f /
     // comb_f / shexp / pre_state) - its single-token graphs, completed by build_attn_tail
     using L_t = Ds41Dense::Impl::Layer;
@@ -1922,6 +1963,25 @@ static ggml_cgraph * build_attn(Ds41Dense::Impl & im, ggml_context * gc, int il,
         // gathers and two concats (the same bytes, see ggml_dsv41_kv_gather)
         static const bool kv_gather = env_on("STRATA_KV_GATHER", false);
         if (kv_gather && f16 && Kc && !merge_fa && !im.cpu) {
+#ifdef DS41_HAVE_FUSED_ATTN
+            if (fused_prefill(im, prefill, gk) && DH == ds41_attn::width && NH == ds41_attn::heads &&
+                SWA == ds41_attn::window && Kc->ne[1] <= ds41_attn::selected &&
+                kc_src->type == GGML_TYPE_NVFP4 && ggml_is_contiguous(kc_src)) {
+                ggml_tensor * sinks = im.BL(il, "attn_sinks.weight");
+                if (sinks->type == GGML_TYPE_F32 && ggml_is_contiguous(sinks) && fused_device_ready(im.cfg.cuda_device)) {
+                    const int64_t M0 = SWA + Kc->ne[1], pad = (256 - M0 % 256) % 256;
+                    ggml_tensor * wi = ggml_reshape_2d(gc, widx, SWA, gk);
+                    ggml_tensor * ci = ggml_reshape_2d(gc, kc_idx, Kc->ne[1], gk);
+                    ggml_tensor * mask = ggml_concat(gc, Mw, Mc, 0);
+                    if (pad) mask = ggml_concat(gc, mask, ggml_fill(gc, ggml_new_tensor_2d(gc, GGML_TYPE_F32, pad, gk), NEG_INF), 0);
+                    mask = ggml_cast(gc, mask, GGML_TYPE_F16);
+                    ggml_tensor * gq = whole ? q : ggml_view_3d(gc, q, DH, NH, gk, q->nb[1], q->nb[2], (size_t) rel * q->nb[2]);
+                    if (!ggml_is_contiguous(gq)) gq = ggml_cont(gc, gq);
+                    o_parts.push_back(ds41_attn::fused_graph(gc, gq, wsrc, kc_src, wi, ci, mask, sinks));
+                    continue;
+                }
+            }
+#endif
             const int64_t M0 = SWA + Kc->ne[1], pad = M0 % 256 ? 256 - M0 % 256 : 0;
             ggml_tensor * Kall = ggml_dsv41_kv_gather(gc, wsrc, ggml_reshape_2d(gc, widx, SWA, gk), kc_src,
                                                       ggml_reshape_2d(gc, kc_idx, Kc->ne[1], gk), (int) pad);
@@ -4082,7 +4142,7 @@ static bool span_attn_one(Ds41Dense::Impl & im, int il, int col0, int n) {
     im.pf_meta.resize(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
     ggml_init_params p = { im.pf_meta.size(), im.pf_meta.data(), true };
     ggml_context * gc = ggml_init(p);
-    ggml_cgraph * gf = build_attn(im, gc, il, n, col0);
+    ggml_cgraph * gf = build_attn(im, gc, il, n, col0, false, false, true);
     lap(0);
     g_dprof_slot = 0;
     const bool ok = im.compute(gf, false);
@@ -4186,7 +4246,7 @@ bool Ds41Dense::queue_tail(int il) {
     return im.tail_need != il || tail_flush(im);
 }
 
-bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_host, ggml_tensor ** fn_dev) {
+bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_host, ggml_tensor ** fn_dev, bool prefill) {
     Impl & im = *p_;
     const int64_t n = im.n;
     if (!tail_flush(im)) return false;   // (STRATA_ATTN_TAIL=2: a previous layer's tail never queued - not on the decode path)
@@ -4220,12 +4280,14 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
     ggml_cgraph * gf = nullptr;
     ggml_context * gc = nullptr;
     // a batch pass's graph reads its rows' slots: cached by the pass's layout (rows_sig), or built per pass
-    const bool cached = (n == 1 && !im.rows_mode) || (im.rows_mode && im.rows_sig != 0);
+    // Opted-in prefill graphs never share the cache with decode or speculative verification.
+    const bool use_fused_prefill = fused_prefill(im, prefill, n);
+    const bool cached = !use_fused_prefill && ((n == 1 && !im.rows_mode) || (im.rows_mode && im.rows_sig != 0));
     const bool late = shexp_late_on() && !im.cpu;   // the shared expert after the readback (build_shexp_late)
     // a single sequence's DSpark verify widths (1 < n <= 8): their own cache, keyed by the bound slot (the graph reads
     // that slot's rings / caches; swap_slots / bind_slot reset_graphs() drops it with the rest)
-    const bool mcached = !im.rows_mode && pass_graphs_on(n);
-    const bool tail = im.tail_on && n == 1 && !im.rows_mode;   // STRATA_ATTN_TAIL (the cached single-token graphs)
+    const bool mcached = !im.rows_mode && pass_graphs_on(n) && !use_fused_prefill;
+    const bool tail = im.tail_on && n == 1 && !im.rows_mode && !use_fused_prefill;   // STRATA_ATTN_TAIL (the cached single-token graphs)
     if (cached) {
         const Impl::GKey key = im.rows_mode ? Impl::GKey { il, 8, im.rows_sig, n, -1 } : Impl::GKey { il, 1, cap, 1, im.cur_slot, im.lp_key(il) };
         auto it = im.graphs.find(key);
@@ -4244,7 +4306,7 @@ bool Ds41Dense::attn_router(int il, int * ids, float * wts, const float ** fn_ho
         im.pf_meta.resize(ggml_tensor_overhead() * 8192 + ggml_graph_overhead_custom(8192, false));
         ggml_init_params p = { im.pf_meta.size(), im.pf_meta.data(), true };
         gc = ggml_init(p);
-        gf = build_attn(im, gc, il, n, 0, late);
+        gf = build_attn(im, gc, il, n, 0, late, false, prefill);
     }
     // STRATA_DENSE_ASYNC: the readbacks below queue behind the graph and their sync covers both (a per-pass graph keeps
     // the old sync: its node structs are freed right after)
