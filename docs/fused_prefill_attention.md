@@ -1,5 +1,20 @@
 # Fused NVFP4 prefill attention for DS4.1
 
+**This is a precision change, not a speed-up that keeps the text.** It is opt-in
+(`STRATA_ATTN_FUSED_MIN_ROWS`, default off) and runs on prompt rows only. With the switch unset the
+engine is byte-identical to the path without it. With it on, PV accumulates in FP32 instead of FP16,
+which changes logits slightly:
+
+| Checkpoint (RTX 5080, 12K-token one-shot) | Prefill, end to end | PPL off -> on | Top-1 agreement | Mean KL |
+|---|---|---|---|---|
+| DS4.1 1017 (2026-11-29) | **-2.7%** (8,126-token prompt, live settings, 4 interleaved pairs) | 7.5215 -> 7.5006 | 94.73% | 0.0107 |
+| DS4.1 1214 XQ-EXL3 (2026-12-19) | ~-1 to -2% (one run each, within noise) | 7.6263 -> 7.6269 | 93.09% | 0.0213 |
+| Control, 1214: dense q6_K vs q5_K requant (an accepted precision choice) | - | 7.7076 vs 7.6263 | 90.46% | 0.0366 |
+
+The gain depends on how much of the prompt time is attention. On the 1214 run above the routed
+experts took 46-49 s of 60 s (about 31 s of it waiting on the expert file), so attention is a small slice;
+setups that keep more experts resident leave more of the prompt to attention.
+
 The production path (CUR) gathers selected NVFP4 cache rows into an FP16 buffer before
 flash attention. The fused path decodes NVFP4 inside the K/V tile load and reuses the
 decoded tile in shared memory. Both paths use the same selected IDs, sliding-window
@@ -106,6 +121,19 @@ Argmax agreement was 94.73% and mean KL was 0.010692. Enabling fused attention
 changes numerical results and can change tokens, routing, and downstream
 speculative acceptance. Repeat the historical canary checks on this clean
 production-base build.
+
+DS4.1 1214 XQ-EXL3 on the same RTX 5080 (Windows, 12,000 tokens of this repository's docs, the
+production serve arguments as a one-shot with `--ppl --dump-logits`, exact routing, DSpark off):
+with the switch unset this branch and the base build wrote byte-identical logits (`cmp`, KL 0, top-1
+1.0000). With `STRATA_ATTN_FUSED_MIN_ROWS=64`, `ATTNSTATS` counted 912 fused and 48 CUR attention
+nodes (row widths 224 and 512), PPL moved 7.6263 -> 7.6269, top-1 agreement was 93.09% and mean KL
+0.0213 (p99 0.185). For scale, changing only the dense requant on that run (q6_K vs q5_K) gives
+90.46% and KL 0.0366. `tools/v41/logits_kl.py` computes these from two `--dump-logits` files.
+
+The rule that decode, DSpark verify and prompt-lookup verify never take the fused path is a test, not
+only this page: `pass_v` callers name `kPromptPass` or `kVerifyPass` (no default), and
+`test_ds41_attn_dispatch` (no model, no GPU) checks `ds41_attn::eligible` over thresholds 0 to 1M and
+0 to 4,096 rows; a copy with the prefill term removed fails 506 of its checks.
 
 The production MMA kernel handles fully masked leading tiles with a
 negative-infinity sink. The legacy benchmark WMMA kernel keeps its original
