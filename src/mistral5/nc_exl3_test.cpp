@@ -28,7 +28,75 @@ static uint16_t f2bf(float f) {
     return (uint16_t) (u >> 16);
 }
 
+// --dense DIR: the --trunk-x3 dense linear (nc_exl3_linear) on one record vs the python reference (x D^T, D decoded),
+// for M = 1, 5, 8 (the 8-row grouped path), 13, 40 (GEMM path, and the 8-row runs when the GEMM scratch is not reserved).
+static int dense_test(const std::string& dir) {
+    NcExl3Dense dn;
+    std::string err;
+    if (!dn.load(dir, err)) { std::fprintf(stderr, "FAIL load: %s\n", err.c_str()); return 1; }
+    std::string key;
+    int N = 0, K = 0, MM = 0;
+    { std::ifstream f(dir + "/meta.txt"); f >> key >> N >> K >> MM; }
+    const NcExl3Dense::Rec* r = dn.find(key);
+    if (!r || r->m.k != K || r->m.n != N) { std::fprintf(stderr, "FAIL: record %s\n", key.c_str()); return 1; }
+    auto rd = [&](const char* nm, size_t n) {
+        std::vector<float> v(n);
+        std::ifstream f(dir + "/" + nm, std::ios::binary);
+        f.read((char*) v.data(), (std::streamsize) (n * 4));
+        return v;
+    };
+    std::vector<float> x = rd("x.f32", (size_t) MM * K), ref = rd("ref.f32", (size_t) MM * N);
+    std::vector<uint16_t> xb(x.size());
+    for (size_t i = 0; i < x.size(); ++i) xb[i] = f2bf(x[i]);
+    std::vector<uint8_t> h(r->bytes);
+    if (!dn.read(*r, h.data(), err)) { std::fprintf(stderr, "FAIL read: %s\n", err.c_str()); return 1; }
+    uint8_t* d_rec = nullptr; __nv_bfloat16* d_x = nullptr; float* d_y = nullptr; __nv_bfloat16* d_yb = nullptr;
+    cudaMalloc(&d_rec, r->bytes); cudaMalloc(&d_x, xb.size() * 2); cudaMalloc(&d_y, (size_t) MM * N * 4); cudaMalloc(&d_yb, (size_t) MM * N * 2);
+    cudaMemcpy(d_rec, h.data(), r->bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_x, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice);
+    cublasHandle_t cb; cublasCreate(&cb);
+    cudaStream_t st; cudaStreamCreate(&st);
+    int fails = 0;
+    for (int gemm = 1; gemm >= 0; --gemm) {
+        if (!nc_exl3_linear_reserve(MM, K, N, gemm ? N : 0, gemm ? (size_t) N * K : 0, nc_exl3_linear_scratch_floats(r->m), err)) {
+            std::fprintf(stderr, "FAIL reserve: %s\n", err.c_str()); return 1;
+        }
+        for (int M : {1, 5, 8, 13, MM}) {
+            for (int f32 = 1; f32 >= 0; --f32) {
+                cudaMemset(d_y, 0, (size_t) MM * N * 4);
+                nc_exl3_linear(cb, d_x, d_rec, r->m, f32 ? (void*) d_y : (void*) d_yb, f32, M, st);
+                cudaStreamSynchronize(st);
+                if (cudaGetLastError() != cudaSuccess) { std::fprintf(stderr, "FAIL cuda\n"); return 1; }
+                std::vector<float> y((size_t) M * N);
+                if (f32) cudaMemcpy(y.data(), d_y, y.size() * 4, cudaMemcpyDeviceToHost);
+                else {
+                    std::vector<uint16_t> yb(y.size());
+                    cudaMemcpy(yb.data(), d_yb, yb.size() * 2, cudaMemcpyDeviceToHost);
+                    for (size_t i = 0; i < y.size(); ++i) { uint32_t u = (uint32_t) yb[i] << 16; std::memcpy(&y[i], &u, 4); }
+                }
+                double num = 0, den = 0;
+                for (size_t i = 0; i < y.size(); ++i) { const double d = y[i] - ref[i]; num += d * d; den += (double) ref[i] * ref[i]; }
+                const double rel = std::sqrt(num / std::max(den, 1e-30));
+                const bool ok = rel < (f32 ? 2e-3 : 6e-3);
+                fails += !ok;
+                std::printf("dense %s M %2d %s %s %-9s: rel %.2e %s\n", key.c_str(), M, gemm ? "gemm-reserved" : "8-row-only  ",
+                            f32 ? "f32 " : "bf16", (M > 8 && gemm) ? "(GEMM)" : "(grouped)", rel, ok ? "OK" : "FAIL");
+            }
+        }
+    }
+    // timing: M = 1 decode-shaped calls
+    cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    cudaEventRecord(e0, st);
+    for (int i = 0; i < 200; ++i) nc_exl3_linear(cb, d_x, d_rec, r->m, d_yb, false, 1, st);
+    cudaEventRecord(e1, st); cudaEventSynchronize(e1);
+    float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+    std::printf("dense M 1: %.1f us/call (%.0f GB/s of record)\n", ms * 5.0, (double) r->bytes / (ms * 5e-6) / 1e9);
+    std::printf(fails ? "DENSE FAIL\n" : "DENSE PASS\n");
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 2 && std::string(argv[1]) == "--dense") return dense_test(argv[2]);
     if (argc < 2) { std::fprintf(stderr, "usage: %s DIR [latent hidden clamp n_blocks n_experts]\n", argv[0]); return 2; }
     const std::string dir = argv[1];
     const int L = argc > 2 ? std::atoi(argv[2]) : 768, I = argc > 3 ? std::atoi(argv[3]) : 4096;

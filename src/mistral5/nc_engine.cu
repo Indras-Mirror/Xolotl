@@ -18,6 +18,7 @@
 #include <fstream>
 #include <numeric>
 #include <random>
+#include <regex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -312,6 +313,11 @@ struct GpuCtx {
     size_t max_deq_elems = 0;
     size_t max_linear_elems = 0;
     size_t max_linear_io = 0;
+    // --trunk-x3: maxima over this device's EXL3 trunk records (nc_exl3_linear_reserve)
+    int x3_max_k = 0, x3_max_n = 0, x3_max_ng = 0;
+    size_t x3_max_nk = 0, x3_max_lin = 0;
+    int x3_count = 0;
+    size_t x3_bytes = 0;
 
     // Pinned host staging ring for truly non-blocking PCIe H2D LRU promotions on copy_stream
     uint8_t*    h_promo_ring[PROMO_RING] = {};
@@ -644,6 +650,62 @@ struct PeerCtx {
 struct NcEngine::Impl {
     SafetensorsDir st;
     NcExl3Sidecar exl3_sc;   // --exl3 DIR
+    NcExl3Dense trunk_x3;    // --trunk-x3 DIR
+    bool trunk_manifest_on = false;
+    std::vector<std::string> trunk_manifest_lines;
+    std::string capture_h_dir;
+    std::regex capture_h_re;
+    bool capture_h_all = true;
+    struct HCap { std::string key; int dev = 0; int K = 0; float* h = nullptr; unsigned long long* rows = nullptr; };
+    std::vector<HCap> hcaps;
+
+    static constexpr int X3_GEMM_MAX_N = 32768;   // the GEMM path's n cap (keeps the 262144-row head on the 8-row path)
+    bool upload_x3(GpuCtx& g, const std::string& key, const NcExl3Dense::Rec& r, int N, int K, NcLinearWeight& out,
+                   std::string& err) {
+        if (r.m.k != K || r.m.n != N) {
+            err = "--trunk-x3 " + key + ": record " + std::to_string(r.m.k) + "x" + std::to_string(r.m.n) + " but the linear is K " +
+                  std::to_string(K) + " N " + std::to_string(N);
+            return false;
+        }
+        std::vector<uint8_t> buf(r.bytes);
+        if (!trunk_x3.read(r, buf.data(), err)) return false;
+        uint8_t* d = g.dev_alloc<uint8_t>(r.bytes, err);
+        if (!d) return false;
+        NC_CUDA_CHECK(cudaMemcpy(d, buf.data(), r.bytes, cudaMemcpyHostToDevice));
+        out = NcLinearWeight{};
+        out.qtype = NcQuantType::EXL3;
+        out.raw = d;
+        out.x3 = &r.m;
+        out.N = N;
+        out.K = K;
+        g.x3_max_k = std::max(g.x3_max_k, K);
+        g.x3_max_n = std::max(g.x3_max_n, N);
+        if (N <= X3_GEMM_MAX_N) {
+            g.x3_max_ng = std::max(g.x3_max_ng, N);
+            g.x3_max_nk = std::max(g.x3_max_nk, (size_t)N * (size_t)K);
+        }
+        g.x3_max_lin = std::max(g.x3_max_lin, nc_exl3_linear_scratch_floats(r.m));
+        g.x3_count++;
+        g.x3_bytes += r.bytes;
+        return true;
+    }
+    // manifest + H capture for one trunk linear (key = weight name, or '|'-joined names of a stacked linear)
+    bool trunk_hooks(GpuCtx& g, const std::string& key, int N, int K, NcLinearWeight& out, std::string& err) {
+        if (trunk_manifest_on) trunk_manifest_lines.push_back(key + " " + std::to_string(N) + " " + std::to_string(K));
+        if (!capture_h_dir.empty() && (capture_h_all || std::regex_search(key, capture_h_re))) {
+            HCap c;
+            c.key = key; c.dev = g.dev_id; c.K = K;
+            c.h = g.dev_alloc<float>((size_t)K * (size_t)K, err);
+            c.rows = g.dev_alloc<unsigned long long>(1, err);
+            if (!c.h || !c.rows) return false;
+            NC_CUDA_CHECK(cudaMemset(c.h, 0, (size_t)K * (size_t)K * sizeof(float)));
+            NC_CUDA_CHECK(cudaMemset(c.rows, 0, sizeof(unsigned long long)));
+            out.h_acc = c.h;
+            out.h_rows = c.rows;
+            hcaps.push_back(c);
+        }
+        return true;
+    }
     // --abl-proj: per block the device basis [dim][k] on the block's GPU (nullptr = off), rank, strengths
     std::vector<float*> abl_q;
     std::vector<int> abl_k;
@@ -1146,6 +1208,18 @@ struct NcEngine::Impl {
             g.max_linear_elems = std::max(g.max_linear_elems, (size_t)N * (size_t)K);
             g.max_linear_io    = std::max(g.max_linear_io, (size_t)(N + K));
         }
+        if (trunk_x3.loaded()) {
+            if (const NcExl3Dense::Rec* r = trunk_x3.find(weight_name)) {
+                if (!upload_x3(g, weight_name, *r, N, K, out, err)) return false;
+                return trunk_hooks(g, weight_name, N, K, out, err);
+            }
+        }
+        if (!upload_linear_src(g, weight_name, N, K, out, err, track_prefill_deq)) return false;
+        return trunk_hooks(g, weight_name, N, K, out, err);
+    }
+
+    bool upload_linear_src(GpuCtx& g, const std::string& weight_name, int N, int K, NcLinearWeight& out, std::string& err,
+                           bool track_prefill_deq) {
         const TensorLoc* loc = st.find(weight_name);
         if (!loc) { err = "missing linear weight: " + weight_name; return false; }
 
@@ -1229,7 +1303,25 @@ struct NcEngine::Impl {
             if (is_fp8 && l->dtype != "F8_E4M3" && l->dtype != "U8") return true;
             total_N += it.second;
         }
+        std::string skey;
+        for (const auto& it : items) skey += (skey.empty() ? "" : "|") + it.first;
+        if (trunk_x3.loaded()) {
+            if (const NcExl3Dense::Rec* r = trunk_x3.find(skey)) {
+                g.max_linear_elems = std::max(g.max_linear_elems, (size_t)total_N * (size_t)K);
+                g.max_linear_io    = std::max(g.max_linear_io, (size_t)(total_N + K));
+                if (!upload_x3(g, skey, *r, total_N, K, out, err)) return false;
+                stacked = true;
+                return trunk_hooks(g, skey, total_N, K, out, err);
+            }
+        }
+        if (!try_upload_linear_stacked_src(g, items, K, total_N, is_fp8, out, err)) return false;
+        stacked = true;
+        return trunk_hooks(g, skey, total_N, K, out, err);
+    }
 
+    bool try_upload_linear_stacked_src(GpuCtx& g, const std::vector<std::pair<std::string, int>>& items, int K, int total_N,
+                                       bool is_fp8, NcLinearWeight& out, std::string& err) {
+        const bool is_bf16 = !is_fp8;
         out = NcLinearWeight{};
         out.N = total_N;
         out.K = K;
@@ -1251,7 +1343,7 @@ struct NcEngine::Impl {
             out.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)total_N * (size_t)K, err);
             if (!out.bf16) return false;
             NC_CUDA_CHECK(cudaMemcpy(out.bf16, buf.data(), (size_t)total_N * (size_t)K * 2, cudaMemcpyHostToDevice));
-            stacked = true;
+            // (stacked by the caller)
             return true;
         } else {
             fp8_linear_count += (int)items.size();
@@ -1295,7 +1387,7 @@ struct NcEngine::Impl {
             if (!out.fp8 || !out.e8m0) return false;
             NC_CUDA_CHECK(cudaMemcpy(out.fp8,  wbuf.data(), wbytes, cudaMemcpyHostToDevice));
             NC_CUDA_CHECK(cudaMemcpy(out.e8m0, sbuf.data(), sbytes, cudaMemcpyHostToDevice));
-            stacked = true;
+            // (stacked by the caller)
             return true;
         }
     }
@@ -3282,6 +3374,28 @@ struct NcEngine::Impl {
 NcEngine::NcEngine() : impl_(std::make_unique<Impl>()) {}
 NcEngine::~NcEngine() { unload(); }
 
+bool NcEngine::capture_h_flush(std::string& err) {
+    if (impl_->capture_h_dir.empty()) return true;
+    std::ofstream man(impl_->capture_h_dir + "/h_rows.txt");
+    std::vector<float> host;
+    for (const auto& c : impl_->hcaps) {
+        NC_CUDA_CHECK(cudaSetDevice(c.dev));
+        NC_CUDA_CHECK(cudaDeviceSynchronize());
+        host.resize((size_t)c.K * (size_t)c.K);
+        unsigned long long rows = 0;
+        NC_CUDA_CHECK(cudaMemcpy(host.data(), c.h, host.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        NC_CUDA_CHECK(cudaMemcpy(&rows, c.rows, sizeof(rows), cudaMemcpyDeviceToHost));
+        std::string fn = c.key;
+        for (char& ch : fn) if (ch == '|' || ch == '/') ch = '@';
+        const std::string path = impl_->capture_h_dir + "/" + fn + ".h";
+        std::ofstream f(path, std::ios::binary);
+        if (!f.write((const char*)host.data(), (std::streamsize)(host.size() * sizeof(float)))) { err = "--capture-h: write " + path; return false; }
+        man << c.key << " " << c.K << " " << rows << "\n";
+    }
+    std::fprintf(stderr, "[nc] --capture-h: %zu H matrices -> %s\n", impl_->hcaps.size(), impl_->capture_h_dir.c_str());
+    return true;
+}
+
 bool NcEngine::abl_capture_append(const std::string& path, std::string& err) {
     if (impl_->abl_cap.empty() || !impl_->abl_cap[0]) { err = "--abl-capture is not on"; return false; }
     const int NB = (int)impl_->blocks.size(), H = cfg_.dim;
@@ -3458,6 +3572,22 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                                  cfg_.expert_hidden_dim, err)) return false;
         std::fprintf(stderr, "[nc] --exl3 %s: %zu EXL3 experts (blocks 0..%d + MTP %d)\n", opts.exl3_dir.c_str(),
                      impl_->exl3_sc.total(), cfg_.num_moe_layers - 1, cfg_.num_moe_layers);
+    }
+    impl_->trunk_manifest_on = !opts.trunk_manifest.empty();
+    impl_->trunk_manifest_lines.clear();
+    impl_->capture_h_dir = opts.capture_h_dir;
+    impl_->capture_h_all = opts.capture_h_keys.empty();
+    if (!impl_->capture_h_all) {
+        try { impl_->capture_h_re = std::regex(opts.capture_h_keys); }
+        catch (const std::regex_error& e) { err = std::string("--capture-h-keys: ") + e.what(); return false; }
+    }
+    if (!opts.capture_h_dir.empty()) std::filesystem::create_directories(opts.capture_h_dir);
+    if (!opts.trunk_x3_dir.empty() || !opts.trunk_manifest.empty() || !opts.capture_h_dir.empty()) {
+        if (impl_->is_gguf) { err = "--trunk-x3 / --trunk-manifest / --capture-h need the HF safetensors model (not a GGUF)"; return false; }
+    }
+    if (!opts.trunk_x3_dir.empty()) {
+        if (!impl_->trunk_x3.load(opts.trunk_x3_dir, err)) return false;
+        std::fprintf(stderr, "[nc] --trunk-x3 %s: %zu EXL3 trunk linears\n", opts.trunk_x3_dir.c_str(), impl_->trunk_x3.size());
     }
     if (opts.kv_type != NcKvType::BF16 && (cfg_.head_dim % 32) != 0) {
         err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
@@ -4041,6 +4171,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!(g.d_fp8_deq = g.dev_alloc<__nv_bfloat16>(need, err))) return false;
             g.fp8_deq_elems = need;
         }
+        if (g.x3_count > 0) {
+            if (!nc_exl3_linear_reserve(Tmax, g.x3_max_k, g.x3_max_n, g.x3_max_ng, g.x3_max_nk, g.x3_max_lin, err)) return false;
+            std::fprintf(stderr, "[nc] --trunk-x3 GPU %d: %d EXL3 linears, %.2f GiB (max k %d n %d, GEMM n <= %d)\n", g.dev_id,
+                         g.x3_count, (double)g.x3_bytes / (1024.0 * 1024.0 * 1024.0), g.x3_max_k, g.x3_max_n, g.x3_max_ng);
+        }
         // Exact FP32 WY chunked GDP prefill scratch: reuse d_fp8_deq or d_idx_scores at 0 extra VRAM when large enough,
         // else allocate a compact 64-tok sub-batch workspace (~18 MiB for Nano, ~30 MiB for Flash).
         if (cfg_.num_gdp_layers > 0 && cfg_.gdp_qk_head_dim == 128 && cfg_.gdp_v_head_dim == 64 && cfg_.gdp_num_householder == 3) {
@@ -4479,6 +4614,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
     reset_state();
 
+    if (impl_->trunk_manifest_on) {
+        std::ofstream mf(opts.trunk_manifest);
+        mf << "# key N K (N = out rows, K = in; '|' joins the parts of a stacked linear, rows in that order)\n";
+        for (const auto& l : impl_->trunk_manifest_lines) mf << l << "\n";
+        if (!mf) { err = "--trunk-manifest: cannot write " + opts.trunk_manifest; return false; }
+        std::fprintf(stderr, "[nc] --trunk-manifest: %zu linears -> %s\n", impl_->trunk_manifest_lines.size(), opts.trunk_manifest.c_str());
+    }
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opts.quiet) {
         std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | kv=%s | chunk=%d\n",

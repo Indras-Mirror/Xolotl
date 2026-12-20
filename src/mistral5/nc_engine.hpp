@@ -55,6 +55,10 @@ struct NcEngineOpts {
     int logits_stride = 32;             // --logits-stride N
     std::string exl3_dir;               // --exl3 DIR: XQ-EXL3 routed-expert sidecar (nc_exl3.hpp); unlisted experts keep MXFP4
     std::string capture_moe_dir;        // --capture-moe DIR: append every MoE block's routed-expert inputs (XQ calibration)
+    std::string trunk_x3_dir;           // --trunk-x3 DIR: XQ-EXL3 dense trunk overlay (dense.exl3 + exl3_dense.txt); unlisted linears as-is
+    std::string trunk_manifest;         // --trunk-manifest OUT: write "key N K" for every trunk linear the loader sees (XQ trunk tool)
+    std::string capture_h_dir;          // --capture-h DIR: accumulate H = sum A^T A per trunk linear input, written at capture_h_flush
+    std::string capture_h_keys;         // --capture-h-keys REGEX: only keys matching (ECMAScript, search) - all H at once may not fit
     bool quiet = false;
 };
 
@@ -291,6 +295,8 @@ public:
 
     // --abl-capture: append the last forward's staged wide reads, one f32 [n_blocks][2][dim] record, to `path`.
     bool abl_capture_append(const std::string& path, std::string& err);
+    /// --capture-h: write DIR/<key>.h (f32 [K][K], "|" and "/" -> "@") + DIR/h_rows.txt "key K rows"; resets nothing.
+    bool capture_h_flush(std::string& err);
 
     // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
     bool save_prefix_checkpoint();

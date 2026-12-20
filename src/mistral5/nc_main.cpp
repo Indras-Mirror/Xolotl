@@ -161,8 +161,8 @@ static int run_render_jsonl(const std::string& model_dir, const std::string& in,
 // row's token count in capture order (per block, rows are contiguous and in this order).
 static int run_capture_rows(NcEngine& eng, const std::string& ids_file, int max_rows, const NcEngineOpts& opts,
                             const std::string& abl_out) {
-    if (opts.capture_moe_dir.empty() && abl_out.empty() && opts.logits_dump.empty()) {
-        std::fprintf(stderr, "ERROR: --ids-file needs --capture-moe DIR, --abl-capture OUT and/or --logits-dump OUT\n");
+    if (opts.capture_moe_dir.empty() && abl_out.empty() && opts.logits_dump.empty() && opts.capture_h_dir.empty()) {
+        std::fprintf(stderr, "ERROR: --ids-file needs --capture-moe DIR, --abl-capture OUT, --logits-dump OUT and/or --capture-h DIR\n");
         return 2;
     }
     std::vector<std::vector<int>> rows;
@@ -196,6 +196,7 @@ static int run_capture_rows(NcEngine& eng, const std::string& ids_file, int max_
         std::fprintf(stderr, "[nc] capture row %zu/%zu: %zu tok (%.0f tok/s overall)\n", r + 1, rows.size(), ids.size(),
                      s > 0 ? done_tok / s : 0.0);
     }
+    if (!eng.capture_h_flush(err)) { std::fprintf(stderr, "ERROR: %s\n", err.c_str()); return 1; }
     std::fprintf(stderr, "[nc] capture done: %zu rows, %llu tokens -> %s\n", rows.size(), (unsigned long long)done_tok,
                  opts.capture_moe_dir.c_str());
     return 0;
@@ -235,6 +236,10 @@ void print_usage() {
         "  --abl-capture OUT      with --ids-file: append each row's last-token wide reads, f32 [n_blocks][2][dim]\n"
         "  --logits-dump OUT     with --ids-file: append f32 [vocab] logits at positions p %% S == S-1 (--logits-stride S, 32)\n"
         "  --exl3 DIR             XQ-EXL3 routed-expert sidecar (experts.exl3 + exl3_experts.txt); unlisted experts stay MXFP4\n"
+        "  --trunk-x3 DIR         XQ-EXL3 dense trunk overlay (dense.exl3 + exl3_dense.txt); unlisted linears stay as they are\n"
+        "  --trunk-manifest OUT   write \"key N K\" for every trunk linear the loader builds (stacked = '|'-joined names)\n"
+        "  --capture-h DIR        with --ids-file: H = sum A^T A per trunk linear input -> DIR/<key>.h f32 [K][K] + h_rows.txt\n"
+        "  --capture-h-keys RE    only the keys matching RE (all at once may not fit in VRAM)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
@@ -934,6 +939,10 @@ int main(int argc, char** argv) {
         else if (a == "--out") render_out = nx();
         else if (a == "--capture-moe") opts.capture_moe_dir = nx();
         else if (a == "--exl3") opts.exl3_dir = nx();
+        else if (a == "--trunk-x3") opts.trunk_x3_dir = nx();
+        else if (a == "--trunk-manifest") opts.trunk_manifest = nx();
+        else if (a == "--capture-h") opts.capture_h_dir = nx();
+        else if (a == "--capture-h-keys") opts.capture_h_keys = nx();
         else if (a == "--ids-file") ids_file = nx();
         else if (a == "--abl-capture") { abl_out = nx(); opts.abl_capture = true; }
         else if (a == "--abl-proj") opts.abl_proj = nx();

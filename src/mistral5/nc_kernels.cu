@@ -2,6 +2,7 @@
 #include "nc_kernels.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "nc_pdl.cuh"
+#include "nc_exl3.hpp"
 
 #if !defined(STRATA_USE_HIP)
 #include <mma.h>
@@ -1310,12 +1311,26 @@ __global__ void k_fp8_block32_dequant_f32(const uint8_t* __restrict__ W_fp8,
     W_f32[idx] = d_fp8_e4m3_to_f32(W_fp8[idx]) * d_e8m0_to_f32(W_e8m0[blk]);
 }
 
+// --capture-h: H[K][K] += A^T A (A = M rows of K bf16, row-major) + row counter; graph safe (no host sync).
+__global__ void k_h_rows_add(unsigned long long* rows, int M) { if (threadIdx.x == 0) atomicAdd(rows, (unsigned long long)M); }
+static void nc_linear_capture_h(cublasHandle_t handle, const __nv_bfloat16* A, const NcLinearWeight& W, int M, cudaStream_t stream) {
+    if (!W.h_acc || M <= 0) return;
+    cublasSetStream(handle, stream);
+    const float one = 1.0f;
+    // column-major view: A is K x M (ld K); H (K x K) += A A^T
+    nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_T, W.K, W.K, M, &one, A, CUDA_R_16BF, W.K, A, CUDA_R_16BF, W.K,
+                                 &one, W.h_acc, CUDA_R_32F, W.K, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "capture_h");
+    if (W.h_rows) k_h_rows_add<<<1, 32, 0, stream>>>(W.h_rows, M);
+}
+
 void nc_linear(cublasHandle_t handle,
                const __nv_bfloat16* A, const NcLinearWeight& W,
                __nv_bfloat16* C, int M,
                __nv_bfloat16* scratch, cudaStream_t stream,
                const uint8_t* A_act_img, uint8_t* act_scratch,
                size_t scratch_elems) {
+    if (W.h_acc) nc_linear_capture_h(handle, A, W, M, stream);
+    if (W.qtype == NcQuantType::EXL3) { nc_exl3_linear(handle, A, W.raw, *W.x3, C, false, M, stream); return; }
     if (M > 6 && W.bf16 != nullptr) {
         nc_bf16_linear(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
         return;
@@ -1414,6 +1429,8 @@ void nc_linear_f32(cublasHandle_t handle,
                    __nv_bfloat16* scratch, cudaStream_t stream,
                    const uint8_t* A_act_img, uint8_t* act_scratch,
                    size_t scratch_elems) {
+    if (W.h_acc) nc_linear_capture_h(handle, A, W, M, stream);
+    if (W.qtype == NcQuantType::EXL3) { nc_exl3_linear(handle, A, W.raw, *W.x3, C, true, M, stream); return; }
     if (M > 6 && W.bf16 != nullptr) {
         nc_bf16_linear_f32(handle, A, W.bf16, C, M, W.N, W.K, stream, scratch);
         return;
