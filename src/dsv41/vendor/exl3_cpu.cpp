@@ -55,6 +55,17 @@ static bool cpu_avx2_ok() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#elif defined(_MSC_VER) && defined(_M_X64)
+    // MSVC has no __builtin_cpu_supports: without this branch every Windows build ran the scalar trellis kernels.
+    int r[4];
+    __cpuidex(r, 0, 0);
+    if (r[0] < 7) return false;                                  // leaf 7 (AVX2) not reported
+    __cpuidex(r, 1, 0);
+    const unsigned ecx1 = (unsigned) r[2];
+    if (!((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u) || !((ecx1 >> 12) & 1u)) return false;   // OSXSAVE, AVX, FMA
+    if ((_xgetbv(0) & 6u) != 6u) return false;                   // the OS saves the XMM and YMM state
+    __cpuidex(r, 7, 0);
+    return (((unsigned) r[1]) >> 5) & 1u;                        // AVX2
 #else
     return false;
 #endif
