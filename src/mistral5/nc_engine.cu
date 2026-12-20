@@ -1305,6 +1305,11 @@ struct NcEngine::Impl {
         }
         std::string skey;
         for (const auto& it : items) skey += (skey.empty() ? "" : "|") + it.first;
+        if (trunk_x3.loaded() && !trunk_x3.find(skey)) {
+            // a stacked linear whose rows are not 128-aligned is encoded per part: any part with its own record -> no stacking
+            for (const auto& it : items)
+                if (trunk_x3.find(it.first)) return true;
+        }
         if (trunk_x3.loaded()) {
             if (const NcExl3Dense::Rec* r = trunk_x3.find(skey)) {
                 g.max_linear_elems = std::max(g.max_linear_elems, (size_t)total_N * (size_t)K);
