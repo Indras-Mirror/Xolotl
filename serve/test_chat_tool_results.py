@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import unittest
 
+from serve import frontend, inkling, responses
 from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
@@ -261,6 +262,46 @@ class AnthropicToolResults(unittest.TestCase):
             connection.close()
             httpd.shutdown()
             httpd.server_close()
+
+
+class InklingToolResults(unittest.TestCase):
+    def setUp(self):
+        frontend.use_family("inkling2")
+        self.addCleanup(frontend.use_family, None)
+
+    def test_names_follow_call_ids_in_each_turn(self):
+        first, second = history(), history()
+        first[1]["tool_calls"][1]["function"]["name"] = "stat"
+        second[1]["tool_calls"][0]["function"]["name"] = "head"
+        messages = normalized(first + second)
+        self.assertEqual([m.get("name") for m in messages if m["role"] == "tool"],
+                         ["read_file", "stat", "head", "read_file"])
+        self.assertNotIn("_call_id", json.dumps(messages))
+        prompt = inkling.render(messages)
+        self.assertIn("<|message_tool|>stat<|content_text|>RESULT_FROM_B", prompt)
+        self.assertIn("<|message_tool|>head<|content_text|>RESULT_FROM_A", prompt)
+
+    def test_only_unambiguous_ids_get_a_name(self):
+        raw = history()
+        raw[1]["tool_calls"][1]["id"] = "call_a"
+        self.assertTrue(all("name" not in m for m in normalized(raw)[2:]))
+        raw = history()
+        raw[2]["tool_call_id"] = []
+        bad, good = normalized(raw)[2:]
+        self.assertNotIn("name", bad)
+        self.assertEqual(good.get("name"), "read_file")
+
+    def test_messages_and_responses_keep_the_rendered_name(self):
+        frontend.use_family("inkling2_loop")
+        raw = anthropic_history()
+        raw[1]["content"][1]["name"] = "stat"
+        self.assertEqual([m.get("name") for m in anthropic_normalized(raw)[2:]], ["read_file", "stat"])
+        items = [{"type": "function_call", "namespace": "fs", "name": "stat", "call_id": "a", "arguments": "{}"},
+                 {"type": "function_call_output", "call_id": "a", "output": "size"}]
+        messages = responses.input_messages({"input": items})
+        self.assertIn("<|message_tool|>fs.stat<|content_text|>size", inkling.render(messages))
+        frontend.use_family(None)
+        self.assertNotIn("name", responses.input_messages({"input": items})[-1])
 
 
 if __name__ == "__main__":
