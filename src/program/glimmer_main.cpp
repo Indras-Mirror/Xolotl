@@ -174,8 +174,14 @@ struct Model {
     std::vector<int64_t> ring_pos;     // position held by each ring cell (-1 = empty); one map for every sliding layer
     std::vector<uint8_t> graph_buf;
     size_t weight_bytes = 0, embd_bytes = 0, state_bytes = 0;
-    // --kv-type: f16 | q8 (q8_0 K and V) | k8v4 (q8_0 K + q4_0 V; needs ggml built with GGML_CUDA_FA_ALL_QUANTS=ON)
+    // --kv-type: f16 | q8 (q8_0 K and V) | q4 (q4_0) | q4_1 | k8v4 (q8_0 K + q4_0 V) - the GLOBAL layers' K/V, and the sliding
+    // layers' too unless --kv-swa says otherwise.  --kv-swa f16|q8|q4|q4_1|same (default same): the sliding-window ring caches
+    // (fixed ~ n_swa + ubatch cells whatever the context) - f16 there + 4-bit global is Meta's INT4 recipe for Glimmer
+    // (r/LocalLLaMA 21 Dec: ~80 % of the all-layer 4-bit KV error comes from the SWA layers).  FlashAttention needs a vector
+    // kernel per K/V type pair: the default ggml build compiles q4_0-q4_0, q8_0-q8_0, f16-f16, bf16-bf16 (GGML_CUDA_FA_QUANTS);
+    // any other pair (k8v4, q4_1) falls back to converting K/V to f16 every step (slow) unless added there.
     ggml_type kv_k = GGML_TYPE_F16, kv_v = GGML_TYPE_F16;
+    ggml_type kv_k_swa = GGML_TYPE_F16, kv_v_swa = GGML_TYPE_F16;
     // park / unpark: a pinned host image of the GPU weights, filled at load; parked, the K/V sits in host RAM and every
     // VRAM buffer is freed (weights, state, the scheduler's compute)
     uint8_t* host_w = nullptr;
@@ -457,8 +463,8 @@ void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
     for (int l = 0; l < h.n_layer; ++l) {
         Layer& y = m.L[l];
         y.cells = h.swa[l] ? m.ring : m.n_ctx;
-        y.k_cache = ggml_new_tensor_3d(m.sctx, m.kv_k, h.head_dim, h.n_head_kv, y.cells);
-        y.v_cache = ggml_new_tensor_3d(m.sctx, m.kv_v, h.head_dim, h.n_head_kv, y.cells);
+        y.k_cache = ggml_new_tensor_3d(m.sctx, h.swa[l] ? m.kv_k_swa : m.kv_k, h.head_dim, h.n_head_kv, y.cells);
+        y.v_cache = ggml_new_tensor_3d(m.sctx, h.swa[l] ? m.kv_v_swa : m.kv_v, h.head_dim, h.n_head_kv, y.cells);
         ggml_format_name(y.k_cache, "k_cache.%d", l);
         ggml_format_name(y.v_cache, "v_cache.%d", l);
     }
@@ -1060,7 +1066,7 @@ struct NgramIndex {
 void usage() {
     std::fprintf(stderr,
                  "usage: xolotl-glimmer --serve --native <muse-glimmer.gguf> [--context N] [--ubatch N] [--threads N]\n"
-                 "       [--kv-type f16|q8|k8v4] [--park-idle SECS] [--peer-vram http://127.0.0.1:8099/v1/vram] [--ngram K]\n"
+                 "       [--kv-type f16|q8|q4|q4_1|k8v4] [--kv-swa f16|q8|q4|q4_1|same] [--park-idle SECS] [--peer-vram http://127.0.0.1:8099/v1/vram] [--ngram K]\n"
                  "       xolotl-glimmer --dump <muse-glimmer.gguf> --ids a,b,c,... --out logits.f32 [--context N] [--ubatch N]\n"
                  "                      [--stride S]   (write every S-th position's logits, and always the last)\n"
                  "       xolotl-glimmer --dump <muse-glimmer.gguf> --ids-file rows.txt --out logits.f32 ...  (one sequence a line,\n"
@@ -1081,7 +1087,7 @@ int main(int argc, char** argv) {
     int ubatch = 512, threads = 8, stride = 1, ngram_k = 0, dflash_max = -1;
     std::string dflash_path;
     double park_idle_s = 0;
-    std::string peer_vram, kv_type = "f16";
+    std::string peer_vram, kv_type = "f16", kv_swa = "same";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> std::string { if (i + 1 >= argc) { usage(); std::exit(2); } return argv[++i]; };
@@ -1092,6 +1098,7 @@ int main(int argc, char** argv) {
         else if (a == "--ubatch") ubatch = std::atoi(val().c_str());
         else if (a == "--threads") threads = std::atoi(val().c_str());
         else if (a == "--kv-type") kv_type = val();
+        else if (a == "--kv-swa") kv_swa = val();
         else if (a == "--park-idle") park_idle_s = std::atof(val().c_str());
         else if (a == "--peer-vram") peer_vram = val();
         else if (a == "--ids") ids_arg = val();
@@ -1111,10 +1118,22 @@ int main(int argc, char** argv) {
 
     Model m;
     m.ubatch = std::max(16, ubatch);
-    if (kv_type == "f16") {}
-    else if (kv_type == "q8") m.kv_k = m.kv_v = GGML_TYPE_Q8_0;
-    else if (kv_type == "k8v4") { m.kv_k = GGML_TYPE_Q8_0; m.kv_v = GGML_TYPE_Q4_0; }
-    else { std::fprintf(stderr, "xolotl-glimmer: --kv-type is f16, q8 or k8v4 (not %s)\n", kv_type.c_str()); return 2; }
+    auto kv_pair = [](const std::string& t, ggml_type& k, ggml_type& v) {
+        if (t == "f16") k = v = GGML_TYPE_F16;
+        else if (t == "q8") k = v = GGML_TYPE_Q8_0;
+        else if (t == "q4") k = v = GGML_TYPE_Q4_0;
+        else if (t == "q4_1") k = v = GGML_TYPE_Q4_1;
+        else if (t == "k8v4") { k = GGML_TYPE_Q8_0; v = GGML_TYPE_Q4_0; }
+        else return false;
+        return true;
+    };
+    if (!kv_pair(kv_type, m.kv_k, m.kv_v)) {
+        std::fprintf(stderr, "xolotl-glimmer: --kv-type is f16, q8, q4, q4_1 or k8v4 (not %s)\n", kv_type.c_str()); return 2;
+    }
+    if (kv_swa == "same") { m.kv_k_swa = m.kv_k; m.kv_v_swa = m.kv_v; }
+    else if (!kv_pair(kv_swa, m.kv_k_swa, m.kv_v_swa)) {
+        std::fprintf(stderr, "xolotl-glimmer: --kv-swa is f16, q8, q4, q4_1, k8v4 or same (not %s)\n", kv_swa.c_str()); return 2;
+    }
     try {
         load(m, gguf_path, ctx, threads);
     } catch (const std::exception& e) {
@@ -1204,10 +1223,10 @@ int main(int argc, char** argv) {
     }
 
     std::printf("INFO engine=glimmer-0.1 model=muse-glimmer layers=%d n_embd=%d weights_mib=%llu embd_ram_mib=%llu kv_mib=%llu context=%lld "
-                "ubatch=%d ring=%lld kv=%s/%s ngram=%d dflash=%d vram_free_mib=%zu\n",
+                "ubatch=%d ring=%lld kv=%s/%s kv_swa=%s/%s ngram=%d dflash=%d vram_free_mib=%zu\n",
                 m.hp.n_layer, m.hp.n_embd, (unsigned long long) (m.weight_bytes >> 20), (unsigned long long) (m.embd_bytes >> 20),
                 (unsigned long long) (m.state_bytes >> 20), (long long) m.n_ctx, m.ubatch, (long long) m.ring, ggml_type_name(m.kv_k),
-                ggml_type_name(m.kv_v), ngram_k, dflash_max, vram_free_mib());
+                ggml_type_name(m.kv_v), ggml_type_name(m.kv_k_swa), ggml_type_name(m.kv_v_swa), ngram_k, dflash_max, vram_free_mib());
     std::printf("READY %lld stop\n", (long long) m.n_ctx);
     std::fflush(stdout);
     std::fprintf(stderr, "xolotl-glimmer: ready - %.2f GiB of weights in VRAM (+%.2f GiB token table in RAM), %.2f GiB of K/V, context %lld\n",
