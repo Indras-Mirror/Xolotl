@@ -137,8 +137,29 @@ class Parsing(unittest.TestCase):
         self.assertEqual([t["name"] for t in first], ["stable_alpha", "stable_beta"])
         self.assertEqual([t["name"] for t in second], ["stable_alpha", "stable_beta"])
 
+    def test_only_a_complete_match_of_tool_ids_reorders_results(self):
+        # A known second result must not jump ahead of a first result with a missing or unknown ID.
+        for calls, results, expected in (
+            (("a", "b"), (None, "b"), "AB"),
+            (("a", "b"), ("unknown", "b"), "AB"),
+            ((None, "b"), ("a", "b"), "AB"),
+            (("a", "b", "c"), ("b", "a"), "AB"),
+            (("a", "b", "c"), ("b", "a", "b"), "ABC"),
+            (("a", "b"), ("b", "a"), "BA"),
+        ):
+            with self.subTest(calls=calls, results=results):
+                items = [{"type": "function_call", "name": "read", "arguments": "{}", "call_id": cid}
+                         for cid in calls]
+                for cid, output in zip(results, "ABC"):
+                    item = {"type": "function_call_output", "output": output}
+                    if cid is not None:
+                        item["call_id"] = cid
+                    items.append(item)
+                messages = input_messages({"input": items})
+                self.assertEqual(messages[1:], [{"role": "tool", "content": text} for text in expected])
+
     def test_unhashable_or_duplicate_call_ids_and_empty_image_url_dict(self):
-        # Unhashable call_id values must not crash _order_tool_results with TypeError.
+        # Unhashable call_id values must not crash result ordering with TypeError.
         for bad_id in ([], {"k": "v"}):
             with self.subTest(bad_id=bad_id):
                 msgs = input_messages({"input": [
