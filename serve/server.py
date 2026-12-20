@@ -9874,7 +9874,7 @@ def make_handler(svc: Service):
                             kind = item["type"]
                             content = item["delta"] if kind == "response.output_text.delta" else ""
                             reasoning = item["delta"] if kind == "response.reasoning_text.delta" else ""
-                            usage, timings = (item.get("response") or {}).get("usage"), None
+                            usage, timings = (item.get("response") or {}).get("usage"), item.get("timings")
                         else:
                             _, event = item
                             delta = event.get("delta", {})
