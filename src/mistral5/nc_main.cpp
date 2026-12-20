@@ -220,6 +220,7 @@ void print_usage() {
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
+        "  --exl3 DIR             XQ-EXL3 routed-expert sidecar (experts.exl3 + exl3_experts.txt); unlisted experts stay MXFP4\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
@@ -918,6 +919,7 @@ int main(int argc, char** argv) {
         else if (a == "--render-jsonl") render_in = nx();
         else if (a == "--out") render_out = nx();
         else if (a == "--capture-moe") opts.capture_moe_dir = nx();
+        else if (a == "--exl3") opts.exl3_dir = nx();
         else if (a == "--ids-file") ids_file = nx();
         else if (a == "--capture-max-rows") capture_max_rows = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }

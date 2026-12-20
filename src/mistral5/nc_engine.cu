@@ -3,6 +3,7 @@
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
+#include "nc_exl3.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -168,6 +169,14 @@ struct MoeLayerWeights {
     int peer_vram_slots = 0;
     std::vector<int> peer_expert_to_slot;
     std::vector<int> peer_slot_to_expert;
+
+    // XQ-EXL3 sidecar experts (slices[e].fmt == EXL3): the table entry (null = not quantised, MXFP4), the device blob
+    // (null = host copy, CPU lane).  EXL3 experts are placed once at load (hot first) and never promoted / evicted.
+    std::vector<const NcExl3Expert*> exl3;
+    std::vector<const uint8_t*> exl3_dev;
+    uint8_t* d_exl3_pool = nullptr;
+    size_t exl3_vram_bytes = 0;
+    int exl3_vram_count = 0;
 
     std::vector<int> expert_to_slot;
     std::vector<int> slot_to_expert;
@@ -368,6 +377,7 @@ struct GpuCtx {
     int32_t*       d_topk_ids = nullptr;
     float*         d_topk_wts = nullptr;
     __nv_bfloat16* d_latent_in = nullptr;
+    NcExl3GpuScratch exl3_scratch;   // the EXL3 routed-expert lane (nc_exl3.hpp)
     float*         d_latent_in_f32 = nullptr;
     float*         d_latent_accum = nullptr;
     float*         d_latent_cpu_in = nullptr;
@@ -460,6 +470,7 @@ struct GpuCtx {
         cudaSetDevice(dev_id);
         if (copy_stream) cudaStreamSynchronize(copy_stream);
         if (stream) cudaStreamSynchronize(stream);
+        exl3_scratch.release();
         for (int i = 0; i < PROMO_RING; ++i) {
             if (promo_ring_ev[i]) { cudaEventDestroy(promo_ring_ev[i]); promo_ring_ev[i] = nullptr; }
             if (h_promo_ring[i])  { cudaFreeHost(h_promo_ring[i]); h_promo_ring[i] = nullptr; }
@@ -630,6 +641,7 @@ struct PeerCtx {
 
 struct NcEngine::Impl {
     SafetensorsDir st;
+    NcExl3Sidecar exl3_sc;   // --exl3 DIR
     NcGgufDir gguf;
     NcGgufDir mtp_gguf;
     NcMmprojEncoder mmproj;
@@ -1022,6 +1034,7 @@ struct NcEngine::Impl {
     PeerCtx peer;
     bool peer_direct_signal = false;
     std::vector<std::vector<std::pair<int, float>>> gpu_buckets;
+    std::vector<std::vector<std::pair<int, float>>> x3_buckets;   // EXL3 experts in VRAM (the EXL3 lane)
     std::vector<std::vector<std::pair<int, float>>> peer_buckets;
     std::vector<std::vector<std::pair<int, float>>> cpu_buckets;
 
@@ -1367,6 +1380,17 @@ struct NcEngine::Impl {
                 sl.nbytes = w1b + w2b;
             }
         }
+        m.exl3.assign((size_t)E, nullptr);
+        m.exl3_dev.assign((size_t)E, nullptr);
+        if (exl3_sc.loaded()) {
+            for (int e = 0; e < E; ++e) {
+                if (const NcExl3Expert* x = exl3_sc.find(m.capture_id, e)) {
+                    m.slices[(size_t)e].fmt = ExpertFmt::EXL3;
+                    m.slices[(size_t)e].nbytes = (size_t)x->bytes;
+                    m.exl3[(size_t)e] = x;
+                }
+            }
+        }
         m.expert_to_slot.assign((size_t)E, -1);
         m.expert_hits.assign((size_t)E, 0);
         m.profile_hits.assign((size_t)E, 0);
@@ -1393,6 +1417,37 @@ struct NcEngine::Impl {
         if (hot_counts) {
             std::stable_sort(mxfp4_ids.begin(), mxfp4_ids.end(),
                              [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
+        }
+
+        // XQ-EXL3: the layer's VRAM byte budget (slots MXFP4 experts' worth) is shared by its MXFP4 and EXL3 experts,
+        // hottest first (each at its own size); the MXFP4 ones keep the slot pool, the EXL3 ones get a packed pool.
+        std::vector<char> x3_vram((size_t)E, 0);
+        bool has_x3 = false;
+        for (int e = 0; e < E; ++e) has_x3 |= (m.slices[(size_t)e].fmt == ExpertFmt::EXL3);
+        if (has_x3) {
+            std::vector<int> all((size_t)E);
+            std::iota(all.begin(), all.end(), 0);
+            if (hot_counts) {
+                std::stable_sort(all.begin(), all.end(), [hot_counts](int a, int b) { return hot_counts[a] > hot_counts[b]; });
+            }
+            size_t budget = (size_t)std::max(0, slots) * eb.total();
+            int n_mx = 0;
+            for (int e : all) {
+                const auto& sl = m.slices[(size_t)e];
+                size_t cost = 0;
+                if (sl.fmt == ExpertFmt::EXL3) cost = (sl.nbytes + 255u) & ~size_t(255);
+                else if (sl.fmt == ExpertFmt::MXFP4) cost = eb.total();
+                if (cost == 0 || cost > budget) continue;
+                budget -= cost;
+                if (sl.fmt == ExpertFmt::EXL3) {
+                    x3_vram[(size_t)e] = 1;
+                    m.exl3_vram_bytes += cost;
+                    ++m.exl3_vram_count;
+                } else {
+                    ++n_mx;
+                }
+            }
+            slots = n_mx;
         }
 
         m.vram_slots = std::min(slots, (int)mxfp4_ids.size());
@@ -1431,11 +1486,14 @@ struct NcEngine::Impl {
         size_t cur_off = 0;
         for (int e = 0; e < E; ++e) {
             auto& sl = m.slices[(size_t)e];
-            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) {
+            if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram) || x3_vram[(size_t)e]) {
                 sl.w1_off = sl.s1_off = sl.w2_off = sl.s2_off = 0;
                 continue;
             }
-            if (sl.fmt == ExpertFmt::MXFP4) {
+            if (sl.fmt == ExpertFmt::EXL3) {
+                sl.w1_off = cur_off;
+                sl.s1_off = sl.w2_off = sl.s2_off = 0;
+            } else if (sl.fmt == ExpertFmt::MXFP4) {
                 sl.w1_off = cur_off;
                 sl.s1_off = sl.w1_off + eb.w1_packed;
                 sl.w2_off = sl.s1_off + eb.w1_scale;
@@ -1460,11 +1518,15 @@ struct NcEngine::Impl {
         for (int t = 0; t < n_thr; ++t) {
             threads.emplace_back([&, t]() {
                 for (int e = t; e < E; e += n_thr) {
-                    if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram)) continue;
+                    if (in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram) || x3_vram[(size_t)e]) continue;
                     std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
                     const auto& sl = m.slices[(size_t)e];
                     std::string lerr;
-                    if (sl.fmt == ExpertFmt::MXFP4) {
+                    if (sl.fmt == ExpertFmt::EXL3) {
+                        if (!exl3_sc.read_blob(*m.exl3[(size_t)e], m.host_arena.get() + sl.w1_off, lerr)) {
+                            terrs[(size_t)t] = lerr; return;
+                        }
+                    } else if (sl.fmt == ExpertFmt::MXFP4) {
                         if (!st.read_named_raw(ep + ".w1.weight",       m.host_arena.get() + sl.w1_off, eb.w1_packed, lerr) ||
                             !st.read_named_raw(ep + ".w1.weight_scale", m.host_arena.get() + sl.s1_off, eb.w1_scale,  lerr) ||
                             !st.read_named_raw(ep + ".w2.weight",       m.host_arena.get() + sl.w2_off, eb.w2_packed, lerr) ||
@@ -1485,6 +1547,41 @@ struct NcEngine::Impl {
         }
         for (auto& th : threads) th.join();
         for (const auto& te : terrs) if (!te.empty()) { err = te; return false; }
+
+        // Upload the VRAM-resident EXL3 experts into one packed pool (sidecar -> staging -> device; no host copy)
+        if (m.exl3_vram_bytes > 0) {
+            cudaSetDevice(g.dev_id);
+            m.d_exl3_pool = g.dev_alloc<uint8_t>(m.exl3_vram_bytes, err);
+            if (!m.d_exl3_pool) return false;
+            std::vector<int> ids;
+            std::vector<size_t> offs;
+            size_t off = 0;
+            for (int e = 0; e < E; ++e) {
+                if (!x3_vram[(size_t)e]) continue;
+                ids.push_back(e);
+                offs.push_back(off);
+                m.exl3_dev[(size_t)e] = m.d_exl3_pool + off;
+                off += (m.slices[(size_t)e].nbytes + 255u) & ~size_t(255);
+            }
+            constexpr int BATCH = 16;
+            std::vector<uint8_t> stage;
+            for (size_t i0 = 0; i0 < ids.size(); i0 += BATCH) {
+                const size_t cnt = std::min<size_t>(BATCH, ids.size() - i0);
+                const size_t span = (i0 + cnt < ids.size() ? offs[i0 + cnt] : off) - offs[i0];
+                stage.assign(span, 0);
+                std::vector<std::string> berrs(cnt);
+                std::vector<std::thread> bths;
+                for (size_t j = 0; j < cnt; ++j) {
+                    bths.emplace_back([&, j]() {
+                        const int e = ids[i0 + j];
+                        if (!exl3_sc.read_blob(*m.exl3[(size_t)e], stage.data() + (offs[i0 + j] - offs[i0]), berrs[j])) return;
+                    });
+                }
+                for (auto& th : bths) th.join();
+                for (const auto& be : berrs) if (!be.empty()) { err = be; return false; }
+                NC_CUDA_CHECK(cudaMemcpy(m.d_exl3_pool + offs[i0], stage.data(), span, cudaMemcpyHostToDevice));
+            }
+        }
 
         // Upload VRAM-resident MXFP4 experts (either from host_arena or directly via tiny staging buffer!)
         if (m.vram_slots > 0) {
@@ -2284,6 +2381,7 @@ struct NcEngine::Impl {
         bool use_peer_group_pkt = false;
         bool cpu_async_started = false;
         std::vector<CpuExpertGroup> cpu_groups;
+        std::vector<NcExl3GpuGroup> exl3_groups;   // EXL3 experts in VRAM, run by the EXL3 lane in finish_moe_routed
         std::vector<std::pair<int, std::vector<std::pair<int32_t, float>>>> cold_pcie;
         std::vector<int> promote_candidates;
         uint64_t pre_chunk_lru = 0;
@@ -2375,6 +2473,7 @@ struct NcEngine::Impl {
         cudaEventSynchronize(g.ev_router);
 
         plan.cpu_groups.clear();
+        plan.exl3_groups.clear();
         plan.cold_pcie.clear();
         plan.promote_candidates.clear();
         plan.pre_chunk_lru = m.lru_clock;
@@ -2432,6 +2531,29 @@ struct NcEngine::Impl {
                 stats.total_expert_lookups++;
                 m.expert_hits[(size_t)e]++;
                 if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
+                if (m.slices[(size_t)e].fmt == ExpertFmt::EXL3) {
+                    if (m.exl3_dev[(size_t)e]) {
+                        stats.vram_expert_hits++;
+                        NcExl3GpuGroup G;
+                        G.blob = m.exl3_dev[(size_t)e];
+                        G.meta = m.exl3[(size_t)e];
+                        G.count = 1;
+                        G.tok[0] = 0;
+                        G.wt[0] = wt;
+                        plan.exl3_groups.push_back(G);
+                    } else {
+                        stats.cpu_expert_misses++;
+                        CpuExpertGroup cg;
+                        cg.fmt = ExpertFmt::EXL3;
+                        cg.w1_packed = m.host_w1_p(e);
+                        cg.exl3 = m.exl3[(size_t)e];
+                        cg.count = 1;
+                        cg.token_idx[0] = 0;
+                        cg.weight[0] = wt;
+                        plan.cpu_groups.push_back(cg);
+                    }
+                    continue;
+                }
                 int slot = m.expert_to_slot[(size_t)e];
                 int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                             ? m.peer_expert_to_slot[(size_t)e] : -1;
@@ -2524,6 +2646,7 @@ struct NcEngine::Impl {
             }
             for (int e = 0; e < E; ++e) {
                 gpu_buckets[(size_t)e].clear();
+                x3_buckets[(size_t)e].clear();
                 if (peer.active()) peer_buckets[(size_t)e].clear();
                 cpu_buckets[(size_t)e].clear();
             }
@@ -2534,6 +2657,16 @@ struct NcEngine::Impl {
                     float wt = h_twts[t * K + k];
                     stats.total_expert_lookups++;
                     if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
+                    if (m.slices[(size_t)e].fmt == ExpertFmt::EXL3) {
+                        if (m.exl3_dev[(size_t)e]) {
+                            stats.vram_expert_hits++;
+                            x3_buckets[(size_t)e].push_back({t, wt});
+                        } else {
+                            stats.cpu_expert_misses++;
+                            cpu_buckets[(size_t)e].push_back({t, wt});
+                        }
+                        continue;
+                    }
                     int slot = m.expert_to_slot[(size_t)e];
                     int pslot = (slot < 0 && peer.active() && !m.peer_expert_to_slot.empty())
                                 ? m.peer_expert_to_slot[(size_t)e] : -1;
@@ -2613,6 +2746,15 @@ struct NcEngine::Impl {
                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
             for (int e = 0; e < E; ++e) {
+                const auto& xb = x3_buckets[(size_t)e];
+                for (size_t i = 0; i < xb.size(); i += 8) {
+                    NcExl3GpuGroup G;
+                    G.blob = m.exl3_dev[(size_t)e];
+                    G.meta = m.exl3[(size_t)e];
+                    G.count = (int)std::min<size_t>(8, xb.size() - i);
+                    for (int j = 0; j < G.count; ++j) { G.tok[j] = xb[i + j].first; G.wt[j] = xb[i + j].second; }
+                    plan.exl3_groups.push_back(G);
+                }
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
                     int slot = m.expert_to_slot[(size_t)e];
@@ -2670,6 +2812,7 @@ struct NcEngine::Impl {
                             cg.w1_scale  = m.host_w1_s(e);
                             cg.w2_packed = m.host_w2_p(e);
                             cg.w2_scale  = m.host_w2_s(e);
+                            cg.exl3      = m.exl3.empty() ? nullptr : m.exl3[(size_t)e];
                             cg.count     = c;
                             for (int j = 0; j < c; ++j) {
                                 cg.token_idx[j] = cb[i + j].first;
@@ -2876,6 +3019,16 @@ struct NcEngine::Impl {
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
                     (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+            }
+        }
+
+        // XQ-EXL3 experts resident in VRAM (accumulate into the same d_latent_accum)
+        if (!plan.exl3_groups.empty()) {
+            std::string xerr;
+            if (!nc_exl3_experts_gpu(plan.exl3_groups.data(), (int)plan.exl3_groups.size(), g.d_latent_in, g.d_latent_accum,
+                                     L, I, cfg.clamp_scale, g.exl3_scratch, g.stream, xerr)) {
+                std::fprintf(stderr, "[nc] %s\n", xerr.c_str());
+                std::abort();
             }
         }
 
@@ -3239,6 +3392,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
         if (!impl_->st.open(opts.model_dir, err)) return false;
     }
+    if (!opts.exl3_dir.empty()) {
+        if (impl_->is_gguf) { err = "--exl3: the sidecar overlays the HF safetensors experts (not a GGUF model)"; return false; }
+        if (opts.elastic) { err = "--exl3 with --elastic 1 is not supported yet"; return false; }
+        if (!impl_->exl3_sc.load(opts.exl3_dir, cfg_.num_moe_layers + 1, cfg_.num_experts, cfg_.expert_latent_dim,
+                                 cfg_.expert_hidden_dim, err)) return false;
+        std::fprintf(stderr, "[nc] --exl3 %s: %zu EXL3 experts (blocks 0..%d + MTP %d)\n", opts.exl3_dir.c_str(),
+                     impl_->exl3_sc.total(), cfg_.num_moe_layers - 1, cfg_.num_moe_layers);
+    }
     if (opts.kv_type != NcKvType::BF16 && (cfg_.head_dim % 32) != 0) {
         err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
         return false;
@@ -3302,6 +3463,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->eb.raw_w2    = impl_->eb.w2_packed;
     impl_->max_eb_total = impl_->eb.total();
     impl_->gpu_buckets.resize((size_t)cfg_.num_experts);
+    impl_->x3_buckets.resize((size_t)cfg_.num_experts);
     impl_->peer_buckets.resize((size_t)cfg_.num_experts);
     impl_->cpu_buckets.resize((size_t)cfg_.num_experts);
     if (opts.peer_direct_signal >= 0) {
@@ -3762,6 +3924,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (opts.load_mtp && cfg_.has_mtp && (use_gguf_mtp || impl_->st.find("mtp_linear.weight"))) {
             auto& m = impl_->mtp;
             m.gpu_slot = n_gpus - 1;
+            m.moe.capture_id = cfg_.num_moe_layers;   // the MTP block id (capture + EXL3 sidecar), before its experts load
             if (use_gguf_mtp) {
                 const NcGgufDir& msrc = impl_->has_mtp_gguf ? impl_->mtp_gguf : impl_->gguf;
                 const std::string bp = impl_->has_mtp_gguf
@@ -4118,8 +4281,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
             }
-            total_vram_exp += mp->vram_slots;
+            total_vram_exp += mp->vram_slots + mp->exl3_vram_count;
             total_peer_exp += mp->peer_vram_slots;
+            placement_.expert_vram_gib[(size_t)gi] += (double)mp->exl3_vram_bytes / (1024.0 * 1024.0 * 1024.0);
             total_ram_bytes += mp->host_arena_bytes;
             placement_.expert_vram_gib[(size_t)gi] += (double)((size_t)mp->vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
             placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);

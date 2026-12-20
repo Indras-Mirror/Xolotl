@@ -32,6 +32,9 @@ set(_nc_core_srcs
   ${_nc_src}/nc_kernels.cu
   ${_nc_src}/nc_kquant_kernels.cu
   ${_nc_src}/nc_engine.cu
+  ${_nc_src}/nc_exl3.cu
+  ${_nc_root}/src/kernels/cuda/exl3_gemv.cu   # strata::kernels::exl3 (EXL3 GPU decode kernels, the Glimmer / 1214 path)
+  ${_nc_root}/src/dsv41/vendor/exl3_cpu.cpp   # strata::dsv41k::cpu (EXL3 CPU band kernels, AVX2 / AVX-512)
 )
 if(_nc_is_x86)
   # AVX2+FMA+F16C strictly isolated to runtime-dispatched x86 TUs (never compiled into the baseline TUs).
@@ -55,6 +58,7 @@ target_include_directories(mistral5_core PUBLIC
   ${_nc_sup}/include
   ${_nc_root}                     # third_party/stb/stb_image.h (nc_mmproj.hpp)
   PRIVATE
+  ${_nc_root}/include             # strata/kernels/exl3.hpp, strata/dsv41/exl3_cpu.hpp (EXL3 experts)
   ${_nc_sup}/quant
 )
 target_link_libraries(mistral5_core PUBLIC
@@ -74,6 +78,11 @@ target_compile_options(mistral5_core PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr>
   $<$<COMPILE_LANGUAGE:CXX>:-O3>
 )
+
+# ---- xolotl-mistral-exl3-test: the EXL3 routed-expert lanes (GPU + CPU) on a real sidecar (EXCLUDE_FROM_ALL) ----
+add_executable(xolotl-mistral-exl3-test EXCLUDE_FROM_ALL ${_nc_src}/nc_exl3_test.cpp)
+set_target_properties(xolotl-mistral-exl3-test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+target_link_libraries(xolotl-mistral-exl3-test PRIVATE mistral5_core)
 
 # ---- xolotl-mistral: upstream strata-nemochonk (HF safetensors or GGUF dir; CLI, --bench, --serve, OpenAI HTTP) ----
 add_executable(xolotl-mistral ${_nc_src}/nc_main.cpp)

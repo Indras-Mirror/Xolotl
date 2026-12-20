@@ -19,6 +19,7 @@ enum class ExpertFmt : uint8_t {
     S3_K  = 2, // Strata S3_K (102 B / 256w, fwht64)
     S2_K  = 3, // Strata S2_K (70  B / 256w, fwht64)
     KQUANT = 4, // Native GGUF K-quant / Q8_0 (see w1_qtype / w2_qtype)
+    EXL3  = 5, // XQ-EXL3 sidecar blob (w1 | w2 EXL3 records, nc_exl3.hpp); w1_packed = the host blob, exl3 = its table entry
 };
 
 // 40-byte CPU activation Q8_1 block (32 signed int8 quants + float scale d + exact float sum s = d * sum(qs))
@@ -37,6 +38,7 @@ struct CpuExpertGroup {
     const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
     const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
+    const void* exl3 = nullptr;          // EXL3: the NcExl3Expert (nc_exl3.hpp) of the blob at w1_packed
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};

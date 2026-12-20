@@ -1,0 +1,136 @@
+// nc_exl3_test.cpp - the EXL3 routed-expert lanes on real sidecar blobs: GPU lane (nc_exl3_experts_gpu) and CPU lane
+// (CpuMxfp4Pool::run_groups with ExpertFmt::EXL3 groups), each writing out[T][latent].  The python side
+// (~/v41-work/m5nano/exl3test/mk_test.py) made the sidecar, x and the reference from the decoded weights.
+//   xolotl-mistral-exl3-test DIR [latent hidden clamp n_blocks n_experts]   (DIR: experts.exl3, exl3_experts.txt, x.f32,
+//   groups.txt "block expert tok:wt ..."; writes gpu.f32, cpu.f32)
+#include "nc_exl3.hpp"
+#include "nc_cpu_mxfp4.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace strata::nemochonk;
+
+static uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { std::fprintf(stderr, "usage: %s DIR [latent hidden clamp n_blocks n_experts]\n", argv[0]); return 2; }
+    const std::string dir = argv[1];
+    const int L = argc > 2 ? std::atoi(argv[2]) : 768, I = argc > 3 ? std::atoi(argv[3]) : 4096;
+    const float clamp = argc > 4 ? (float) std::atof(argv[4]) : 16.0f;
+    const int NB = argc > 5 ? std::atoi(argv[5]) : 29, NE = argc > 6 ? std::atoi(argv[6]) : 512;
+    NcExl3Sidecar sc;
+    std::string err;
+    if (!sc.load(dir, NB, NE, L, I, err)) { std::fprintf(stderr, "FAIL load: %s\n", err.c_str()); return 1; }
+    std::vector<float> x;
+    {
+        std::ifstream f(dir + "/x.f32", std::ios::binary | std::ios::ate);
+        const size_t n = (size_t) f.tellg() / 4;
+        x.resize(n);
+        f.seekg(0);
+        f.read((char*) x.data(), (std::streamsize) (n * 4));
+    }
+    const int T = (int) (x.size() / L);
+    struct G { int b, e; std::vector<std::pair<int, float>> tw; };
+    std::vector<G> gs;
+    {
+        std::ifstream f(dir + "/groups.txt");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty()) continue;
+            std::istringstream is(line);
+            G g;
+            is >> g.b >> g.e;
+            std::string tok;
+            while (is >> tok) {
+                const size_t c = tok.find(':');
+                g.tw.push_back({std::atoi(tok.substr(0, c).c_str()), (float) std::atof(tok.substr(c + 1).c_str())});
+            }
+            gs.push_back(g);
+        }
+    }
+    // host blobs + device blobs
+    std::map<std::pair<int, int>, std::vector<uint8_t>> host;
+    std::map<std::pair<int, int>, uint8_t*> devb;
+    for (const auto& g : gs) {
+        const NcExl3Expert* m = sc.find(g.b, g.e);
+        if (!m) { std::fprintf(stderr, "FAIL: block %d expert %d not in the sidecar\n", g.b, g.e); return 1; }
+        auto& h = host[{g.b, g.e}];
+        if (!h.empty()) continue;
+        h.resize(m->bytes);
+        if (!sc.read_blob(*m, h.data(), err)) { std::fprintf(stderr, "FAIL read: %s\n", err.c_str()); return 1; }
+        uint8_t* d = nullptr;
+        cudaMalloc(&d, m->bytes);
+        cudaMemcpy(d, h.data(), m->bytes, cudaMemcpyHostToDevice);
+        devb[{g.b, g.e}] = d;
+    }
+    // GPU lane
+    std::vector<uint16_t> xb(x.size());
+    for (size_t i = 0; i < x.size(); ++i) xb[i] = f2bf(x[i]);
+    __nv_bfloat16* d_x = nullptr;
+    float* d_out = nullptr;
+    cudaMalloc(&d_x, xb.size() * 2);
+    cudaMalloc(&d_out, (size_t) T * L * 4);
+    cudaMemcpy(d_x, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemset(d_out, 0, (size_t) T * L * 4);
+    std::vector<NcExl3GpuGroup> gg;
+    for (const auto& g : gs) {
+        for (size_t i = 0; i < g.tw.size(); i += 8) {
+            NcExl3GpuGroup G;
+            G.blob = devb[{g.b, g.e}];
+            G.meta = sc.find(g.b, g.e);
+            G.count = (int) std::min<size_t>(8, g.tw.size() - i);
+            for (int j = 0; j < G.count; ++j) { G.tok[j] = g.tw[i + j].first; G.wt[j] = g.tw[i + j].second; }
+            gg.push_back(G);
+        }
+    }
+    NcExl3GpuScratch s;
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    if (!nc_exl3_experts_gpu(gg.data(), (int) gg.size(), d_x, d_out, L, I, clamp, s, st, err)) {
+        std::fprintf(stderr, "FAIL gpu: %s\n", err.c_str());
+        return 1;
+    }
+    cudaStreamSynchronize(st);
+    std::vector<float> og((size_t) T * L);
+    cudaMemcpy(og.data(), d_out, og.size() * 4, cudaMemcpyDeviceToHost);
+    if (cudaGetLastError() != cudaSuccess) { std::fprintf(stderr, "FAIL cuda\n"); return 1; }
+    std::ofstream(dir + "/gpu.f32", std::ios::binary).write((const char*) og.data(), (std::streamsize) (og.size() * 4));
+    // CPU lane through the real pool (bf16-rounded latents, as the engine hands them over)
+    std::vector<float> xr(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        uint32_t u = (uint32_t) f2bf(x[i]) << 16;
+        std::memcpy(&xr[i], &u, 4);
+    }
+    std::vector<CpuExpertGroup> cg;
+    for (const auto& g : gs) {
+        for (size_t i = 0; i < g.tw.size(); i += 8) {
+            CpuExpertGroup c;
+            c.fmt = ExpertFmt::EXL3;
+            c.w1_packed = host[{g.b, g.e}].data();
+            c.exl3 = sc.find(g.b, g.e);
+            c.count = (int) std::min<size_t>(8, g.tw.size() - i);
+            for (int j = 0; j < c.count; ++j) { c.token_idx[j] = g.tw[i + j].first; c.weight[j] = g.tw[i + j].second; }
+            cg.push_back(c);
+        }
+    }
+    std::vector<float> oc((size_t) T * L, 0.0f);
+    {
+        CpuMxfp4Pool pool(4);
+        pool.run_groups(cg.data(), (int) cg.size(), xr.data(), oc.data(), T, L, I, clamp);
+    }
+    std::ofstream(dir + "/cpu.f32", std::ios::binary).write((const char*) oc.data(), (std::streamsize) (oc.size() * 4));
+    std::printf("OK T %d groups %zu (gpu %zu): wrote gpu.f32 cpu.f32\n", T, gs.size(), gg.size());
+    return 0;
+}

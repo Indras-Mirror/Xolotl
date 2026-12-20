@@ -1,5 +1,6 @@
 // engine/src/nemochonk/nc_cpu_mxfp4.cpp - Baseline-ISA CPU expert coordinator with runtime AVX2 / ARM64 NEON / scalar dispatch + Strata S_K gemm_sk_q8_1.
 #include "nc_cpu_mxfp4.hpp"
+#include "nc_exl3.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -785,7 +786,19 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int cnt = grp.count;
             const int ioff = grp_inter_off_[g_i];
 
-            if (grp.fmt == ExpertFmt::MXFP4) {
+            if (grp.fmt == ExpertFmt::EXL3) {
+                // EXL3 bands are 128 outputs wide (the output Hadamard): the even 64-row tile does the band, the odd one nothing
+                if ((r0 & 127) == 0) {
+                    const float* x_ptrs[8];
+                    float* i_ptrs[8];
+                    for (int m = 0; m < cnt; ++m) {
+                        x_ptrs[m] = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
+                        i_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                    }
+                    nc_exl3_cpu_w1_band(grp.w1_packed, *static_cast<const NcExl3Expert*>(grp.exl3), x_ptrs, cnt, r0 >> 7,
+                                        cur_clamp_, i_ptrs);
+                }
+            } else if (grp.fmt == ExpertFmt::MXFP4) {
                 if (cnt == 1) {
                     const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[0]) * H;
                     float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
@@ -913,7 +926,18 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int cnt = grp.count;
             const int ioff = grp_inter_off_[g_i];
 
-            if (grp.fmt == ExpertFmt::MXFP4) {
+            if (grp.fmt == ExpertFmt::EXL3) {
+                if ((r0 & 127) == 0) {
+                    const float* i_ptrs[8];
+                    float* o_ptrs[8];
+                    for (int m = 0; m < cnt; ++m) {
+                        i_ptrs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                        o_ptrs[m] = my_out + static_cast<size_t>(grp.token_idx[m]) * H;
+                    }
+                    nc_exl3_cpu_w2_band(grp.w1_packed, *static_cast<const NcExl3Expert*>(grp.exl3), i_ptrs, cnt, r0 >> 7,
+                                        o_ptrs, grp.weight);
+                }
+            } else if (grp.fmt == ExpertFmt::MXFP4) {
                 if (cnt == 1) {
                     const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
                     float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;
@@ -1026,7 +1050,7 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         grp_inter_off_[static_cast<size_t>(g)] = total_toks;
         total_toks += groups[g].count;
         if (groups[g].fmt == ExpertFmt::KQUANT) has_kq_groups_ = true;
-        else if (groups[g].fmt != ExpertFmt::MXFP4) has_sk_groups_ = true;
+        else if (groups[g].fmt != ExpertFmt::MXFP4 && groups[g].fmt != ExpertFmt::EXL3) has_sk_groups_ = true;
     }
     cur_total_group_toks_ = total_toks;
 
