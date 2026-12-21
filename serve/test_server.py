@@ -3896,6 +3896,19 @@ class UsageAndStatus(unittest.TestCase):
         self.assertIn(last["type"], ("response.completed", "response.incomplete"))
         self.assertAlmostEqual(last["timings"]["predicted_per_second"], 50.0, delta=0.1)   # 20 ms a token
 
+    def test_monitor_keeps_streamed_response_timings(self):
+        with mock.patch.object(self.svc, "api_monitor", True):
+            for limit, event in ((20, "response.completed"), (1, "response.incomplete")):
+                with self.subTest(max_output_tokens=limit):
+                    body = {"model": "x", "input": "hi", "max_output_tokens": limit, "stream": True}
+                    status, raw = self.request("/v1/responses", body)
+                    self.assertEqual(status, 200)
+                    last = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith("data: {")][-1]
+                    self.assertEqual(last["type"], event)
+                    summary = self.svc.request_records()[0]
+                    self.assertEqual(summary.get("timings"), last["timings"])
+                    self.assertEqual(self.svc.request_records(summary["id"]).get("timings"), last["timings"])
+
     def test_anthropic(self):
         u = self.chat("/v1/messages")["usage"]
         self.assertEqual(u["cache_read_input_tokens"], ClockedEngine.REUSED)
