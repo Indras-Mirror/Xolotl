@@ -8519,6 +8519,13 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 
 def anthropic_collect(events) -> dict:
     msg, blocks = None, []
+    parts, chunks = [], []
+
+    def flush_parts():
+        # Avoid copying the growing prefix on each delta or keeping every tiny string until the block ends.
+        chunks.append("".join(parts))
+        parts.clear()
+
     for item in events:
         if item is None:                           # a heartbeat
             continue
@@ -8528,19 +8535,29 @@ def anthropic_collect(events) -> dict:
         elif name == "content_block_start":
             blocks.append(dict(e["content_block"]))
         elif name == "content_block_delta":
-            d, b = e["delta"], blocks[-1]
+            d = e["delta"]
             if d["type"] == "text_delta":
-                b["text"] += d["text"]
+                parts.append(d["text"])
             elif d["type"] == "thinking_delta":
-                b["thinking"] += d["thinking"]
-            else:                                  # input_json_delta pieces: parsed when complete
-                b["_json"] = b.get("_json", "") + d["partial_json"]
-        elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
+                parts.append(d["thinking"])
+            else:
+                parts.append(d["partial_json"])
+            if len(parts) == 256:
+                flush_parts()
+        elif name == "content_block_stop" and (parts or chunks):
+            if parts:
+                flush_parts()
+            value = "".join(chunks)
+            chunks.clear()
             b = blocks[-1]
-            try:
-                b["input"] = json.loads(b.pop("_json") or "{}")
-            except ValueError:                     # a call the output ended inside (#211): it has no input to give
-                blocks.pop()
+            kind = b["type"]
+            if kind == "tool_use":
+                try:
+                    b["input"] = json.loads(value or "{}")
+                except ValueError:                 # a call the output ended inside (#211): it has no input to give
+                    blocks.pop()
+            else:
+                b[kind] += value
         elif name == "message_delta":
             msg["stop_reason"] = e["delta"]["stop_reason"]
             msg["stop_sequence"] = e["delta"].get("stop_sequence")
