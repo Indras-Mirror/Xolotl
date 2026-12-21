@@ -204,17 +204,82 @@ int nc_exl3_rows_min() {
 }
 
 namespace {
-__global__ void k_gather_idx(const __nv_bfloat16* __restrict__ lat, const int32_t* __restrict__ tok, int L, float* __restrict__ x) {
-    const int r = blockIdx.y;
-    const __nv_bfloat16* src = lat + (size_t) tok[r] * L;
-    for (int i = threadIdx.x; i < L; i += blockDim.x) x[(size_t) r * L + i] = __bfloat162float(src[i]);
+__device__ __forceinline__ void nc_had128_warp(float (&v)[4], int lane) {
+    const float s0 = v[0] + v[1], d0 = v[0] - v[1], s1 = v[2] + v[3], d1 = v[2] - v[3];
+    v[0] = s0 + s1; v[1] = d0 + d1; v[2] = s0 - s1; v[3] = d0 - d1;
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float o = __shfl_xor_sync(0xFFFFFFFFu, v[i], m);
+            v[i] = (lane & m) ? o - v[i] : v[i] + o;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= 0.088388347648f;
 }
+
+// Fused gather (bf16) + suh + Hadamard128 -> fp16 xr (skips fp32 s.rx round-trip and saves 1 launch/expert).
+// grid ((L/128 + 3)/4, rows), block 128
+__global__ void k_gather_rows_in(const __nv_bfloat16* __restrict__ lat, const int32_t* __restrict__ tok,
+                                 const __half* __restrict__ suh, int L, __half* __restrict__ xr) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kb = (blockIdx.x * 4 + warp) * 128, r = blockIdx.y;
+    if (kb >= L) return;
+    const int base = kb + lane * 4;
+    const uint2 xb = *reinterpret_cast<const uint2*>(lat + (size_t) tok[r] * L + base);
+    const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xb.x));
+    const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xb.y));
+    const __half2* sh = reinterpret_cast<const __half2*>(suh + base);
+    const float2 s0 = __half22float2(sh[0]), s1 = __half22float2(sh[1]);
+    float v[4] = {x0.x * s0.x, x0.y * s0.y, x1.x * s1.x, x1.y * s1.y};
+    nc_had128_warp(v, lane);
+    __half2* dst = reinterpret_cast<__half2*>(xr + (size_t) r * L + base);
+    dst[0] = __floats2half2_rn(v[0], v[1]);
+    dst[1] = __floats2half2_rn(v[2], v[3]);
+}
+
+// Fused Hadamard128 + svh + clamped ReLU^2 -> fp32 h (saves k_act launch and s.rh global round-trip).
+// grid ((I/128 + 3)/4, rows), block 128
+__global__ void k_rows_out_act(const float* __restrict__ z, const __half* __restrict__ svh, int I, float s, float inv_s,
+                               float* __restrict__ h) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = (blockIdx.x * 4 + warp) * 128, r = blockIdx.y;
+    if (nb >= I) return;
+    const int base = nb + lane * 4;
+    const float4 zf = *reinterpret_cast<const float4*>(z + (size_t) r * I + base);
+    float v[4] = {zf.x, zf.y, zf.z, zf.w};
+    nc_had128_warp(v, lane);
+    const __half2* sh = reinterpret_cast<const __half2*>(svh + base);
+    const float2 s0 = __half22float2(sh[0]), s1 = __half22float2(sh[1]);
+    const float sc[4] = {s0.x, s0.y, s1.x, s1.y};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float x = v[q] * sc[q];
+        float a = 0.0f;
+        if (x > 0.0f) {
+            const float c = bf16r(s * tanhf(x * inv_s));
+            a = c > 0.0f ? c * c : 0.0f;
+        }
+        v[q] = bf16r(a);
+    }
+    *reinterpret_cast<float4*>(h + (size_t) r * I + base) = make_float4(v[0], v[1], v[2], v[3]);
+}
+
 __global__ void k_scatter_idx(const float* __restrict__ y, const int32_t* __restrict__ tok, const float* __restrict__ wt, int L,
                               float* __restrict__ out) {
     const int r = blockIdx.y;
     const float w = wt[r];
     float* dst = out + (size_t) tok[r] * L;
-    for (int i = threadIdx.x; i < L; i += blockDim.x) atomicAdd(dst + i, w * y[(size_t) r * L + i]);
+    const float4* src4 = reinterpret_cast<const float4*>(y + (size_t) r * L);
+    const int L4 = L >> 2;
+    for (int i = threadIdx.x; i < L4; i += blockDim.x) {
+        const float4 v = src4[i];
+        atomicAdd(dst + 4 * i + 0, w * v.x);
+        atomicAdd(dst + 4 * i + 1, w * v.y);
+        atomicAdd(dst + 4 * i + 2, w * v.z);
+        atomicAdd(dst + 4 * i + 3, w * v.w);
+    }
 }
 }  // namespace
 
@@ -229,20 +294,15 @@ bool nc_exl3_experts_rows(const NcExl3RowsJob* jobs, int n_jobs, const int32_t* 
     cudaMemcpyAsync(s.rwt, wt, (size_t) total * 4, cudaMemcpyHostToDevice, stream);
     cublasSetStream(cublas, stream);
     const float one = 1.0f, zero = 0.0f;
-    auto linear = [&](const uint8_t* blob, const NcExl3Mat& m, const float* xin, int rows, float* yout) -> bool {
-        // xin [rows][m.k] f32 -> yout [rows][m.n] f32 = x W (EXL3: H(H(x * suh) W') * svh)
-        cudaError_t e = x3::rows_in(xin, 2, nullptr, m.k, (const __half*) (blob + m.suh), x3::HeadMap{}, m.k, rows,
-                                    (__half*) s.rr, m.k, stream);
-        if (e == cudaSuccess)
-            e = x3::decode_matrix((const uint16_t*) (blob + m.trellis), m.k, m.n, m.k2, m.cb, (__half*) s.rw, stream, true);
+    const unsigned l_blk = (unsigned) ((L / 128 + 3) / 4);
+    const unsigned i_blk = (unsigned) ((I / 128 + 3) / 4);
+    auto gemm_w = [&](const uint8_t* blob, const NcExl3Mat& m, int rows) -> bool {
+        cudaError_t e = x3::decode_matrix((const uint16_t*) (blob + m.trellis), m.k, m.n, m.k2, m.cb, (__half*) s.rw, stream, true);
         if (e != cudaSuccess) { err = std::string("EXL3 rows lane: ") + cudaGetErrorString(e); return false; }
-        // Z (row-major [rows][n]) = Xr [rows][k] . Wt^T, Wt = rw [n][k]  ->  col-major Z^T (n x rows) = Wt (n x k) . Xr^T
         const cublasStatus_t cs = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, m.n, rows, m.k, &one, s.rw, CUDA_R_16F, m.k,
                                                s.rr, CUDA_R_16F, m.k, &zero, s.rz, CUDA_R_32F, m.n, CUBLAS_COMPUTE_32F,
                                                CUBLAS_GEMM_DEFAULT);
         if (cs != CUBLAS_STATUS_SUCCESS) { err = "EXL3 rows lane: cublasGemmEx failed " + std::to_string((int) cs); return false; }
-        e = x3::rows_out(s.rz, m.n, (const __half*) (blob + m.svh), x3::HeadMap{}, m.n, rows, yout, m.n, stream);
-        if (e != cudaSuccess) { err = std::string("EXL3 rows lane: ") + cudaGetErrorString(e); return false; }
         return true;
     };
     for (int i = 0; i < n_jobs; ++i) {
@@ -251,11 +311,19 @@ bool nc_exl3_experts_rows(const NcExl3RowsJob* jobs, int n_jobs, const int32_t* 
         for (int r0 = 0; r0 < J.rows; r0 += 65535) {
             const int rows = std::min(65535, J.rows - r0);
             const int32_t* dtok = s.rtok + J.row0 + r0;
-            k_gather_idx<<<dim3(1, rows), 256, 0, stream>>>(latent_in, dtok, L, s.rx);
-            if (!linear(J.blob, J.meta->w1, s.rx, rows, s.rh)) return false;
-            const size_t nh = (size_t) rows * I;
-            k_act<<<(unsigned) std::min<size_t>((nh + 255) / 256, 8192), 256, 0, stream>>>(s.rh, nh, clamp_scale, 1.0f / clamp_scale);
-            if (!linear(J.blob, J.meta->w2, s.rh, rows, s.rx)) return false;
+            // w1: fused gather (bf16) + suh + had128 -> s.rr, GEMM -> s.rz, fused had128 + svh + act -> s.rh
+            k_gather_rows_in<<<dim3(l_blk, rows), 128, 0, stream>>>(latent_in, dtok, (const __half*) (J.blob + J.meta->w1.suh),
+                                                                     L, (__half*) s.rr);
+            if (!gemm_w(J.blob, J.meta->w1, rows)) return false;
+            k_rows_out_act<<<dim3(i_blk, rows), 128, 0, stream>>>(s.rz, (const __half*) (J.blob + J.meta->w1.svh), I,
+                                                                  clamp_scale, 1.0f / clamp_scale, s.rh);
+            // w2: rows_in -> s.rr, GEMM -> s.rz, rows_out -> s.rx, vectorized scatter
+            cudaError_t e = x3::rows_in(s.rh, 2, nullptr, I, (const __half*) (J.blob + J.meta->w2.suh), x3::HeadMap{}, I, rows,
+                                        (__half*) s.rr, I, stream);
+            if (e != cudaSuccess) { err = std::string("EXL3 rows lane: ") + cudaGetErrorString(e); return false; }
+            if (!gemm_w(J.blob, J.meta->w2, rows)) return false;
+            e = x3::rows_out(s.rz, L, (const __half*) (J.blob + J.meta->w2.svh), x3::HeadMap{}, L, rows, s.rx, L, stream);
+            if (e != cudaSuccess) { err = std::string("EXL3 rows lane: ") + cudaGetErrorString(e); return false; }
             k_scatter_idx<<<dim3(1, rows), 256, 0, stream>>>(s.rx, dtok, s.rwt + J.row0 + r0, L, latent_accum);
         }
     }
@@ -327,17 +395,37 @@ bool nc_exl3_experts_gpu(const NcExl3GpuGroup* groups, int n_groups, const __nv_
             if (cudaMalloc((void**) &s.lin, need * 4) != cudaSuccess) { err = "EXL3 lane: scratch alloc failed"; return false; }
             s.lin_floats = need;
         }
-        // one H2D copy: [jobs1 nb][jobs2 nb][tok nb*8][wt nb*8] packed in the device job buffer
+        // one H2D copy: [jobs1 nb][jobs2 nb][tok nb*8][wt nb*8] packed in a cursor-indexed pinned host ring (async, no overwrite race)
         x3::Job* dj1 = (x3::Job*) s.jobs;
         x3::Job* dj2 = dj1 + nb;
         int32_t* dtok = (int32_t*) (dj2 + nb);
         float* dwt = (float*) (dtok + (size_t) nb * 8);
-        pack.resize((size_t) 2 * nb * sizeof(x3::Job) + (size_t) nb * 8 * 8);
-        std::memcpy(pack.data(), j1.data(), (size_t) nb * sizeof(x3::Job));
-        std::memcpy(pack.data() + (size_t) nb * sizeof(x3::Job), j2.data(), (size_t) nb * sizeof(x3::Job));
-        std::memcpy(pack.data() + (size_t) 2 * nb * sizeof(x3::Job), htok.data(), (size_t) nb * 8 * 4);
-        std::memcpy(pack.data() + (size_t) 2 * nb * sizeof(x3::Job) + (size_t) nb * 8 * 4, hwt.data(), (size_t) nb * 8 * 4);
-        cudaMemcpyAsync(s.jobs, pack.data(), pack.size(), cudaMemcpyHostToDevice, stream);
+        const size_t b_j = (size_t) nb * sizeof(x3::Job);
+        const size_t b_tw = (size_t) nb * 8 * 4;
+        const size_t psize = 2 * b_j + 2 * b_tw;
+        const size_t pstride = (psize + 15) & ~(size_t) 15;
+        static thread_local uint8_t* h_pin = nullptr;
+        static thread_local size_t h_pin_cap = 0, h_pin_off = 0;
+        if (!h_pin || pstride > h_pin_cap) {
+            if (h_pin) { cudaStreamSynchronize(stream); cudaFreeHost(h_pin); }
+            h_pin_cap = std::max<size_t>(pstride * 8, (size_t) 1 << 20);
+            h_pin_off = 0;
+            if (cudaMallocHost((void**) &h_pin, h_pin_cap) != cudaSuccess) {
+                err = "EXL3 lane: pinned staging alloc failed";
+                return false;
+            }
+        }
+        if (h_pin_off + pstride > h_pin_cap) {
+            cudaStreamSynchronize(stream);
+            h_pin_off = 0;
+        }
+        uint8_t* dst_p = h_pin + h_pin_off;
+        h_pin_off += pstride;
+        std::memcpy(dst_p, j1.data(), b_j);
+        std::memcpy(dst_p + b_j, j2.data(), b_j);
+        std::memcpy(dst_p + 2 * b_j, htok.data(), b_tw);
+        std::memcpy(dst_p + 2 * b_j + b_tw, hwt.data(), b_tw);
+        cudaMemcpyAsync(s.jobs, dst_p, psize, cudaMemcpyHostToDevice, stream);
         k_gather<<<dim3(1, nb, rows), 256, 0, stream>>>(latent_in, dtok, rows, latent, s.x);
         cudaError_t e = x3::grouped_linear(j1.data(), dj1, nb, rows, s.lin, stream);
         if (e == cudaSuccess) {
@@ -350,7 +438,6 @@ bool nc_exl3_experts_gpu(const NcExl3GpuGroup* groups, int n_groups, const __nv_
             e = cudaGetLastError();
         }
         if (e != cudaSuccess) { err = std::string("EXL3 lane: ") + cudaGetErrorString(e); return false; }
-        // the host vectors are reused next batch: pageable async H2D copies stage the source before returning
         p = q;
     }
     return true;
@@ -424,10 +511,44 @@ struct LinScratch {
 LinScratch g_lin[16];
 
 __global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ a, float* __restrict__ b, size_t n) {
+    if ((((uintptr_t) a | (uintptr_t) b) & 15u) == 0u) {
+        const size_t n4 = n >> 2;
+        const uint2* a4 = reinterpret_cast<const uint2*>(a);
+        float4* b4 = reinterpret_cast<float4*>(b);
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
+            const uint2 v = a4[i];
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+            b4[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        }
+        for (size_t i = (n4 << 2) + (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+            b[i] = __bfloat162float(a[i]);
+        return;
+    }
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         b[i] = __bfloat162float(a[i]);
 }
 __global__ void k_f32_to_out(const float* __restrict__ a, void* __restrict__ c, size_t n, bool f32) {
+    if ((((uintptr_t) a | (uintptr_t) c) & 15u) == 0u) {
+        const size_t n4 = n >> 2;
+        const float4* a4 = reinterpret_cast<const float4*>(a);
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
+            const float4 v = a4[i];
+            if (f32) {
+                reinterpret_cast<float4*>(c)[i] = v;
+            } else {
+                const __nv_bfloat162 p0 = __floats2bfloat162_rn(v.x, v.y);
+                const __nv_bfloat162 p1 = __floats2bfloat162_rn(v.z, v.w);
+                reinterpret_cast<uint2*>(c)[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
+                                                            *reinterpret_cast<const uint32_t*>(&p1));
+            }
+        }
+        for (size_t i = (n4 << 2) + (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+            if (f32) ((float*) c)[i] = a[i];
+            else ((__nv_bfloat16*) c)[i] = __float2bfloat16(a[i]);
+        }
+        return;
+    }
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
         if (f32) ((float*) c)[i] = a[i];
         else ((__nv_bfloat16*) c)[i] = __float2bfloat16(a[i]);
@@ -504,10 +625,14 @@ void nc_exl3_linear(cublasHandle_t cublas, const __nv_bfloat16* A, const uint8_t
                     m.k, stream);
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, m.n, rows, m.k, &one, S.w, CUDA_R_16F, m.k, S.xr, CUDA_R_16F, m.k, &zero,
                      S.z, CUDA_R_32F, m.n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        x3::rows_out(S.z, m.n, (const __half*) (rec + m.svh), x3::HeadMap{}, m.n, rows, S.ys, m.n, stream);
-        k_f32_to_out<<<nblk((size_t) rows * m.n), 256, 0, stream>>>(
-            S.ys, c_f32 ? (void*) ((float*) C + (size_t) r0 * m.n) : (void*) ((__nv_bfloat16*) C + (size_t) r0 * m.n),
-            (size_t) rows * m.n, c_f32);
+        if (c_f32) {
+            // Write directly to C (skips redundant S.ys -> C memcpy kernel)
+            x3::rows_out(S.z, m.n, (const __half*) (rec + m.svh), x3::HeadMap{}, m.n, rows, (float*) C + (size_t) r0 * m.n, m.n, stream);
+        } else {
+            x3::rows_out(S.z, m.n, (const __half*) (rec + m.svh), x3::HeadMap{}, m.n, rows, S.ys, m.n, stream);
+            k_f32_to_out<<<nblk((size_t) rows * m.n), 256, 0, stream>>>(
+                S.ys, (void*) ((__nv_bfloat16*) C + (size_t) r0 * m.n), (size_t) rows * m.n, false);
+        }
     }
 }
 
@@ -536,7 +661,8 @@ static inline float bf16r_h(float x) {
 
 // band outputs for cnt activations of matrix m (input k values each) -> y[i][128]
 static void band_n(const xc::Exl3Part& m, const float* const* x, int cnt, int c0, float (*y)[128]) {
-    std::vector<float> xh((size_t) cnt * m.k);
+    thread_local std::vector<float> xh;
+    xh.resize((size_t) cnt * m.k);
     float xs[8], acc[8][128];
     const float* xp[8];
     float* ap[8];
