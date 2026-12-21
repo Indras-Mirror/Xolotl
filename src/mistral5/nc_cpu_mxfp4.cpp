@@ -916,9 +916,11 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         std::vector<float> sk_tile_out;
         int cached_sk_grp = -1;
 
-        while (true) {
-            int w = next_work_.fetch_add(1, std::memory_order_relaxed);
-            if (w >= total_work) break;
+        // Determinism (phase 1 accumulates into the per-thread tls_out_ slice, which phase 3 adds in the fixed order
+        // t = 0..T-1): a FIXED cyclic assignment (tid, tid+T, ...) instead of dynamic work-stealing, so every thread
+        // adds the same groups in the same order on every run.  Dynamic fetch_add made the fp summation order (and
+        // therefore the logits) vary run to run: two identical parent runs differed KL 0.15 (4 eval rows).
+        for (int w = tid; w < total_work; w += num_threads_) {
             int g_i = w / tiles_per_grp;
             int r0  = (w % tiles_per_grp) * TILE;
             int r1  = std::min(r0 + TILE, H);
