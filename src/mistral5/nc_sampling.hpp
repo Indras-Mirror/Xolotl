@@ -52,46 +52,82 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
     };
     if (sp.temp <= 0.0f) { set_greedy(); return; }
 
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+    // Max over the vocab: four independent accumulators break the compare dependency chain (a single
+    // `if (x > m) m = x` loop compiled to a serial cmov chain and ran ~10x slower on the 262k vocab).
+    float m0 = logits[0], m1 = m0, m2 = m0, m3 = m0;
+    int i = 0;
+    for (; i + 4 <= V; i += 4) {
+        const float* p = logits + i;
+        if (p[0] > m0) m0 = p[0];
+        if (p[1] > m1) m1 = p[1];
+        if (p[2] > m2) m2 = p[2];
+        if (p[3] > m3) m3 = p[3];
+    }
+    for (; i < V; ++i) if (logits[i] > m0) m0 = logits[i];
+    const float max_l = std::max(std::max(m0, m1), std::max(m2, m3));
     const float inv_t = 1.0f / sp.temp;
 
-    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
+    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab.  The
+    // 8-wide "any of these passes" skip keeps the common case (a handful of candidates) branch-cheap.
     float min_logit_cut = -1e30f;
     if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
-    std::vector<std::pair<float, int>> cands;
-    cands.reserve(4096);
-    for (int i = 0; i < V; ++i) {
-        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+    thread_local std::vector<std::pair<float, int>> cands;   // reused across calls (no per-token alloc)
+    cands.clear();
+    if (cands.capacity() < 4096) cands.reserve(4096);
+    i = 0;
+    for (; i + 8 <= V; i += 8) {
+        const float* p = logits + i;
+        if (p[0] < min_logit_cut && p[1] < min_logit_cut && p[2] < min_logit_cut && p[3] < min_logit_cut &&
+            p[4] < min_logit_cut && p[5] < min_logit_cut && p[6] < min_logit_cut && p[7] < min_logit_cut) continue;
+        for (int j = 0; j < 8; ++j) if (p[j] >= min_logit_cut) cands.push_back({p[j], i + j});
     }
+    for (; i < V; ++i) if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
     if (cands.empty()) { set_greedy(); return; }
 
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
-
-    double sum = 0.0;
-    std::vector<double> probs(cands.size());
-    for (size_t i = 0; i < cands.size(); ++i) {
-        probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
-        sum += probs[i];
+    const auto desc = [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; };
+    const size_t n = cands.size();
+    bool sorted = false;
+    if (sp.top_k > 0 && n > (size_t)sp.top_k) {
+        std::partial_sort(cands.begin(), cands.begin() + sp.top_k, cands.end(), desc);   // O(n log k), not O(n log n)
+        cands.resize((size_t)sp.top_k);
+        sorted = true;
     }
-    const double inv_sum = 1.0 / sum;
-    for (auto& p : probs) p *= inv_sum;
 
-    size_t keep = probs.size();
+    // softmax denominator over the candidates (double, as before)
+    double sum = 0.0;
+    for (size_t k = 0; k < cands.size(); ++k) sum += std::exp((double)((cands[k].first - max_l) * inv_t));
+    const double inv_sum = 1.0 / sum;
+    const auto prob_of = [&](size_t k) { return std::exp((double)((cands[k].first - max_l) * inv_t)) * inv_sum; };
+
+    // Order descending for the top_p prefix.  A full sort of the 262k vocab happens when min_p is off (cut =
+    // -1e30); instead select the top 1024 with nth_element, extend in 4096 chunks only if the nucleus needs more.
+    size_t keep = cands.size();
     if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        const double target = (double)sp.top_p;
         double cum = 0.0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cum += probs[i];
-            if (cum >= (double)sp.top_p) { keep = i + 1; break; }
+        size_t done = 0;            // cands[0..done) sorted (desc), their probabilities summed into cum
+        size_t want = sorted ? cands.size() : std::min<size_t>(cands.size(), 1024);
+        while (done < want) {
+            if (!sorted) {
+                if (want < cands.size()) std::nth_element(cands.begin() + done, cands.begin() + want, cands.end(), desc);
+                std::sort(cands.begin() + done, cands.begin() + want, desc);
+                if (want == cands.size()) sorted = true;
+            }
+            for (; done < want; ++done) {
+                cum += prob_of(done);
+                if (cum >= target) { keep = done + 1; break; }
+            }
+            if (cum >= target || done >= cands.size()) break;
+            want = std::min<size_t>(cands.size(), done + 4096);
         }
     }
+
     d.ids.resize(keep);
     d.w.resize(keep);
-    for (size_t i = 0; i < keep; ++i) {
-        d.ids[i] = cands[i].second;
-        d.w[i] = probs[i];
-        d.total += probs[i];
+    for (size_t k = 0; k < keep; ++k) {
+        d.ids[k] = cands[k].second;
+        d.w[k] = prob_of(k);
+        d.total += d.w[k];
     }
 }
 
