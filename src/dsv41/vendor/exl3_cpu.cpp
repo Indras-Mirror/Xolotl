@@ -472,7 +472,8 @@ EXL3_AVX512 void band_gemm_avx512(const Exl3Part& m, const float* const* xh, int
     constexpr int KS = kGemmK / 16;
     constexpr int TB = 6;   // 24 sums + 4 weights + the activation: 29 of the 32 registers
     for (int t = 0; t < n; ++t) std::memset(acc[t], 0, (size_t) nb * 128 * sizeof(float));
-    std::vector<float*> ab((size_t) n);
+    thread_local std::vector<float*> ab;
+    ab.resize((size_t) n);
     for (int ks0 = 0; ks0 < m.k / 16; ks0 += KS) {
         const int ks1 = std::min(m.k / 16, ks0 + KS), kr = (ks1 - ks0) * 16;
         for (int bb = 0; bb < nb; ++bb) {
@@ -962,7 +963,8 @@ EXL3_AVX2 void band_gemm_avx2(const Exl3Part& m, const float* const* xh, int n, 
     constexpr int KS = kGemmK / 16;
     constexpr int TB = 3;   // 12 sums + 4 weights of the 16 registers
     for (int t = 0; t < n; ++t) std::memset(acc[t], 0, (size_t) nb * 128 * sizeof(float));
-    std::vector<float*> ab((size_t) n);
+    thread_local std::vector<float*> ab;
+    ab.resize((size_t) n);
     for (int ks0 = 0; ks0 < m.k / 16; ks0 += KS) {
         const int ks1 = std::min(m.k / 16, ks0 + KS), kr = (ks1 - ks0) * 16;
         for (int bb = 0; bb < nb; ++bb) {

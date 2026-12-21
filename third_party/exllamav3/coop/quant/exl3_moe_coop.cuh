@@ -55,6 +55,7 @@ struct MoeCoopParams
     half* had_g;                // (slots, Hi) rotated gate input (bsz > 1, written by the rot kernel)
     half* had_u;                // (slots, Hi) rotated up input
     bool a_global;              // true: the GEMV reads had_g / had_u; false (bsz 1): rotated in-block
+    bool pre_rotated;           // true: caller already populated had_g, had_u and p.runs (skip exl3_moe_coop_rot_kernel)
     void* gu_g;                 // (slots, I) gate GEMV output, half or float (gu_f32)
     void* gu_u;                 // (slots, I)
     bool gu_f32;

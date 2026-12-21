@@ -8,6 +8,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #endif
 #include <map>
+#include <mutex>
 #include <cmath>
 
 #include "../util.h"
@@ -111,7 +112,17 @@ static int moe_coop_ksplit_env()
 static int moe_coop_pick_ksplit(int base, int kslices, int max_split, int device)
 {
     const int forced = moe_coop_ksplit_env();
-    if (forced > 0) return std::min(forced, max_split);
+    if (forced > 0) {
+        if (forced > max_split) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                fprintf(stderr, "exl3_moe_coop: EXL3_MOE_COOP_KSPLIT=%d clamped to %d (slots_max/slots scratch limit; raise STRATA_EXL3_COOP_CAP to split wider)\n",
+                        forced, max_split);
+            }
+        }
+        return std::min(forced, max_split);
+    }
     const int want = CEIL_DIVIDE(DevCtx::instance().get_num_sms(device), std::max(base, 1));
     const int kcap = std::max(kslices / 64, 1);
     return std::max(1, std::min(std::min(want, kcap), max_split));
@@ -144,7 +155,9 @@ static bool moe_coop_pick_wide(int kslices, int slots, int wide_blocks, int devi
 static void moe_coop_smem_optin(void* kernel, int smem)
 {
     if (smem <= 48 * 1024) return;
+    static std::mutex mu;
     static std::map<void*, int> done;
+    std::lock_guard<std::mutex> lk(mu);
     auto it = done.find(kernel);
     if (it != done.end() && it->second >= smem) return;
     cuda_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
@@ -233,7 +246,7 @@ void exl3_moe_coop_launch(const MoeCoopParams& p_in, float K_gu, float K_d, int 
     const int grid_b = base_b * p.ksplit_b;
 
     void* args[] = { (void*) &p };
-    if (p.a_global)
+    if (p.a_global && !p.pre_rotated)
     {
         const int rot_items = slots * (p.Hi / 128) * nproj;
         const int rot_grid = CEIL_DIVIDE(rot_items, MOE_COOP_THREADS / 32);

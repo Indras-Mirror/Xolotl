@@ -3436,7 +3436,9 @@ bool Ds41MoeTier::init(const Ds41MoeGeom& geom, Ds41BlobSource* blobs, const Ds4
     // STRATA_EXL3_COOP (13 Dec 2026; default on with EXL3 experts, =0 off): decode / verify trellis launches of up to 64
     // entries go through exllamav3's fused MoE kernels (exl3::expert_coop) - 1.3-2.1x faster than expert_grouped per launch.
     if (geom.has_exl3() && x3_coop_env()) {
-        gp.coop_cap = 64;
+        const char* cap_env = std::getenv("STRATA_EXL3_COOP_CAP");
+        const int cap_req = cap_env && std::atoi(cap_env) > 0 ? std::atoi(cap_env) : 64;
+        gp.coop_cap = std::max(64, std::min(256, cap_req));
         const size_t cb = strata::kernels::exl3::expert_coop_scratch_bytes(gp.coop_cap, (int) geom.n_embd, (int) geom.n_ff);
         ck(cudaMalloc(&gp.d_coop, cb), "d_coop");
         ck(strata::kernels::exl3::expert_coop_init_scratch(gp.d_coop, gp.coop_cap, (int) geom.n_embd, (int) geom.n_ff, nullptr),
@@ -8551,6 +8553,8 @@ static void exl3_chunk_launch(Gpu& gp, const std::vector<int32_t>& es, const std
         ck(cudaMalloc(&d_meta, sizeof(int32_t) * (size_t) (CAPE + 3)), "x3 chunk meta");
     }
     (void) NE;
+    static uint8_t* h_pin = nullptr;
+    static size_t h_pin_cap = 0, h_pin_off = 0;
     const int32_t e0 = first[(size_t) es.front()], e1 = first[(size_t) es.back()] + cnt[(size_t) es.back()];
     std::vector<unsigned long long> gptr;
     std::vector<int32_t> meta;
@@ -8567,10 +8571,26 @@ static void exl3_chunk_launch(Gpu& gp, const std::vector<int32_t>& es, const std
         const int32_t ng = (int32_t) gptr.size();
         meta.push_back(w1 - w0);
         meta.push_back(ng);
-        // pageable host vectors: cudaMemcpyAsync stages them before returning; the previous window's kernel (same
-        // stream) has read these buffers before the copies land
-        ck(cudaMemcpyAsync(d_ptr, gptr.data(), sizeof(unsigned long long) * gptr.size(), cudaMemcpyHostToDevice, gp.s), "x3 ptr");
-        ck(cudaMemcpyAsync(d_meta, meta.data(), sizeof(int32_t) * meta.size(), cudaMemcpyHostToDevice, gp.s), "x3 meta");
+        const size_t b_ptr = sizeof(unsigned long long) * gptr.size();
+        const size_t b_meta = sizeof(int32_t) * meta.size();
+        const size_t need = ((b_ptr + 15) & ~(size_t) 15) + ((b_meta + 15) & ~(size_t) 15);
+        if (!h_pin || need > h_pin_cap) {
+            if (h_pin) { cudaStreamSynchronize(gp.s); cudaFreeHost(h_pin); }
+            h_pin_cap = std::max<size_t>(need * 4, (size_t) 1 << 20);   // 1 MiB pinned ring
+            h_pin_off = 0;
+            ck(cudaMallocHost((void**) &h_pin, h_pin_cap), "x3 pin meta");
+        }
+        if (h_pin_off + need > h_pin_cap) {
+            ck(cudaStreamSynchronize(gp.s), "x3 pin wrap");
+            h_pin_off = 0;
+        }
+        uint8_t* p_ptr = h_pin + h_pin_off;
+        uint8_t* p_meta = p_ptr + ((b_ptr + 15) & ~(size_t) 15);
+        std::memcpy(p_ptr, gptr.data(), b_ptr);
+        std::memcpy(p_meta, meta.data(), b_meta);
+        h_pin_off += need;
+        ck(cudaMemcpyAsync(d_ptr, p_ptr, b_ptr, cudaMemcpyHostToDevice, gp.s), "x3 ptr");
+        ck(cudaMemcpyAsync(d_meta, p_meta, b_meta, cudaMemcpyHostToDevice, gp.s), "x3 meta");
         strata::kernels::exl3::expert_grouped(d_ptr, d_meta, d_meta + ng + 1, (const int32_t*) gp.c_dst + w0,
                                               (const int32_t*) gp.c_tokv + w0, ng, (long long) (w1 - w0), XD, (long long) H,
                                               H, FF, scr, parts, gp.s, gp.gl.swiglu_limit, GB);

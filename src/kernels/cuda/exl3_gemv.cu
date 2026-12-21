@@ -34,36 +34,32 @@ struct JobsVal {
 };
 
 // codebook.cuh:69-103 - bit-exact: fp16 add / fma round once, as the host oracle does in double.
-__device__ __forceinline__ __half decode_code_h(uint32_t w, int cb) {
+// Vectorized 2-code decode matching src/dsv41/vendor/exl3.cu:decode2h (half2 __hfma2 / __hadd2, bit-exact).
+__device__ __forceinline__ uint32_t decode_code2_u32(uint32_t s0, uint32_t s1, int cb) {
+    __half2 out;
     if (cb == 2) {
-        w *= 0x83DCD12Du;
-        const uint32_t bsum = __dp4a(w, 0x01010101u, 0u);
-        const __half h = __ushort_as_half((unsigned short) (0x6400u + bsum));
-        return __hfma(h, __ushort_as_half((unsigned short) 0x1EEEu), __ushort_as_half((unsigned short) 0xC931u));
+        const uint32_t a = __dp4a(s0 * 0x83DCD12Du, 0x01010101u, 0x6400u);
+        const uint32_t b = __dp4a(s1 * 0x83DCD12Du, 0x01010101u, 0x6400u);
+        const __half2 h = __halves2half2(__ushort_as_half((unsigned short) a), __ushort_as_half((unsigned short) b));
+        out = __hfma2(h, __half2half2(__ushort_as_half((unsigned short) 0x1EEEu)),
+                      __half2half2(__ushort_as_half((unsigned short) 0xC931u)));
+    } else {
+        uint32_t x0 = cb == 0 ? s0 * 89226354u + 64248484u : s0 * 0xCBAC1FEDu;
+        uint32_t x1 = cb == 0 ? s1 * 89226354u + 64248484u : s1 * 0xCBAC1FEDu;
+        x0 = (x0 & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        x1 = (x1 & 0x8FFF8FFFu) ^ 0x3B603B60u;
+        const __half2 lo = __halves2half2(__ushort_as_half((unsigned short) (x0 & 0xFFFFu)),
+                                          __ushort_as_half((unsigned short) (x1 & 0xFFFFu)));
+        const __half2 hi = __halves2half2(__ushort_as_half((unsigned short) (x0 >> 16)),
+                                          __ushort_as_half((unsigned short) (x1 >> 16)));
+        out = __hadd2(lo, hi);
     }
-    w = cb == 0 ? w * 89226354u + 64248484u : w * 0xCBAC1FEDu;
-    w = (w & 0x8FFF8FFFu) ^ 0x3B603B60u;
-    return __hadd(__ushort_as_half((unsigned short) (w & 0xFFFFu)), __ushort_as_half((unsigned short) (w >> 16)));
+    return *reinterpret_cast<const uint32_t*>(&out);
 }
-__device__ __forceinline__ float decode_code(uint32_t w, int cb) { return __half2float(decode_code_h(w, cb)); }
 
 // end bit (exclusive) of ring position i: K*(i+1) for integer K, KA*(i+1) + (i+1)/2 for the half rates
 // (step_bits: KA + 1 on odd positions, exl3_dq.cuh:267-294)
 __device__ __forceinline__ int ring_end(int i, int k2) { return (k2 >> 1) * (i + 1) + (k2 & 1) * ((i + 1) >> 1); }
-
-__device__ __forceinline__ uint32_t tile_word(const uint16_t* t, int i) {
-    return (uint32_t) __ldg(t + 2 * i) | ((uint32_t) __ldg(t + 2 * i + 1) << 16);
-}
-
-// 16-bit window ending at ring bit `end` (MSB first = earliest bit; ring bit 0 = MSB of word 0)
-__device__ __forceinline__ uint32_t window(const uint16_t* t, int words, int end) {
-    const int bits = words * 32;
-    int b = end - 16;
-    if (b < 0) b += bits;
-    const int wi = b >> 5, o = b & 31;
-    const uint64_t v = ((uint64_t) tile_word(t, wi) << 32) | tile_word(t, wi + 1 == words ? 0 : wi + 1);
-    return (uint32_t) (v >> (48 - o)) & 0xFFFFu;
-}
 
 __device__ __forceinline__ int tile_u16(int k2) { return 8 * k2; }   // 16K u16 = 16*KA + 8 for the half rates too
 
@@ -90,24 +86,41 @@ __device__ __forceinline__ LaneWin lane_win(int lane, int k2) {
 
 struct LaneWords { uint32_t a, b, c, d; };
 
-__device__ __forceinline__ LaneWords lane_load(const uint16_t* t, const LaneWin& L) {
+__device__ __forceinline__ LaneWords lane_load(const uint16_t* t, const LaneWin& L, int k2, int lane) {
     const uint32_t* tw = reinterpret_cast<const uint32_t*>(t);
+    if (k2 == 8) return LaneWords{__ldg(tw + lane), 0u, 0u, 0u};   // K=4 fast path: 1 word/lane, neighbor via shuffle
     return LaneWords{__ldg(tw + L.w[0]), __ldg(tw + L.w[1]), __ldg(tw + L.w[2]), __ldg(tw + L.w[3])};
 }
 
-__device__ __forceinline__ void lane_decode_words_h(const LaneWords& W, const LaneWin& L, int cb, __half w[8]) {
-    const uint64_t hi = ((uint64_t) W.a << 32) | W.b;
-    const uint64_t lo = ((uint64_t) W.c << 32) | W.d;
+// Decode lane's 8 weights into 4 packed half2 words: f[i] = (w[2i], w[2i+1]).
+// Caller must keep K=4 (k2 == 8) calls warp-uniform because of __shfl_sync.
+__device__ __forceinline__ void lane_decode_words_f(const LaneWords& W, const LaneWin& L, int k2, int lane, int cb,
+                                                    uint32_t f[4]) {
+    uint32_t s[8];
+    if (k2 == 8) {
+        const uint32_t b = W.a;
+        const uint32_t a = __shfl_sync(0xFFFFFFFFu, b, (lane + 31) & 31);
+        const uint32_t x = (uint32_t) ((((uint64_t) a << 32) | (uint64_t) b) >> 20);
+        s[0] = (x >> 8) & 0xFFFFu;
+        s[1] = (x >> 4) & 0xFFFFu;
+        s[2] = x & 0xFFFFu;
+        s[3] = (b >> 16) & 0xFFFFu;
+        s[4] = (b >> 12) & 0xFFFFu;
+        s[5] = (b >> 8) & 0xFFFFu;
+        s[6] = (b >> 4) & 0xFFFFu;
+        s[7] = b & 0xFFFFu;
+    } else {
+        const uint64_t hi = ((uint64_t) W.a << 32) | W.b;
+        const uint64_t lo = ((uint64_t) W.c << 32) | W.d;
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        const int sh = L.s[q];
-        const uint64_t v = sh >= 64 ? hi >> (sh - 64) : (lo >> sh) | (hi << (64 - sh));
-        w[q] = decode_code_h((uint32_t) v & 0xFFFFu, cb);
+        for (int q = 0; q < 8; ++q) {
+            const int sh = L.s[q];
+            const uint64_t v = sh >= 64 ? hi >> (sh - 64) : (lo >> sh) | (hi << (64 - sh));
+            s[q] = (uint32_t) v & 0xFFFFu;
+        }
     }
-}
-
-__device__ __forceinline__ uint32_t h2u(__half a, __half b) {
-    return (uint32_t) __half_as_ushort(a) | ((uint32_t) __half_as_ushort(b) << 16);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) f[i] = decode_code2_u32(s[2 * i], s[2 * i + 1], cb);
 }
 
 // d += A(16x16 f16, row-major) * B(16x8 f16, col-major), fp32 accumulate
@@ -131,7 +144,7 @@ __device__ __forceinline__ void mma_16816(float d[4], const uint32_t a[4], uint3
 
 constexpr int kUnroll = 4;   // tiles whose words a lane has in flight at once (the loop is load-latency bound otherwise)
 
-// 128-point Sylvester Hadamard over 128 threads in shared memory, orthonormal (hadamard.cu:147)
+// 128-point Sylvester Hadamard over 128 threads in shared memory (used only by eff_cols_kernel across rows).
 __device__ __forceinline__ float hadamard128_block(float v, float* sm) {
     const int i = threadIdx.x;
     sm[i] = v;
@@ -145,19 +158,46 @@ __device__ __forceinline__ float hadamard128_block(float v, float* sm) {
     return sm[i] * 0.088388347648f;
 }
 
-// grid (max_k/128, n_jobs, rows), block 128
+// 128-point orthonormal Sylvester Hadamard in a single warp (4 values/lane, 5 shuffles, 0 barriers, 0 smem).
+// Matches src/dsv41/vendor/exl3.cu:had128.
+__device__ __forceinline__ void had128_warp(float (&v)[4], int lane) {
+    const float s0 = v[0] + v[1], d0 = v[0] - v[1], s1 = v[2] + v[3], d1 = v[2] - v[3];
+    v[0] = s0 + s1;
+    v[1] = d0 + d1;
+    v[2] = s0 - s1;
+    v[3] = d0 - d1;
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float o = __shfl_xor_sync(0xFFFFFFFFu, v[i], m);
+            v[i] = (lane & m) ? o - v[i] : v[i] + o;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= 0.088388347648f;
+}
+
+// grid ((max_k/128 + 3)/4, n_jobs, rows), block 128 (4 warps, 1 chunk/warp)
 template <class P>
 __global__ void pre_kernel(const __grid_constant__ P jobs, int rows, float* scratch) {
-    __shared__ float sm[128];
     const Job j = jobs[blockIdx.y];
-    const int kb = blockIdx.x * 128, r = blockIdx.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kb = (blockIdx.x * 4 + warp) * 128, r = blockIdx.z;
     if (kb >= j.k) return;
-    const int i = kb + threadIdx.x;
-    const int xi = j.in_map(i);
-    const float xv = j.xf != nullptr ? j.xf[(size_t) r * j.x_stride + xi] : __half2float(j.x[(size_t) r * j.x_stride + xi]);
-    const float v = xv * __half2float(j.suh[i]);
-    const float h = hadamard128_block(v, sm);
-    reinterpret_cast<__half*>(scratch + j.scratch_off)[(size_t) r * j.k + i] = __float2half_rn(h);   // fp16 xr (the MMA's B)
+    const int base = kb + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int i = base + q;
+        const int xi = j.in_map(i);
+        const float xv = j.xf != nullptr ? j.xf[(size_t) r * j.x_stride + xi] : __half2float(j.x[(size_t) r * j.x_stride + xi]);
+        v[q] = xv * __half2float(j.suh[i]);
+    }
+    had128_warp(v, lane);
+    __half2* dst = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(scratch + j.scratch_off) + (size_t) r * j.k + base);
+    dst[0] = __floats2half2_rn(v[0], v[1]);
+    dst[1] = __floats2half2_rn(v[2], v[3]);
 }
 
 // grid (max_n/16, S, n_jobs), block 32 * kWarpsMain.  Split-K: block (tn, s) sums k-tiles [s*ts, (s+1)*ts) of tile column tn
@@ -186,19 +226,19 @@ __global__ __launch_bounds__(32 * kWarpsMain) void main_kernel_t(const __grid_co
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             const int tk = tk0 + u * kWarpsMain;
-            if (tk < tk_hi) W[u] = lane_load(j.trellis + ((size_t) tk * tns + tn) * tw, L);
+            if (tk < tk_hi) W[u] = lane_load(j.trellis + ((size_t) tk * tns + tn) * tw, L, j.k2, lane);
             const bool ok = live && tk < tk_hi;
-            B[u][0] = ok ? xg[tk * 8] : 0u;
-            B[u][1] = ok ? xg[tk * 8 + 4] : 0u;
+            B[u][0] = ok ? __ldg(xg + tk * 8) : 0u;
+            B[u][1] = ok ? __ldg(xg + tk * 8 + 4) : 0u;
         }
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             const int tk = tk0 + u * kWarpsMain;
             if (tk >= tk_hi) break;
-            __half w[8];
-            lane_decode_words_h(W[u], L, j.cb, w);
+            uint32_t f[4];
+            lane_decode_words_f(W[u], L, j.k2, lane, j.cb, f);
             // q: bit0 -> k+1, bit1 -> k+8, bit2 -> m+8.  A regs: (m g, k 2c..) (m g+8, k 2c..) (m g, k 2c+8..) (m g+8, k 2c+8..)
-            const uint32_t A[4] = {h2u(w[0], w[1]), h2u(w[4], w[5]), h2u(w[2], w[3]), h2u(w[6], w[7])};
+            const uint32_t A[4] = {f[0], f[2], f[1], f[3]};
             mma_16816(d, A, B[u][0], B[u][1]);
         }
     }
@@ -218,22 +258,29 @@ __global__ __launch_bounds__(32 * kWarpsMain) void main_kernel_t(const __grid_co
     }
 }
 
-// grid (max_n/128, n_jobs, rows), block 128
+// grid ((max_n/128 + 3)/4, n_jobs, rows), block 128 (4 warps, 1 chunk/warp)
 template <class P>
 __global__ void post_kernel(const __grid_constant__ P jobs, int rows, const float* scratch, int S) {
-    __shared__ float sm[128];
     const Job j = jobs[blockIdx.y];
-    const int nb = blockIdx.x * 128, r = blockIdx.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = (blockIdx.x * 4 + warp) * 128, r = blockIdx.z;
     if (nb >= j.n) return;
-    const int i = nb + threadIdx.x;
-    const float* z = scratch + j.scratch_off + (size_t) rows * j.k + (size_t) r * j.n + i;
-    float v = 0.0f;
-    for (int s = 0; s < S; ++s) v += z[(size_t) s * rows * j.n];   // fixed order: deterministic
-    const float h = hadamard128_block(v, sm);
-    const float yv = h * __half2float(j.svh[i]);
-    const int yi = j.out_map(i);
-    if (j.yf != nullptr) j.yf[(size_t) r * j.y_stride + yi] = yv;
-    else j.y[(size_t) r * j.y_stride + yi] = __float2half_rn(yv);
+    const int base = nb + lane * 4;
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* z = scratch + j.scratch_off + (size_t) rows * j.k + (size_t) r * j.n + base;
+    for (int s = 0; s < S; ++s) {
+        const float4 zs = *reinterpret_cast<const float4*>(z + (size_t) s * rows * j.n);
+        v[0] += zs.x; v[1] += zs.y; v[2] += zs.z; v[3] += zs.w;   // fixed order: deterministic
+    }
+    had128_warp(v, lane);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int i = base + q;
+        const float yv = v[q] * __half2float(j.svh[i]);
+        const int yi = j.out_map(i);
+        if (j.yf != nullptr) j.yf[(size_t) r * j.y_stride + yi] = yv;
+        else j.y[(size_t) r * j.y_stride + yi] = __float2half_rn(yv);
+    }
 }
 
 // h[r][i] = silu(g[r][i]) * u[r][i]
@@ -244,34 +291,61 @@ __global__ void swiglu_kernel(const float* g, const float* u, float* h, int n, l
     h[(size_t) r * hs + i] = gv / (1.0f + __expf(-gv)) * u[(size_t) r * us + i];
 }
 
-// prefill: xr[t][i] = H128(x[t][in_map(i)] * suh[i]) fp16.  grid (k/128, rows), block 128
+// prefill: xr[t][i] = H128(x[t][in_map(i)] * suh[i]) fp16.  grid ((k/128 + 3)/4, rows), block 128
 __device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 
 __global__ void rows_in_kernel(const void* xp, int x_kind, const uint16_t* x_lo, long long ldx, const __half* suh, HeadMap m,
-                               __half* xr, long long ldr) {
-    __shared__ float sm[128];
-    const int i = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y;
-    const size_t xi = (size_t) t * ldx + m(i);
+                               int k, __half* xr, long long ldr) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kb = (blockIdx.x * 4 + warp) * 128, t = blockIdx.y;
+    if (kb >= k) return;
+    const int base = kb + lane * 4;
     const uint16_t* x = (const uint16_t*) xp;
-    float xv = x_kind == 2 ? ((const float*) xp)[xi] : x_kind == 1 ? bf16_bits_to_f32(x[xi]) : __half2float(__ushort_as_half(x[xi]));
-    if (x_lo != nullptr) xv += bf16_bits_to_f32(x_lo[xi]);   // the prompt path's split-BF16 activation (hi + lo)
-    const float v = xv * __half2float(suh[i]);
-    xr[(size_t) t * ldr + i] = __float2half_rn(hadamard128_block(v, sm));
+    float v[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int i = base + q;
+        const size_t xi = (size_t) t * ldx + m(i);
+        float xv = x_kind == 2 ? ((const float*) xp)[xi] : x_kind == 1 ? bf16_bits_to_f32(x[xi]) : __half2float(__ushort_as_half(x[xi]));
+        if (x_lo != nullptr) xv += bf16_bits_to_f32(x_lo[xi]);   // the prompt path's split-BF16 activation (hi + lo)
+        v[q] = xv * __half2float(suh[i]);
+    }
+    had128_warp(v, lane);
+    __half2* dst = reinterpret_cast<__half2*>(xr + (size_t) t * ldr + base);
+    dst[0] = __floats2half2_rn(v[0], v[1]);
+    dst[1] = __floats2half2_rn(v[2], v[3]);
 }
 
-// prefill: y[t][out_map(i)] = H128(z[t])[i] * svh[i].  grid (n/128, rows), block 128
-__global__ void rows_out_kernel(const float* z, long long ldz, const __half* svh, HeadMap m, float* y, long long ldy) {
-    __shared__ float sm[128];
-    const int i = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y;
-    y[(size_t) t * ldy + m(i)] = hadamard128_block(z[(size_t) t * ldz + i], sm) * __half2float(svh[i]);
+// prefill: y[t][out_map(i)] = H128(z[t])[i] * svh[i].  grid ((n/128 + 3)/4, rows), block 128
+__global__ void rows_out_kernel(const float* z, long long ldz, const __half* svh, HeadMap m, int n, float* y, long long ldy) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = (blockIdx.x * 4 + warp) * 128, t = blockIdx.y;
+    if (nb >= n) return;
+    const int base = nb + lane * 4;
+    const float4 zs = *reinterpret_cast<const float4*>(z + (size_t) t * ldz + base);
+    float v[4] = {zs.x, zs.y, zs.z, zs.w};
+    had128_warp(v, lane);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int i = base + q;
+        y[(size_t) t * ldy + m(i)] = v[q] * __half2float(svh[i]);
+    }
 }
 
-// effective weight rows (head shim): w[o][i] = H128(w[o][chunk])[i] * suh[i], in place.  grid (k/128, rows), block 128
+// effective weight rows (head shim): w[o][i] = H128(w[o][chunk])[i] * suh[i], in place.  grid ((k/128 + 3)/4, rows), block 128
 __global__ void eff_rows_kernel(__half* w, int k, const __half* suh) {
-    __shared__ float sm[128];
-    const int i = blockIdx.x * 128 + threadIdx.x;
-    __half* row = w + (size_t) blockIdx.y * k;
-    row[i] = __float2half_rn(hadamard128_block(__half2float(row[i]), sm) * __half2float(suh[i]));
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kb = (blockIdx.x * 4 + warp) * 128;
+    if (kb >= k) return;
+    const int base = kb + lane * 4;
+    __half2* row = reinterpret_cast<__half2*>(w + (size_t) blockIdx.y * k + base);
+    const float2 a = __half22float2(row[0]), b = __half22float2(row[1]);
+    float v[4] = {a.x, a.y, b.x, b.y};
+    had128_warp(v, lane);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) v[q] *= __half2float(suh[base + q]);
+    row[0] = __floats2half2_rn(v[0], v[1]);
+    row[1] = __floats2half2_rn(v[2], v[3]);
 }
 
 // effective weight columns: within each 128-row block, w[o][c] = svh[n0 + o] * sum_o' H[o][o'] w[o'][c].  grid (k/32, rows/128)
@@ -301,18 +375,57 @@ __global__ void rows_q8_0_kernel(const __half* w, long long n_blocks, uint8_t* o
     blk[2 + lane] = (uint8_t) (int8_t) q;
 }
 
+// Transposed 128x128 decode via padded shared memory + coalesced uint2 stores (matches vendor/exl3.cu:inner_rows_kernel).
+// grid (rows/128, k/128), block 256 (8 warps).
+__global__ __launch_bounds__(256) void decode_kernel_tr_smem(const uint16_t* __restrict__ trellis, int k, int n, int k2,
+                                                             int cb, __half* __restrict__ w, int tn0) {
+    constexpr int P = 136;   // padded row (halves; 16-byte stride, bank-conflict-free)
+    __shared__ __align__(16) __half tile[128 * P];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int tns = n >> 4, tw = tile_u16(k2);
+    const int nb = blockIdx.x, kb = blockIdx.y;
+    const int ks = kb * 8 + warp;
+    const int r = warp * 16 + 2 * t;
+    const LaneWin L = lane_win(lane, k2);
+#pragma unroll
+    for (int tc = 0; tc < 8; ++tc) {
+        const uint16_t* src = trellis + ((size_t) ks * tns + tn0 + nb * 8 + tc) * tw;
+        const LaneWords W = lane_load(src, L, k2, lane);
+        uint32_t f[4];
+        lane_decode_words_f(W, L, k2, lane, cb, f);
+        const int c = tc * 16 + g;
+        *reinterpret_cast<uint32_t*>(&tile[c * P + r]) = f[0];
+        *reinterpret_cast<uint32_t*>(&tile[c * P + r + 8]) = f[1];
+        *reinterpret_cast<uint32_t*>(&tile[(c + 8) * P + r]) = f[2];
+        *reinterpret_cast<uint32_t*>(&tile[(c + 8) * P + r + 8]) = f[3];
+    }
+    __syncthreads();
+    for (int c = warp; c < 128; c += 8) {
+        *reinterpret_cast<uint2*>(w + (size_t) (nb * 128 + c) * k + kb * 128 + lane * 4) =
+            *reinterpret_cast<const uint2*>(&tile[c * P + lane * 4]);
+    }
+}
+
 __global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, bool tr, int tn0 = 0) {
     const int tk = blockIdx.y, tn = blockIdx.x + tn0, lane = threadIdx.x;
     const int tns = n >> 4, tw = tile_u16(k2);
-    const uint16_t* t = trellis + ((size_t) tk * tns + tn) * tw;
+    const uint16_t* src = trellis + ((size_t) tk * tns + tn) * tw;
+    const LaneWin L = lane_win(lane, k2);
+    const LaneWords W = lane_load(src, L, k2, lane);
+    uint32_t f[4];
+    lane_decode_words_f(W, L, k2, lane, cb, f);
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        const int i = lane * 8 + q;
-        const int r = 2 * (lane & 3) + (q & 1) + ((q & 2) ? 8 : 0);
-        const int c = (lane >> 2) + ((q & 4) ? 8 : 0);
-        const __half v = __float2half_rn(decode_code(window(t, tw >> 1, ring_end(i, k2)), cb));
-        if (tr) w[(size_t) ((tn - tn0) * 16 + c) * k + tk * 16 + r] = v;
-        else w[(size_t) (tk * 16 + r) * n + tn * 16 + c] = v;
+    for (int i = 0; i < 4; ++i) {
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&f[i]);
+        const __half vals[2] = {__low2half(h2), __high2half(h2)};
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int q = 2 * i + s;
+            const int r = 2 * (lane & 3) + (q & 1) + ((q & 2) ? 8 : 0);
+            const int c = (lane >> 2) + ((q & 4) ? 8 : 0);
+            if (tr) w[(size_t) ((tn - tn0) * 16 + c) * k + tk * 16 + r] = vals[s];
+            else w[(size_t) (tk * 16 + r) * n + tn * 16 + c] = vals[s];
+        }
     }
 }
 
@@ -400,18 +513,32 @@ __device__ __forceinline__ float* ent_scratch(const ExpArgs& a, int e) {
     return a.scratch + (size_t) e * (size_t) (3 * a.n_embd + 3 * a.n_ff);
 }
 
-// 1: xg/xu = H128(x * suh) for gate and up.  grid (n_embd/128, cap_entries, 2), block 128
+// 1: xg/xu = H128(x * suh) for gate and up.  grid ((n_embd/128 + 3)/4, cap_entries, 2), block 128 (4 warps)
 __global__ void exp_pre_gu(ExpArgs a) {
-    __shared__ float sm[128];
     const int e = blockIdx.y, role = blockIdx.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kb = (blockIdx.x * 4 + warp) * 128;
+    if (kb >= a.n_embd) return;
     int g;
     if (!ent_group(a, e, &g)) return;
     const Rec r = blob_rec(grp_blob(a, g), role);
-    const int i = blockIdx.x * 128 + threadIdx.x;
-    const float xv = a.rg_n >= 0 ? __half2float(a.xh[(size_t) e * a.x_stride + i]) : a.x[(size_t) a.ent_tok[e] * a.x_stride + i];
-    const float v = xv * __half2float(r.suh[i]);
-    const float h = hadamard128_block(v, sm);
-    reinterpret_cast<__half*>(ent_scratch(a, e) + (size_t) role * a.n_embd)[i] = __float2half_rn(h);   // fp16 (MMA B)
+    const int base = kb + lane * 4;
+    float v[4];
+    if (a.rg_n >= 0) {
+        const __half2* xh2 = reinterpret_cast<const __half2*>(a.xh + (size_t) e * a.x_stride + base);
+        const float2 p0 = __half22float2(xh2[0]), p1 = __half22float2(xh2[1]);
+        v[0] = p0.x; v[1] = p0.y; v[2] = p1.x; v[3] = p1.y;
+    } else {
+        const float4 xf = *reinterpret_cast<const float4*>(a.x + (size_t) a.ent_tok[e] * a.x_stride + base);
+        v[0] = xf.x; v[1] = xf.y; v[2] = xf.z; v[3] = xf.w;
+    }
+    const __half2* sh2 = reinterpret_cast<const __half2*>(r.suh + base);
+    const float2 s0 = __half22float2(sh2[0]), s1 = __half22float2(sh2[1]);
+    v[0] *= s0.x; v[1] *= s0.y; v[2] *= s1.x; v[3] *= s1.y;
+    had128_warp(v, lane);
+    __half2* dst = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(ent_scratch(a, e) + (size_t) role * a.n_embd) + base);
+    dst[0] = __floats2half2_rn(v[0], v[1]);
+    dst[1] = __floats2half2_rn(v[2], v[3]);
 }
 
 // Weight-once tile column for one expert group: z_e[tn*16 .. +16] = xr_e . W_hat[:, tn*16 .. +16] for every entry e in [e0, e1)
@@ -446,7 +573,7 @@ __device__ __forceinline__ void tile_col_grp(const Rec& r, int tn, const ExpArgs
 #pragma unroll
             for (int u = 0; u < kUn; ++u) {
                 const int tk = tk0 + u * kWarpsMain;
-                if (tk < tks) W[u] = lane_load(r.tr + ((size_t) tk * tns + tn) * tw, L);
+                if (tk < tks) W[u] = lane_load(r.tr + ((size_t) tk * tns + tn) * tw, L, r.k2, lane);
 #pragma unroll
                 for (int b = 0; b < kGrpB; ++b) {
                     const bool ok = tk < tks && live[b];
@@ -458,9 +585,9 @@ __device__ __forceinline__ void tile_col_grp(const Rec& r, int tn, const ExpArgs
             for (int u = 0; u < kUn; ++u) {
                 const int tk = tk0 + u * kWarpsMain;
                 if (tk >= tks) break;
-                __half w[8];
-                lane_decode_words_h(W[u], L, r.cb, w);
-                const uint32_t A[4] = {h2u(w[0], w[1]), h2u(w[4], w[5]), h2u(w[2], w[3]), h2u(w[6], w[7])};
+                uint32_t f[4];
+                lane_decode_words_f(W[u], L, r.k2, lane, r.cb, f);
+                const uint32_t A[4] = {f[0], f[2], f[1], f[3]};
 #pragma unroll
                 for (int b = 0; b < kGrpB; ++b)
                     if (b < nb) mma_16816(d[b], A, B[u][b][0], B[u][b][1]);   // nb uniform across the warp
@@ -514,27 +641,45 @@ __global__ __launch_bounds__(32 * kWarpsMain) void exp_main_gu(ExpArgs a) {
     tile_col_grp<GB, UN>(r, blockIdx.x, a, e0, e1, (size_t) role * a.n_embd, 2 * (size_t) a.n_embd + (size_t) role * a.n_ff, red);
 }
 
-// 3: g = H128(zg)*svh_g, u = H128(zu)*svh_u, h = silu(g)*u, xd = H128(h * suh_d).  grid (n_ff/128, cap_entries), block 128
+// 3: g = H128(zg)*svh_g, u = H128(zu)*svh_u, h = silu(g)*u, xd = H128(h * suh_d).  grid ((n_ff/128 + 3)/4, cap_entries), block 128
 __global__ void exp_mid(ExpArgs a) {
-    __shared__ float sm[128];
     const int e = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = (blockIdx.x * 4 + warp) * 128;
+    if (nb >= a.n_ff) return;
     int g;
     if (!ent_group(a, e, &g)) return;
     const uint8_t* blob = grp_blob(a, g);
     const Rec rg = blob_rec(blob, 0), ru = blob_rec(blob, 1), rd = blob_rec(blob, 2);
     float* s = ent_scratch(a, e);
-    const float* zg = s + 2 * (size_t) a.n_embd;
-    const float* zu = zg + a.n_ff;
-    float* xd = s + 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff;
-    const int i = blockIdx.x * 128 + threadIdx.x;
-    const float gv = hadamard128_block(zg[i], sm) * __half2float(rg.svh[i]);
-    __syncthreads();
-    const float uv = hadamard128_block(zu[i], sm) * __half2float(ru.svh[i]);
-    __syncthreads();
+    const int base = nb + lane * 4;
+    const float4 zgf = *reinterpret_cast<const float4*>(s + 2 * (size_t) a.n_embd + base);
+    const float4 zuf = *reinterpret_cast<const float4*>(s + 2 * (size_t) a.n_embd + a.n_ff + base);
+    float vg[4] = {zgf.x, zgf.y, zgf.z, zgf.w};
+    float vu[4] = {zuf.x, zuf.y, zuf.z, zuf.w};
+    had128_warp(vg, lane);
+    had128_warp(vu, lane);
+    const __half2* svg = reinterpret_cast<const __half2*>(rg.svh + base);
+    const __half2* svu = reinterpret_cast<const __half2*>(ru.svh + base);
+    const __half2* sud = reinterpret_cast<const __half2*>(rd.suh + base);
+    const float2 sg0 = __half22float2(svg[0]), sg1 = __half22float2(svg[1]);
+    const float2 su0 = __half22float2(svu[0]), su1 = __half22float2(svu[1]);
+    const float2 sd0 = __half22float2(sud[0]), sd1 = __half22float2(sud[1]);
+    const float gs[4] = {sg0.x, sg0.y, sg1.x, sg1.y};
+    const float us[4] = {su0.x, su0.y, su1.x, su1.y};
+    const float ds[4] = {sd0.x, sd0.y, sd1.x, sd1.y};
     const float L = a.swiglu_limit;   // +inf: fminf / fmaxf leave the values unchanged
-    const float gc = fminf(gv, L), uc = fminf(fmaxf(uv, -L), L);
-    const float hv = gc / (1.0f + __expf(-gc)) * uc;
-    reinterpret_cast<__half*>(xd)[i] = __float2half_rn(hadamard128_block(hv * __half2float(rd.suh[i]), sm));
+    float vh[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float gc = fminf(vg[q] * gs[q], L);
+        const float uc = fminf(fmaxf(vu[q] * us[q], -L), L);
+        vh[q] = gc / (1.0f + __expf(-gc)) * uc * ds[q];
+    }
+    had128_warp(vh, lane);
+    __half2* xd = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(s + 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff) + base);
+    xd[0] = __floats2half2_rn(vh[0], vh[1]);
+    xd[1] = __floats2half2_rn(vh[2], vh[3]);
 }
 
 // 4: zd.  grid (n_embd/16, cap_groups), block 32*kWarpsMain
@@ -547,16 +692,23 @@ __global__ __launch_bounds__(32 * kWarpsMain) void exp_main_d(ExpArgs a) {
     tile_col_grp<GB, UN>(r, blockIdx.x, a, e0, e1, 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff, 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff, red);
 }
 
-// 5: out[dst] = H128(zd) * svh_d.  grid (n_embd/128, cap_entries), block 128
+// 5: out[dst] = H128(zd) * svh_d.  grid ((n_embd/128 + 3)/4, cap_entries), block 128
 __global__ void exp_post_d(ExpArgs a) {
-    __shared__ float sm[128];
     const int e = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = (blockIdx.x * 4 + warp) * 128;
+    if (nb >= a.n_embd) return;
     int g;
     if (!ent_group(a, e, &g)) return;
     const Rec r = blob_rec(grp_blob(a, g), 2);
-    const float* zd = ent_scratch(a, e) + 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff;
-    const int i = blockIdx.x * 128 + threadIdx.x;
-    a.out[(size_t) (a.rg_n >= 0 ? e : a.ent_dst[e]) * a.n_embd + i] = hadamard128_block(zd[i], sm) * __half2float(r.svh[i]);
+    const int base = nb + lane * 4;
+    const float4 zdf = *reinterpret_cast<const float4*>(ent_scratch(a, e) + 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff + base);
+    float v[4] = {zdf.x, zdf.y, zdf.z, zdf.w};
+    had128_warp(v, lane);
+    const __half2* svh2 = reinterpret_cast<const __half2*>(r.svh + base);
+    const float2 s0 = __half22float2(svh2[0]), s1 = __half22float2(svh2[1]);
+    *reinterpret_cast<float4*>(a.out + (size_t) (a.rg_n >= 0 ? e : a.ent_dst[e]) * a.n_embd + base) =
+        make_float4(v[0] * s0.x, v[1] * s0.y, v[2] * s1.x, v[3] * s1.y);
 }
 
 }  // namespace
@@ -573,14 +725,16 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
     a.rg_n = -1;
     a.swiglu_limit = swiglu_limit;
     const unsigned ce = (unsigned) cap_entries;
-    exp_pre_gu<<<dim3(n_embd / 128, ce, 2), 128, 0, stream>>>(a);
+    const unsigned emb_blk = (unsigned) ((n_embd / 128 + 3) / 4);
+    const unsigned ff_blk = (unsigned) ((n_ff / 128 + 3) / 4);
+    exp_pre_gu<<<dim3(emb_blk, ce, 2), 128, 0, stream>>>(a);
     const unsigned cg = (unsigned) cap_groups;
     if (grp_b >= 8) exp_main_gu<8, 2><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
     else exp_main_gu<1><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
-    exp_mid<<<dim3(n_ff / 128, ce), 128, 0, stream>>>(a);
+    exp_mid<<<dim3(ff_blk, ce), 128, 0, stream>>>(a);
     if (grp_b >= 8) exp_main_d<8, 2><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
     else exp_main_d<1><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
-    exp_post_d<<<dim3(n_embd / 128, ce), 128, 0, stream>>>(a);
+    exp_post_d<<<dim3(emb_blk, ce), 128, 0, stream>>>(a);
     return cudaGetLastError();
 }
 
@@ -596,14 +750,16 @@ cudaError_t expert_rows(const RowGroups& rg, const __half* x, long long x_stride
     for (int g = 0; g < rg.n; ++g) a.rg_blob[g] = rg.blob[g];
     for (int g = 0; g <= rg.n; ++g) a.rg_start[g] = rg.start[g];
     const unsigned ce = (unsigned) rows, cg = (unsigned) rg.n;
-    exp_pre_gu<<<dim3(n_embd / 128, ce, 2), 128, 0, stream>>>(a);
+    const unsigned emb_blk = (unsigned) ((n_embd / 128 + 3) / 4);
+    const unsigned ff_blk = (unsigned) ((n_ff / 128 + 3) / 4);
+    exp_pre_gu<<<dim3(emb_blk, ce, 2), 128, 0, stream>>>(a);
     static const int pf_gb = [] { const char* v = std::getenv("XOLOTL_EXL3_PF_GB"); return v != nullptr ? std::atoi(v) : 8; }();   // 8: 4K random-token prompt 1,355 -> 1,317 ms vs 4
     if (pf_gb == 8) exp_main_gu<8, 2><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
     else exp_main_gu<4><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
-    exp_mid<<<dim3(n_ff / 128, ce), 128, 0, stream>>>(a);
+    exp_mid<<<dim3(ff_blk, ce), 128, 0, stream>>>(a);
     if (pf_gb == 8) exp_main_d<8, 2><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
     else exp_main_d<4><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
-    exp_post_d<<<dim3(n_embd / 128, ce), 128, 0, stream>>>(a);
+    exp_post_d<<<dim3(emb_blk, ce), 128, 0, stream>>>(a);
     return cudaGetLastError();
 }
 
@@ -648,10 +804,10 @@ cudaError_t launch_linear(const Job* jobs_host, const P& src, int n_jobs, int ro
         max_n = std::max(max_n, j.n);
     }
     const int S = split_k(jobs_host, n_jobs);
-    pre_kernel<P><<<dim3(max_k / 128, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch);
+    pre_kernel<P><<<dim3((max_k / 128 + 3) / 4, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch);
     const dim3 g(max_n / 16, S, n_jobs), b(32 * kWarpsMain);
     main_kernel_t<P><<<g, b, 0, stream>>>(src, rows, scratch, S);
-    post_kernel<P><<<dim3(max_n / 128, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch, S);
+    post_kernel<P><<<dim3((max_n / 128 + 3) / 4, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch, S);
     return cudaGetLastError();
 }
 }  // namespace
@@ -679,7 +835,7 @@ cudaError_t rows_in(const void* x, int x_kind, const uint16_t* x_lo, long long l
                     int rows, __half* xr, long long ldr, cudaStream_t stream) {
     if (rows <= 0) return cudaSuccess;
     if (k % 128 || rows > 65535 || x_kind < 0 || x_kind > 2) return cudaErrorInvalidValue;
-    rows_in_kernel<<<dim3(k / 128, rows), 128, 0, stream>>>(x, x_kind, x_lo, ldx, suh, m, xr, ldr);
+    rows_in_kernel<<<dim3((k / 128 + 3) / 4, rows), 128, 0, stream>>>(x, x_kind, x_lo, ldx, suh, m, k, xr, ldr);
     return cudaGetLastError();
 }
 
@@ -687,7 +843,7 @@ cudaError_t rows_out(const float* z, long long ldz, const __half* svh, HeadMap m
                      cudaStream_t stream) {
     if (rows <= 0) return cudaSuccess;
     if (n % 128 || rows > 65535) return cudaErrorInvalidValue;
-    rows_out_kernel<<<dim3(n / 128, rows), 128, 0, stream>>>(z, ldz, svh, m, y, ldy);
+    rows_out_kernel<<<dim3((n / 128 + 3) / 4, rows), 128, 0, stream>>>(z, ldz, svh, m, n, y, ldy);
     return cudaGetLastError();
 }
 
@@ -695,8 +851,8 @@ cudaError_t effective_rows_q8_0(const uint16_t* trellis, const __half* suh, cons
                                 int n0, int n1, __half* scratch, uint8_t* q8_out, cudaStream_t stream) {
     if (k % 128 || n % 128 || n0 % 128 || n1 % 128 || n0 < 0 || n1 > n || n1 <= n0 || (n1 - n0) > 65535) return cudaErrorInvalidValue;
     const int rows = n1 - n0;
-    decode_kernel<<<dim3(rows / 16, k / 16), 32, 0, stream>>>(trellis, k, n, k2, cb, scratch, true, n0 / 16);
-    eff_rows_kernel<<<dim3(k / 128, rows), 128, 0, stream>>>(scratch, k, suh);
+    decode_kernel_tr_smem<<<dim3(rows / 128, k / 128), 256, 0, stream>>>(trellis, k, n, k2, cb, scratch, n0 / 16);
+    eff_rows_kernel<<<dim3((k / 128 + 3) / 4, rows), 128, 0, stream>>>(scratch, k, suh);
     eff_cols_kernel<<<dim3(k / 32, rows / 128), 128, 0, stream>>>(scratch, k, svh, n0);
     const long long nb = (long long) rows * k / 32;
     rows_q8_0_kernel<<<(unsigned) ((nb + 7) / 8), 256, 0, stream>>>(scratch, nb, q8_out + (size_t) n0 * (k / 32) * 34);
@@ -706,7 +862,10 @@ cudaError_t effective_rows_q8_0(const uint16_t* trellis, const __half* suh, cons
 cudaError_t decode_matrix(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, cudaStream_t stream,
                           bool transposed) {
     if (k % 16 || n % 16 || k2 < 2 || k2 > 16) return cudaErrorInvalidValue;
-    decode_kernel<<<dim3(n / 16, k / 16), 32, 0, stream>>>(trellis, k, n, k2, cb, w, transposed);
+    if (transposed && (k % 128 == 0) && (n % 128 == 0))
+        decode_kernel_tr_smem<<<dim3(n / 128, k / 128), 256, 0, stream>>>(trellis, k, n, k2, cb, w, 0);
+    else
+        decode_kernel<<<dim3(n / 16, k / 16), 32, 0, stream>>>(trellis, k, n, k2, cb, w, transposed);
     return cudaGetLastError();
 }
 
