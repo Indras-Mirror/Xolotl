@@ -76,14 +76,22 @@ struct Ds41DSpark::Impl {
     double ms = 0;
 
     std::thread stash_th;              ///< STRATA_DSPARK_STASH: the first load's copy to the host (joined before wbuf goes)
-    ~Impl() {
-        if (stash_th.joinable()) stash_th.join();
+    bool counts_saved = false;
+    // STRATA_DSPARK_COUNT: write the 3 lines now.  Called from ~Impl (one-shot mode: destructors run) and from
+    // Ds41DSpark::save_counts() (--serve leaves via std::_Exit, which skips them - the count file was never written there).
+    void write_counts() {
+        if (counts_saved) return;
+        counts_saved = true;
         if (const char * cf = std::getenv("STRATA_DSPARK_COUNT"); cf && !counts.empty()) {
             if (FILE * f = std::fopen(cf, "w")) {
                 for (auto & r : counts) { for (size_t i = 0; i < r.size(); ++i) std::fprintf(f, "%s%lld", i ? " " : "", (long long) r[i]); std::fputc('\n', f); }
                 std::fclose(f);
             }
         }
+    }
+    ~Impl() {
+        if (stash_th.joinable()) stash_th.join();
+        write_counts();
         for (auto & kv : graphs) ggml_free(kv.second.c);
         if (ga) ggml_gallocr_free(ga);
         if (sbuf) ggml_backend_buffer_free(sbuf);
@@ -123,6 +131,7 @@ bool Ds41DSpark::draft_q(int i, std::vector<float> & q) const {
 }
 int64_t Ds41DSpark::vocab() const { return p_->V; }
 Ds41DSpark::~Ds41DSpark() = default;
+void Ds41DSpark::save_counts() const { p_->write_counts(); }
 int64_t Ds41DSpark::main_dim() const { return 3 * p_->D; }
 double Ds41DSpark::last_ms() const { return p_->ms; }
 size_t Ds41DSpark::weight_bytes() const { return p_->wbytes; }

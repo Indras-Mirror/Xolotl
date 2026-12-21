@@ -4966,6 +4966,9 @@ int main(int argc, char ** argv) {
         std::fflush(stderr);
         flush_slot_attention();
         g_imat.save();   // STRATA_IMATRIX_OUT (static destructors do not run past _Exit)
+#if defined(DS41_HAVE_DSPARK)
+        if (dsp) dsp->save_counts();   // STRATA_DSPARK_COUNT (the destructor does not run past _Exit either)
+#endif
         std::_Exit(0);
     }
 

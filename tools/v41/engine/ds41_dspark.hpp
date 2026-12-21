@@ -60,6 +60,9 @@ public:
     void reset();
     double last_ms() const;             ///< wall time of the last step's graph
     size_t weight_bytes() const;        ///< device bytes of the stack's weights
+    /// STRATA_DSPARK_COUNT=<file>: write the per-block expert pick counts now (idempotent). The engine's --serve path
+    /// calls this before std::_Exit - the destructor never runs there, so the count file was never written in serve mode.
+    void save_counts() const;
     const std::string & last_error() const;
 private:
     std::unique_ptr<Impl> p_;
