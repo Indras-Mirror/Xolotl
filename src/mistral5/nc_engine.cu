@@ -1477,6 +1477,12 @@ struct NcEngine::Impl {
                 if (st.find(ep + ".w1.s4k"))      { sl.fmt = ExpertFmt::S4_K; sc = strata::quant::sk::SkCode::S4_K; }
                 else if (st.find(ep + ".w1.s3k")) { sl.fmt = ExpertFmt::S3_K; sc = strata::quant::sk::SkCode::S3_K; }
                 else if (st.find(ep + ".w1.s2k")) { sl.fmt = ExpertFmt::S2_K; sc = strata::quant::sk::SkCode::S2_K; }
+                else if (exl3_sc.find(m.capture_id, e)) {
+                    // lean base (nano_pack.py): the MXFP4 slice was stripped from the safetensors; the --exl3 sidecar
+                    // supplies this expert (fmt/nbytes overridden by the exl3 loop below)
+                    sl.fmt = ExpertFmt::MXFP4;
+                    sl.nbytes = eb.total();
+                }
                 else { err = "missing expert weights for " + ep; return false; }
                 sk_expert_count++;
                 size_t sb = strata::quant::sk::superblock_bytes(sc);
