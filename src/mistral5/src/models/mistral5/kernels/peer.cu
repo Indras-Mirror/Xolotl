@@ -1,6 +1,6 @@
 // src/models/mistral5/kernels/peer.cu - the exchange between the main card and a second card (kernels.hpp, PeerLink and
 // PeerChain). The second card runs these too, so the file is compiled for the older architectures a peer build covers.
-#include "basalt/models/mistral5/kernels.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
 
 #include "peer_flags.cuh"
 
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
 constexpr int kRingThreads = 256;
@@ -96,4 +96,4 @@ void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes
     check("peer_done");
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

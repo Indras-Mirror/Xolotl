@@ -3,12 +3,12 @@
 // mapped host memory, the routed experts where core::ExpertTier places them.
 #pragma once
 
-#include "basalt/core/expert_tier.hpp"
-#include "basalt/core/pooled_kv.hpp"
-#include "basalt/model/adapter.hpp"
-#include "basalt/model/batch_driver.hpp"
-#include "basalt/spec/draft_ctx.hpp"
-#include "basalt/models/mistral5/kernels.hpp"
+#include "xolotl/core/expert_tier.hpp"
+#include "xolotl/core/pooled_kv.hpp"
+#include "xolotl/model/adapter.hpp"
+#include "xolotl/model/batch_driver.hpp"
+#include "xolotl/spec/draft_ctx.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
 #include "models/mistral5/abl.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
@@ -212,4 +212,4 @@ uint64_t slot_bytes(const Geometry& g, bool mtp);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

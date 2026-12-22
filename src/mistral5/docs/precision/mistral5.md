@@ -71,8 +71,8 @@ card in the same way as the main card's.
 ## Reproduce
 
 ```sh
-basalt-bench --model Mistral-5-Nano-Preview-MXFP4.basalt --quality ref_mistral5_nano_assistant.safetensors --quality-max-context 34000
+xolotl-bench --model Mistral-5-Nano-Preview-MXFP4.xolotl --quality ref_mistral5_nano_assistant.safetensors --quality-max-context 34000
 ```
 
 The reference file and corpus are the `mistral5-nano-preview/` folder of
-[jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) ([scoring a pack](quality-suite.md#score-a-basalt-pack)).
+[jesdga/xolotl-quality-v2](https://huggingface.co/datasets/jesdga/xolotl-quality-v2) ([scoring a pack](quality-suite.md#score-a-xolotl-pack)).

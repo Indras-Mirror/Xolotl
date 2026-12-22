@@ -2,13 +2,13 @@
 // and exl3_avx2.cpp for the table math; this widens the trellis state decode and dot product to 512 bits (16 states
 // per register instead of 8), computing the exact same integers and float chain as the AVX2 and scalar kernels.
 // Compiled for AVX-512 only and reached behind cpu_avx512_ok(), so nothing here can fault on an older CPU.
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/log.hpp"
 
 #include <cstdlib>
 #include <immintrin.h>
 
-namespace basalt::kernels::cpu::exl3_detail {
+namespace xolotl::kernels::cpu::exl3_detail {
 namespace {
 
 #include "exl3_avx512_tables.hpp"
@@ -150,4 +150,4 @@ void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, in
     else rows_sh_512<1>(k2, w, n_in, a, nt, out, r0, r1);
 }
 
-}  // namespace basalt::kernels::cpu::exl3_detail
+}  // namespace xolotl::kernels::cpu::exl3_detail

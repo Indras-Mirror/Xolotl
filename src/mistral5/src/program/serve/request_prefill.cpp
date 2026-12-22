@@ -2,7 +2,7 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 Flow Request::read_prompt() {
     yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
@@ -105,7 +105,7 @@ Flow Request::read_prompt() {
         if (time_media && flow == Flow::proceed && at > begin) {
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);
-            if (pads) basalt::log::info("basalt serve", "prompt part: %lld media rows in %lld tokens, read %.1f ms",
+            if (pads) xolotl::log::info("xolotl serve", "prompt part: %lld media rows in %lld tokens, read %.1f ms",
                                        (long long) pads, (long long) (at - begin), ms);
         }
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
@@ -123,4 +123,4 @@ Flow Request::read_prompt() {
     return Flow::proceed;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

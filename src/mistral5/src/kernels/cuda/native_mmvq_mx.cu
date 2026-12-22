@@ -1,5 +1,5 @@
 // src/kernels/cuda/native_mmvq_mx.cu - native_mmvq for MXFP8 (type 46) and BF16 (type 30) rows on tensor cores, against
-// the Q8_1 activations of every other native_mmvq type (see include/basalt/kernels/native_mmvq.hpp).
+// the Q8_1 activations of every other native_mmvq type (see include/xolotl/kernels/native_mmvq.hpp).
 //
 // The arithmetic of nvfp4_grouped_mma.cuh's MXFP8 experts (mx_tile_mma): a block of 8 or 16 weight rows, its 8 logical
 // warps taking the rows' 32-value blocks u = w + 8 j in turn; each block is two k16 MMAs from zero on exact operands
@@ -9,8 +9,8 @@
 // warps 8..15; a 32-warp block splits all four chains across four physical warps per logical warp (wp = 8 c + w). All
 // variants replay the exact same tree, so every output is bitwise identical across warp counts, row block sizes, load
 // widths, and column counts.
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
+#include "xolotl/kernels/pdl.hpp"
 #include "mx_mma.cuh"
 
 #include <cuda_runtime.h>
@@ -20,7 +20,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes
@@ -526,4 +526,4 @@ void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
     launch<30>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

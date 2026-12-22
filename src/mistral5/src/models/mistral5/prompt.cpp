@@ -2,19 +2,19 @@
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
 
-#include "basalt/core/device_take.hpp"
-#include "basalt/core/expert_tier.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/memcpy_batch.hpp"
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/router.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/prefill/moe_mxfp8.hpp"
+#include "xolotl/core/device_take.hpp"
+#include "xolotl/core/expert_tier.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/core/memcpy_batch.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/elementwise.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
+#include "xolotl/kernels/expert_plan.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/router.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/memory.hpp"
+#include "xolotl/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt_iq.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -23,9 +23,9 @@
 
 #include <algorithm>
 
-namespace basalt::models::mistral5 {
-namespace bk = basalt::kernels;
-namespace mx = basalt::prefill::mxfp8;
+namespace xolotl::models::mistral5 {
+namespace bk = xolotl::kernels;
+namespace mx = xolotl::prefill::mxfp8;
 
 namespace {
 
@@ -105,7 +105,7 @@ bool PromptPath::open_bounce(std::string& err) {
     for (size_t c = 0; c < peers.size(); ++c)
         direct_[c] = reach(m_.device(), peers[c]->device()) && reach(peers[c]->device(), m_.device()) &&
                      core::peer_copy_verified(peers[c]->device(), copy_);
-    basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
+    xolotl::log::info("xolotl mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
                       (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
     const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
     if (!ok || cudaHostAlloc((void**) &bounce_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
@@ -138,11 +138,11 @@ void PromptPath::open_mirror() {
             bytes += b, ++n;
         }
     if (n == 0) return;
-    const uint64_t free = basalt::platform::pinnable_memory();
+    const uint64_t free = xolotl::platform::pinnable_memory();
     if (free < bytes + kMirrorFloor || cudaHostAlloc((void**) &mirror_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         mirror_.host = nullptr;
-        basalt::log::info("basalt mistral5", "no RAM copy of the second cards' experts (%.1f GiB, %.1f GiB free): prompts read them "
+        xolotl::log::info("xolotl mistral5", "no RAM copy of the second cards' experts (%.1f GiB, %.1f GiB free): prompts read them "
                           "out of those cards", (double) bytes / (1u << 30), (double) free / (1u << 30));
         return;
     }
@@ -168,7 +168,7 @@ void PromptPath::open_mirror() {
     }
     mirror_.places = std::move(places);
     mirror_.at = std::move(at);
-    basalt::log::info("basalt mistral5", "%lld experts of the second cards also in RAM for prompts (%.1f GiB)", (long long) n,
+    xolotl::log::info("xolotl mistral5", "%lld experts of the second cards also in RAM for prompts (%.1f GiB)", (long long) n,
                       (double) bytes / (1u << 30));
 }
 
@@ -336,7 +336,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const auto fallback = [&] {
         free_all();
         if (!restore_tier(st, err)) return false;
-        basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
+        xolotl::log::warn("xolotl mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
         return true;
     };
@@ -374,14 +374,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
-            basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
+            xolotl::log::info("xolotl mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin;
             round = -1;
             continue;
         }
         if (!lent) {
-            basalt::log::warn("basalt mistral5", "prompt path: %llu MiB short after %d lends (%d experts a layer off the card)",
+            xolotl::log::warn("xolotl mistral5", "prompt path: %llu MiB short after %d lends (%d experts a layer off the card)",
                               (unsigned long long) (short_b >> 20), round, most);
             return fallback();
         }
@@ -442,7 +442,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         pass_io_.push_back(io);
     }
     if (pass_cap() > 1)
-        basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
+        xolotl::log::info("xolotl mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_);
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
@@ -500,7 +500,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     cudaStreamSynchronize(copy_);
     free_all();
     if (used_) {
-        basalt::log::info("basalt mistral5", "prompt experts: %lld used, %lld copied, %lld from file",
+        xolotl::log::info("xolotl mistral5", "prompt experts: %lld used, %lld copied, %lld from file",
                           (long long) used_, (long long) transfers_, (long long) file_count_);
         used_ = transfers_ = file_count_ = 0;
     }
@@ -518,7 +518,7 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     bool no_room = false;
     if (!tier->reclaim(err, true, &no_room)) {
         if (!no_room) return false;
-        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
+        xolotl::log::warn("xolotl mistral5", "the caches kept part of the expert copies: %s", err.c_str());
         err.clear();
     }
     tier->grow();
@@ -796,4 +796,4 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     }
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

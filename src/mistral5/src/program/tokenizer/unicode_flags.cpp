@@ -6,7 +6,7 @@
 // symbol 0x40, control 0x80, undefined 0x01. A run ends where the next one starts.
 #include "unicode_flags.hpp"
 
-namespace basalt::program::tokenizer {
+namespace xolotl::program::tokenizer {
 
 namespace {
 
@@ -796,4 +796,4 @@ void pretok_cjk_words(const char* text, size_t size, std::vector<size_t>& ends, 
     }
 }
 
-}  // namespace basalt::program::tokenizer
+}  // namespace xolotl::program::tokenizer

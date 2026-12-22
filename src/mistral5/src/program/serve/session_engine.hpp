@@ -2,12 +2,12 @@
 #pragma once
 
 #include "request.hpp"
-#include "basalt/model/adapter.hpp"
+#include "xolotl/model/adapter.hpp"
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 /// Serves until QUIT or stdin closes; returns the process exit code.
-int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
-                basalt::model::Started& started);
+int run_session(CommonOptions& o, xolotl::core::ModelFile& file, const xolotl::model::ModelAdapter& adapter,
+                xolotl::model::Started& started);
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

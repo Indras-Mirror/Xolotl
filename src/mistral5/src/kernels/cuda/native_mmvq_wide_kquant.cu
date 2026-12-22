@@ -15,7 +15,7 @@
 // replay native_q5_k_mmvq_kernel / native_q4_k_mmvq_kernel's exact XOR butterfly (16, 8, 4, 2, 1).
 //
 // Every output column is bitwise identical to a single-column native_mmvq call on the same Q8_1 bytes.
-#include "basalt/kernels/dp4a.hpp"
+#include "xolotl/kernels/dp4a.hpp"
 #include "native_mmvq_wide.hpp"
 #include "native_mmvq_wide_common.cuh"
 
@@ -23,7 +23,7 @@
 #include <mutex>
 #include <type_traits>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 using detail::WideQ4KBlock;
@@ -461,4 +461,4 @@ bool launch_kquant_wide(int ggml_type, const void* weights, const void* x_q8_1, 
 }
 
 }  // namespace detail
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

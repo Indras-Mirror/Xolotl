@@ -53,7 +53,7 @@ def qwen4_draft_vocab(n_vocab: int) -> bytes | None:
 
 
 def from_checkpoint(a) -> None:
-    """The language model straight from an NVFP4 safetensors checkpoint (routed experts moved into Basalt's layout,
+    """The language model straight from an NVFP4 safetensors checkpoint (routed experts moved into Xolotl's layout,
     every other tensor converted once from BF16, the n-gram table from FP8 or NVFP4, metadata and tokenizer from the
     checkpoint's files); drafter and vision are copied from BASE byte for byte."""
     import multiprocessing
@@ -233,7 +233,7 @@ def from_checkpoint(a) -> None:
                 ck_files |= {v[0] for k, v in ck.t.items() if k.startswith("model.visual.")}
             ck_files = sorted(ck_files)
             meta = {
-                "format": "basalt", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
+                "format": "xolotl", "version": 2, "name": a.name or base_meta.get("name") or ck.dir.name,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": [{"path": p.name, "size": p.stat().st_size,
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck_files],

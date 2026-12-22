@@ -5,7 +5,7 @@ from __future__ import annotations
 ERR_CODES = ("context_overflow", "context_no_room", "context_kv_room")
 
 # The engine's exit code for a start it refused for its settings (what was asked does not fit): the same flags are refused
-# again, so the start is not retried (include/basalt/core/start_refusal.hpp kExitSettingsRefused)
+# again, so the start is not retried (include/xolotl/core/start_refusal.hpp kExitSettingsRefused)
 SETTINGS_REFUSED_EXIT = 78
 
 
@@ -61,7 +61,7 @@ class EngineSilent(EngineDied):
 
 class KvRoomRefused(ValueError):
     """A prompt the KV pool cannot back while nothing running could give room back (`ERR context_kv_room`): a 400,
-    worded as a prompt over the context, and counted apart from other refusals (basalt_kv_refused_total)."""
+    worded as a prompt over the context, and counted apart from other refusals (xolotl_kv_refused_total)."""
 
 
 class EngineError(ValueError):

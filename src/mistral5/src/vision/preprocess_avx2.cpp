@@ -1,6 +1,6 @@
 // src/vision/preprocess_avx2.cpp - AVX2 bit-exact separable bicubic resampler (22-bit fixed point).
 //
-// Compiled with AVX2 flags on x86-64 only; callers probe basalt::platform::cpu_has_avx2() first.
+// Compiled with AVX2 flags on x86-64 only; callers probe xolotl::platform::cpu_has_avx2() first.
 // Produces the exact same uint8 output byte-for-byte as resample_x_scalar and resample_y_scalar.
 #include "preprocess_internal.hpp"
 
@@ -10,7 +10,7 @@
 #include <immintrin.h>
 #include <vector>
 
-namespace basalt::vision::detail {
+namespace xolotl::vision::detail {
 
 namespace {
 
@@ -412,4 +412,4 @@ void resample_y_avx2(const uint8_t* src, uint8_t* dst, int iw, int oh, const Tap
     }
 }
 
-}  // namespace basalt::vision::detail
+}  // namespace xolotl::vision::detail

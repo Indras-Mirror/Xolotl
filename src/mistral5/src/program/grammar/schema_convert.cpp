@@ -1,7 +1,7 @@
 // src/program/grammar/schema_convert.cpp - the string and primitive rules and the SchemaConverter members.
 #include "schema_convert_internal.hpp"
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 std::string SchemaConverter::Impl::class_hex_escape(uint32_t cp) {
     if (cp >= 0x80) return cpt_to_utf8(cp);
@@ -235,4 +235,4 @@ std::string schema_document_to_gbnf(const SchemaDocument& doc) {
     return converter.format_grammar();
 }
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

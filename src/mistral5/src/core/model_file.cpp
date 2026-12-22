@@ -1,10 +1,10 @@
-// src/core/model_file.cpp - the .basalt reader, the byte ranges the loaders share, a small JSON parser and the
+// src/core/model_file.cpp - the .xolotl reader, the byte ranges the loaders share, a small JSON parser and the
 // hc8 table.  Host only.  See the header.
-#include "basalt/core/model_file.hpp"
+#include "xolotl/core/model_file.hpp"
 
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
+#include "xolotl/artifact/gguf_reader.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/memory.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -15,7 +15,7 @@
 #include <limits>
 #include <string>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 // ================================ byte ranges ================================
 
@@ -43,7 +43,7 @@ bool pread_direct(const std::string& path, void* dst, uint64_t n, uint64_t off) 
     if (n > kMaxU64 - off || off + n > kMaxU64 - (kAlign - 1)) return false;
     const int fd = platform::open_unbuffered(path);
     if (fd < 0) return false;
-    void* bounce = basalt::platform::alloc_aligned((size_t) (std::min<uint64_t>(n, kChunk) + 2 * kAlign), kAlign);
+    void* bounce = xolotl::platform::alloc_aligned((size_t) (std::min<uint64_t>(n, kChunk) + 2 * kAlign), kAlign);
     if (bounce == nullptr) { platform::close_fd(fd); return false; }
     bool ok = true;
     for (uint64_t done = 0; ok && done < n;) {
@@ -60,7 +60,7 @@ bool pread_direct(const std::string& path, void* dst, uint64_t n, uint64_t off) 
         if (ok) std::memcpy((uint8_t*) dst + done, (uint8_t*) bounce + (pos - a0), (size_t) len);
         done += len;
     }
-    basalt::platform::free_aligned(bounce);
+    xolotl::platform::free_aligned(bounce);
     platform::close_fd(fd);
     return ok;
 }
@@ -306,13 +306,13 @@ std::string base_name(const std::string& path) {
     return at == std::string::npos ? path : path.substr(at + 1);
 }
 
-constexpr const char kFirstSuffix[] = "-01.basalt";
+constexpr const char kFirstSuffix[] = "-01.xolotl";
 
 /// The path of part `index` (from 0) of the pack whose first part is `first`: its trailing -01 becomes -02, -03, ...
 std::string part_path_of(const std::string& first, uint32_t index) {
     char num[8];
     std::snprintf(num, sizeof num, "-%02u", (unsigned) (index + 1));
-    return first.substr(0, first.size() - (sizeof kFirstSuffix - 1)) + num + ".basalt";
+    return first.substr(0, first.size() - (sizeof kFirstSuffix - 1)) + num + ".xolotl";
 }
 
 bool read_head(const std::string& path, uint64_t& actual, std::vector<uint8_t>& head) {
@@ -336,19 +336,19 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     const std::string name = base_name(path);
     uint64_t actual = 0;
     if (!platform::file_size(path, actual)) { err = "cannot open " + path; return false; }
-    if (actual < kHeaderBytes) { err = path + ": not a .basalt model file (too short)"; return false; }
+    if (actual < kHeaderBytes) { err = path + ": not a .xolotl model file (too short)"; return false; }
     std::vector<uint8_t> head;
     if (!read_head(path, actual, head)) { err = "cannot read the header of " + path; return false; }
     FileHeader h;
     std::memcpy(&h, head.data(), sizeof h);
-    if (std::memcmp(h.magic, kModelMagic, sizeof kModelMagic) != 0) {
-        err = path + ": not a .basalt model file (bad magic)";
+    if ((std::memcmp(h.magic, kModelMagic, 8) != 0 && std::memcmp(h.magic, kModelMagicBasalt, 8) != 0)) {
+        err = path + ": not a .xolotl model file (bad magic)";
         return false;
     }
     if (h.version != kModelVersion && h.version != kModelVersionV2) {
-        err = path + ": .basalt version " + std::to_string(h.version) + ", this build reads versions " +
+        err = path + ": .xolotl version " + std::to_string(h.version) + ", this build reads versions " +
               std::to_string(kModelVersionV2) + " and " + std::to_string(kModelVersion) +
-              (h.version < kModelVersionV2 ? "; upgrade it with tools/migrations/basalt_v1_to_v2.py" : "");
+              (h.version < kModelVersionV2 ? "; upgrade it with tools/migrations/xolotl_v1_to_v2.py" : "");
         return false;
     }
     if (h.part != 0) { err = name + ": not part 1"; return false; }
@@ -391,7 +391,7 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
             if (have < kHeaderBytes || !read_head(pp, have, ph)) { err = pn + ": not this pack"; return false; }
             FileHeader x;
             std::memcpy(&x, ph.data(), sizeof x);
-            if (std::memcmp(x.magic, kModelMagic, sizeof kModelMagic) != 0 || x.version != kModelVersion ||
+            if ((std::memcmp(x.magic, kModelMagic, 8) != 0 && std::memcmp(x.magic, kModelMagicBasalt, 8) != 0) || x.version != kModelVersion ||
                 x.part != i || x.extra_parts != h.extra_parts || std::memcmp(x.pack_id, h.pack_id, 32) != 0 ||
                 std::memcmp(pe.pack_id, h.pack_id, 32) != 0 || x.file_bytes != pe.bytes) {
                 err = pn + ": not this pack";
@@ -585,7 +585,7 @@ bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::stri
     out.clear();
     Hc8Header h{};
     if (!read_range_at(r, 0, &h, sizeof h, err)) return false;
-    if (std::memcmp(h.magic, "BASALTH8", 8) != 0 || h.version != 1) { err = "hc8: bad magic or version in " + r.path; return false; }
+    if (std::memcmp(h.magic, "XOLOTLH8", 8) != 0 || h.version != 1) { err = "hc8: bad magic or version in " + r.path; return false; }
     const uint64_t total = r.size();
     if (h.n_entries > 4096) { err = "hc8: implausible entry count"; return false; }
     std::vector<Hc8Entry> entries(h.n_entries);
@@ -673,4 +673,4 @@ const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols) {
 bool hc_fp8_loaded() { return !hc_fp8_table().empty(); }
 const std::map<std::string, HcFp8Copy>& hc_fp8_all() { return hc_fp8_table(); }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

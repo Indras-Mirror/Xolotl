@@ -1,14 +1,14 @@
 // src/models/mistral5/prompt_iq.cpp - group a chunk's IQ routes and stream only their weights.
 #include "models/mistral5/prompt.hpp"
 
-#include "basalt/core/expert_tier.hpp"
-#include "basalt/core/memcpy_batch.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
+#include "xolotl/core/expert_tier.hpp"
+#include "xolotl/core/memcpy_batch.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
 #include "models/mistral5/prompt_iq.hpp"
 #include "models/mistral5/session_internal.hpp"
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
 void check(cudaError_t e) {
@@ -114,4 +114,4 @@ void PromptPath::iq_experts(int l, const float* lat, const int32_t* ids, int row
     }
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

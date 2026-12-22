@@ -1,7 +1,7 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens == 0) return {};
@@ -115,4 +115,4 @@ size_t Session::running_bytes() const {
            (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0);
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

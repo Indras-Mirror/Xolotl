@@ -30,8 +30,8 @@
 
 #include "native_mmvq_single.cuh"
 
-#include "basalt/kernels/dp4a.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/dp4a.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -39,7 +39,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // The four 32-element formats use native two-byte loads and VDR=2. The affine
@@ -337,4 +337,4 @@ __global__ void native_small_q80_heads_kernel(const Q80Block* __restrict__ w, co
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -4,7 +4,7 @@
 
 #include "sampler_common.cuh"
 
-#include "basalt/kernels/sampler.hpp"
+#include "xolotl/kernels/sampler.hpp"
 #include "philox.cuh"
 
 #include <cuda_runtime.h>
@@ -12,7 +12,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---- the sampled list, in selection order ----
@@ -336,4 +336,4 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

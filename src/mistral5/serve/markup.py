@@ -94,7 +94,7 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str]) -> str:
             "unreadable": "it is not in a form that can be read"}.get(reason, "it is not in a form that can be read")
     listed = ", ".join(declared[:40]) + (f" and {len(declared) - 40} more" if len(declared) > 40 else "")
     example = f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
-    return (f"[Basalt server] Your last reply ended with a tool call that was not run: {what}. The tools you can call "
+    return (f"[Xolotl server] Your last reply ended with a tool call that was not run: {what}. The tools you can call "
             f"are: {listed}. Write the call again, on a line of its own and outside any code fence, in this form:\n"
             f"{example}"
             "or answer in plain text if no tool is needed.")

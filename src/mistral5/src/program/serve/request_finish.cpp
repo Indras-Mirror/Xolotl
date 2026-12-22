@@ -2,7 +2,7 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 // the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
 // count, so that share is said beside it
@@ -13,7 +13,7 @@ void Runtime::log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded
         std::snprintf(off, sizeof off, "; %lld more read by the GPU over PCIe or from another GPU (%.1f%% of "
                       "all %lld routed)", (long long) offloaded, 100.0 * (double) offloaded / (double) (lookups + offloaded),
                       (long long) (lookups + offloaded));
-    basalt::log::info("basalt serve", "decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s",
+    xolotl::log::info("xolotl serve", "decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s",
                       100.0 * (double) hits / (double) lookups, (long long) hits, (long long) lookups, off);
 }
 
@@ -62,7 +62,7 @@ Flow Request::complete() {
     if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
-                basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
+                xolotl::log::warn("xolotl serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
                                   runtime_.err.c_str());
                 runtime_.err.clear();
                 runtime_.live.clear();
@@ -95,19 +95,19 @@ Flow Request::complete() {
     }
     ram_out = !ram_msg.empty() || !kv_stop.empty();
     if (!kv_stop.empty()) {
-        basalt::log::warn("basalt serve", "request stopped after %lld tokens: %s", (long long) produced_n,
+        xolotl::log::warn("xolotl serve", "request stopped after %lld tokens: %s", (long long) produced_n,
                           kv_stop.c_str());
         std::printf("ERR %s\n", kv_stop.c_str());
     } else if (ram_out) {
         // the client gets the reason as the request's error; the engine stays up for the next request
-        basalt::log::error("basalt", "%s", ram_msg.c_str());
+        xolotl::log::error("xolotl", "%s", ram_msg.c_str());
         std::printf("ERR %s\n", ram_msg.c_str());
     }
     runtime_.stats_tick(true);   // the request's last counts, ahead of its end
-    for (const std::string& l : runtime_.gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
+    for (const std::string& l : runtime_.gaps.take_lines()) xolotl::log::raw_text(l);   // the last gap warning lines first
     // a request that yields or goes on in a batch slot: its slot prints the summary when the slot ends
     if (yielded_at < 0 && runtime_.admit_slot < 0)
-        if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
+        if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) xolotl::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
     if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %.1f\n",
                 (long long) produced_n,
@@ -139,17 +139,17 @@ Flow Request::complete() {
         const auto tc0 = Clock::now();
         // the draft layer's cell for the prompt's last token (it pairs with the first generated one), then its K/V
         if (cont && !batch_first && !admit_draft()) {
-            basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
+            xolotl::log::error("xolotl serve", "batch admission failed: %s", runtime_.err.c_str());
             cont = false;
         }
         if (cont && in_slot) {   // the slot holds the prompt already; only its draft K/V is staged
             slot_state_back(runtime_.admit_slot);
             if (!slot_draft_keep(runtime_.admit_slot)) {
-                basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
+                xolotl::log::error("xolotl serve", "batch admission failed: %s", runtime_.err.c_str());
                 cont = false;
             }
         } else if (cont && !runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live, runtime_.err)) {
-            basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
+            xolotl::log::error("xolotl serve", "batch admission failed: %s", runtime_.err.c_str());
             runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
             cont = false;
         }
@@ -174,7 +174,7 @@ Flow Request::complete() {
             sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
-            if (basalt::core::diagnostics().decode_timing) {
+            if (xolotl::core::diagnostics().decode_timing) {
                 sl.decode_timing.emplace();
                 sl.decode_timing->adapt0 = runtime_.slot_session(runtime_.admit_slot).decode_adapt_stats();
                 sl.decode_timing->first_tokens = sl.produced;
@@ -204,15 +204,15 @@ Flow Request::complete() {
             // share) and its longest ones (its next turn, and the turn before it for a turn after a side request)
             select_slot_checkpoints(runtime_.checks, runtime_.live,
                                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
-                                        return basalt::core::conversation_ids_equal(a, n_ids, b);
+                                        return xolotl::core::conversation_ids_equal(a, n_ids, b);
                                     },
                                     sl.checks, runtime_.req_imgs.size() > 1 ? runtime_.req_imgs.back().start : -1,
                                     media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id));
-            basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
+            xolotl::log::info("xolotl batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
         }
         if (!cont) {   // the request ends here, not in the batch: its summary now (slot_b == admit_slot for an admitted request)
-            if (const std::string sum = runtime_.gaps.take_request_summary(runtime_.admit_slot); !sum.empty()) basalt::log::raw_text(sum);
+            if (const std::string sum = runtime_.gaps.take_request_summary(runtime_.admit_slot); !sum.empty()) xolotl::log::raw_text(sum);
         }
         if (!ram_out)   // (after ERR the server reads no BADM)
             std::printf("BADM %d %d\n", runtime_.admit_slot, cont ? (batch_first ? 2 : 1) : 0);   // 2: no token yet
@@ -251,8 +251,8 @@ Flow Request::complete() {
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
         if (gguard != nullptr) Runtime::log_grammar_counts(*gguard, grammar_resamples);
         if (first_token_timing && first_token_timing->emitted)
-            basalt::log::info("basalt serve", "%s", first_token_timing->line().c_str());
-        basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
+            xolotl::log::info("xolotl serve", "%s", first_token_timing->line().c_str());
+        xolotl::log::info("xolotl serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
                           prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");
         report_request(dc);
@@ -261,4 +261,4 @@ Flow Request::complete() {
     return Flow::next;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

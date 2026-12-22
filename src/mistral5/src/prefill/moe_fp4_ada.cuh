@@ -1,11 +1,11 @@
 ﻿// src/prefill/moe_fp4_ada.cuh - Ada (sm_89) NVFP4 MoE prefill fallback.
 #pragma once
 
-#include "basalt/core/progress.hpp"
-#include "basalt/log.hpp"
-#include "basalt/prefill/moe_fp4.hpp"
+#include "xolotl/core/progress.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/prefill/moe_fp4.hpp"
 
-namespace basalt::prefill::fp4 {
+namespace xolotl::prefill::fp4 {
 namespace {
 // Ada Lovelace (sm_89): native mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 over in-place NVFP4 blobs.
 // Activations are stored row-major as FP16 (no FP4 double-term quantization); weights unpack E2M1 * UE4M3 directly
@@ -428,7 +428,7 @@ void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
 void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {
     (void) blk_gate;
     if (n <= 0 || n > 1024) {
-        basalt::log::error("basalt", "prefill fp4: plan_blocks supports 1..1024 experts (got %d)", n);
+        xolotl::log::error("xolotl", "prefill fp4: plan_blocks supports 1..1024 experts (got %d)", n);
         std::exit(1);
     }
     int p2 = 1;
@@ -472,7 +472,7 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
 void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream) {
     if (p.n <= 0) return;
     if (p.n > kMaxExperts) {
-        basalt::log::error("basalt", "prefill fp4: gather_tails supports 1..%d experts (got %d)", kMaxExperts, p.n);
+        xolotl::log::error("xolotl", "prefill fp4: gather_tails supports 1..%d experts (got %d)", kMaxExperts, p.n);
         std::exit(1);
     }
     AdaGemmArgs a{};
@@ -485,14 +485,14 @@ void run(const Product& p, void* stream) {
     if (flat) {
         if (p.n <= 0 || p.blocks <= 0) return;
         if (p.w_rows % kAdaBR != 0 || p.w_cols % kAdaBK != 0 || p.n > 1024 || (p.ids != nullptr) != p.swiglu || !p.blk_off) {
-            basalt::log::error("basalt", "prefill fp4: bad Ada shape [%lld x %lld] n=%d",
+            xolotl::log::error("xolotl", "prefill fp4: bad Ada shape [%lld x %lld] n=%d",
                                (long long) p.w_rows, (long long) p.w_cols, p.n);
             std::exit(1);
         }
     } else {
         if (p.n <= 0 || p.max_rows <= 0) return;
         if (p.w_rows % kAdaBR != 0 || p.w_cols % kAdaBK != 0 || p.n > kMaxExperts || (p.ids != nullptr) != p.swiglu) {
-            basalt::log::error("basalt", "prefill fp4: bad Ada blob shape [%lld x %lld] n=%d",
+            xolotl::log::error("xolotl", "prefill fp4: bad Ada blob shape [%lld x %lld] n=%d",
                                (long long) p.w_rows, (long long) p.w_cols, p.n);
             std::exit(1);
         }
@@ -605,9 +605,9 @@ void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_
     }
 }
 void run_batch(const Batch&, void*) {
-    basalt::log::error("basalt", "prefill fp4: run_batch requires sm_100+");
+    xolotl::log::error("xolotl", "prefill fp4: run_batch requires sm_100+");
     std::exit(1);
 }
 void warm() {}
 
-}  // namespace basalt::prefill::fp4
+}  // namespace xolotl::prefill::fp4

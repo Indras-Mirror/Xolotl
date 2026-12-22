@@ -1,5 +1,5 @@
 // src/kernels/cpu/stq_pair_neon.cpp - the STQ-Trellis (PAIR1) rows, activation prep and output Hadamard finish on
-// Arm64 NEON (baseline Armv8.0 ASIMD; no optional extensions required).  See include/basalt/kernels/cpu/exl3_cpu.hpp
+// Arm64 NEON (baseline Armv8.0 ASIMD; no optional extensions required).  See include/xolotl/kernels/cpu/exl3_cpu.hpp
 // for the format and stq_pair_cpu.cpp for the arithmetic.
 //
 // Fast path (mirrors stq_pair_avx2.cpp's pure-integer INT16 decode and 4-quarter int32 accumulation, bit-exact with
@@ -13,18 +13,18 @@
 //    [q_even, q_odd] q15 activations (|w_q| <= 15464, |qi| <= 16384 -> 8 products/lane <= 2.027e9 < INT32_MAX).
 // 4. Pair-major band grouping (up to 8 bands = 128 output rows per prep_block_q) amortizes activation deinterleaving
 //    and streams contiguously through each 2 KiB pair-major weight block.
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 
-namespace basalt::kernels::cpu::exl3_detail {
+namespace xolotl::kernels::cpu::exl3_detail {
 namespace {
 
-#define STQ_FORCEINLINE BASALT_FORCEINLINE
+#define STQ_FORCEINLINE XOLOTL_FORCEINLINE
 
 // ---- Hadamard-128, stq_prep and exl3_finish on NEON (bit-exact with scalar / AVX2) -------------------------------
 
@@ -125,7 +125,7 @@ inline OddTables make_odd_tables(int n) {
         for (int u = 0; u < 16; u += t.share) ok = ok && place(u, t.share, false);
         if (ok) break;
         if (t.share == 1) {
-            basalt::log::error("basalt", "stq pair neon tables: no window fits rate n=%d", n);
+            xolotl::log::error("xolotl", "stq pair neon tables: no window fits rate n=%d", n);
             std::abort();
         }
     }
@@ -311,7 +311,7 @@ STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, con
 }
 
 template<int NT, int SH>
-BASALT_NOINLINE void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0,
+XOLOTL_NOINLINE void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0,
                                  int r1) {
     const OddTables& tb = odd_tables(n);
     const StqPair& p = stq_pair_row(n);
@@ -468,4 +468,4 @@ void stq_rows_neon(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, i
     else stq_rows_sh<1>(n, w, n_in, a, nt, out, r0, r1);
 }
 
-}  // namespace basalt::kernels::cpu::exl3_detail
+}  // namespace xolotl::kernels::cpu::exl3_detail

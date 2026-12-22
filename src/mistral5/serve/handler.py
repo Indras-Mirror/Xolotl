@@ -497,13 +497,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     stream_state(self, self.server.ui_state)
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
-                    return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
+                    return self._json(503, {"status": "starting", "service": "xolotl", "api_key": bool(shared.api_key),
                                             "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
                 shown = router.shown()
                 load = shown.load_progress()
                 body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
                         "images": shown.vision is not None, "api_key": bool(shared.api_key),
-                        "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                        "loaded": shown.loaded(), "loading": shown.loading, "service": "xolotl",
                         "percent": load.get("percent") if load else None, "swap": router.swap_status(),
                         **router.extra_fields()}
                 if shown.loading and getattr(shared, "health_loading_503", False):
@@ -543,7 +543,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     s.pop(k, None)
                 self._json(200, s)
             elif path == "/api/extra/version":
-                self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
+                self._json(200, {"result": "KoboldCpp", "version": "1.122.1-xolotl-raw"})
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
                     models = router.models()
@@ -560,7 +560,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, router.slot_rows(router.shown()))
             elif path == "/v1/status":
                 if self._authorized():
-                    status = router.shown().v1_status() if router.services else {"service": "basalt"}
+                    status = router.shown().v1_status() if router.services else {"service": "xolotl"}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
                     self._json(200, {**status, "models": router.models(), "swap": router.swap_status(), **startup,
                                      **router.extra_fields()})

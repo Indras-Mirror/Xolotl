@@ -1,27 +1,27 @@
 // src/dense/session_internal.hpp - a conversation of the dense stack as a model::ModelSession.
 #pragma once
 
-#include "basalt/core/device_copy.hpp"
+#include "xolotl/core/device_copy.hpp"
 #include "internal.hpp"
 
-#include "basalt/core/conversation_cache.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/core/expert_map.hpp"
-#include "basalt/core/head_draws.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/window_sync.hpp"
-#include "basalt/kernels/logprobs.hpp"
-#include "basalt/kernels/sampler.hpp"
-#include "basalt/log.hpp"
-#include "basalt/program/expert_spill.hpp"
-#include "basalt/vision/encoder_cuda.hpp"
-#include "basalt/vision/preprocess.hpp"
+#include "xolotl/core/conversation_cache.hpp"
+#include "xolotl/core/diag.hpp"
+#include "xolotl/core/expert_map.hpp"
+#include "xolotl/core/head_draws.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/core/window_sync.hpp"
+#include "xolotl/kernels/logprobs.hpp"
+#include "xolotl/kernels/sampler.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/program/expert_spill.hpp"
+#include "xolotl/vision/encoder_cuda.hpp"
+#include "xolotl/vision/preprocess.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 // The session's own helpers: their namespace keeps these names apart from the same names in the dense stack's other files.
 namespace session_detail {
@@ -209,4 +209,4 @@ private:
     std::vector<std::unique_ptr<void, DevFree>> owned_;
 };
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

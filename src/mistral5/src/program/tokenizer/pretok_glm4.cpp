@@ -11,10 +11,10 @@
 // mark starts a piece of its own ("e" + U+0301 is "e" then the mark); a number run takes at most three digits, so a long
 // run of them is several pieces; and the punctuation class is [^\s\p{L}\p{N}], which holds marks that the qwen35 class
 // leaves out. The contractions are spelled with explicit case classes rather than (?i:...).
-#include "basalt/program/glm_forms.hpp"
+#include "xolotl/program/glm_forms.hpp"
 #include "unicode_flags.hpp"
 
-namespace basalt::program::tokenizer {
+namespace xolotl::program::tokenizer {
 
 void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
@@ -142,4 +142,4 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
     }
 }
 
-}  // namespace basalt::program::tokenizer
+}  // namespace xolotl::program::tokenizer

@@ -1,12 +1,12 @@
 // src/models/registry_table.cpp - the one list of every supported model: its name, architecture and shape fingerprint (see
-// basalt/program/model_registry.hpp for what matches against it). It names every model whether or not the build has it, so a
+// xolotl/program/model_registry.hpp for what matches against it). It names every model whether or not the build has it, so a
 // build with one model still reads another's pack the same way.
-#include "basalt/models/builtin.hpp"
-#include "basalt/program/model_registry.hpp"
+#include "xolotl/models/builtin.hpp"
+#include "xolotl/program/model_registry.hpp"
 
 #include <cstddef>
 
-namespace basalt::models {
+namespace xolotl::models {
 
 namespace {
 
@@ -37,4 +37,4 @@ const ModelShape kShapes[] = {
 
 void register_model_table() { program::register_model_shapes(kShapes, sizeof(kShapes) / sizeof(kShapes[0])); }
 
-}  // namespace basalt::models
+}  // namespace xolotl::models

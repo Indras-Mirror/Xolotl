@@ -2,16 +2,16 @@
 #include "help.hpp"
 #include "tokens.hpp"
 
-#include "basalt/core/diag.hpp"
-#include "basalt/core/kv_floor.hpp"
-#include "basalt/core/start_refusal.hpp"
-#include "basalt/log.hpp"
-#include "basalt/model/adapter.hpp"
-#include "basalt/model/flag_table.hpp"
-#include "basalt/model/flags.hpp"
-#include "basalt/model/route_flags.hpp"
-#include "basalt/program/flag_rules.hpp"
-#include "basalt/program/options.hpp"
+#include "xolotl/core/diag.hpp"
+#include "xolotl/core/kv_floor.hpp"
+#include "xolotl/core/start_refusal.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/model/adapter.hpp"
+#include "xolotl/model/flag_table.hpp"
+#include "xolotl/model/flags.hpp"
+#include "xolotl/model/route_flags.hpp"
+#include "xolotl/program/flag_rules.hpp"
+#include "xolotl/program/options.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -21,7 +21,7 @@
 #include <cstring>
 #include <sstream>
 
-namespace basalt::program::cli {
+namespace xolotl::program::cli {
 namespace {
 
 using model::Flag;
@@ -31,20 +31,20 @@ using model::Flag;
 /// An exit code ends the start: 0 after the help, 2 after an error line.
 std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue& v, const std::string& word, model::FlagArgs& args,
                               CommonOptions& o, const model::ModelAdapter* adapter, bool& have_tokens) {
-    basalt::core::Diag& diag = basalt::core::diagnostics();
+    xolotl::core::Diag& diag = xolotl::core::diagnostics();
     const std::string text = v.text != nullptr ? v.text : "";
     switch (row.id) {
     case Flag::help: usage(); return 0;
     case Flag::model: o.model = text; break;
     case Flag::tokens: {
-        if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
+        if (have_tokens) { xolotl::log::error("xolotl", "supply one token input only"); return 2; }
         std::string e;
-        if (!parse_i64_list(args.next(row.name), o.tokens, e)) { basalt::log::error("basalt", "%s", e.c_str()); return 2; }
+        if (!parse_i64_list(args.next(row.name), o.tokens, e)) { xolotl::log::error("xolotl", "%s", e.c_str()); return 2; }
         have_tokens = true;
         break;
     }
     case Flag::tokens_file:
-        if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
+        if (have_tokens) { xolotl::log::error("xolotl", "supply one token input only"); return 2; }
         if (const auto code = load_tokens_file(args.next(row.name), o.tokens)) return *code;
         have_tokens = true;
         break;
@@ -71,7 +71,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         uint64_t s = 0;
         const auto res = std::from_chars(value.data(), value.data() + value.size(), s);
         if (res.ec != std::errc{} || res.ptr != value.data() + value.size()) {
-            basalt::log::error("basalt", "--seed needs an unsigned 64-bit integer");
+            xolotl::log::error("xolotl", "--seed needs an unsigned 64-bit integer");
             return 2;
         }
         o.seed = s;
@@ -84,7 +84,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         char* end = nullptr;
         const float p = std::strtof(raw, &end);
         if (end == raw || *end != '\0' || !std::isfinite(p) || !(p > 0.0f && p <= 1.0f)) {
-            basalt::log::error("basalt", "--top-p needs a finite number in (0, 1]");
+            xolotl::log::error("xolotl", "--top-p needs a finite number in (0, 1]");
             return 2;
         }
         o.top_p = p;
@@ -95,7 +95,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         char* end = nullptr;
         const float t = std::strtof(raw, &end);
         if (end == raw || *end != '\0' || !std::isfinite(t) || t < 0.0f) {
-            basalt::log::error("basalt", "--temperature needs a finite number >= 0");
+            xolotl::log::error("xolotl", "--temperature needs a finite number >= 0");
             return 2;
         }
         o.temperature = t;
@@ -104,9 +104,9 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::pool_workers: o.pool_workers = (int) v.number; o.pool_workers_given = true; break;
     case Flag::pool_affinity:
         o.pool_affinity_given = true;
-        o.pool_affinity = text == "auto" ? basalt::kernels::cpu::PoolAffinity::Auto
-                          : text == "all" ? basalt::kernels::cpu::PoolAffinity::All
-                                          : basalt::kernels::cpu::PoolAffinity::PCores;   // p-cores
+        o.pool_affinity = text == "auto" ? xolotl::kernels::cpu::PoolAffinity::Auto
+                          : text == "all" ? xolotl::kernels::cpu::PoolAffinity::All
+                                          : xolotl::kernels::cpu::PoolAffinity::PCores;   // p-cores
         break;
     case Flag::expert_cache: {
         const char* value = args.next(row.name);
@@ -123,7 +123,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::gpu_plan: o.gpu_plan = true; break;
     case Flag::plan_reclaim_mib: {
         std::string e;
-        if (!parse_plan_reclaim(args.next(row.name), o.plan_reclaim, e)) { basalt::log::error("basalt", "--%s", e.c_str()); return 2; }
+        if (!parse_plan_reclaim(args.next(row.name), o.plan_reclaim, e)) { xolotl::log::error("xolotl", "--%s", e.c_str()); return 2; }
         break;
     }
     case Flag::diag_gpu_cut: o.diag_gpu_cut = (int) v.number; break;
@@ -142,7 +142,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::kv_pool: {
         const std::string value = args.next(row.name);
         std::string why;
-        if (!basalt::core::parse_kv_floor(value, o.kv_floor, why)) { basalt::log::error("basalt", "--kv-pool: %s", why.c_str()); return 2; }
+        if (!xolotl::core::parse_kv_floor(value, o.kv_floor, why)) { xolotl::log::error("xolotl", "--kv-pool: %s", why.c_str()); return 2; }
         break;
     }
     case Flag::gap_warnings: {
@@ -155,14 +155,14 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
             std::strtod(nx.c_str(), &e);   // whatever its value: a number is this flag's word, judged below
             if (nx == "all" || (e != nx.c_str() && *e == '\0')) { value = nx; args.take(); }
         }
-        if (eq && value.empty()) { basalt::log::error("basalt", "--gap-warnings: N > 0 or all"); return 2; }
+        if (eq && value.empty()) { xolotl::log::error("xolotl", "--gap-warnings: N > 0 or all"); return 2; }
         if (!value.empty()) {   // all: no per-slot limit; N: the bar in ms, a finite number > 0
             if (value == "all") diag.gap_warnings_all = true;
             else {
                 char* end = nullptr;
                 const double bar = std::strtod(value.c_str(), &end);
                 if (!(end != value.c_str() && *end == '\0' && std::isfinite(bar) && bar > 0.0)) {
-                    basalt::log::error("basalt", "--gap-warnings: N > 0 or all");
+                    xolotl::log::error("xolotl", "--gap-warnings: N > 0 or all");
                     return 2;
                 }
                 diag.gap_warnings_bar_ms = bar;
@@ -182,7 +182,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         char* end = nullptr;
         const double s = std::strtod(value.c_str(), &end);   // --trace-ring= with nothing after the = fails here
         if (!(end != value.c_str() && *end == '\0' && std::isfinite(s) && s > 0.0 && s <= 60.0)) {
-            basalt::log::error("basalt", "--trace-ring: SECONDS in (0, 60]");
+            xolotl::log::error("xolotl", "--trace-ring: SECONDS in (0, 60]");
             return 2;
         }
         diag.trace_ring_s = s;
@@ -196,7 +196,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         char* end = nullptr;
         const double ms = std::strtod(value.c_str(), &end);   // --trace-gap-ms with no value fails here
         if (!(end != value.c_str() && *end == '\0' && std::isfinite(ms) && ms > 0.0)) {
-            basalt::log::error("basalt", "--trace-gap-ms: MS is a finite number > 0");
+            xolotl::log::error("xolotl", "--trace-gap-ms: MS is a finite number > 0");
             return 2;
         }
         diag.trace_gap_ms = ms;
@@ -230,7 +230,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::tail_role_token: o.tail_role_token = v.number; break;
     case Flag::eos_ids: {
         std::string e;
-        if (!parse_i64_list(args.next(row.name), o.eos_ids, e)) { basalt::log::error("basalt", "--eos-ids: %s", e.c_str()); return 2; }
+        if (!parse_i64_list(args.next(row.name), o.eos_ids, e)) { xolotl::log::error("xolotl", "--eos-ids: %s", e.c_str()); return 2; }
         o.stop_eos = true;
         break;
     }
@@ -253,7 +253,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
             pos = comma + 1;
         }
         if (!ok) {
-            basalt::log::error("basalt", "--peer-reserve-mib needs a nonnegative integer or comma-separated list (like 450,2600)");
+            xolotl::log::error("xolotl", "--peer-reserve-mib needs a nonnegative integer or comma-separated list (like 450,2600)");
             return 2;
         }
         o.peer_reserve_mib = vals[0];
@@ -268,7 +268,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         char* end = nullptr;
         const double gib = std::strtod(raw, &end);
         if (end == raw || *end != '\0' || !std::isfinite(gib) || !(gib > 0.0) || gib > (double) (UINT64_MAX >> 30)) {
-            basalt::log::error("basalt generate", "--resident-budget-gib needs a finite number > 0");
+            xolotl::log::error("xolotl generate", "--resident-budget-gib needs a finite number > 0");
             return 2;
         }
         o.resident_budget = (uint64_t) (gib * 1073741824.0);
@@ -307,7 +307,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     default: {   // a model's own
         int code = 0;
         if (adapter == nullptr || !adapter->apply_flag(row, v, args, o, code)) {
-            basalt::log::error("basalt", "unknown argument: %s", word.c_str());
+            xolotl::log::error("xolotl", "unknown argument: %s", word.c_str());
             usage();
             return 2;
         }
@@ -329,7 +329,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         // tokens would look like a working run.  A flag another model takes is unknown to this one.
         const model::FlagRow* row = model::find_flag(a, arch);
         if (row == nullptr) {
-            basalt::log::error("basalt", "unknown argument: %s", a.c_str());
+            xolotl::log::error("xolotl", "unknown argument: %s", a.c_str());
             usage();
             return 2;
         }
@@ -339,12 +339,12 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         if (const std::optional<int> done = store_flag(*row, value, a, args, o, adapter, have_tokens)) return done;
     }
     if (!o.plan_reclaim.empty() && !o.gpu_plan) {
-        basalt::log::error("basalt", "--plan-reclaim-mib: only with --gpu-plan");
+        xolotl::log::error("xolotl", "--plan-reclaim-mib: only with --gpu-plan");
         return 2;
     }
-    basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
+    xolotl::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
-        basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
+        xolotl::log::warn("xolotl", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
     // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot
     // over the KV pool, any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1)
@@ -352,19 +352,19 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {
-        basalt::log::error("basalt", "%s", basalt::core::refuse_settings("--max-running " + std::to_string(o.batch) + ": " + adapter->arch() +
+        xolotl::log::error("xolotl", "%s", xolotl::core::refuse_settings("--max-running " + std::to_string(o.batch) + ": " + adapter->arch() +
                                                                        " batches at most " + std::to_string(adapter->max_slots()) + " slots").c_str());
         return 2;
     }
     if (o.stall_seconds < 0) {
-        basalt::log::error("basalt", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
+        xolotl::log::error("xolotl", "--stall-seconds %d: a count of seconds, 0 = never", o.stall_seconds);
         return 2;
     }
     if (!o.lossy.empty()) {
-        basalt::log::warn("basalt", "lossy flags enabled, these flags will affect the accuracy of the served model");
-        for (const auto& f : o.lossy) basalt::log::warn("basalt", "%s", f.effect.c_str());
+        xolotl::log::warn("xolotl", "lossy flags enabled, these flags will affect the accuracy of the served model");
+        for (const auto& f : o.lossy) xolotl::log::warn("xolotl", "%s", f.effect.c_str());
     }
     return std::nullopt;
 }
 
-}  // namespace basalt::program::cli
+}  // namespace xolotl::program::cli

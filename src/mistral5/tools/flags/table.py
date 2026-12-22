@@ -32,7 +32,7 @@ DOC_KEYS = {"where", "binary", "type", "default", "text"}
 
 def built_in_models(root: Path = ROOT) -> list[str]:
     """The models a build can contain, from cmake/models.cmake."""
-    m = re.search(r"^set\(BASALT_BUILTIN_MODELS (.*)\)$", (root / "cmake/models.cmake").read_text(), re.M)
+    m = re.search(r"^set\(XOLOTL_BUILTIN_MODELS (.*)\)$", (root / "cmake/models.cmake").read_text(), re.M)
     return m.group(1).split() if m else []
 
 

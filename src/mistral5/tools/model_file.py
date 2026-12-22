@@ -1,4 +1,4 @@
-"""Read and write the .basalt model file (the layout in include/basalt/core/model_format.hpp).
+"""Read and write the .xolotl model file (the layout in include/xolotl/core/model_format.hpp).
 
     w = ModelWriter(path)
     w.add_bytes("meta", json_bytes)
@@ -10,7 +10,7 @@
     m.names(); m.section("meta") -> (offset, bytes); m.read("meta") -> bytes; m.verify("dense") -> bool
     m.at("dense") -> (file, offset, bytes)            # the file of the part that holds the section
 
-A pack too large for one file comes in parts, NAME-01.basalt, NAME-02.basalt, ...; ModelFile takes part 1 and finds the
+A pack too large for one file comes in parts, NAME-01.xolotl, NAME-02.xolotl, ...; ModelFile takes part 1 and finds the
 others beside it. `offset` is inside the section's own part file. plan_parts / split_in_place / resplit cut a pack into
 parts at section boundaries (tools/resplit.py is their command).
 
@@ -24,10 +24,11 @@ import json
 import os
 import struct
 
-MAGIC = b"BASALTMF"
+MAGIC = b"XOLOTLMF"
+MAGICS = (MAGIC, b"BASALTMF")                 # read too: a pack Basalt's converter wrote
 VERSION = 3                                    # what a writer writes for a pack in parts
 LEGACY_VERSION = 2                             # what a writer writes for a pack of one file
-MIGRATION = "tools/migrations/basalt_v1_to_v2.py"
+MIGRATION = "tools/migrations/xolotl_v1_to_v2.py"
 SECTION_ALIGN = 2 << 20
 HEADER_BYTES = 64 << 10
 TENSOR_ALIGN = 4096                            # inside the `gguf` section
@@ -36,7 +37,7 @@ ENTRY = struct.Struct("<64sQQ32sB15s")        # 128 bytes: name, offset, bytes, 
 PART = struct.Struct("<Q32s")                 # 40 bytes, part 1 only, after the section table: a later part's size and pack_id
 MAX_SECTIONS = (HEADER_BYTES - HEADER.size) // ENTRY.size
 MAX_PARTS = 99                                 # two digits in the file names
-FIRST_SUFFIX = "-01.basalt"
+FIRST_SUFFIX = "-01.xolotl"
 COPY_CHUNK = 64 << 20
 
 
@@ -55,7 +56,7 @@ def part_path(first: str, index: int) -> str:
     """The file of part `index` (from 0) of the pack whose first part is `first`: its trailing -01 becomes -02, -03, ..."""
     if not first.endswith(FIRST_SUFFIX):
         raise ValueError(f"{os.path.basename(first)}: not named -01")
-    return f"{first[:-len(FIRST_SUFFIX)]}-{index + 1:02d}.basalt"
+    return f"{first[:-len(FIRST_SUFFIX)]}-{index + 1:02d}.xolotl"
 
 
 def pack_id_of(table: list[tuple[str, int, int, int, bytes]]) -> bytes:
@@ -292,7 +293,7 @@ def undo_append(path: str, undo_dir: str) -> None:
     if len(head) != HEADER_BYTES:
         raise ValueError(f"{undo_dir}: not what append_section kept")
     magic, version, n, file_bytes, *_rest = HEADER.unpack_from(head, 0)
-    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
+    if magic not in MAGICS or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
         raise ValueError(f"{undo_dir}: not what append_section kept")
     old_sections: dict[str, tuple[int, int, bytes]] = {}
     for i in range(n):
@@ -329,7 +330,7 @@ def _read_head(path: str) -> bytes:
 
 
 class ModelFile:
-    """A pack: `path` is its file, or its part 1 (NAME-01.basalt) when it comes in parts. `sections` maps each name to
+    """A pack: `path` is its file, or its part 1 (NAME-01.xolotl) when it comes in parts. `sections` maps each name to
     (offset inside its part's file, bytes, sha256); `parts` lists the files, `part_of` the index of each section's."""
 
     def __init__(self, path: str, versions: tuple[int, ...] = (LEGACY_VERSION, VERSION), one_file: bool = False):
@@ -338,11 +339,11 @@ class ModelFile:
         label = os.path.basename(path)
         head = _read_head(path)
         magic, version, n, file_bytes, part, extra, _, pack_id = HEADER.unpack_from(head, 0)
-        if magic != MAGIC:
-            raise ValueError(f"{path}: not a .basalt model file")
+        if magic not in MAGICS:
+            raise ValueError(f"{path}: not a .xolotl model file")
         if version not in versions:
             hint = f"; upgrade it with {MIGRATION}" if version < LEGACY_VERSION else ""
-            raise ValueError(f"{path}: .basalt version {version}, this build reads versions {LEGACY_VERSION} and {VERSION}{hint}")
+            raise ValueError(f"{path}: .xolotl version {version}, this build reads versions {LEGACY_VERSION} and {VERSION}{hint}")
         if part != 0:
             raise ValueError(f"{label}: not part 1")
         if version == LEGACY_VERSION and extra:
@@ -363,7 +364,7 @@ class ModelFile:
             if os.path.getsize(where) < HEADER_BYTES:
                 raise ValueError(f"{name}: not this pack")
             h = HEADER.unpack_from(_read_head(where), 0)
-            if h[0] != MAGIC or h[1] != VERSION or h[4] != i or h[5] != extra or h[7] != pack_id or pid != pack_id \
+            if h[0] not in MAGICS or h[1] != VERSION or h[4] != i or h[5] != extra or h[7] != pack_id or pid != pack_id \
                     or h[3] != size:
                 raise ValueError(f"{name}: not this pack")
             if os.path.getsize(where) < size:
@@ -423,12 +424,12 @@ class ModelFile:
 # ---------------------------------------------------------------------------------------------------------------- parts
 
 def stem_of(path: str) -> str:
-    """The pack's name without its part number and extension: DeepSeek-V4.1-Flash-1214-01.basalt -> DeepSeek-V4.1-Flash-1214."""
+    """The pack's name without its part number and extension: DeepSeek-V4.1-Flash-1214-01.xolotl -> DeepSeek-V4.1-Flash-1214."""
     name = os.path.basename(path)
     if name.endswith(FIRST_SUFFIX):
         return name[:-len(FIRST_SUFFIX)]
-    if name.endswith(".basalt"):
-        return name[:-len(".basalt")]
+    if name.endswith(".xolotl"):
+        return name[:-len(".xolotl")]
     return name
 
 
@@ -506,7 +507,7 @@ class PartPlan:
 
     def paths(self, folder: str, stem: str) -> list[str]:
         if len(self.plan) == 1:
-            return [os.path.join(folder, stem + ".basalt")]
+            return [os.path.join(folder, stem + ".xolotl")]
         first = os.path.join(folder, stem + FIRST_SUFFIX)
         return [first] + [part_path(first, k) for k in range(1, len(self.plan))]
 
@@ -517,7 +518,7 @@ def _info_of(m: "ModelFile") -> dict[str, tuple[int, bytes]]:
 
 def resplit(src: str, out_dir: str, limit: int) -> list[str]:
     """Writes the pack at `src` (one file or part 1) as a pack of parts of at most `limit` bytes in `out_dir`, a plain
-    NAME.basalt when it fits one file. Every section arrives byte for byte and is checked against its hash on the way.
+    NAME.xolotl when it fits one file. Every section arrives byte for byte and is checked against its hash on the way.
     Nothing existing is overwritten; what a failure wrote is removed. Returns the files."""
     m = ModelFile(src)
     plan = PartPlan(_info_of(m), plan_parts([(n, v[1]) for n, v in m.sections.items()], limit,
@@ -616,7 +617,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     journal = os.path.join(folder, stem + ".split")
     head = _read_head(path)
     magic, version, n, file_bytes, part, extra, _, _pid = HEADER.unpack_from(head, 0)
-    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or part != 0:
+    if magic not in MAGICS or version not in (LEGACY_VERSION, VERSION) or part != 0:
         raise ValueError(f"{path}: not part 1 of a version {VERSION} pack")
     entries = []
     for i in range(n):

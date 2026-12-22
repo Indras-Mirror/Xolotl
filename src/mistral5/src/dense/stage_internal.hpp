@@ -4,7 +4,7 @@
 
 #include "internal.hpp"
 
-#include "basalt/core/staged_copy.hpp"
+#include "xolotl/core/staged_copy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 // A chunk's way across: the main card's residual to page-locked memory (on m_out) and on to the stage's card (on l_in),
 // kSlots chunks in flight; the rows of the block drafter's target layers on the stage's card come back the same way.
@@ -91,4 +91,4 @@ inline int ring_tails(const BlockDrafter* bd) {
 }  // namespace stage_detail
 using namespace stage_detail;
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

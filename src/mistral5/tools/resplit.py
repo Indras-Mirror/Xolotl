@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Cut a .basalt pack into parts, or join its parts, without reconverting. Parts are NAME-01.basalt, NAME-02.basalt, ...
-(a pack that fits one file is NAME.basalt); a section is never split across files, and every section arrives byte for
+"""Cut a .xolotl pack into parts, or join its parts, without reconverting. Parts are NAME-01.xolotl, NAME-02.xolotl, ...
+(a pack that fits one file is NAME.xolotl); a section is never split across files, and every section arrives byte for
 byte.
 
   resplit.py PACK --out DIR [--max-part-gb 480]    write the parts (or the one file) of PACK into the new files in DIR
@@ -24,7 +24,7 @@ import model_file as M  # noqa: E402
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("pack", help="a .basalt file, or part 1 (NAME-01.basalt) of one")
+    ap.add_argument("pack", help="a .xolotl file, or part 1 (NAME-01.xolotl) of one")
     ap.add_argument("--out", metavar="DIR", help="a folder for the new files (they must not exist)")
     ap.add_argument("--in-place", action="store_true", help="split a one-file pack where it lies")
     ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB", help="largest part, in GB (default 480)")

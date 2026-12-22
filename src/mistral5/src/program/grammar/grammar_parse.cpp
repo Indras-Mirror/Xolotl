@@ -1,5 +1,5 @@
 // src/program/grammar/grammar_parse.cpp - the GBNF parser: rule checks (nullable rules, recursion cycles) and Grammar::make, parse and from_rules.
-#include "basalt/program/grammar/grammar.hpp"
+#include "xolotl/program/grammar/grammar.hpp"
 
 #include "grammar_internal.hpp"
 
@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 namespace {
 
@@ -585,4 +585,4 @@ std::shared_ptr<const Grammar> Grammar::from_rules(const std::vector<std::vector
     return make(rules, {}, root);
 }
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

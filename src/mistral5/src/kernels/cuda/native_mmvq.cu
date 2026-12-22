@@ -23,14 +23,14 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/bf16_gemv.hpp"
-#include "basalt/kernels/dp4a.hpp"
-#include "basalt/kernels/packed_byte.hpp"
-#include "basalt/kernels/q8_1_finite.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
+#include "xolotl/kernels/bf16_bits.hpp"
+#include "xolotl/kernels/bf16_gemv.hpp"
+#include "xolotl/kernels/dp4a.hpp"
+#include "xolotl/kernels/packed_byte.hpp"
+#include "xolotl/kernels/q8_1_finite.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/pdl.hpp"
 #include "native_mmvq_wide.hpp"
 
 #include <cuda_fp16.h>
@@ -58,7 +58,7 @@
 #include "native_mmvq_iq4xs_mma.cuh"
 #include "native_mmvq_q80_mma.cuh"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
@@ -450,11 +450,11 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
     launch_check();
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels
 
 #include "native_mmvq_planes.cuh"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 void native_q8_planes_mmvq(const void* planes, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                            void* stream, float softcap) {
@@ -753,4 +753,4 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 
 
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

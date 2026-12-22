@@ -11,7 +11,7 @@ from serve.handler_body import BadBody
 
 
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
-# What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
+# What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "xolotl"
 CAPABILITIES = ["answer_now", "logprobs", "documents"]
 
 
@@ -50,9 +50,9 @@ def page_routes(router, shared):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
             if version:
-                props["build_info"] = "basalt " + str(version)
+                props["build_info"] = "xolotl " + str(version)
             # "video" only where a video can be read: image input on, a model that reads video, FFmpeg found
-            props["basalt"] = {"version": str(version) if version else None,
+            props["xolotl"] = {"version": str(version) if version else None,
                                "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])}
             self._json(200, props)
 

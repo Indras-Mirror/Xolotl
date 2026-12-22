@@ -4,8 +4,8 @@
 
 #include "dense_ops_common.cuh"
 
-#include "basalt/kernels/kv_fp4.cuh"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/kv_fp4.cuh"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -13,7 +13,7 @@
 
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, float* __restrict__ out,
@@ -100,4 +100,4 @@ __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restric
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -9,8 +9,8 @@ const BTLock = (function () {
   const LOCK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   let host = null, onKey = null, shown = false, refused = false, resize = 0, typed = null;
-  const key = () => { if (typed !== null) return typed; try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
-  const keep = k => { typed = k; try { sessionStorage.setItem("basalt.key", k); } catch (_) { /* private mode: kept for this page only */ } };
+  const key = () => { if (typed !== null) return typed; try { return sessionStorage.getItem("xolotl.key") || ""; } catch (_) { return ""; } };
+  const keep = k => { typed = k; try { sessionStorage.setItem("xolotl.key", k); } catch (_) { /* private mode: kept for this page only */ } };
 
   // what the panel holds besides its words: the typed key, whether it shows, and where the focus is
   function build(saved) {

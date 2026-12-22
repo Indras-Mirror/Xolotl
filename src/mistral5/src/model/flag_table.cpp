@@ -1,7 +1,7 @@
 // src/model/flag_table.cpp - finds a flag's row and reads its value as the row says.
-#include "basalt/model/flag_table.hpp"
+#include "xolotl/model/flag_table.hpp"
 
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -9,19 +9,19 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace basalt::model {
+namespace xolotl::model {
 namespace {
 
 // Each list reads flag_table.inc with the macros of the rows it wants filled in.
 constexpr FlagRow kRows[] = {
-#define BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area) \
+#define XOLOTL_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area) \
     {Flag::id, name, FlagKind::kind, common, eq, models, min_models, min, choices, error, area},
-#define BASALT_FLAG_SHORT(...)
-#define BASALT_FLAG_COMMAND(...)
-#include "basalt/model/flag_table.inc"
-#undef BASALT_FLAG
-#undef BASALT_FLAG_SHORT
-#undef BASALT_FLAG_COMMAND
+#define XOLOTL_FLAG_SHORT(...)
+#define XOLOTL_FLAG_COMMAND(...)
+#include "xolotl/model/flag_table.inc"
+#undef XOLOTL_FLAG
+#undef XOLOTL_FLAG_SHORT
+#undef XOLOTL_FLAG_COMMAND
 };
 
 struct Name {
@@ -30,30 +30,30 @@ struct Name {
     bool command;
 };
 constexpr Name kNames[] = {   // every flag, in the order of the enum
-#define BASALT_FLAG(id, name, ...) {Flag::id, name, false},
-#define BASALT_FLAG_SHORT(...)
-#define BASALT_FLAG_COMMAND(id, name) {Flag::id, name, true},
-#include "basalt/model/flag_table.inc"
-#undef BASALT_FLAG
-#undef BASALT_FLAG_SHORT
-#undef BASALT_FLAG_COMMAND
+#define XOLOTL_FLAG(id, name, ...) {Flag::id, name, false},
+#define XOLOTL_FLAG_SHORT(...)
+#define XOLOTL_FLAG_COMMAND(id, name) {Flag::id, name, true},
+#include "xolotl/model/flag_table.inc"
+#undef XOLOTL_FLAG
+#undef XOLOTL_FLAG_SHORT
+#undef XOLOTL_FLAG_COMMAND
 };
 
 constexpr Name kShort[] = {
-#define BASALT_FLAG(...)
-#define BASALT_FLAG_SHORT(text, id) {Flag::id, text, false},
-#define BASALT_FLAG_COMMAND(...)
-#include "basalt/model/flag_table.inc"
-#undef BASALT_FLAG
-#undef BASALT_FLAG_SHORT
-#undef BASALT_FLAG_COMMAND
+#define XOLOTL_FLAG(...)
+#define XOLOTL_FLAG_SHORT(text, id) {Flag::id, text, false},
+#define XOLOTL_FLAG_COMMAND(...)
+#include "xolotl/model/flag_table.inc"
+#undef XOLOTL_FLAG
+#undef XOLOTL_FLAG_SHORT
+#undef XOLOTL_FLAG_COMMAND
 };
 
-/// The bit of a model in a row's masks: its place in BASALT_KNOWN_MODELS, the comma list of every model Basalt ships
+/// The bit of a model in a row's masks: its place in XOLOTL_KNOWN_MODELS, the comma list of every model Xolotl ships
 /// (cmake/models.cmake; the rows are written for that order, which cmake/flag_table.cmake checks). 0 for another name.
 uint32_t model_bit(const char* arch, size_t n) {
     uint32_t bit = 1;
-    for (const char* p = BASALT_KNOWN_MODELS; *p != '\0'; bit <<= 1) {
+    for (const char* p = XOLOTL_KNOWN_MODELS; *p != '\0'; bit <<= 1) {
         const char* end = std::strchr(p, ',');
         const size_t len = end != nullptr ? (size_t) (end - p) : std::strlen(p);
         if (len == n && std::strncmp(p, arch, n) == 0) return bit;
@@ -112,7 +112,7 @@ bool read_number(const char* name, const char* text, FlagKind kind, FlagValue& v
             value.real = real;
             return true;
         }
-        basalt::log::error("basalt", "%s needs a finite number", name);
+        xolotl::log::error("xolotl", "%s needs a finite number", name);
         code = 2;
         return false;
     }
@@ -130,7 +130,7 @@ bool read_number(const char* name, const char* text, FlagKind kind, FlagValue& v
         value.number = number;
     }
     if (ok) return true;
-    basalt::log::error("basalt", "%s needs an integer within range", name);
+    xolotl::log::error("xolotl", "%s needs an integer within range", name);
     code = 2;
     return false;
 }
@@ -162,7 +162,7 @@ bool read_flag(const FlagRow& row, const char* arch, FlagArgs& args, FlagValue& 
         const auto result = std::from_chars(value.text, end, number);
         const int64_t limit = row.kind == FlagKind::CountI32 ? INT32_MAX : INT64_MAX / (1024 * 1024);
         if (result.ec != std::errc{} || result.ptr != end || number < 0 || number > limit) {
-            basalt::log::error("basalt", "%s needs a nonnegative integer within range", row.name);
+            xolotl::log::error("xolotl", "%s needs a nonnegative integer within range", row.name);
             code = 2;
             return false;
         }
@@ -174,7 +174,7 @@ bool read_flag(const FlagRow& row, const char* arch, FlagArgs& args, FlagValue& 
         if (is_choice(row, value.text)) return true;
         std::string text = row.error;
         if (const size_t at = text.find("{value}"); at != std::string::npos) text.replace(at, 7, value.text);
-        basalt::log::error(row.area, "%s", text.c_str());
+        xolotl::log::error(row.area, "%s", text.c_str());
         code = 2;
         return false;
     }
@@ -184,7 +184,7 @@ bool read_flag(const FlagRow& row, const char* arch, FlagArgs& args, FlagValue& 
 
 std::vector<const char*> built_flag_names() {
     uint32_t built = 0;
-    const char* list = BASALT_BUILT_MODELS;   // a comma list (cmake/models.cmake)
+    const char* list = XOLOTL_BUILT_MODELS;   // a comma list (cmake/models.cmake)
     for (const char* p = list; *p != '\0';) {
         const char* end = std::strchr(p, ',');
         const size_t len = end != nullptr ? (size_t) (end - p) : std::strlen(p);
@@ -200,4 +200,4 @@ std::vector<const char*> built_flag_names() {
     return names;
 }
 
-}  // namespace basalt::model
+}  // namespace xolotl::model

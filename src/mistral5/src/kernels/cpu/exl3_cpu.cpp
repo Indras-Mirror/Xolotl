@@ -1,4 +1,4 @@
-// src/kernels/cpu/exl3_cpu.cpp - see include/basalt/kernels/cpu/exl3_cpu.hpp: the scalar reference decoder and
+// src/kernels/cpu/exl3_cpu.cpp - see include/xolotl/kernels/cpu/exl3_cpu.hpp: the scalar reference decoder and
 // kernel, the activation transform and the run-time ISA choice.  Compiled for the baseline x86-64 (no AVX), so
 // everything here runs on any CPU; the AVX2 kernel, which AVX-512 CPUs also run, is in its own translation unit.
 //
@@ -11,12 +11,12 @@
 //   inner_r = fma(acc[r], k_inv, off),  off = (1534 k_inv + k_bias) * sum_b d[b] * sum_k q[k]
 //   y       = H (inner) * svh, in float
 // The weight is the codebook's affine form before its rounding to fp16 (within 2^-10 of the fp16 value).
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/cpu/swiglu.hpp"
-#include "basalt/kernels/f16_bits.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
+#include "xolotl/kernels/cpu/swiglu.hpp"
+#include "xolotl/kernels/f16_bits.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +24,7 @@
 #include <cstring>
 #include <memory>
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 namespace {
 
 constexpr int kRowOf4[4] = {0, 1, 8, 9};
@@ -264,7 +264,7 @@ void exl3_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act*
     const int k2 = exl3_k2(type);
     // caller bugs: a type or an ISA this CPU does not have, or a shape the kernels do not take
     if (k2 == 0 || !exl3_isa_ok(isa) || nt > kExl3MaxTokens || n_in > kExl3MaxN || n_in % kExl3Had || (r0 | r1) % 16) {
-        basalt::log::error("basalt", "exl3_rows: type %d, isa %d, %d tokens, n_in %d, rows [%d, %d) are not supported", type,
+        xolotl::log::error("xolotl", "exl3_rows: type %d, isa %d, %d tokens, n_in %d, rows [%d, %d) are not supported", type,
                            (int) isa, nt, n_in, r0, r1);
         std::abort();
     }
@@ -464,4 +464,4 @@ void exl3_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const 
         down_group(isa, f, blob, h + t0, std::min(nt - t0, kExl3MaxTokens), out + t0, r0, r1);
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

@@ -1,6 +1,6 @@
 """Does a model on several cards give the greedy tokens it gives on one card (or with both stages on one GPU)?
 
-    python3 tools/gpu_identity.py ENGINE --model FILE.basalt --mode-flags "--gpu 0,1 --gpu-mode peer"
+    python3 tools/gpu_identity.py ENGINE --model FILE.xolotl --mode-flags "--gpu 0,1 --gpu-mode peer"
         [--ref-flags "--gpu 0"] [--ref-engine BIN] [--prompts conv,struct,prose,prefill] [--tokens N] [--fixtures DIR]
         [--logits] [-- COMMON ENGINE ARGS...]   (Flash-Next: -- --adapt-swaps 0 --peer-adapt-swaps 0)
 

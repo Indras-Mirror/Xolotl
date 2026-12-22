@@ -29,10 +29,10 @@
 
 #include "native_mmvq_single.cuh"
 
-#include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/dp4a.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/q8_1_finite.hpp"
+#include "xolotl/kernels/bf16_bits.hpp"
+#include "xolotl/kernels/dp4a.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -40,7 +40,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
@@ -222,4 +222,4 @@ __global__ void shexp_q6k_down_kernel(const float* __restrict__ gate, const floa
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

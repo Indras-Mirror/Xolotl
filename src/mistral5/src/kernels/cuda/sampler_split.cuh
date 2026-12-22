@@ -4,13 +4,13 @@
 
 #include "sampler_tail.cuh"
 
-#include "basalt/kernels/sampler.hpp"
+#include "xolotl/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 __global__ void __launch_bounds__(1024)
@@ -363,4 +363,4 @@ sampler_fused_kernel(const float* __restrict__ logits, int n_vocab, const int* _
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -1,7 +1,7 @@
 // src/prefill/i8_gemm_ada.cuh - Ada (sm_89) segmented INT8 m16n8k32 GEMM fallback for prefill/i8_gemm.cu.
 #pragma once
 
-namespace basalt::prefill::i8 {
+namespace xolotl::prefill::i8 {
 namespace {
 
 constexpr int kAdaBt = 64, kAdaBr = 128, kAdaBk = 64, kAdaSt = 2;
@@ -95,12 +95,12 @@ __global__ void __launch_bounds__(kAdaNt) gemm_ada_kernel(const __grid_constant_
         if constexpr (Planes) {
             for (int it = tid; it < kAdaBr * 4; it += kAdaNt) {
                 const int row = it >> 2, j = it & 3;
-                basalt::kernels::i8p::Block blk;
+                xolotl::kernels::i8p::Block blk;
                 blk.nib = *reinterpret_cast<const uint4*>(ws + ada_sw<true>(row, 16 * j));
                 blk.top = *reinterpret_cast<const uint2*>(ws + ada_sw<true>(row, 64 + 8 * j));
                 blk.low = *reinterpret_cast<const uint2*>(ws + ada_sw<true>(row, 96 + 8 * j));
                 uint32_t q[8];
-                basalt::kernels::i8p::codes(blk, q);
+                xolotl::kernels::i8p::codes(blk, q);
                 __syncwarp();
                 *reinterpret_cast<uint4*>(ws + ada_sw<true>(row, 32 * j)) = make_uint4(q[0], q[1], q[2], q[3]);
                 *reinterpret_cast<uint4*>(ws + ada_sw<true>(row, 32 * j + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
@@ -161,11 +161,11 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const bool planes = seg[0].planes;
     for (int i = 1; i < nseg; ++i)
         if (seg[i].planes != planes) {
-            basalt::log::error("basalt", "i8 gemm: mixed bit-plane and dense segments are unsupported on Ada");
+            xolotl::log::error("xolotl", "i8 gemm: mixed bit-plane and dense segments are unsupported on Ada");
             std::exit(1);
         }
     if (planes && w_cols % 128 != 0) {
-        basalt::log::error("basalt", "i8 gemm: bit-plane columns (%lld) must be a multiple of 128", (long long) w_cols);
+        xolotl::log::error("xolotl", "i8 gemm: bit-plane columns (%lld) must be a multiple of 128", (long long) w_cols);
         std::exit(1);
     }
     int64_t rows = 0;
@@ -191,4 +191,4 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     ck("gemm");
 }
 
-}  // namespace basalt::prefill::i8
+}  // namespace xolotl::prefill::i8

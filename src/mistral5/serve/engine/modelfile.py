@@ -1,4 +1,4 @@
-"""Engine settings, tokenizer and vision inputs for a .basalt model file. Nothing is unpacked: the tokenizer is read from
+"""Engine settings, tokenizer and vision inputs for a .xolotl model file. Nothing is unpacked: the tokenizer is read from
 its sections into memory, and the vision programs open the projector inside the file themselves."""
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
 
 
 def cache_root() -> Path:
-    return Path.home() / ".cache" / "basalt"
+    return Path.home() / ".cache" / "xolotl"
 
 
 def cache_dir(mf: ModelFile) -> Path:
@@ -77,7 +77,7 @@ def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True, vision_e
     if vision_exe:
         side = Path(vision_exe).resolve()
     else:
-        side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
+        side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: xolotl-vision.exe on Windows
     if "vision/mmproj" not in mf.sections:
         raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
     if sidecar and not side.is_file():
@@ -117,7 +117,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
                       "Give the server user write access to the cache parent. In a container, check that /data is writable",
                       str(cdir)) from e
-    cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
+    cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "xolotl",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),

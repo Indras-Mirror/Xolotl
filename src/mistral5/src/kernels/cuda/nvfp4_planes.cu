@@ -1,5 +1,5 @@
-// src/kernels/cuda/nvfp4_planes.cu - see include/basalt/kernels/nvfp4_planes.hpp.
-#include "basalt/kernels/nvfp4_planes.hpp"
+// src/kernels/cuda/nvfp4_planes.cu - see include/xolotl/kernels/nvfp4_planes.hpp.
+#include "xolotl/kernels/nvfp4_planes.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -8,9 +8,9 @@
 
 #include <cstdlib>
 
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::kernels::nvfp4p {
+namespace xolotl::kernels::nvfp4p {
 namespace {
 
 // One thread per (row, 64-value block): 32 code bytes re-paired, 4 scale bytes to their tile slots.
@@ -163,21 +163,21 @@ void round_planes(V val, int64_t rows, int64_t K, void* planes, float* scale, cu
 
 void to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* stream) {
     if (!fits(rows, K)) {
-        basalt::log::error("basalt", "nvfp4 planes: a [%lld x %lld] matrix", (long long) rows, (long long) K);
+        xolotl::log::error("xolotl", "nvfp4 planes: a [%lld x %lld] matrix", (long long) rows, (long long) K);
         std::exit(1);
     }
     const int64_t n = rows * (K / 16);
     to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, rows, K, out);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "nvfp4 planes: %s", cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "nvfp4 planes: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream) {
     if (!fits(rows, K)) {
-        basalt::log::error("basalt", "nvfp4 planes: a [%lld x %lld] matrix", (long long) rows, (long long) K);
+        xolotl::log::error("xolotl", "nvfp4 planes: a [%lld x %lld] matrix", (long long) rows, (long long) K);
         std::exit(1);
     }
     const int64_t n = rows * (K / 64);
@@ -185,14 +185,14 @@ void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* 
                                                                                       (uint8_t*) blocks);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "nvfp4 planes: %s", cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "nvfp4 planes: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
 void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream) {
     if (!fits(rows, K)) {
-        basalt::log::error("basalt", "nvfp4 planes: a [%lld x %lld] matrix", (long long) rows, (long long) K);
+        xolotl::log::error("xolotl", "nvfp4 planes: a [%lld x %lld] matrix", (long long) rows, (long long) K);
         std::exit(1);
     }
     const int64_t n = rows * (K / 64);
@@ -200,14 +200,14 @@ void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void
                                                                                         (uint8_t*) planes);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "nvfp4 planes: %s", cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "nvfp4 planes: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
 void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
     if (!fits(rows, K) || K % 32 != 0) {
-        basalt::log::error("basalt", "nvfp4p::from_q8: %lld x %lld", (long long) rows, (long long) K);
+        xolotl::log::error("xolotl", "nvfp4p::from_q8: %lld x %lld", (long long) rows, (long long) K);
         std::exit(1);
     }
     round_planes(Q8Values{(const uint8_t*) q8_blocks}, rows, K, planes, scale, (cudaStream_t) stream);
@@ -215,10 +215,10 @@ void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float
 
 void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
     if (!fits(rows, K)) {
-        basalt::log::error("basalt", "nvfp4p::from_f8: %lld x %lld", (long long) rows, (long long) K);
+        xolotl::log::error("xolotl", "nvfp4p::from_f8: %lld x %lld", (long long) rows, (long long) K);
         std::exit(1);
     }
     round_planes(F8Values{(const uint8_t*) codes, row_scales}, rows, K, planes, scale, (cudaStream_t) stream);
 }
 
-}  // namespace basalt::kernels::nvfp4p
+}  // namespace xolotl::kernels::nvfp4p

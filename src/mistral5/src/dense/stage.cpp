@@ -14,17 +14,17 @@
 // Without GPU-to-GPU access every copy goes card -> page-locked RAM -> card, each on a copy stream beside the reads.
 #include "stage_internal.hpp"
 
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/staged_copy.hpp"
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/window_gemm.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/core/staged_copy.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/window_gemm.hpp"
+#include "xolotl/log.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 void StageDeleter::operator()(Stage* p) const { delete p; }
 
@@ -210,4 +210,4 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     return true;
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

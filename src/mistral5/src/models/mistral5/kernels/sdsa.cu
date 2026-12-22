@@ -1,8 +1,8 @@
-// src/models/mistral5/kernels/sdsa.cu - the sparse MQA (basalt/models/mistral5/kernels.hpp): cache rows, the FP8
+// src/models/mistral5/kernels/sdsa.cu - the sparse MQA (xolotl/models/mistral5/kernels.hpp): cache rows, the FP8
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
-#include "basalt/models/mistral5/kernels.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
+#include "xolotl/kernels/pdl.hpp"
 #include "../../../kernels/cuda/mx_mma.cuh"
 #include "sdsa_attend.cuh"
 #include "sdsa_topk.cuh"
@@ -15,10 +15,10 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
-namespace bk = basalt::kernels;
+namespace bk = xolotl::kernels;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -154,7 +154,7 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
     idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, qf, qw);
 }
 
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -744,4 +744,4 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
                              static_cast<bk::Q81Fm*>(out_q8), stream, row_kv);
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

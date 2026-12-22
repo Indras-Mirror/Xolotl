@@ -4,18 +4,18 @@
 
 #include "iq_kernels_multi.cuh"
 
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
@@ -371,4 +371,4 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

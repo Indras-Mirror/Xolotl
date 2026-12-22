@@ -1,7 +1,7 @@
 // src/vision/cpu_pool.cpp - persistent worker pool for the CPU vision path.
 #include "cpu_pool.hpp"
 
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +14,7 @@
 #include <mutex>
 #include <thread>
 
-namespace basalt::vision {
+namespace xolotl::vision {
 
 namespace {
 
@@ -108,7 +108,7 @@ public:
         int spins = 0;
         while (remaining_.load(std::memory_order_acquire) != 0) {
             if (spins < kCallerPauseSpins) {
-                basalt::platform::cpu_relax();
+                xolotl::platform::cpu_relax();
                 ++spins;
             } else {
                 std::this_thread::yield();
@@ -140,7 +140,7 @@ private:
             if (cur == seen) {
                 if (stop_.load(std::memory_order_acquire)) return;
                 for (int s = 0; s < kWorkerPauseSpins; ++s) {
-                    basalt::platform::cpu_relax();
+                    xolotl::platform::cpu_relax();
                     cur = slot.work_epoch.load(std::memory_order_acquire);
                     if (cur != seen || stop_.load(std::memory_order_acquire)) break;
                 }
@@ -212,4 +212,4 @@ void vision_parallel_for_raw(int units, int threads, void (*thunk)(void*, int, i
     get_pool().run(units, n, thunk, ctx);
 }
 
-}  // namespace basalt::vision
+}  // namespace xolotl::vision

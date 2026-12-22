@@ -4,11 +4,11 @@
 
 #include "iq_kernels_vecdot.cuh"
 
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/cpu/native_expert.hpp"
-#include "basalt/kernels/mxfp4_scale.hpp"
-#include "basalt/kernels/packed_byte.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/cpu/native_expert.hpp"
+#include "xolotl/kernels/mxfp4_scale.hpp"
+#include "xolotl/kernels/packed_byte.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -16,11 +16,11 @@
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---------------------------------------------------------------- the formats
@@ -821,4 +821,4 @@ template<> struct Split<46> {   // MXFP8: decode 8 E4M3 codes to fp32 once; appl
 };
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

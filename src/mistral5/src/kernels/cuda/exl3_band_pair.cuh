@@ -6,7 +6,7 @@
 
 #include "exl3_rows.cuh"
 
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -14,7 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
@@ -444,4 +444,4 @@ exl3_pair_bands_v8_kernel(PairV8Args a) {
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

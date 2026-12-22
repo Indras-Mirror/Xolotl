@@ -1,10 +1,10 @@
 // Mistral 5 adapter: registers the architecture, validates and describes the file from its `mistral5.*` metadata, and
 // loads the pack into a Mistral5Model.
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/kernels/window_segs.hpp"
-#include "basalt/model/flag_table.hpp"
-#include "basalt/model/flags.hpp"
-#include "basalt/program/options.hpp"
+#include "xolotl/artifact/gguf_reader.hpp"
+#include "xolotl/kernels/window_segs.hpp"
+#include "xolotl/model/flag_table.hpp"
+#include "xolotl/model/flags.hpp"
+#include "xolotl/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
 
@@ -12,7 +12,7 @@
 
 #include <algorithm>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
 // The release's Tekken expression: the cased letter runs without contractions, the digits in groups of three from the
@@ -67,7 +67,7 @@ public:
     }
     // one card, or the experts' blocks of layers on up to kMaxSecondCards peer cards
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0, true}; }   // peer_ada: an older peer in a -DPEER_ADA / -DPEER_AMPERE build
-    int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window; a round of more rows runs several windows
+    int max_slots() const override { return xolotl::kernels::kWindowSegsMax; }   // segments of one batch window; a round of more rows runs several windows
     // every slot's cells and state come from the model's KV pool (session_state.cpp)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
@@ -82,7 +82,7 @@ public:
         return true;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "xolotl mistral5")) return code;
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
         return std::nullopt;
@@ -95,4 +95,4 @@ public:
 
 std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(); }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

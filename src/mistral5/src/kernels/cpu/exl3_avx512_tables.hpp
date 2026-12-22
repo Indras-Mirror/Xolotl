@@ -1,6 +1,6 @@
 // src/kernels/cpu/exl3_avx512_tables.hpp - the AVX-512 state tables shared by the EXL3 mul1 rows (exl3_avx512.cpp) and
 // the STQ-Trellis PAIR1 rows (stq_pair_avx512.cpp).  Internal: not installed, and compiled only into AVX-512
-// translation units.  Included inside the anonymous namespace of `basalt::kernels::cpu::exl3_detail`; the includer
+// translation units.  Included inside the anonymous namespace of `xolotl::kernels::cpu::exl3_detail`; the includer
 // provides exl3_cpu.hpp and <immintrin.h>.
 //
 // The AVX2 tables' windows, both halves of a chunk in one 64-byte vector: low 256 bits = half 0, high 256 bits = half 1.
@@ -66,7 +66,7 @@ inline Tables512 make_tables512(int bytes, int rate, int den) {
         for (int u = 0; u < 32; u += t.share) ok = ok && place(u, t.share, false);
         if (ok) break;
         if (t.share == 1) {
-            basalt::log::error("basalt", "exl3 avx512 tables: no window fits rate %d / %d", rate, den);
+            xolotl::log::error("xolotl", "exl3 avx512 tables: no window fits rate %d / %d", rate, den);
             std::abort();
         }
     }

@@ -1,5 +1,5 @@
-// src/vision/video.cpp - see basalt/vision/video.hpp.
-#include "basalt/vision/video.hpp"
+// src/vision/video.cpp - see xolotl/vision/video.hpp.
+#include "xolotl/vision/video.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -17,9 +17,9 @@
 #include <sstream>
 #include <thread>
 
-#include "basalt/vision/ffmpeg_api.hpp"
+#include "xolotl/vision/ffmpeg_api.hpp"
 
-namespace basalt::vision {
+namespace xolotl::vision {
 
 namespace {
 // What NVDEC takes for frames of `px` pixels: its surfaces (the reference frames and the output pool, about 40 frames
@@ -634,4 +634,4 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
 
 }  // namespace
 
-}  // namespace basalt::vision
+}  // namespace xolotl::vision

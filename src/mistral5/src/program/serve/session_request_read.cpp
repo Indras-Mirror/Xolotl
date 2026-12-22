@@ -2,7 +2,7 @@
 // the read of its windows.
 #include "session_runtime.hpp"
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
 // cannot back, or one while running slots wait for room, answers BWAIT: the server keeps the request queued until a slot
@@ -12,29 +12,29 @@ Flow SessionRequest::admit_room() {
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
-    basalt::model::Result r;
+    xolotl::model::Result r;
     mark_first_phase(FirstTokenTiming::Other);
-    if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
+    if (batch && rt_.pool_waiting() > 0) r = {xolotl::model::Status::Refused, "running slots wait for room"};
     else r = rt_.pool_back(b, want, b != 0);
-    if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
+    if (batch && r.status == xolotl::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;
         return Flow::proceed;
     }
-    if (r.status != basalt::model::Status::Refused) {
+    if (r.status != xolotl::model::Status::Refused) {
         std::printf("ERR %s\n", r.message.c_str());
         return Flow::error;
     }
     // nothing runs that could give room back and the idle conversations are out: the pool can never hold this prompt
     if (batch && rt_.batch_running()) {
-        basalt::log::info("basalt serve", "KV pool: a request of %lld tokens waits for slot %d (%s)", (long long) n, b, r.message.c_str());
+        xolotl::log::info("xolotl serve", "KV pool: a request of %lld tokens waits for slot %d (%s)", (long long) n, b, r.message.c_str());
         std::printf("BWAIT %d\n", b);
         runtime_.admit_slot = -1;
     } else {
         // the request's own size against this start's memory: a coded ERR, which the server answers as a prompt over
         // the context (a 400), with the pool's reason
-        basalt::protocol::emit_text(basalt::protocol::context_kv_room_line((long long) n, r.message));
+        xolotl::protocol::emit_text(xolotl::protocol::context_kv_room_line((long long) n, r.message));
     }
     return Flow::next;
 }
@@ -46,7 +46,7 @@ Flow SessionRequest::prepare_image() {
     if (!geni) return Flow::proceed;
     std::string bad;
     if (n <= 0) bad = "empty prompt";
-    std::FILE* ef = bad.empty() ? basalt::platform::open_file_utf8(emb_path, "rb") : nullptr;
+    std::FILE* ef = bad.empty() ? xolotl::platform::open_file_utf8(emb_path, "rb") : nullptr;
     if (bad.empty() && ef == nullptr) bad = "cannot open " + emb_path;
     bool manifest = false;
     if (ef != nullptr) {
@@ -177,7 +177,7 @@ Flow SessionRequest::read_to(int64_t to) {
         yielded_at = at;
         yielded_slot = yield_slot;
         cancelled = true;
-        basalt::log::info("basalt batch", "the prompt read gives way at %lld of %lld tokens; slot %d holds it",
+        xolotl::log::info("xolotl batch", "the prompt read gives way at %lld of %lld tokens; slot %d holds it",
                           (long long) at, (long long) n, yielded_slot);
         return Flow::quit;
     };
@@ -199,17 +199,17 @@ Flow SessionRequest::read_to(int64_t to) {
                                     (!cap_span || blocks_[next_block_].at - at < mixed_target);
         bool image = !coalesce_mixed && next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         after_image = image;
-        basalt::model::Result r;
+        xolotl::model::Result r;
         // Every span reports from its own start, even when the model reuses a prompt workspace.
-        basalt::model::PrefillRequest pr;
+        xolotl::model::PrefillRequest pr;
         const int64_t base = at;
         pr.progress = [this, base](int k) {
             runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
             progress_line("PP", base + k);
-            basalt::core::progress_beat();
+            xolotl::core::progress_beat();
         };
         pr.live = [this, base](int k) {
-            basalt::core::progress_beat();
+            xolotl::core::progress_beat();
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             if (ms - live_ms_ < 500.0 && ms >= live_ms_) return;
             live_ms_ = ms;
@@ -217,7 +217,7 @@ Flow SessionRequest::read_to(int64_t to) {
         };
         pr.stop = [this] { return runtime_.halted(); };
         if (coalesce_mixed) {
-            std::vector<basalt::model::PrefillImageSpan> spans;
+            std::vector<xolotl::model::PrefillImageSpan> spans;
             int64_t last_img_end = at;
             while (next_block_ < blocks_.size()) {
                 const Block& b = blocks_[next_block_];
@@ -251,7 +251,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.n_images = (int) spans.size();
             pr.others = rt_.batch_running();
             {
-                const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                const xolotl::core::trace::Scope cs(xolotl::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
                 r = rt_.session().prefill_chunk(pr);
                 mark_first_phase(FirstTokenTiming::Read);
@@ -289,7 +289,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 pr.next_tokens = ids32.data() + end;
                 pr.next_n = gs.next_n;
             }
-            basalt::model::PrefillYield give_way;
+            xolotl::model::PrefillYield give_way;
             pr.chunk_rows = (int) resumed_chunk;
             if (can_yield) {
                 give_way.requested = [&](int read, int chunk_rows) {
@@ -305,7 +305,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.others = rt_.batch_running();
             bool failed = false;
             {
-                const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                const xolotl::core::trace::Scope cs(xolotl::core::trace::Site::prefill_chunk);
                 mark_first_phase(FirstTokenTiming::Other);
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
                 mark_first_phase(FirstTokenTiming::Read);
@@ -335,28 +335,28 @@ Flow SessionRequest::read_to(int64_t to) {
                 }
             }
         }
-        if (r.status == basalt::model::Status::Refused) {   // no room for this prompt: the engine serves on
+        if (r.status == xolotl::model::Status::Refused) {   // no room for this prompt: the engine serves on
             rt_.session().end_prompt();
             // beside running slots the room comes back when one ends: the admission waits for it (BWAIT, as admit_room's)
             if (runtime_.admit_slot >= 0 && rt_.batch_running()) {
-                basalt::log::info("basalt serve", "a request of %lld tokens waits for room at %lld (%s)", (long long) n,
+                xolotl::log::info("xolotl serve", "a request of %lld tokens waits for room at %lld (%s)", (long long) n,
                                   (long long) at, r.message.c_str());
                 std::printf("BWAIT %d\n", runtime_.admit_slot);
                 runtime_.admit_slot = -1;
                 return Flow::next;
             }
-            basalt::log::warn("basalt serve", "%s", r.message.c_str());
+            xolotl::log::warn("xolotl serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
         }
         if (!r.ok()) {
-            basalt::log::error("basalt serve", "%s", r.message.c_str());
+            xolotl::log::error("xolotl serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
         }
         if (runtime_.halted()) {
             // STOP, EOF and critical RAM are otherwise silent: say which one ended the read
-            basalt::log::info("basalt serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
+            xolotl::log::info("xolotl serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
                               (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stopped());
             cancelled = true;
             return Flow::quit;
@@ -382,9 +382,9 @@ Flow SessionRequest::read_to(int64_t to) {
 // the model's prompt stream, at the lowest priority) while this thread runs the slots' windows (at the greatest), so the
 // slots go on decoding and the chunk takes what the card has left. The chunk and the windows share no scratch and no
 // session, so every row's bits are those of the same work run alone. `failed`: a window failed (its ERR is out).
-basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest& pr, bool& failed) {
-    basalt::model::ModelSession& ses = rt_.session();
-    basalt::model::PrefillRequest req = pr;
+xolotl::model::Result SessionRequest::read_beside(xolotl::model::PrefillRequest& pr, bool& failed) {
+    xolotl::model::ModelSession& ses = rt_.session();
+    xolotl::model::PrefillRequest req = pr;
     std::atomic<int64_t> reached{-1};
     const int64_t base = pr.pos;
     req.progress = [&reached, base](int k) { reached.store(base + k); };
@@ -392,31 +392,31 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     req.stop = nullptr;
     req.beside = true;
     std::atomic<bool> done{false};
-    basalt::model::Result res;
+    xolotl::model::Result res;
     std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
         res = ses.prefill_chunk(req);
         done.store(true, std::memory_order_release);
     });
-    basalt::model::batch_capture_held().store(true);
+    xolotl::model::batch_capture_held().store(true);
     struct Release {
-        ~Release() { basalt::model::batch_capture_held().store(false); }
+        ~Release() { xolotl::model::batch_capture_held().store(false); }
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
-    auto& credit = basalt::model::beside_credit();
-    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
-    basalt::model::beside_waiting().store(false);
+    auto& credit = xolotl::model::beside_credit();
+    credit.store(xolotl::model::step_tokens(rt_.last_round_rows));
+    xolotl::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
-            if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
-                credit.load(std::memory_order_acquire) > basalt::model::step_tokens(rt_.last_round_rows) / 4) {
+            if (!xolotl::model::beside_waiting().load(std::memory_order_acquire) &&
+                credit.load(std::memory_order_acquire) > xolotl::model::step_tokens(rt_.last_round_rows) / 4) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
             if (!rt_.next_batch_window()) failed = true;
-            credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
-            basalt::core::progress_beat();
+            credit.fetch_add(xolotl::model::step_tokens(rt_.last_round_rows));
+            xolotl::core::progress_beat();
         } else {
             credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
             std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -467,17 +467,17 @@ bool SessionRequest::yield_admission() {
     yielded_slot = b;
     cancelled = true;
     rt_.session().end_prompt();
-    basalt::log::info("basalt serve", "slot %d's read gives way at %lld of %lld tokens", b, (long long) at, (long long) n);
+    xolotl::log::info("xolotl serve", "slot %d's read gives way at %lld of %lld tokens", b, (long long) at, (long long) n);
     return true;
 }
 
 Flow SessionRequest::complete_begin() {
-    if (!basalt::core::diagnostics().decode_timing || windows == 0) return Flow::proceed;
-    using Host = basalt::core::DecodeHostTiming;
+    if (!xolotl::core::diagnostics().decode_timing || windows == 0) return Flow::proceed;
+    using Host = xolotl::core::DecodeHostTiming;
     const double w = (double) windows;
     const double emit = host_timing_.ms[Host::kEmit];
     const double draft = std::max(0.0, timing_commit_draft_emit_ - timing_commit_ - emit);
-    basalt::log::info("basalt decode timing",
+    xolotl::log::info("xolotl decode timing",
                       "%lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window: verify %.2f, commit/emit %.2f, draft %.2f",
                       (long long) windows, timing_rows_ / w, produced_n / w, decode_ms / w,
                       timing_verify_ / w, (timing_commit_ + emit) / w, draft / w);
@@ -488,7 +488,7 @@ Flow SessionRequest::complete_begin() {
         std::snprintf(b, sizeof b, "%s%s %.3f", i == 0 ? "" : ", ", Host::names[i], host_timing_.ms[i] / w);
         phases += b;
     }
-    basalt::log::info("basalt decode host", "ms/window: %s; adapt thread %.3f; swaps copied %.1f MiB in, %.1f MiB out",
+    xolotl::log::info("xolotl decode host", "ms/window: %s; adapt thread %.3f; swaps copied %.1f MiB in, %.1f MiB out",
                       phases.c_str(), (double) (adapt.worker_ns - adapt0_.worker_ns) / (w * 1e6),
                       (double) (adapt.in_bytes - adapt0_.in_bytes) / 1048576.0,
                       (double) (adapt.out_bytes - adapt0_.out_bytes) / 1048576.0);
@@ -499,7 +499,7 @@ Flow SessionRequest::complete_begin() {
 // same prompt (BSlot::pend), so the cells are the same either way.
 Flow SessionRequest::read_windows(int64_t to, int fw) {
     int32_t pick = 0;
-    basalt::model::ModelSession* s = &rt_.session();
+    xolotl::model::ModelSession* s = &rt_.session();
     // Return any open prompt-path cache loan before running verifier windows (mirrors slot_read's read_window path),
     // so folded prompt tail tokens run with the full resident expert cache instead of spilling to the doorbell graph.
     mark_first_phase(FirstTokenTiming::Other);
@@ -507,19 +507,19 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
     mark_first_phase(FirstTokenTiming::PromptEnd);
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
-        basalt::model::DecodeRequest d;
+        xolotl::model::DecodeRequest d;
         d.tokens = ids32.data() + at;
         d.n_tokens = keep;
         d.pos = at;
         d.next_token = &pick;
         mark_first_phase(FirstTokenTiming::Other);
-        basalt::model::Result r = s->decode_window(d);
+        xolotl::model::Result r = s->decode_window(d);
         mark_first_phase(FirstTokenTiming::Windows);
         if (first_token_timing) ++first_token_timing->windows;
         if (r.ok()) r = s->decode_kept(&s, &keep, 1);
         mark_first_phase(FirstTokenTiming::Commit);
         if (!r.ok()) {
-            basalt::log::error("basalt serve", "%s", r.message.c_str());
+            xolotl::log::error("xolotl serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
         }
@@ -531,4 +531,4 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
     return Flow::proceed;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

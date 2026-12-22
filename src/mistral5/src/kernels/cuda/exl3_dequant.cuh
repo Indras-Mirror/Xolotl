@@ -2,7 +2,7 @@
 // original basis as fp16, and the shared-memory setup of its launches.
 // The trellis layout, the mul1 codebook and the tile order are ExLlamaV3's (exllamav3_ext/quant, commit
 // bd1f519172406a9560bd5c90e61000691bb69a07; MIT, Copyright (c) 2025 Turboderp, see THIRD_PARTY_LICENSES).  The
-// kernels are Basalt's own.
+// kernels are Xolotl's own.
 #pragma once
 
 #include "exl3_rows.cuh"
@@ -14,7 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // One 128 x 128 block (input block kb, output block nb) of matrix M in the original basis: all the tile's 128 rows in
@@ -175,4 +175,4 @@ void set_smem() {
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

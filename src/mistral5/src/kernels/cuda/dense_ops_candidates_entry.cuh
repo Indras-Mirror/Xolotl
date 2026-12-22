@@ -4,9 +4,9 @@
 
 #include "dense_ops_candidates.cuh"
 
-#include "basalt/kernels/dense_ops.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/dense_ops.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/log.hpp"
 #include "philox.cuh"
 
 #include <cuda_runtime.h>
@@ -16,14 +16,14 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
                     void* stream, const float* u_scale, const float* c_scale, float* pairs, const SelectorRows& sel) {
     if (n <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
-        basalt::log::error("basalt", "candidate_path: %d candidates of rank %d", top, rank);
+        xolotl::log::error("xolotl", "candidate_path: %d candidates of rank %d", top, rank);
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
@@ -47,7 +47,7 @@ void candidate_path_slots(const float* lp_rows, int stride, int top, const float
                           const SelectorRows& sel, const CandidateDraw* draws) {
     if (n <= 0 || nslots <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
-        basalt::log::error("basalt", "candidate_path_slots: %d candidates of rank %d", top, rank);
+        xolotl::log::error("xolotl", "candidate_path_slots: %d candidates of rank %d", top, rank);
         std::exit(1);
     }
     candidate_path_kernel<<<nslots, rank, 0, (cudaStream_t) stream>>>(
@@ -368,7 +368,7 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
                     const float* u_scale, const float* c_scale, float* pairs) {
     if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
-        basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
+        xolotl::log::error("xolotl", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
@@ -620,4 +620,4 @@ void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree
     check("tree_verify_sample");
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

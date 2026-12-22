@@ -4,24 +4,24 @@
 
 #include "internal.hpp"
 
-#include "basalt/kernels/gdn_prompt.hpp"
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/logprobs.hpp"
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/kernels/moe_ffn.hpp"
-#include "basalt/prefill/moe_fp4.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/nvfp4_planes.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/window_gemm.hpp"
-#include "basalt/prefill/fp4_dense.hpp"
-#include "basalt/prefill/fp8_gemm.hpp"
-#include "basalt/spec/dflash2_block.hpp"
+#include "xolotl/kernels/gdn_prompt.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/logprobs.hpp"
+#include "xolotl/kernels/expert_plan.hpp"
+#include "xolotl/kernels/moe_ffn.hpp"
+#include "xolotl/prefill/moe_fp4.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
+#include "xolotl/kernels/nvfp4_planes.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/kernels/window_gemm.hpp"
+#include "xolotl/prefill/fp4_dense.hpp"
+#include "xolotl/prefill/fp8_gemm.hpp"
+#include "xolotl/spec/dflash2_block.hpp"
 
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/window_sync.hpp"
-#include "basalt/kernels/elementwise.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/core/window_sync.hpp"
+#include "xolotl/kernels/elementwise.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -31,7 +31,7 @@
 #include <cstdint>
 #include <string>
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 // The forward's own helpers: their namespace keeps these names apart from the same names in the dense stack's other files.
 namespace forward_detail {
@@ -333,7 +333,7 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
     kernels::dec_gdn_rec(a, T, s);
 #else
     a.o = b.y;
@@ -905,4 +905,4 @@ static inline void batch_attn(Model& m, const Layer& L, int ai, int rows, int to
 }  // namespace forward_detail
 using namespace forward_detail;
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

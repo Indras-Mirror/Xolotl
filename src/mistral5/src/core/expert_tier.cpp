@@ -1,25 +1,25 @@
 // src/core/expert_tier.cpp - the routed-expert tiers.
-#include "basalt/core/device_copy.hpp"
-#include "basalt/log.hpp"
-#include "basalt/core/expert_tier.hpp"
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "xolotl/core/device_copy.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/core/expert_tier.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
 
-#include "basalt/core/device.hpp"
-#include "basalt/core/exact_slots.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
+#include "xolotl/core/device.hpp"
+#include "xolotl/core/exact_slots.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
 
-#include "basalt/core/load_progress.hpp"
-#include "basalt/core/route_report.hpp"
-#include "basalt/core/loader.hpp"
-#include "basalt/core/vmm.hpp"
+#include "xolotl/core/load_progress.hpp"
+#include "xolotl/core/route_report.hpp"
+#include "xolotl/core/loader.hpp"
+#include "xolotl/core/vmm.hpp"
 #include <cstdio>
 #include <optional>
 
-#include "basalt/core/expert_source.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
+#include "xolotl/core/expert_source.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/memory.hpp"
+#include "xolotl/prefill/moe_mmq.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,7 +35,7 @@
 
 #include "expert_tier_internal.hpp"
 
-namespace basalt::core {
+namespace xolotl::core {
 
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
@@ -379,7 +379,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const uint64_t planned_before = reads.planned_ram_bytes;
     reads.planned_ram_bytes += est_ram_bytes;
     if (reads.planned_ram_bytes > free_raw)
-        basalt::log::warn("basalt generate",
+        xolotl::log::warn("xolotl generate",
                           "the expert tiers plan %lld MiB of RAM between them; %lld MiB is free - the load will run "
                           "past the free RAM and the guard will stop it (%lld MiB planned before this tier)",
                           (long long) (reads.planned_ram_bytes >> 20), (long long) (free_raw >> 20),
@@ -390,11 +390,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (s_.kv_floor_bytes > 0) {
         const uint64_t room = homes_.main > 0 ? floor_credit(homes_room(homes_.main)) : floor_credit(reserve.copies);
         if (s_.kv_floor_bytes > room)
-            basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB: %.0f MiB (one conversation at most) in the caches' room beside the "
+            xolotl::log::info(s_.area.c_str(), "the KV floor's %.0f MiB: %.0f MiB (one conversation at most) in the caches' room beside the "
                               "expert slots, the base placement is sized from %.0f MiB less for the rest", (double) s_.kv_floor_bytes / 1048576.0, (double) room / 1048576.0,
                               (double) (s_.kv_floor_bytes - room) / 1048576.0);
         else
-            basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB fit the caches' room beside the expert slots: the base placement is as without it",
+            xolotl::log::info(s_.area.c_str(), "the KV floor's %.0f MiB fit the caches' room beside the expert slots: the base placement is as without it",
                               (double) s_.kv_floor_bytes / 1048576.0);
     }
     modules_ = reserve.modules;
@@ -578,29 +578,29 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                     (double) resident_bytes / 1e9, pool_->workers());   // the server keeps the words after the name
         std::fflush(stdout);
     }
-    basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free", (double) ram_floor / 1073741824.0,
+    xolotl::log::info("xolotl generate", "RAM floor %.1f GiB of %.1f GiB free", (double) ram_floor / 1073741824.0,
                       (double) avail / 1073741824.0);
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
         if (peers_.size() == 1)
-            basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts", peers_[c]->device(), (long long) nl * homes_.peer);
+            xolotl::log::info(s_.area.c_str(), "peer GPU %d: %lld experts", peers_[c]->device(), (long long) nl * homes_.peer);
         else
-            basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (layers %d-%d)", peers_[c]->device(),
+            xolotl::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (layers %d-%d)", peers_[c]->device(),
                               (long long) nl * homes_.peer, blocks_.lo[c], blocks_.hi[c] - 1);
     }
-    basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld "
+    xolotl::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld "
                  "(%.0f MiB free as the tier opened)",
                  n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.file, (long long) (per_layer_ + ext_per_layer_ - homes_.main),
                  (double) free_b / 1048576.0);
     program::warn_spill(spill(), peers_.empty() ? ", or --gpu 0,1 --gpu-mode peer" : "");
-    basalt::log::info(s_.area.c_str(), "VRAM expert tier %.2f GiB, %lld of %d experts per layer (%.0f%%); CPU pool %d workers",
+    xolotl::log::info(s_.area.c_str(), "VRAM expert tier %.2f GiB, %lld of %d experts per layer (%.0f%%); CPU pool %d workers",
                  cache_.gib(), (long long) per_layer_, n_expert_, 100.0 * (double) per_layer_ / n_expert_, pool_->workers());
     bool uniform = true;
     for (int l = 0; l < n_layers_; ++l) uniform = uniform && base_n(l) == per_layer_;
     if (!uniform) {
         std::string by;
         for (int l = 0; l < n_layers_; ++l) by += (l ? " " : "") + std::to_string(base_n(l));
-        basalt::log::info(s_.area.c_str(), "VRAM expert tier copies by layer (the model's weights): %s", by.c_str());
+        xolotl::log::info(s_.area.c_str(), "VRAM expert tier copies by layer (the model's weights): %s", by.c_str());
     }
     // the RAM the tier took emptied the file cache; with no expert read from the file, it takes the token embedding back
     if (homes_.file == 0 && s_.host.ram_only) s_.host.ram_only();
@@ -822,4 +822,4 @@ uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
     return ram_[(size_t) layer] + (size_t) r * (size_t) s_.layers[(size_t) layer].blob_bytes;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

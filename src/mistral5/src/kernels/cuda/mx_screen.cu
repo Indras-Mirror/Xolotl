@@ -1,9 +1,9 @@
-// src/kernels/cuda/mx_screen.cu - see include/basalt/kernels/mx_screen.hpp.
-#include "basalt/kernels/mx_screen.hpp"
-#include "basalt/kernels/head_proxy.cuh"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/log.hpp"
+// src/kernels/cuda/mx_screen.cu - see include/xolotl/kernels/mx_screen.hpp.
+#include "xolotl/kernels/mx_screen.hpp"
+#include "xolotl/kernels/head_proxy.cuh"
+#include "xolotl/kernels/native_mmvq.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/log.hpp"
 #include "mx_mma.cuh"
 
 #include <cuda_runtime.h>
@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes
@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(32) mx_screen_pick_kernel(int n_tiles, const f
 
 void check_width(int n_in, const char* what) {
     if (!mx_screen_supported(n_in)) {
-        basalt::log::error("basalt", "%s: no screen for rows of %d values", what, n_in);
+        xolotl::log::error("xolotl", "%s: no screen for rows of %d values", what, n_in);
         std::exit(1);
     }
 }
@@ -106,7 +106,7 @@ void check_width(int n_in, const char* what) {
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "%s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -186,4 +186,4 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
     check("mx_screen_top1");
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

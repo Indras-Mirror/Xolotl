@@ -9,14 +9,14 @@
 // the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
 #pragma once
 
-#include "basalt/core/graph.hpp"
-#include "basalt/core/head_draws.hpp"
-#include "basalt/core/pooled_kv.hpp"
-#include "basalt/kernels/window_segs.hpp"
-#include "basalt/kernels/sampler.hpp"
-#include "basalt/model/adapter.hpp"
-#include "basalt/model/batch_driver.hpp"
-#include "basalt/models/mistral5/kernels.hpp"
+#include "xolotl/core/graph.hpp"
+#include "xolotl/core/head_draws.hpp"
+#include "xolotl/core/pooled_kv.hpp"
+#include "xolotl/kernels/window_segs.hpp"
+#include "xolotl/kernels/sampler.hpp"
+#include "xolotl/model/adapter.hpp"
+#include "xolotl/model/batch_driver.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
 
 #include <cuda_runtime.h>
@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
@@ -308,4 +308,4 @@ private:
     bool any_head_ = false;
 };
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

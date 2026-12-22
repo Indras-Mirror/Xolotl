@@ -2,15 +2,15 @@
 // shared-memory address, ldmatrix, the block-scaled MMA wrapper, cp.async and the tile swizzle.
 #pragma once
 
-#include "basalt/core/progress.hpp"
-#include "basalt/log.hpp"
-#include "basalt/prefill/moe_fp4.hpp"
+#include "xolotl/core/progress.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/prefill/moe_fp4.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-namespace basalt::prefill::fp4 {
+namespace xolotl::prefill::fp4 {
 namespace {
 
 constexpr int kRowsPerBlock = 128;
@@ -30,7 +30,7 @@ constexpr int kThreads = 256;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "prefill fp4: %s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "prefill fp4: %s: %s", what, cudaGetErrorString(e));
         core::end_engine(1);
     }
 }
@@ -42,7 +42,7 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
@@ -69,4 +69,4 @@ template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.as
 __device__ __forceinline__ int swz(int rr, int lb) { return (((lb >> 4) ^ ((rr >> 1) & 3)) << 4) + (lb & 15); }
 
 }  // namespace
-}  // namespace basalt::prefill::fp4
+}  // namespace xolotl::prefill::fp4

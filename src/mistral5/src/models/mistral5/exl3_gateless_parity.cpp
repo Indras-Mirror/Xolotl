@@ -1,11 +1,11 @@
 // src/models/mistral5/exl3_gateless_parity.cpp - gateless EXL3 experts of mixed bitrates against the format's definition in
 // double: the grouped GPU call, the CPU rows, and the prompt path's MXFP8 weights. Random trellises (any bits decode).
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/cpu/native_expert.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/kernels/f16_bits.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/cpu/native_expert.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
+#include "xolotl/kernels/expert_plan.hpp"
+#include "xolotl/kernels/f16_bits.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -15,8 +15,8 @@
 #include <random>
 #include <vector>
 
-namespace bk = basalt::kernels;
-namespace cpu = basalt::kernels::cpu;
+namespace bk = xolotl::kernels;
+namespace cpu = xolotl::kernels::cpu;
 
 namespace {
 constexpr int kE = 768, kF = 4096, kK = 10;

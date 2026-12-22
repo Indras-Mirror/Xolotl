@@ -1,14 +1,14 @@
 // src/program/grammar/grammar_pattern_set.hpp - the compiled trigger patterns of a grammar state.
 #pragma once
 
-#include "basalt/program/grammar/grammar.hpp"
+#include "xolotl/program/grammar/grammar.hpp"
 
 #include <cstddef>
 #include <regex>
 #include <string>
 #include <vector>
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 struct GrammarState::PatternSet {
     std::vector<std::regex> re;
@@ -35,4 +35,4 @@ struct GrammarState::PatternSet {
     }
 };
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

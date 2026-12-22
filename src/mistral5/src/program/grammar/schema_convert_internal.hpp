@@ -14,7 +14,7 @@
 
 #include "schema_internal.hpp"
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 namespace schema_convert_detail {
 
@@ -140,4 +140,4 @@ struct SchemaConverter::Impl {
     std::string visit(const SchemaNode& schema, const std::string& name);
 };
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

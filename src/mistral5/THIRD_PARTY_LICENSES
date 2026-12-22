@@ -1,4 +1,8 @@
-Basalt includes or is derived from the following projects.
+This engine is built on Basalt (https://github.com/jesdga95/basalt) and its RTX 40 fork Basalt-Ada
+(https://github.com/KurrynDev13/Basalt-Ada), MIT, Copyright (c) 2026 Jesus Gulfo; the licence is in LICENSE. Names in the source were changed
+to Xolotl's; the notices below are the ones those projects ship.
+
+Xolotl includes or is derived from the following projects.
 
 ================================================================================
 Strata (https://github.com/Niko1221/Strata)
@@ -56,10 +60,10 @@ SOFTWARE.
 ================================================================================
 ggml and llama.cpp (https://github.com/ggml-org/ggml, https://github.com/ggml-org/llama.cpp)
 Extracted from llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d into
-  include/basalt/ggml/, src/kernels/cpu/ggml/ and src/prefill/mmq/;
+  include/xolotl/ggml/, src/kernels/cpu/ggml/ and src/prefill/mmq/;
 kernels adapted from it elsewhere in src/ (src/kernels/cuda/, src/prefill/, src/kernels/cpu/);
 the GBNF grammar engine and the JSON-schema-to-grammar builder, reworked from src/llama-grammar.cpp and
-  common/json-schema-to-grammar.cpp into include/basalt/program/grammar/ and src/program/grammar/;
+  common/json-schema-to-grammar.cpp into include/xolotl/program/grammar/ and src/program/grammar/;
 the Qwen3.5 pre-tokenizer and the Unicode category table, reworked from src/unicode.cpp
   (unicode_regex_split_custom_qwen35, by Kabir Potdar) and src/unicode-data.cpp (unicode_ranges_flags) at commit
   f5027fb21 into src/program/tokenizer/
@@ -226,7 +230,7 @@ warps owning 16 query rows of one head for the whole sweep, raw int8 K/V tiles w
 partial guard, longest-first issue, and the block-shape and key-split plan with its merge.
 The decode-window products in src/kernels/cuda/window_gemm*.cu adapt the launch protocol of Infernix's decode products
 (src/core/pdl.cuh, src/ops/linear/nvfp4/nvfp4_a16_gemv.cuh): weights staged before the programmatic-launch wait,
-dependents started once the weights are read, and the slice-ordered split-K reduction; Basalt fixes the split by the
+dependents started once the weights are read, and the slice-ordered split-K reduction; Xolotl fixes the split by the
 matrix shape so a row's bits do not depend on the window.
 The FP8 decode-window product in src/kernels/cuda/window_gemm_sliced.cuh adapts the layout of Infernix's
 fp8_a16_sliced_k_mma (src/ops/linear/fp8/fp8_a16_sliced_k_mma.cuh, fp8_schedule.cuh): a 16-row block over the whole K,
@@ -468,8 +472,8 @@ GEMM, following ninfer's row-scaled A8 projection and FP8 head (fp8_a8_tma_mma.c
 scales, per-row weight scales, the scales applied once to the accumulator. Licensed under the Apache License, Version 2.0,
 reproduced above.
 
-The shared FP8 W8A8 GEMM (include/basalt/kernels/fp8_gemm.hpp, include/basalt/kernels/fp8_tma/fp8_gemm.cuh,
-src/kernels/cuda/fp8_gemm.cu) and its device helpers (include/basalt/kernels/fp8_tma/common.cuh) are ported from ninfer's
+The shared FP8 W8A8 GEMM (include/xolotl/kernels/fp8_gemm.hpp, include/xolotl/kernels/fp8_tma/fp8_gemm.cuh,
+src/kernels/cuda/fp8_gemm.cu) and its device helpers (include/xolotl/kernels/fp8_tma/common.cuh) are ported from ninfer's
 src/ops/linear/kernels/fp8/ (fp8_schedule.cuh, fp8_a8_mma_common.cuh, fp8_a8_tma_mma.cuh, fp8_a8_mma.cuh, fp8_a8.cu)
 and src/common/ (memory.cuh, mma.cuh, pipeline.cuh, reduce.cuh, math.cuh, convert.cuh, core/pdl.cuh). The Qwen4
 2048-wide hyper-connection read (src/models/qwen4exp/kernels/hc_fp8_mix.cu and its hc_fp8_mix_*.cuh parts) is ported from ninfer's FP8 gated-residual mix
@@ -478,7 +482,7 @@ shapes/fused_h2048.cu; mix/fp8/kernel/output.cuh), and the converter's hc_fp8 ro
 tools/convert/checkpoint.py) from tools/convert/quantization/fp8_row.py (commit 85ccbb83). Licensed under the Apache
 License, Version 2.0, reproduced above.
 
-The Qwen4 MTP draft rule (DraftRule and DraftRuleAdapt in include/basalt/core/draft_cum.hpp) ports ninfer's
+The Qwen4 MTP draft rule (DraftRule and DraftRuleAdapt in include/xolotl/core/draft_cum.hpp) ports ninfer's
 speculative controller (src/models/common/speculative/controller.cpp, commit 85ccbb83): the survival estimate by
 draft depth under a Beta(2.4, 1) prior with its decays, the log-odds blend of that survival with a draft's own
 probability, and the window chosen by expected tokens per measured millisecond. The Q4 proposal head of the Qwen4
@@ -577,7 +581,7 @@ its code. Licensed under the Apache License, Version 2.0, reproduced above.
 
 The Mistral 5 Nano weights are not under that license: they carry the Mistral 5 Ecosystem Open-Weight License (a modified
 MIT; LICENSE.md in the checkpoint), which requires the notice to be kept and a commercial license from Mistral for
-Model-as-a-Service businesses and for organizations above 1 billion US dollars of revenue. Basalt's own license is unaffected.
+Model-as-a-Service businesses and for organizations above 1 billion US dollars of revenue. Xolotl's own license is unaffected.
 
 ================================================================================
 DeepSeek-V4.1 chat encoding (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), in
@@ -615,13 +619,13 @@ The chat encoder in serve/models/qwen4_encoding.py is vendored from the model re
 tokenizer-dependent parts pruned). Licensed under the Apache License, Version 2.0, reproduced above.
 
 ================================================================================
-FFmpeg (https://ffmpeg.org), declarations in include/basalt/vision/ffmpeg_abi.hpp
+FFmpeg (https://ffmpeg.org), declarations in include/xolotl/vision/ffmpeg_abi.hpp
 ================================================================================
 
-Basalt does not link FFmpeg. The release archives do not include it; the
+Xolotl does not link FFmpeg. The release archives do not include it; the
 container installs the Ubuntu FFmpeg runtime packages. When video input is used,
-Basalt loads the shared libraries at run time. The declarations
-in include/basalt/vision/ffmpeg_abi.hpp (function signatures, constants and
+Xolotl loads the shared libraries at run time. The declarations
+in include/xolotl/vision/ffmpeg_abi.hpp (function signatures, constants and
 structure field offsets) are derived from FFmpeg's public headers, releases 6.0
 to 8.0. FFmpeg is Copyright (c) the FFmpeg developers and is licensed under the
 GNU Lesser General Public License version 2.1 or later

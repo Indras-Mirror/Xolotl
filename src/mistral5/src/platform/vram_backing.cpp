@@ -1,7 +1,7 @@
-// src/platform/vram_backing.cpp - see include/basalt/platform/vram_backing.hpp.
-#include "basalt/platform/vram_backing.hpp"
+// src/platform/vram_backing.cpp - see include/xolotl/platform/vram_backing.hpp.
+#include "xolotl/platform/vram_backing.hpp"
 
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -25,7 +25,7 @@
 #include <vector>
 #endif
 
-namespace basalt::platform {
+namespace xolotl::platform {
 
 #if defined(_WIN32)
 namespace {
@@ -103,7 +103,7 @@ ULONG CALLBACK on_power(PVOID, ULONG type, PVOID) {
     uint64_t refused = 0;
     const uint64_t back = restore_vram_backing(&refused);
     if (back > 0 || refused > 0)
-        basalt::log::info("basalt serve", "going to sleep: %.2f GiB of VRAM backing committed again%s",
+        xolotl::log::info("xolotl serve", "going to sleep: %.2f GiB of VRAM backing committed again%s",
                           (double) back / 1073741824.0,
                      refused > 0 ? " (the commit limit refused the rest: the VRAM may not survive the sleep)" : "");
     return 0;
@@ -228,4 +228,4 @@ bool restore_vram_backing_on_suspend(std::string& why) {
 }
 #endif
 
-}  // namespace basalt::platform
+}  // namespace xolotl::platform

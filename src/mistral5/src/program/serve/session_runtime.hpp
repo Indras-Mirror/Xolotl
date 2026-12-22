@@ -1,7 +1,7 @@
 // src/program/serve/session_runtime.hpp - the shared server over a model's ModelSession: one token per window.
 #pragma once
 
-#include "basalt/core/gpu_mem_info.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
 #include "session_engine.hpp"
 
 #include "batch_plan.hpp"
@@ -9,21 +9,21 @@
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
-#include "basalt_version.h"
-#include "basalt/core/checkpoint_transfer.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/core/device.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/core/trace.hpp"
-#include "basalt/model/batch_driver.hpp"
-#include "basalt/program/community_row.hpp"
-#include "basalt/program/model_registry.hpp"
-#include "basalt/program/conv_cache.hpp"
-#include "basalt/protocol.hpp"
-#include "basalt/spec/draft_policy.hpp"
-#include "basalt/vision/ffmpeg_api.hpp"
-#include "basalt/vision/video.hpp"
+#include "xolotl_version.h"
+#include "xolotl/core/checkpoint_transfer.hpp"
+#include "xolotl/core/diag.hpp"
+#include "xolotl/core/device.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/core/progress.hpp"
+#include "xolotl/core/trace.hpp"
+#include "xolotl/model/batch_driver.hpp"
+#include "xolotl/program/community_row.hpp"
+#include "xolotl/program/model_registry.hpp"
+#include "xolotl/program/conv_cache.hpp"
+#include "xolotl/protocol.hpp"
+#include "xolotl/spec/draft_policy.hpp"
+#include "xolotl/vision/ffmpeg_api.hpp"
+#include "xolotl/vision/video.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -34,7 +34,7 @@
 #include <sstream>
 #include <thread>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 constexpr int32_t kEmbeddingsMagic = 0x31455653;
 
@@ -46,12 +46,12 @@ struct Block {
     std::shared_ptr<const std::vector<float>> rows;
     uint64_t hash = 0;
     int n_rows = 0;
-    basalt::model::ImageGrid grid;
+    xolotl::model::ImageGrid grid;
 };
 
 class SessionRuntime final : public Runtime {
 public:
-    SessionRuntime(CommonOptions& options, basalt::core::ModelFile& file, std::string& error, basalt::model::Started& started)
+    SessionRuntime(CommonOptions& options, xolotl::core::ModelFile& file, std::string& error, xolotl::model::Started& started)
         : Runtime(options, file, error, started.model->desc().n_vocab, vocab_), model_(*started.model),
           sessions_(std::move(started.sessions)) {}
 
@@ -71,13 +71,13 @@ public:
     bool next_batch_window() override;
     bool swap_out(int b);
     bool swap_in(int b);
-    basalt::model::Result preempt_for(int b, int64_t positions, basalt::model::Result refused);
+    xolotl::model::Result preempt_for(int b, int64_t positions, xolotl::model::Result refused);
     void sched_note();
     int sched_running_ = -1, sched_swapped_ = -1;
     int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
     std::string sched_which_;                                // the preempted slots the last INFO line named
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
-    basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
+    xolotl::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
@@ -107,17 +107,17 @@ public:
     }
     // session_write.cpp
     std::vector<CardFacts> card_facts() override;
-    bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+    bool capture(xolotl::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+                 xolotl::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                             const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
-    bool writes_beside(const basalt::core::ConversationSource& src) const;
+    bool writes_beside(const xolotl::core::ConversationSource& src) const;
     /// Writing between the slots' windows (write_beside): the most the write goes on before they run.
     static constexpr std::chrono::milliseconds kBesideWriteGap{100};
     static constexpr const char* kBesideFailed = "a batch window beside a disk-tier write failed";
-    bool write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed);
+    bool write_beside(xolotl::core::ConversationSource& src, std::string& e, bool& failed);
     /// The least such a write puts on disk, for the disk tier's checks before anything makes room for it: the running
     /// state and the cells, before adding any checkpoint states.
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
@@ -137,10 +137,10 @@ public:
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
-    basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
+    xolotl::model::Result save_running_now(xolotl::core::CheckpointBytes& to, int64_t pos);
     size_t running_bytes_at(int64_t pos);
     // session_pool.cpp
-    basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
+    xolotl::model::Result restore_running_from(const xolotl::core::CheckpointBytes& from, int64_t pos);
     bool reserve_checkpoints();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because
@@ -150,33 +150,33 @@ public:
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
     bool pool_park(int b, bool yield, bool* failed = nullptr);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo);
+    xolotl::model::Result pool_back(int b, int64_t positions, bool solo);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
     bool batch_running() const;
 
-    basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
+    xolotl::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     int active_slot() const { return active_; }
     void set_active(int slot) { active_ = slot; }
-    void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) { slot_sampling[(size_t) slot] = sp; }
-    const basalt::model::ModelDesc& desc() const { return model_.desc(); }
-    /// The solo windows' policy (basalt/spec/draft_policy.hpp; the batch windows' is bpolicy): learns this machine's round
+    void set_slot_sampling(int slot, const xolotl::kernels::SamplerParams& sp) { slot_sampling[(size_t) slot] = sp; }
+    const xolotl::model::ModelDesc& desc() const { return model_.desc(); }
+    /// The solo windows' policy (xolotl/spec/draft_policy.hpp; the batch windows' is bpolicy): learns this machine's round
     /// times and the drafter's acceptance across requests.
-    std::optional<basalt::spec::DraftPolicy> policy;
+    std::optional<xolotl::spec::DraftPolicy> policy;
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
-    std::optional<basalt::spec::SuffixDrafter> sfx;
+    std::optional<xolotl::spec::SuffixDrafter> sfx;
     FILE* draft_log();
 private:
     bool model_reply(long long reserve, int64_t slots, std::string* reply);
     bool memory_reply(long long reserve, int64_t slots, std::string* reply);
 
-    std::optional<basalt::program::grammar::PackVocab> vocab_;
+    std::optional<xolotl::program::grammar::PackVocab> vocab_;
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
-    basalt::model::LoadedModel& model_;
-    std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
+    xolotl::model::LoadedModel& model_;
+    std::vector<std::unique_ptr<xolotl::model::ModelSession>> sessions_;
     int active_ = 0;
     bool in_window_ = false;   ///< next_batch_window runs: a write from a session in it holds every slot (no window nests)
 };
@@ -259,7 +259,7 @@ public:
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (basalt::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(),
+            if (xolotl::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(),
                                                             rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
                     std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
@@ -272,11 +272,11 @@ public:
         bool hooked = false;
         const std::function<void()> hook = [&] { hooked = true; after_launch(); };
         rt_.session().set_draft_launch_hook(&hook);
-        const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
+        const xolotl::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
         drafter_after_ = dr.ok();
         if (!dr.ok()) {
-            if (dr.status == basalt::model::Status::NotImplemented) return true;
+            if (dr.status == xolotl::model::Status::NotImplemented) return true;
             runtime_.err = dr.message;
             return false;
         }
@@ -284,7 +284,7 @@ public:
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
         const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
-        if (basalt::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_, need); !r.ok()) {
+        if (xolotl::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_, need); !r.ok()) {
             runtime_.err = r.message;
             return false;
         }
@@ -309,7 +309,7 @@ public:
     }
     bool draft_fatal() const { return false; }
     void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point tw2);
-    bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
+    bool window_parts(xolotl::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
     void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0);
     void mark_after_window() {}
@@ -334,7 +334,7 @@ private:
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
-    basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
+    xolotl::model::Result read_beside(xolotl::model::PrefillRequest& pr, bool& failed);
     bool yield_admission();
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     void slot_init(BSlot& sl) override;
@@ -351,8 +351,8 @@ private:
     void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
     void progress_line(const char* tag, int64_t at_pos);
 
-    basalt::core::DecodeHostTiming host_timing_{};
-    basalt::core::DecodeHostTiming::AdaptStats adapt0_{};
+    xolotl::core::DecodeHostTiming host_timing_{};
+    xolotl::core::DecodeHostTiming::AdaptStats adapt0_{};
     int64_t timing_rows_{};
     double timing_verify_{}, timing_commit_{}, timing_commit_draft_emit_{};
     SessionRuntime& rt_;
@@ -366,12 +366,12 @@ private:
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;
-    basalt::model::ModelSession::ExpertCounts counts0_;
-    basalt::model::Result round_;   // the round TierStep ran before the window
+    xolotl::model::ModelSession::ExpertCounts counts0_;
+    xolotl::model::Result round_;   // the round TierStep ran before the window
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
     double live_ms_ = -1e9;
 };
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

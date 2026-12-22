@@ -1,20 +1,20 @@
-// src/platform/dynlib.cpp - see include/basalt/platform/dynlib.hpp.
-#include "basalt/platform/dynlib.hpp"
+// src/platform/dynlib.cpp - see include/xolotl/platform/dynlib.hpp.
+#include "xolotl/platform/dynlib.hpp"
 
 #include <algorithm>
 #include <string>
 #include <vector>
 
-#include "basalt/platform/file.hpp"
+#include "xolotl/platform/file.hpp"
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "xolotl/platform/win.hpp"
 #else
 #include <dlfcn.h>
 #include <link.h>
 #endif
 
-namespace basalt::platform {
+namespace xolotl::platform {
 
 namespace {
 thread_local std::string t_open_error;   // open_error(): the last open_app's failure on this thread
@@ -153,4 +153,4 @@ void* DynLib::address(const char* name) const { return h_ == nullptr ? nullptr :
 void DynLib::reset() { h_ = nullptr; }   // never dlclosed, as before: the management library stays loaded
 #endif
 
-}  // namespace basalt::platform
+}  // namespace xolotl::platform

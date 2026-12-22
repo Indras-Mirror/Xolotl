@@ -2,7 +2,7 @@
 // window, step and batch.
 #include "forward_ops.hpp"
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 bool block_draft(Model& m, SessionState& st, int32_t anchor, int64_t pos, int width, std::string& err) {
     SessionState* sts[1] = {&st};
@@ -397,4 +397,4 @@ bool mtp_step(Model& m, SessionState& st, int k, const float* hid, const int32_t
     return cuda_ok("drafter", err);
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

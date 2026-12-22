@@ -4,19 +4,19 @@
 //
 // The row kernel lives in exl3_avx2_rows.inc, compiled here as rows_avx2_base (AVX2) and in exl3_avx2_vnni.cpp as
 // rows_avx2_vnni (AVX-VNNI); rows_avx2 dispatches between them at run time behind cpu_avxvnni_ok().
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
+#include "xolotl/log.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <immintrin.h>
 
-#define BASALT_EXL3_VNNI 0
-#define BASALT_EXL3_EXPORT(name) name##_base
+#define XOLOTL_EXL3_VNNI 0
+#define XOLOTL_EXL3_EXPORT(name) name##_base
 #include "exl3_avx2_rows.inc"
 
-namespace basalt::kernels::cpu::exl3_detail {
+namespace xolotl::kernels::cpu::exl3_detail {
 namespace {
 
 // hadamard128's butterflies on one block of 128 floats in sixteen registers: the same additions and
@@ -133,4 +133,4 @@ void rows_avx2(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int 
     else rows_avx2_base(k2, w, n_in, a, nt, out, r0, r1);
 }
 
-}  // namespace basalt::kernels::cpu::exl3_detail
+}  // namespace xolotl::kernels::cpu::exl3_detail

@@ -1,9 +1,9 @@
 // src/core/conversation_store_format.cpp - the conversation store container format: file names and keys, the section table, writing a container, reading its index and parts.
 #include "conversation_store_format.hpp"
 
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/system.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +19,7 @@
 #include <thread>
 
 
-namespace basalt::core {
+namespace xolotl::core {
 
 namespace {
 
@@ -121,7 +121,7 @@ ConversationBytes buffer_bytes(const ConversationBuffer& buf) {
 }
 
 bool read_exact(int fd, void* dst, uint64_t n, uint64_t off) {
-    return basalt::platform::pread_all(fd, dst, n, off);
+    return xolotl::platform::pread_all(fd, dst, n, off);
 }
 
 }  // namespace
@@ -380,13 +380,13 @@ bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) 
 
 // the temporary file a write of `path` goes through, in the same directory
 std::string temp_path(const std::string& path) {
-    return path + "." + std::to_string((long long) basalt::platform::process_id()) + ".tmp";
+    return path + "." + std::to_string((long long) xolotl::platform::process_id()) + ".tmp";
 }
 
 // `tmp`, written whole, becomes `path`
 bool place(const std::string& tmp, const std::string& path, std::string& error) {
-    if (basalt::platform::rename_replace(tmp, path)) return true;
-    basalt::platform::remove_file(tmp);
+    if (xolotl::platform::rename_replace(tmp, path)) return true;
+    xolotl::platform::remove_file(tmp);
     error = "cannot write " + tmp;
     return false;
 }
@@ -415,14 +415,14 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
         bool whole = false;
         ~File() {
             if (fd < 0) return;
-            basalt::platform::close_fd(fd);
+            xolotl::platform::close_fd(fd);
             try {   // a failed allocation leaves the file to the orphan pass of a later open
-                if (!whole) basalt::platform::remove_file(path);
+                if (!whole) xolotl::platform::remove_file(path);
             } catch (const std::bad_alloc&) {
             }
         }
-    } file{basalt::platform::open_write_unbuffered(tmp), tmp};
-    if (file.fd < 0) file.fd = basalt::platform::open_write_utf8(tmp);
+    } file{xolotl::platform::open_write_unbuffered(tmp), tmp};
+    if (file.fd < 0) file.fd = xolotl::platform::open_write_utf8(tmp);
     const int fd = file.fd;
     if (fd < 0) { error = "cannot create " + tmp; return false; }
     std::vector<uint64_t> own;
@@ -438,7 +438,7 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
                 for (uint64_t b = 0; b < n; b += kBlock)
                     hashes[s.s.first_hash + (from + b) / kBlock] =
                         conversation_store_hash(stage.data() + b, std::min(kBlock, n - b), s.s.kind * 131 + s.s.index);
-            ok = basalt::platform::pwrite_all(fd, stage.data(), len, s.s.offset + from);
+            ok = xolotl::platform::pwrite_all(fd, stage.data(), len, s.s.offset + from);
         }
     }
     const std::vector<Section> table = table_of(srcs);
@@ -454,10 +454,10 @@ bool write_container(const std::string& tmp, Header h, Srcs& srcs, std::vector<u
             std::memcpy(meta.data(), &h, sizeof h);
             std::memcpy(meta.data() + h.table_offset, table.data(), h.table_bytes);
             std::memcpy(meta.data() + h.hash_offset, hashes.data(), h.hash_count * 8);
-            ok = basalt::platform::pwrite_all(fd, meta.data(), payload_at, 0);
+            ok = xolotl::platform::pwrite_all(fd, meta.data(), payload_at, 0);
         }
     }
-    file.whole = ok && basalt::platform::sync_fd(fd);
+    file.whole = ok && xolotl::platform::sync_fd(fd);
     if (!file.whole) error = copied ? "cannot write " + tmp : "cannot read the state to write";
     return file.whole;
 }
@@ -617,4 +617,4 @@ uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed) {
     return finalize(h, p, rem);
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

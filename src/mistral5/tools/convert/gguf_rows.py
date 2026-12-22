@@ -1,4 +1,4 @@
-"""Read dense GGUF rows and interleave native expert matrices for Basalt packs."""
+"""Read dense GGUF rows and interleave native expert matrices for Xolotl packs."""
 import numpy as np
 
 import ggufq

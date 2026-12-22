@@ -10,7 +10,7 @@
 
 #include <string>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 /// Runs a SLEEP (`down`) or a WAKE on the steps `S` gives, and returns whether the engine is asleep after it:
 ///   bool decoding()               batch slots decode: the command is refused
@@ -38,4 +38,4 @@ bool sleep_or_wake(S& s, bool down) {
     return asleep;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

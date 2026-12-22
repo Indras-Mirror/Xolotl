@@ -1,6 +1,6 @@
 // src/model/batch_check.cpp - the batch conformance check (batch_check.hpp): solo windows against the same windows batched.
-#include "basalt/model/batch_check.hpp"
-#include "basalt/model/beside.hpp"
+#include "xolotl/model/batch_check.hpp"
+#include "xolotl/model/beside.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -10,7 +10,7 @@
 #include <memory>
 #include <thread>
 
-namespace basalt::model {
+namespace xolotl::model {
 
 namespace {
 
@@ -397,7 +397,7 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         r.pos = (int64_t) lp.size() - 1;
         return s->decode_window(r);
     };
-    basalt::model::beside_credit().store(INT64_MAX / 2);   // the check's rounds run beside the chunks unpaced
+    xolotl::model::beside_credit().store(INT64_MAX / 2);   // the check's rounds run beside the chunks unpaced
     if (Result r = read_long(ss[0], nullptr); !r.ok()) return r;
     Win alone;
     if (Result r = first_window(ss[0], alone); !r.ok()) return r;
@@ -475,4 +475,4 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     return {};
 }
 
-}  // namespace basalt::model
+}  // namespace xolotl::model

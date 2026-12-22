@@ -3,7 +3,7 @@ section read. The directory is ROOT/docs, where a release archive puts it beside
 docs/assets are web-only and never listed.
 
 Search is forgiving: filler words are dropped, a word matches its plural and -ing/-ed forms, and a section needs only one
-of the words. Sections rank by BM25: a word found in most sections ("basalt") weighs little, a rare one a lot, a heading
+of the words. Sections rank by BM25: a word found in most sections ("xolotl") weighs little, a rare one a lot, a heading
 or file-name hit counts extra, and changelog, architecture, precision and ci pages rank after every other hit."""
 import bisect
 import collections
@@ -168,7 +168,7 @@ class DocsIndex:
             if lo == n_vocab or not vocab[lo].startswith(t):
                 continue
             hi = bisect.bisect_left(vocab, t[:-1] + chr(ord(t[-1]) + 1), lo)
-            # a word that continues the term with "_" is another identifier (basalt_kv_refused_total), not an inflection
+            # a word that continues the term with "_" is another identifier (xolotl_kv_refused_total), not an inflection
             ks = [k for k in range(lo, hi) if vocab[k][len(t):len(t) + 1] != "_"]
             if not ks:
                 continue

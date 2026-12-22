@@ -14,7 +14,7 @@
 
 #include "json_value.hpp"
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 /// Splits str at every occurrence of delimiter (an empty str gives one empty part).
 inline std::vector<std::string> split(const std::string& str, const std::string& delimiter) {
@@ -152,4 +152,4 @@ std::string free_text_rule(SchemaConverter& c, const std::string& text_end, cons
                            const std::string& param_open, const std::string& fn_close, bool strict = false,
                            bool reserve_object = false);
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

@@ -1,13 +1,13 @@
 """OpenAI, Anthropic and Responses endpoints over engines that map token ids to tokens, one model loaded at a time.
 
-    basalt serve --model FILE.basalt [--alias NAME] [--host H] [--port P] [--gpu 0,1] [--api-key KEY] ...
-    basalt serve FILE.basalt [--vision dynamic] ... --gpu-plan  (one JSON plan, no API listener)
-    python -m serve.server --model FILE.basalt --engine-bin bin/basalt ...
+    xolotl serve --model FILE.xolotl [--alias NAME] [--host H] [--port P] [--gpu 0,1] [--api-key KEY] ...
+    xolotl serve FILE.xolotl [--vision dynamic] ... --gpu-plan  (one JSON plan, no API listener)
+    python -m serve.server --model FILE.xolotl --engine-bin bin/xolotl ...
     python -m serve.server --config config.json          (each entry of its "models" is one model)
     python -m serve.server --mock-engine --port 8080
 
 The engine boundary is `Engine.generate(prompt_ids, max_new, sampling, cancel)` -> token ids. ProcessEngine keeps
-one `basalt --serve` process resident; MockEngine is a scripted stand-in for tests. Prompts that do not fit the
+one `xolotl --serve` process resident; MockEngine is a scripted stand-in for tests. Prompts that do not fit the
 context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
@@ -228,7 +228,7 @@ def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
     if pool and a.mock_engine:
         fail("gpu-mode pool needs the engine, not --mock-engine")
     if not a.mock_engine and not (a.model and a.engine_bin):
-        fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
+        fail("the server needs --model and the engine binary: run it as xolotl serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
         fail("engine flags need --model")
     if "--gpu-plan" in file_engine:
@@ -514,9 +514,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
     dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
     if cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
-        print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
+        print(tagged("model", f"{cfg.get('model_name', 'xolotl')}: no chat template in pack; using bundled template"), flush=True)
     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
-                  model_name=cfg.get("model_name", "basalt"), vision=vision,
+                  model_name=cfg.get("model_name", "xolotl"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect,
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
@@ -737,8 +737,8 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
-    registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
-                          Path(m.model).name if m.model else "basalt",
+    registry = Registry([(m.alias or (Path(m.model).name if m.model else "xolotl"),
+                          Path(m.model).name if m.model else "xolotl",
                           configured_max_context(cli_engine, file_engine))
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,

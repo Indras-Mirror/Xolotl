@@ -1,9 +1,9 @@
 // src/core/device.cu - the CUDA side of the runtime core.
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/device.hpp"
-#include "basalt/core/cuda_cc.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/platform/dynlib.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/core/device.hpp"
+#include "xolotl/core/cuda_cc.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/platform/dynlib.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,7 +13,7 @@
 #include <cstring>
 #include <limits>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 namespace {
 
@@ -158,7 +158,7 @@ bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std
     size_t f = 0, t = 0;
     if (e == cudaSuccess) {
         call = "cudaMemGetInfo";
-        e = basalt::core::gpu_mem_info(&f, &t);
+        e = xolotl::core::gpu_mem_info(&f, &t);
         if (ordinal >= 0 && ordinal != prev) cudaSetDevice(prev);
     }
     if (e != cudaSuccess) {
@@ -242,10 +242,10 @@ double device_h2d_gbps(int ordinal) {
     return best;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core
 
 
-namespace basalt::core {
+namespace xolotl::core {
 
 std::string device_code_error() {
     // every .cu of the engine is compiled for the same CMAKE_CUDA_ARCHITECTURES, so this kernel stands for all
@@ -279,7 +279,7 @@ DeviceInfo device_info(int ordinal) {
     d.multi_processor_count = p.multiProcessorCount;
 
     size_t free_b = 0, total_b = 0;
-    check(basalt::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo");
+    check(xolotl::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo");
     d.free_bytes = free_b;
     d.total_bytes = total_b;
 
@@ -355,4 +355,4 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
     return (char*) base_ + start;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

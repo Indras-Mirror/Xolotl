@@ -1,5 +1,5 @@
-window.BASALT_LOCALES = window.BASALT_LOCALES || {};
-window.BASALT_LOCALES.ar = {
+window.XOLOTL_LOCALES = window.XOLOTL_LOCALES || {};
+window.XOLOTL_LOCALES.ar = {
   name: "العربية",
   strings: {
   "totals.pricingAndTotals": "الأسعار والإجماليات",
@@ -210,14 +210,14 @@ window.BASALT_LOCALES.ar = {
   "static.main.logLevel": "مستوى السجل",
   "static.main.openLogsTitle": "فتح السجل (L)",
   "static.main.pricingAndTotals": "الأسعار والإجماليات",
-  "static.main.supportBasalt": "ادعم Basalt",
-  "static.monitor.basaltRequests": "طلبات Basalt",
+  "static.main.supportXolotl": "ادعم Xolotl",
+  "static.monitor.xolotlRequests": "طلبات Xolotl",
   "static.monitor.requests": "الطلبات",
   "static.monitor.clearAll": "مسح الكل",
   "topbar.chat": "المحادثة",
   "chat.close": "إغلاق",
   "chat.title": "المحادثة",
-  "chat.buddyHello": "أنا Salty، خبيرك في Basalt. اسألني لماذا يبطؤ نموذج ما، أو أي الإعدادات تناسب بطاقاتك، أو ماذا يفعل أحد الخيارات.",
+  "chat.buddyHello": "أنا Salty، خبيرك في Xolotl. اسألني لماذا يبطؤ نموذج ما، أو أي الإعدادات تناسب بطاقاتك، أو ماذا يفعل أحد الخيارات.",
   "chat.buddyTipSlow": "جرّب أن تسأل: «لماذا كان آخر طلب بطيئًا؟» أقرأ حالة الخادم المباشرة قبل أن أجيب.",
   "chat.buddyTipKv": "جرّب أن تسأل: «أي نوع KV أستخدم لسياق أكبر؟»",
   "chat.buddyTipReads": "أراجع الوثائق وإعداداتك، فلا أقترح إلا خيارات موجودة فعلًا.",
@@ -456,9 +456,9 @@ window.BASALT_LOCALES.ar = {
   "support.altBefore": "لا يقتصر الدعم على المال:",
   "support.altLinkText": "شارك نتيجة اختبار أداء",
   "support.close": "إغلاق",
-  "support.ledeFree": "برنامج Basalt مجاني ومفتوح المصدر بترخيص MIT.",
+  "support.ledeFree": "برنامج Xolotl مجاني ومفتوح المصدر بترخيص MIT.",
   "support.ledeSponsorship": "ويغطي الدعم تكلفة التوكنات التي يحتاجها التطوير، والوقت على أجهزة إضافية لاختباره عليها.",
-  "support.title": "ادعم Basalt",
+  "support.title": "ادعم Xolotl",
   "tabs.activeOf": "{active} من {total}",
   "tabs.gpuOne": "GPU: {n}",
   "tabs.gpus": "GPU: {n}",

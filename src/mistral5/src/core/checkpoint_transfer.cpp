@@ -1,14 +1,14 @@
 // src/core/checkpoint_transfer.cpp - a conversation checkpoint's running state between the device and the host.
-#include "basalt/core/checkpoint_transfer.hpp"
+#include "xolotl/core/checkpoint_transfer.hpp"
 
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/ram_load.hpp"
-#include "basalt/core/region_copy.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/core/ram_load.hpp"
+#include "xolotl/core/region_copy.hpp"
 
 #include <cstring>
 #include <limits>
 
-namespace basalt::core {
+namespace xolotl::core {
 namespace {
 
 bool lock_block(void* p, size_t bytes) {
@@ -304,4 +304,4 @@ bool CheckpointDeferral::finish(std::string& error) {
     return false;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

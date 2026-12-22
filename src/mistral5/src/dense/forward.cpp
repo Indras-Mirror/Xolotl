@@ -1,7 +1,7 @@
 // src/dense/forward.cpp - a decode window of the dense stack: its commit, its layers' body, and its launch as a graph.
 #include "forward_ops.hpp"
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_only) {
     const Geometry& g = m.g;
@@ -127,4 +127,4 @@ bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, in
     return launch_window(m, st, tokens, T, pos, pos3, err, tree);
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

@@ -208,7 +208,7 @@ def _b64(value, what: str) -> bytes:
 
 # ------------------------------------------------------------------------------------------------ reading
 def _read(data: bytes, media: str, name: str, context: str | None, want=None) -> tuple:
-    """A document's items; `want` (a Basalt extension: "1-5,8") names the PDF pages to read, None all of them."""
+    """A document's items; `want` (a Xolotl extension: "1-5,8") names the PDF pages to read, None all of them."""
     if not isinstance(media, str):
         raise ValueError(f"document {name!r}: media_type must be a string")
     media = media.split(";")[0].strip().lower()
@@ -254,7 +254,7 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     try:
         from pypdf import PdfReader
     except ImportError:
-        raise ValueError("this server cannot read PDF documents: pypdf is missing (`uv sync` in the Basalt folder)") \
+        raise ValueError("this server cannot read PDF documents: pypdf is missing (`uv sync` in the Xolotl folder)") \
             from None
     logging.getLogger("pypdf").setLevel(logging.ERROR)     # damaged-but-readable files warn on every object
     t0 = time.monotonic()

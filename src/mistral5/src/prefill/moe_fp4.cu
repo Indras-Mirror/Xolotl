@@ -1,9 +1,9 @@
-// src/prefill/moe_fp4.cu - see include/basalt/prefill/moe_fp4.hpp.
+// src/prefill/moe_fp4.cu - see include/xolotl/prefill/moe_fp4.hpp.
 // The block-scaled MMA wrapper and the tile structure (64-token tiles x 128 weight rows, eight warps, activation
 // fragments through ldmatrix, scale registers per 64-wide K step) follow Infernix's grouped NVFP4 GEMM
 // (src/ops/offloaded_sparse_moe/cuda/wide_expert.cuh, src/ops/common/mma.cuh).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
-#include "basalt/prefill/moe_fp4.hpp"
+#include "xolotl/prefill/moe_fp4.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -16,8 +16,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include "basalt/core/progress.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/core/progress.hpp"
+#include "xolotl/log.hpp"
 
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -26,16 +26,16 @@
 // a decode window.  warm() touches one kernel for all of them.
 
 #include "moe_fp4_common.cuh"
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
 #include "moe_fp4_quant.cuh"
 #include "moe_fp4_gemm.cuh"
 #include "moe_fp4_batch.cuh"
 #include "moe_fp4_tma.cuh"
 #endif
 
-namespace basalt::prefill::fp4 {
+namespace xolotl::prefill::fp4 {
 
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
 size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
     return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * (size_t) ((cols + kKTile - 1) / kKTile) * kAStage;
 }
@@ -53,7 +53,7 @@ void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
 }
 
 void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {
-    if (n <= 0 || n > 1024) { basalt::log::error("basalt", "prefill fp4: %d experts to plan", n); core::end_engine(1); }
+    if (n <= 0 || n > 1024) { xolotl::log::error("xolotl", "prefill fp4: %d experts to plan", n); core::end_engine(1); }
     plan_blocks_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, blk_gate, tma::kGateTiles);
     ck(cudaGetLastError(), "plan blocks");
 }
@@ -71,14 +71,14 @@ void quantize(const float* x, const int32_t* ids, const int32_t* bounds, const i
     if (two) {
         if (cols == 1152) quantize_kernel<3, false, true><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
         else if (cols == 704) quantize_kernel<2, false, true><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
-        else { basalt::log::error("basalt", "prefill fp4: %lld columns (two terms)", (long long) cols); std::exit(1); }
+        else { xolotl::log::error("xolotl", "prefill fp4: %lld columns (two terms)", (long long) cols); std::exit(1); }
     } else if (cols == 2560) quantize_kernel<5, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 2048) quantize_kernel<4, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 512) quantize_kernel<1, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 640) quantize_kernel<2, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 5120) quantize_kernel<10, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 17408) quantize_kernel<34, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
-    else { basalt::log::error("basalt", "prefill fp4: %lld columns", (long long) cols); std::exit(1); }
+    else { xolotl::log::error("xolotl", "prefill fp4: %lld columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize");
 }
 
@@ -89,7 +89,7 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
     const cudaStream_t s = (cudaStream_t) stream;
     if (cols == 1152 || cols == 1536) quantize_f16_kernel<3><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 512) quantize_f16_kernel<1><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
-    else { basalt::log::error("basalt", "prefill fp4: %lld fp16 columns", (long long) cols); std::exit(1); }
+    else { xolotl::log::error("xolotl", "prefill fp4: %lld fp16 columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize_f16");
 }
 
@@ -99,7 +99,7 @@ void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_
     const cudaStream_t s = (cudaStream_t) stream;
     if (cols == 2560) quantize_kernel<5, true, false, uint16_t><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 2048) quantize_kernel<4, true, false, uint16_t><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
-    else { basalt::log::error("basalt", "prefill fp4: %lld FP16 token columns", (long long) cols); std::exit(1); }
+    else { xolotl::log::error("xolotl", "prefill fp4: %lld FP16 token columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize tokens f16");
 }
 
@@ -113,12 +113,12 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
         else if (cols == 2048) quantize_kernel<4, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 2816) quantize_kernel<6, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 1536) quantize_kernel<3, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
-        else { basalt::log::error("basalt", "prefill fp4: %lld token columns (two terms)", (long long) cols); std::exit(1); }
+        else { xolotl::log::error("xolotl", "prefill fp4: %lld token columns (two terms)", (long long) cols); std::exit(1); }
     } else if (cols == 2560) quantize_kernel<5, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 2048) quantize_kernel<4, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 512) quantize_kernel<1, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 640) quantize_kernel<2, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
-    else { basalt::log::error("basalt", "prefill fp4: %lld columns", (long long) cols); std::exit(1); }
+    else { xolotl::log::error("xolotl", "prefill fp4: %lld columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize tokens");
 }
 
@@ -160,12 +160,12 @@ void run(const Product& p, void* stream) {
     if (p.base || p.blobs) {   // a layer's experts in one launch
         if (p.n <= 0 || p.blocks <= 0) return;
         if ((p.ids != nullptr) != p.swiglu || !p.blk_off) {
-            basalt::log::error("basalt", "prefill fp4: a layer's experts need blk_off and token rows with the gate");
+            xolotl::log::error("xolotl", "prefill fp4: a layer's experts need blk_off and token rows with the gate");
             std::exit(1);
         }
         const bool wide = p.two && p.w_rows % kRows256 == 0;
         if (p.w_cols % 64 || (!wide && (p.w_cols / 64 * 36) % 8)) {
-            basalt::log::error("basalt", "prefill fp4: %lld weight columns (whole 64-value blocks; the 128-row tiles take 8-byte rows)",
+            xolotl::log::error("xolotl", "prefill fp4: %lld weight columns (whole 64-value blocks; the 128-row tiles take 8-byte rows)",
                                (long long) p.w_cols);
             std::exit(1);
         }
@@ -192,7 +192,7 @@ void run(const Product& p, void* stream) {
     }
     if (p.n <= 0 || p.max_rows <= 0) return;
     if ((p.ids != nullptr) != p.swiglu || p.gelu || p.w_cols % kKTile) {
-        basalt::log::error("basalt", "prefill fp4: token rows go with the SwiGLU output only (whole k-tiles, no GELU)");
+        xolotl::log::error("xolotl", "prefill fp4: token rows go with the SwiGLU output only (whole k-tiles, no GELU)");
         std::exit(1);
     }
     GemmArgs a{};
@@ -220,7 +220,7 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
 
 void run_experts(const Group& g, int i0, int n, void* stream) {
     const int kN = g.n_embd, kFF = g.ff;
-    if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }
+    if (kN <= 0 || kFF <= 0) { xolotl::log::error("xolotl", "prefill fp4: the group names no expert widths"); std::exit(1); }
     const int32_t* bh = g.bounds_host + i0;
     const int64_t r0 = bh[0], nr = bh[n] - r0;
     int64_t maxr = 0;
@@ -257,11 +257,11 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 void run_batch(const Batch& b, void* stream) {
     if (b.n <= 0 || b.total_rows <= 0) return;
     if (b.n > kMaxBatch) {
-        basalt::log::error("basalt", "prefill fp4: batch of %d experts exceeds %d", b.n, kMaxBatch);
+        xolotl::log::error("xolotl", "prefill fp4: batch of %d experts exceeds %d", b.n, kMaxBatch);
         std::exit(1);
     }
     const int kN = b.n_embd, kFF = b.ff;
-    if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the batch names no expert widths"); std::exit(1); }
+    if (kN <= 0 || kFF <= 0) { xolotl::log::error("xolotl", "prefill fp4: the batch names no expert widths"); std::exit(1); }
     const cudaStream_t s = (cudaStream_t) stream;
     const int64_t blocks = max_blocks(b.total_rows, b.n);
     const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
@@ -314,8 +314,8 @@ void warm() {
     (void) cudaFuncGetAttributes(&a, rebase_kernel);
     (void) cudaGetLastError();
 }
-}  // namespace basalt::prefill::fp4
+}  // namespace xolotl::prefill::fp4
 #else
-}  // namespace basalt::prefill::fp4
+}  // namespace xolotl::prefill::fp4
 #include "moe_fp4_ada.cuh"
 #endif

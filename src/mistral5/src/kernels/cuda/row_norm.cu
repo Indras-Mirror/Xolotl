@@ -1,15 +1,15 @@
 // Row norms: a weighted RMSNorm over one fp32 row per block, the same norm fused behind the hyper-connection collapse
 // (hc_pre), so the collapsed row never makes a round trip through memory before it is normalised, and an affine
 // LayerNorm a block a row (beside the host-exact one, a thread a row in double).
-#include "basalt/kernels/row_norm.hpp"
+#include "xolotl/kernels/row_norm.hpp"
 
-#include "basalt/kernels/mhc.hpp"
+#include "xolotl/kernels/mhc.hpp"
 
 #include <cuda_runtime.h>
 
 #include <stdexcept>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int kThreads = 256;
@@ -209,4 +209,4 @@ void layernorm_affine_rows(const float* x, const float* w, const float* b, int n
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -14,7 +14,7 @@
 
 #include <cuda_fp8.h>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 #define EXL3_GATELESS_RATES(X) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12)
@@ -232,4 +232,4 @@ __global__ void __launch_bounds__(kDqT) exl3_mx_kernel(MxArgs a) {
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

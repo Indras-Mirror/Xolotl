@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-namespace basalt::vision {
+namespace xolotl::vision {
 
 namespace {
 
@@ -666,4 +666,4 @@ void launch_pool_finish(const float* x, const float* bias, const float* scale, _
     if (m > 0) pool_finish_k<<<blocks(m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
 }
 
-}  // namespace basalt::vision
+}  // namespace xolotl::vision

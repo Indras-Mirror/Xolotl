@@ -30,10 +30,10 @@
 
 #include "native_mmvq_common.cuh"
 
-#include "basalt/kernels/dp4a.hpp"
-#include "basalt/kernels/packed_byte.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/q8_1_finite.hpp"
+#include "xolotl/kernels/dp4a.hpp"
+#include "xolotl/kernels/packed_byte.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -41,7 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 __launch_bounds__(QUANT_THREADS, 1)
@@ -517,4 +517,4 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

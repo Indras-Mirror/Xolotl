@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-namespace basalt::prefill::fp4 {
+namespace xolotl::prefill::fp4 {
 namespace {
 // ------------------------------------------------------------------------------------------ planning
 
@@ -310,4 +310,4 @@ __global__ void quantize_f16_kernel(const uint16_t* __restrict__ x, const int32_
 }
 
 }  // namespace
-}  // namespace basalt::prefill::fp4
+}  // namespace xolotl::prefill::fp4

@@ -905,7 +905,7 @@ def build(a, Job, fingerprint, die) -> None:
                            "bytes": t_.expected_bytes(), "offset": off}
             lic = kv.get("general.license", "")
             meta = {
-                "format": "basalt", "version": 2, "name": name, "arch": ARCH,
+                "format": "xolotl", "version": 2, "name": name, "arch": ARCH,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": [{"path": p.name, "size": p.stat().st_size,
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}

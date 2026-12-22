@@ -1,13 +1,13 @@
 // src/core/pooled_kv.cpp - a session's per-position caches backed from a model's KV pool (pooled_kv.hpp).
-#include "basalt/core/pooled_kv.hpp"
-#include "basalt/core/device_copy.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/vmm.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/core/pooled_kv.hpp"
+#include "xolotl/core/device_copy.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/core/vmm.hpp"
+#include "xolotl/log.hpp"
 
 #include <algorithm>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host) {
     const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
@@ -67,7 +67,7 @@ bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shap
               std::to_string(floor_bytes >> 20) + " MiB of KV held from start (" + why + ")";
         return false;
     }
-    basalt::log::info("basalt kv", "%s--kv-pool %s: %.2f GiB of KV held from start%s", card_prefix(label).c_str(), kv_floor_text(floor).c_str(),
+    xolotl::log::info("xolotl kv", "%s--kv-pool %s: %.2f GiB of KV held from start%s", card_prefix(label).c_str(), kv_floor_text(floor).c_str(),
                       (double) floor_bytes / 1073741824.0, floor == kKvFloorFull ? ", never trimmed" : ", elastic above it");
     return true;
 }
@@ -243,4 +243,4 @@ uint64_t PooledKv::position_bytes() const {
     return n;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

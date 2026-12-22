@@ -1,7 +1,7 @@
-// src/vision/preprocess.cpp - see basalt/vision/preprocess.hpp.
-#include "basalt/vision/preprocess.hpp"
+// src/vision/preprocess.cpp - see xolotl/vision/preprocess.hpp.
+#include "xolotl/vision/preprocess.hpp"
 
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/platform/compiler.hpp"
 #include "preprocess_internal.hpp"
 
 #include <algorithm>
@@ -19,7 +19,7 @@
 #define STBI_NO_STDIO
 #include "stb_image.h"
 
-namespace basalt::vision {
+namespace xolotl::vision {
 
 namespace {
 
@@ -127,9 +127,9 @@ double cubic(double x) {
 
 inline uint8_t clip8(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
 
-#if defined(BASALT_ARCH_X86)
+#if defined(XOLOTL_ARCH_X86)
 bool use_avx2() {
-    static const bool ok = basalt::platform::cpu_has_avx2();
+    static const bool ok = xolotl::platform::cpu_has_avx2();
     return ok;
 }
 #endif
@@ -242,14 +242,14 @@ void resample_y_scalar(const uint8_t* src, uint8_t* dst, int iw, int oh, const T
 namespace {
 
 void resample_x(const uint8_t* src, uint8_t* dst, int iw, int ih, int ow, const detail::Taps& t) {
-#if defined(BASALT_ARCH_X86)
+#if defined(XOLOTL_ARCH_X86)
     if (use_avx2()) { detail::resample_x_avx2(src, dst, iw, ih, ow, t); return; }
 #endif
     detail::resample_x_scalar(src, dst, iw, ih, ow, t);
 }
 
 void resample_y(const uint8_t* src, uint8_t* dst, int iw, int oh, const detail::Taps& t) {
-#if defined(BASALT_ARCH_X86)
+#if defined(XOLOTL_ARCH_X86)
     if (use_avx2()) { detail::resample_y_avx2(src, dst, iw, oh, t); return; }
 #endif
     detail::resample_y_scalar(src, dst, iw, oh, t);
@@ -257,7 +257,7 @@ void resample_y(const uint8_t* src, uint8_t* dst, int iw, int oh, const detail::
 
 void resample_y_row_ring(const uint8_t* ring, int ring_cap, int start_slot, int cnt,
                          const int32_t* k, uint8_t* dst_row, size_t row_bytes) {
-#if defined(BASALT_ARCH_X86)
+#if defined(XOLOTL_ARCH_X86)
     if (use_avx2()) {
         detail::resample_y_row_ring_avx2(ring, ring_cap, start_slot, cnt, k, dst_row, row_bytes);
         return;
@@ -378,4 +378,4 @@ void patchify_padded(const Image& img, const Geometry& g, const float mean[3], c
                 }
 }
 
-}  // namespace basalt::vision
+}  // namespace xolotl::vision

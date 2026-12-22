@@ -1,9 +1,9 @@
-// src/model/kv_formats.cpp - see basalt/model/kv_formats.hpp.
-#include "basalt/model/kv_formats.hpp"
+// src/model/kv_formats.cpp - see xolotl/model/kv_formats.hpp.
+#include "xolotl/model/kv_formats.hpp"
 
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::model {
+namespace xolotl::model {
 
 std::string kv_default(const KvFormats& formats) { return formats.empty() ? std::string() : std::string(formats.front().name); }
 
@@ -26,7 +26,7 @@ std::string kv_refusal(const KvFormats& formats, const std::string& value) {
 
 std::optional<int> check_kv(const KvFormats& formats, const std::string& value, const char* area) {
     if (value.empty() || kv_accepts(formats, value)) return std::nullopt;
-    basalt::log::error(area, "%s", kv_refusal(formats, value).c_str());
+    xolotl::log::error(area, "%s", kv_refusal(formats, value).c_str());
     return 2;
 }
 
@@ -40,4 +40,4 @@ std::string kv_formats_json(const KvFormats& formats) {
     return "{\"supported\":[" + supported + "],\"default\":\"" + kv_default(formats) + "\",\"experimental\":[" + experimental + "]}";
 }
 
-}  // namespace basalt::model
+}  // namespace xolotl::model

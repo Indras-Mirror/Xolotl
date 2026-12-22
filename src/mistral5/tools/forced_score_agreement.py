@@ -13,7 +13,7 @@ The engine's own 'score=N' mode scores a token stream from position N (teacher f
 "pos<TAB>target<TAB>nll<TAB>lse<TAB>id:logprob..." a line per position.
 
 Usage:
-  python3 tools/forced_score_agreement.py REF_BIN NEW_BIN --model FILE.basalt --tokens-file F
+  python3 tools/forced_score_agreement.py REF_BIN NEW_BIN --model FILE.xolotl --tokens-file F
       [--tokens N] [-- --engine args]
 """
 from __future__ import annotations
@@ -82,7 +82,7 @@ def main() -> int:
 
     ids = read_ids(Path(a.tokens_file))
     import tempfile
-    with tempfile.TemporaryDirectory(prefix="basalt-forced") as tmp:
+    with tempfile.TemporaryDirectory(prefix="xolotl-forced") as tmp:
         scratch = Path(tmp)
 
         # 1. the new build generates the stream

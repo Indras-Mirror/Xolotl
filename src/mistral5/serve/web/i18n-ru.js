@@ -1,5 +1,5 @@
-window.BASALT_LOCALES = window.BASALT_LOCALES || {};
-window.BASALT_LOCALES.ru = {
+window.XOLOTL_LOCALES = window.XOLOTL_LOCALES || {};
+window.XOLOTL_LOCALES.ru = {
   name: "Русский",
   strings: {
   "totals.pricingAndTotals": "Цены и итоги",
@@ -210,8 +210,8 @@ window.BASALT_LOCALES.ru = {
   "static.main.logLevel": "Уровень лога",
   "static.main.openLogsTitle": "Открыть логи (L)",
   "static.main.pricingAndTotals": "Цены и итоги",
-  "static.main.supportBasalt": "Поддержать Basalt",
-  "static.monitor.basaltRequests": "Basalt-Ada — запросы",
+  "static.main.supportXolotl": "Поддержать Xolotl",
+  "static.monitor.xolotlRequests": "Xolotl-Ada — запросы",
   "static.monitor.requests": "Запросы",
   "static.monitor.clearAll": "Очистить всё",
   "topbar.chat": "Чат",
@@ -453,9 +453,9 @@ window.BASALT_LOCALES.ru = {
   "support.altBefore": "Помочь можно и без денег:",
   "support.altLinkText": "запуск бенчмарка от комьюнити",
   "support.close": "Закрыть",
-  "support.ledeFree": "Basalt бесплатен и распространяется под лицензией MIT.",
+  "support.ledeFree": "Xolotl бесплатен и распространяется под лицензией MIT.",
   "support.ledeSponsorship": "Спонсорство покрывает токены на разработку и время тестов на разном железе.",
-  "support.title": "Поддержать Basalt",
+  "support.title": "Поддержать Xolotl",
   "tabs.activeOf": "{active} из {total}",
   "tabs.gpuOne": "{n} GPU",
   "tabs.gpus": "{n} GPU",

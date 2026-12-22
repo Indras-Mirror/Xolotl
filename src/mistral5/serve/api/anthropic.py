@@ -33,7 +33,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     if started:
         yield start()
     index, open_kind, used_tool = -1, None, False
-    # Basalt's logprobs (the Messages API has none): each delta carries the entries of its tokens, the thinking's,
+    # Xolotl's logprobs (the Messages API has none): each delta carries the entries of its tokens, the thinking's,
     # the text's or its call's; what is left rides message_delta
     want_lp = req.get(LOGPROBS_KEY) is not None
     lps: dict = {"content": [], "reasoning": [], "tool": {}}
@@ -150,7 +150,7 @@ def anthropic_collect(events) -> dict:
     append_text = text_parts.append
     append_thinking = thinking_parts.append
     append_json = json_parts.append
-    lps, lps_reasoning, lps_tools, tool_n = None, [], {}, -1   # Basalt's logprobs, when the request asked
+    lps, lps_reasoning, lps_tools, tool_n = None, [], {}, -1   # Xolotl's logprobs, when the request asked
 
     def flush_text_and_thinking():
         if text_parts:

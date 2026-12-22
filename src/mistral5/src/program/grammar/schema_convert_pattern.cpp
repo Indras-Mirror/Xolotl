@@ -1,7 +1,7 @@
 // src/program/grammar/schema_convert_pattern.cpp - regex pattern to GBNF rule, excluded-string tries, $ref resolution.
 #include "schema_convert_internal.hpp"
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
     if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
@@ -378,4 +378,4 @@ std::string SchemaConverter::Impl::resolve_ref(const SchemaNode& schema) {
     return actual;
 }
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

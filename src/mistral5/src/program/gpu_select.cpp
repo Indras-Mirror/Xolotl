@@ -1,11 +1,11 @@
 // src/program/gpu_select.cpp - see gpu_select.hpp.
-#include "basalt/program/gpu_select.hpp"
+#include "xolotl/program/gpu_select.hpp"
 
-#include "basalt/core/cuda_cc.hpp"
+#include "xolotl/core/cuda_cc.hpp"
 
-#include "basalt/log.hpp"
-#include "basalt/platform/dynlib.hpp"
-#include "basalt/platform/process.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/dynlib.hpp"
+#include "xolotl/platform/process.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -13,7 +13,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace basalt::program {
+namespace xolotl::program {
 
 namespace {
 
@@ -68,7 +68,7 @@ struct NvmlCards {
 
 NvmlCards read_nvml() {
     NvmlCards out;
-    const basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
+    const xolotl::platform::DynLib lib = xolotl::platform::DynLib::open_nvml();
     if (!lib) return out;
     struct MemInfo { unsigned long long total, free, used; };
     const auto init = lib.sym<int (*)()>("nvmlInit_v2");
@@ -381,8 +381,8 @@ void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& car
         list += (i >= 0 && (size_t) i < visible.size()) ? visible[(size_t) i].token : std::to_string(i);
     }
     // numbers are nvidia-smi's, which is the PCI bus order; CUDA's own default order differs
-    basalt::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-    basalt::platform::set_env("CUDA_VISIBLE_DEVICES", list);
+    xolotl::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    xolotl::platform::set_env("CUDA_VISIBLE_DEVICES", list);
 }
 
 // a card named only by its index
@@ -432,8 +432,8 @@ bool select_gpus(const std::string& text, const std::string& mode_text, const st
     const std::vector<GpuCard> visible = visible_gpus(known);
     const GpuChoice c = choose_gpus(spec, mode, share_text, visible, known);
     if (!c.error.empty()) { err = c.error; return false; }
-    for (const std::string& s : c.notes) basalt::log::info(label, "%s", s.c_str());
-    if (!c.warning.empty()) basalt::log::warn(label, "%s", c.warning.c_str());
+    for (const std::string& s : c.notes) xolotl::log::info(label, "%s", s.c_str());
+    if (!c.warning.empty()) xolotl::log::warn(label, "%s", c.warning.c_str());
     apply_gpus(visible, c.cards);
     used.clear();
     for (int i : c.cards) used.push_back((size_t) i < visible.size() ? visible[(size_t) i] : unknown_card(i));
@@ -441,4 +441,4 @@ bool select_gpus(const std::string& text, const std::string& mode_text, const st
     return true;
 }
 
-}  // namespace basalt::program
+}  // namespace xolotl::program

@@ -1,14 +1,14 @@
 // Shared ZHA variant. A zero reference query gives the uniform softmax summary (mean K,V,
 // log mass log(64)). Refine the highest scoring chunk in each group, retaining the other
 // summaries in the softmax. All indices come from device positions for graph replay.
-#include "basalt/kernels/zha.hpp"
+#include "xolotl/kernels/zha.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cmath>
 #include <stdexcept>
 
-namespace basalt::zha {
+namespace xolotl::zha {
 Cache::~Cache() {
     if (stage_) cudaFree(stage_);
     if (host_) cudaFreeHost(host_);
@@ -198,4 +198,4 @@ void attend(const Layer& a, Query q, int rows, void* stream) {
     summarize<<<dim3(rows / chunk + 1, 2), 32 * a.heads, 0, st>>>(a, q.pos, rows);
     attend_rows<<<dim3(rows, q.heads), warps * 32, 0, st>>>(a, q);
 }
-}  // namespace basalt::zha
+}  // namespace xolotl::zha

@@ -2,7 +2,7 @@
 fields the converter reads (checkpoint.tokenizer_kv).
 
 tiktoken.model is one `base64(token bytes) rank` line per BPE entry. tiktoken merges a piece by the lowest-ranked adjacent
-pair whose concatenation is an entry, and a piece that is an entry is that token (ignore_merges). Basalt's tokenizer ranks
+pair whose concatenation is an entry, and a piece that is an entry is that token (ignore_merges). Xolotl's tokenizer ranks
 (left, right) pairs, so the merge list holds every split of every entry into two entries, ordered by the entry's rank: a
 part of a split may rank above the entry it builds, and a single split per entry (the one the entry's own merging ends
 with, or the lowest-ranked one) tokenizes differently from tiktoken.

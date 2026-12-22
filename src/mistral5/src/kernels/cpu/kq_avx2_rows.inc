@@ -2,12 +2,12 @@
 // multi-token dot products for K-quant (Q2_K..Q6_K), Q5_0, Q5_1, and Q8_0 expert rows, BIT-EXACT against ggml-cpu's
 // single-token vec_dot for every token.
 //
-// Included with BASALT_KQ_AVX2_VNNI (0 or 1) and BASALT_KQ_EXPORT(name) defined by the wrapper translation unit.
+// Included with XOLOTL_KQ_AVX2_VNNI (0 or 1) and XOLOTL_KQ_EXPORT(name) defined by the wrapper translation unit.
 // Weight blocks are unpacked once per half-block (four 32-value sub-blocks, or all eight for scale-folded Q2_K) so
 // unpacked weight and scale vectors stay resident in YMM registers across all tokens without spilling, while dual/quad
 // int32 accumulators keep the AVX-VNNI latency chain short and preserve every integer sum and float FMA order.
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 namespace {
 
 constexpr int kKqMaxT = 8;
@@ -55,7 +55,7 @@ inline __m256i bytes_from_nibbles_32(const uint8_t* rsi) {
 // Signed int16 dot-add into int32: exact non-saturating accumulation for K-quant sub-block sums.
 // Keep `sc` as the second multiplicand (r/m256 operand) so spilled scales fold directly into vpdpwssd/vpmaddwd.
 inline __m256i kq_acc_i16(const __m256i acc, const __m256i p16, const __m256i sc) {
-#if BASALT_KQ_AVX2_VNNI
+#if XOLOTL_KQ_AVX2_VNNI
     return _mm256_dpwssd_avx_epi32(acc, p16, sc);
 #else
     return _mm256_add_epi32(acc, _mm256_madd_epi16(p16, sc));
@@ -66,7 +66,7 @@ inline __m256i kq_acc_i16(const __m256i acc, const __m256i p16, const __m256i sc
 // With |ax| <= 128 and sy in [-128, 127], pair products stay in [-32768, 32512] and never saturate vpmaddubsw, so
 // vpdpbusd produces the exact same 8 int32 sums as vpmaddubsw + vpmaddwd(ones).
 inline __m256 mul_sum_us8_pairs_float(const __m256i ax, const __m256i sy) {
-#if BASALT_KQ_AVX2_VNNI
+#if XOLOTL_KQ_AVX2_VNNI
     return _mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), ax, sy));
 #else
     const __m256i ones = _mm256_set1_epi16(1);
@@ -616,7 +616,7 @@ void rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const void* co
 
 }  // namespace
 
-void BASALT_KQ_EXPORT(kq256_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+void XOLOTL_KQ_EXPORT(kq256_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                                   float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kKqMaxT) {
@@ -635,7 +635,7 @@ void BASALT_KQ_EXPORT(kq256_rows)(int type, const uint8_t* w, size_t row_bytes, 
     }
 }
 
-void BASALT_KQ_EXPORT(kq256_gu_rows)(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+void XOLOTL_KQ_EXPORT(kq256_gu_rows)(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                                      const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     constexpr int kTile = 64;
@@ -646,8 +646,8 @@ void BASALT_KQ_EXPORT(kq256_gu_rows)(int type, const uint8_t* blob, size_t gu_ro
             const int b = a + kTile < r1 ? a + kTile : r1;
             float* up[kKqMaxT];
             for (int t = 0; t < m; ++t) up[t] = ub[t];
-            BASALT_KQ_EXPORT(kq256_rows)(type, blob, gu_row, n, act + t0, m, ff + t0, a, b);
-            BASALT_KQ_EXPORT(kq256_rows)(type, blob + up_off + (size_t) a * gu_row, gu_row, n, act + t0, m, up, 0,
+            XOLOTL_KQ_EXPORT(kq256_rows)(type, blob, gu_row, n, act + t0, m, ff + t0, a, b);
+            XOLOTL_KQ_EXPORT(kq256_rows)(type, blob + up_off + (size_t) a * gu_row, gu_row, n, act + t0, m, up, 0,
                                          b - a);
             for (int t = 0; t < m; ++t)
                 for (int r = a; r < b; ++r) {
@@ -658,4 +658,4 @@ void BASALT_KQ_EXPORT(kq256_gu_rows)(int type, const uint8_t* blob, size_t gu_ro
     }
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

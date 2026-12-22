@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 __device__ __forceinline__ void mxfp4_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
@@ -411,4 +411,4 @@ inline bool mxfp4_down_cpasync_usable(const NativeExpertLayout& L) {
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -2,7 +2,7 @@
 // drafter's context from a chunk and from a window.
 #include "forward_ops.hpp"
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, const int32_t* pos3,
                  const int32_t* bounds) {
@@ -219,4 +219,4 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
     return cuda_ok("block drafter context", err);
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

@@ -5,7 +5,7 @@ Usage: python tools/convert/export_ple.py CHECKPOINT OUTPUT.safetensors
 The output contains only the n-gram weights, in numeric shard order.
 Source __metadata__ is intentionally omitted. Check that
 the target models use the same table and indexing before sharing it. Exporting
-does not change a Basalt pack or select the table at inference time.
+does not change a Xolotl pack or select the table at inference time.
 """
 import argparse
 import hashlib

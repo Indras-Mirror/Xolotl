@@ -1,4 +1,4 @@
-// src/program/bench_sessions.cpp - the performance, quality-suite and wikitext KLD sessions of basalt-bench.
+// src/program/bench_sessions.cpp - the performance, quality-suite and wikitext KLD sessions of xolotl-bench.
 
 #include "bench_nvml.hpp"
 #include "bench_options.hpp"
@@ -170,17 +170,17 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         // only random part of a prefill prompt); without it the prompts differ between invocations as before
         std::mt19937_64 rng(o.seed > 0 ? (uint64_t) o.seed * 0x9E3779B97F4A7C15ull
                                        : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
-                                             ((uint64_t) basalt::platform::process_id() << 32));
+                                             ((uint64_t) xolotl::platform::process_id() << 32));
         int n_requests = 0, n_decode_requests = 0;
         bool failed = false;
         for (size_t si = 0; si < sessions.size() && !failed; ++si) {
         const Session& sess = sessions[si];
         const std::string log_path = (fs::path(work) / (si == 0 ? "engine.log" : fmt("engine-%zu.log", si))).string();
         Engine eng;
-        basalt::log::info("basalt-bench", "starting %s (log: %s)", engine_bin.c_str(), log_path.c_str());
+        xolotl::log::info("xolotl-bench", "starting %s (log: %s)", engine_bin.c_str(), log_path.c_str());
         if (!eng.start(engine_bin, perf_args, log_path, err)) {
             cleanup.on = false;   // the line above names this log: keep the directory it sits in
-            basalt::log::error("basalt-bench", "%s (engine log: %s)", err.c_str(), log_path.c_str());
+            xolotl::log::error("xolotl-bench", "%s (engine log: %s)", err.c_str(), log_path.c_str());
             return 1;
         }
         {   // fixtures of another tokenizer would fail at the first request with ids past the vocabulary
@@ -190,9 +190,9 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             for (const auto& v : prefill_parts)
                 for (int64_t t : v) max_id = std::max(max_id, t);
             const int64_t n_vocab = eng.info.count("logit_bias") ? std::atoll(eng.info["logit_bias"].c_str()) : 0;
-            if (const std::string why = basalt::program::fixture_vocab_refusal(max_id, n_vocab, o.fixtures); !why.empty()) {
+            if (const std::string why = xolotl::program::fixture_vocab_refusal(max_id, n_vocab, o.fixtures); !why.empty()) {
                 eng.stop();
-                basalt::log::error("basalt-bench", "%s", why.c_str());
+                xolotl::log::error("xolotl-bench", "%s", why.c_str());
                 return 2;
             }
         }
@@ -200,7 +200,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             lossy = eng.info["lossy"];
             if (o.community) {
                 eng.stop();
-                basalt::log::error("basalt-bench", "the engine runs with flags that change the model's output (%s). No row was written.",
+                xolotl::log::error("xolotl-bench", "the engine runs with flags that change the model's output (%s). No row was written.",
                                    lossy.c_str());
                 return 1;
             }
@@ -212,9 +212,9 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             if (spill != 0.0) {
                 eng.stop();
                 if (spill < 0)
-                    basalt::log::warn("basalt-bench", "the engine did not report where the experts live; cannot check for SSD spill");
+                    xolotl::log::warn("xolotl-bench", "the engine did not report where the experts live; cannot check for SSD spill");
                 else
-                    basalt::log::error("basalt-bench", "this run would read %.1f GiB of experts from the SSD. Community runs need every "
+                    xolotl::log::error("xolotl-bench", "this run would read %.1f GiB of experts from the SSD. Community runs need every "
                                  "expert in VRAM, the peer GPU or RAM: free roughly %.0f GiB more RAM (close other programs) "
                                  "and run again. No row was written.", spill, std::ceil(spill));
                 return 1;
@@ -227,15 +227,15 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             const double host = std::atof(eng.info["host_weight_bytes"].c_str()) / 1073741824.0;
             if (host > 0.0) {
                 eng.stop();
-                basalt::log::error("basalt-bench", "this run keeps %.2f GiB of weights in host RAM. Community runs need every weight "
+                xolotl::log::error("xolotl-bench", "this run keeps %.2f GiB of weights in host RAM. Community runs need every weight "
                                    "on the card. No row was written.", host);
                 return 1;
             }
             if (eng.info.count("host_embedding_bytes") && std::atof(eng.info["host_embedding_bytes"].c_str()) > 0.0)
-                basalt::log::info("basalt-bench", "note: the token embedding (%.2f GiB) stays in page-locked host RAM by design; not counted as spill",
+                xolotl::log::info("xolotl-bench", "note: the token embedding (%.2f GiB) stays in page-locked host RAM by design; not counted as spill",
                                   std::atof(eng.info["host_embedding_bytes"].c_str()) / 1073741824.0);
             if (eng.info.count("host_vision_bytes") && std::atof(eng.info["host_vision_bytes"].c_str()) > 0.0)
-                basalt::log::info("basalt-bench", "note: the vision encoder (%.2f GiB) waits in host RAM and loads per request; not counted as spill",
+                xolotl::log::info("xolotl-bench", "note: the vision encoder (%.2f GiB) waits in host RAM and loads per request; not counted as spill",
                                   std::atof(eng.info["host_vision_bytes"].c_str()) / 1073741824.0);
         }
         if (si == 0) {
@@ -245,14 +245,14 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             while (std::getline(lg, l))
                 if (l.find("peer GPU") != std::string::npos && l.find("experts") != std::string::npos) peer_line = l;
         }
-        const std::vector<std::string> eng_buses = basalt::program::split_gpu_ids(eng.info.count("gpus") ? eng.info["gpus"] : "");
+        const std::vector<std::string> eng_buses = xolotl::program::split_gpu_ids(eng.info.count("gpus") ? eng.info["gpus"] : "");
         const std::string eng_primary_bus = eng_buses.empty() ? std::string() : eng_buses[0];
         auto snap_clocks = [&](Result& r) {
             bool primary_sampled = false;
             for (const std::string& id : eng_buses) {
                 Nvml::Snap g;
                 if (!nvml.snap_bus(id, g)) continue;
-                r.gpu_clocks.push_back({basalt::program::normalize_bus_id(id), g.sm_mhz, g.mem_mhz});
+                r.gpu_clocks.push_back({xolotl::program::normalize_bus_id(id), g.sm_mhz, g.mem_mhz});
                 if (id == eng_primary_bus) {
                     r.sm_mhz = g.sm_mhz;
                     r.mem_mhz = g.mem_mhz;
@@ -277,14 +277,14 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                     keys += kDecode[i].grammar;
                 }
                 if (!eng.request(keys, kDecode[i].max_new, decode_ids[i], r.d)) {
-                    basalt::log::error("basalt-bench", "%s (run %d): %s", r.name.c_str(), run, r.d.err.c_str());
+                    xolotl::log::error("xolotl-bench", "%s (run %d): %s", r.name.c_str(), run, r.d.err.c_str());
                     failed = true;
                     break;
                 }
                 snap_clocks(r);
                 ++n_requests;
                 ++n_decode_requests;
-                basalt::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
+                xolotl::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
                 results.push_back(std::move(r));
             }
             for (size_t pi = 0; pi < sess.depths.size() && !failed; ++pi) {
@@ -306,13 +306,13 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 r.run = run;
                 r.depth = depth;
                 if (!eng.request(" top_p=0.95 top_k=20", depth == kPrefillBase ? kPrefillBaseDecode : 1, ids, r.d)) {
-                    basalt::log::error("basalt-bench", "pp%lld (run %d): %s", depth, run, r.d.err.c_str());
+                    xolotl::log::error("xolotl-bench", "pp%lld (run %d): %s", depth, run, r.d.err.c_str());
                     failed = true;
                     break;
                 }
                 snap_clocks(r);
                 ++n_requests;
-                basalt::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
+                xolotl::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
                              prefill_engine_ts(r.d), prefill_wall_ts(r.d));
                 results.push_back(std::move(r));
             }
@@ -322,7 +322,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         eng.stop();
         for (size_t i = 0; i < gpus_end.size() && i < gpus_start.size(); ++i)
             if (gpus_end[i].power_limit_w != gpus_start[i].power_limit_w)
-                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.0f W -> %.0f W)", i,
+                xolotl::log::warn("xolotl-bench", "the power limit of GPU %zu changed during the run (%.0f W -> %.0f W)", i,
                              gpus_start[i].power_limit_w, gpus_end[i].power_limit_w);
         }
         if (failed) return 1;
@@ -337,7 +337,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 for (size_t i = 0; i < results.size(); ++i)
                     if (results[i].name != "prefill") order.push_back(i);
             } else {
-                basalt::log::warn("basalt-bench", "the draft log has %zu request blocks for %d requests: window statistics skipped",
+                xolotl::log::warn("xolotl-bench", "the draft log has %zu request blocks for %d requests: window statistics skipped",
                              blocks.size(), n_requests);
             }
             for (size_t k = 0; k < order.size(); ++k) results[order[k]].win = window_stats(blocks[k]);
@@ -349,7 +349,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
     // ---- quality suite session (--quality FILE)
 void bench_quality(const Options& o, const std::string& work, const std::string& engine_bin,
                    const std::vector<std::string>& base_args, bool user_max_context, std::string& lossy,
-                   std::map<std::string, std::string>& info, basalt::program::quality::Summary& quality, bool do_quality) {
+                   std::map<std::string, std::string>& info, xolotl::program::quality::Summary& quality, bool do_quality) {
     if (do_quality) {
         quality.ref_path = o.quality_ref;
         quality.role = o.quality_role;
@@ -363,42 +363,42 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
         }
         quality.max_context = eff_max_context;
 
-        basalt::program::quality::Reference ref;
-        if (!basalt::program::quality::load_reference(o.quality_ref, ref, quality.err)) {
-            basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+        xolotl::program::quality::Reference ref;
+        if (!xolotl::program::quality::load_reference(o.quality_ref, ref, quality.err)) {
+            xolotl::log::error("xolotl-bench", "%s", quality.err.c_str());
         } else {
             quality.ref_model = ref.model_name;
             const std::vector<int64_t> convs =
-                basalt::program::quality::select_conversations(ref, o.smoke, eff_max_context, quality.n_convs_skipped);
+                xolotl::program::quality::select_conversations(ref, o.smoke, eff_max_context, quality.n_convs_skipped);
             if (convs.empty()) {
                 quality.err = "no conversations selected from reference (check --quality-max-context / --smoke)";
-                basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+                xolotl::log::error("xolotl-bench", "%s", quality.err.c_str());
             } else {
                 std::vector<std::string> qa = base_args;
                 if (!user_max_context) set_arg(qa, "--max-context", std::to_string(o.quality_max_context));
                 if (!has_arg(qa, "--prompt-cache")) set_arg(qa, "--prompt-cache", "0");
                 const std::string rows_path = (fs::path(work) / "quality_rows.txt").string();
-                basalt::platform::remove_file(rows_path);
+                xolotl::platform::remove_file(rows_path);
                 set_arg(qa, "--ppl-out", rows_path);
                 for (const auto& a : qa) quality.engine_args += (quality.engine_args.empty() ? "" : " ") + a;
 
                 Engine eng;
                 const auto t0 = Clock::now();
-                basalt::log::info("basalt-bench", "starting the engine for the quality suite (%zu conversations)", convs.size());
+                xolotl::log::info("xolotl-bench", "starting the engine for the quality suite (%zu conversations)", convs.size());
                 if (!eng.start(engine_bin, qa, (fs::path(work) / "engine-quality.log").string(), quality.err)) {
-                    basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+                    xolotl::log::error("xolotl-bench", "%s", quality.err.c_str());
                 } else {
                     if (info.empty()) info = eng.info;
                     if (eng.info.count("lossy")) lossy = eng.info["lossy"];
                     quality.load_s = secs(t0, Clock::now());
                     const auto t1 = Clock::now();
-                    basalt::program::quality::Scorer scorer(ref, o.quality_role);
+                    xolotl::program::quality::Scorer scorer(ref, o.quality_role);
                     uint64_t prev_off = 0;
                     bool ok = true;
-                    std::vector<basalt::program::quality::ParsedRow> parsed;
+                    std::vector<xolotl::program::quality::ParsedRow> parsed;
                     for (size_t idx = 0; idx < convs.size(); ++idx) {
                         const int64_t c = convs[idx];
-                        const int64_t first_pos = basalt::program::quality::first_scored_pos(ref, c, o.quality_role);
+                        const int64_t first_pos = xolotl::program::quality::first_scored_pos(ref, c, o.quality_role);
                         if (first_pos < 0) continue;
                         const int64_t a = ref.conv_off[static_cast<size_t>(c)];
                         const int64_t b = ref.conv_off[static_cast<size_t>(c + 1)];
@@ -413,7 +413,7 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
                             break;
                         }
                         uint64_t cur_size = 0;
-                        if (!basalt::platform::file_size(rows_path, cur_size) || cur_size < prev_off) {
+                        if (!xolotl::platform::file_size(rows_path, cur_size) || cur_size < prev_off) {
                             quality.err = fmt("conv %lld: cannot read %s", (long long) c, rows_path.c_str());
                             ok = false;
                             break;
@@ -421,9 +421,9 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
                         const uint64_t delta = cur_size - prev_off;
                         std::string chunk(static_cast<size_t>(delta), '\0');
                         if (delta > 0) {
-                            const int fd = basalt::platform::open_fd_utf8(rows_path);
-                            const bool r_ok = fd >= 0 && basalt::platform::pread_all(fd, chunk.data(), delta, prev_off);
-                            if (fd >= 0) basalt::platform::close_fd(fd);
+                            const int fd = xolotl::platform::open_fd_utf8(rows_path);
+                            const bool r_ok = fd >= 0 && xolotl::platform::pread_all(fd, chunk.data(), delta, prev_off);
+                            if (fd >= 0) xolotl::platform::close_fd(fd);
                             if (!r_ok) {
                                 quality.err = fmt("conv %lld: failed reading %s", (long long) c, rows_path.c_str());
                                 ok = false;
@@ -431,7 +431,7 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
                             }
                         }
                         prev_off = cur_size;
-                        if (!basalt::program::quality::parse_basalt_rows(chunk.data(), chunk.size(), parsed, quality.err)) {
+                        if (!xolotl::program::quality::parse_xolotl_rows(chunk.data(), chunk.size(), parsed, quality.err)) {
                             quality.err = fmt("conv %lld: %s", (long long) c, quality.err.c_str());
                             ok = false;
                             break;
@@ -441,7 +441,7 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
                             break;
                         }
                         if ((idx + 1) % 10 == 0 || idx + 1 == convs.size())
-                            basalt::log::raw("  quality %zu/%zu convs (conv %lld, %zu rows) %.0f s\n",
+                            xolotl::log::raw("  quality %zu/%zu convs (conv %lld, %zu rows) %.0f s\n",
                                              idx + 1, convs.size(), (long long) c, parsed.size(), secs(t1, Clock::now()));
                     }
                     quality.run_s = secs(t1, Clock::now());
@@ -449,14 +449,14 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
                     if (ok) {
                         quality.missing_ref_ids = scorer.missing_ref_ids();
                         if (quality.missing_ref_ids > 0) {
-                            basalt::log::warn("basalt-bench", "%lld reference ids were not in the engine top-K rows (non-target ids bounded by row minimum)",
+                            xolotl::log::warn("xolotl-bench", "%lld reference ids were not in the engine top-K rows (non-target ids bounded by row minimum)",
                                               (long long) quality.missing_ref_ids);
                         }
-                        if (!basalt::program::quality::summarize(scorer.scored_rows(), o.quality_role, o.quality_boot, 0, quality, quality.err)) {
-                            basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+                        if (!xolotl::program::quality::summarize(scorer.scored_rows(), o.quality_role, o.quality_boot, 0, quality, quality.err)) {
+                            xolotl::log::error("xolotl-bench", "%s", quality.err.c_str());
                         }
                     } else {
-                        basalt::log::error("basalt-bench", "%s", quality.err.c_str());
+                        xolotl::log::error("xolotl-bench", "%s", quality.err.c_str());
                     }
                 }
             }
@@ -475,7 +475,7 @@ void bench_kld(const Options& o, const std::string& work, const std::string& eng
         kld.t = o.kld_t;
         kld.n_chunks_asked = o.kld_chunks;
         if (!read_kld_base(o.kld_base, n_ctx, n_vocab, n_chunk, chunks, o.kld_chunks, kld.err)) {
-            basalt::log::error("basalt-bench", "%s", kld.err.c_str());
+            xolotl::log::error("xolotl-bench", "%s", kld.err.c_str());
         } else {
             std::vector<std::string> qa = args;
             for (size_t f = 0; f < kld_flags.size(); ++f) {
@@ -488,15 +488,15 @@ void bench_kld(const Options& o, const std::string& work, const std::string& eng
                 }
             }
             const std::string rows = (fs::path(work) / "rows.tsv").string();
-            basalt::platform::remove_file(rows);
+            xolotl::platform::remove_file(rows);
             set_arg(qa, "--ppl-base", o.kld_base);
             set_arg(qa, "--ppl-out", rows);
             for (const auto& a : qa) kld.args += (kld.args.empty() ? "" : " ") + a;
             Engine eng;
             const auto t0 = Clock::now();
-            basalt::log::info("basalt-bench", "starting the engine for the wikitext KLD gate");
+            xolotl::log::info("xolotl-bench", "starting the engine for the wikitext KLD gate");
             if (!eng.start(engine_bin, qa, (fs::path(work) / "engine-kld.log").string(), kld.err)) {
-                basalt::log::error("basalt-bench", "%s", kld.err.c_str());
+                xolotl::log::error("xolotl-bench", "%s", kld.err.c_str());
             } else {
                 if (info.empty()) info = eng.info;
                 if (eng.info.count("lossy")) lossy = eng.info["lossy"];
@@ -516,7 +516,7 @@ void bench_kld(const Options& o, const std::string& work, const std::string& eng
                     }
                     pp_ms += d.prompt_ms;
                     dec_ms += d.decode_ms;
-                    if ((k + 1) % 10 == 0) basalt::log::raw("  kld %zu/%zu chunks, %.0f s\n", k + 1, chunks.size(), secs(t1, Clock::now()));
+                    if ((k + 1) % 10 == 0) xolotl::log::raw("  kld %zu/%zu chunks, %.0f s\n", k + 1, chunks.size(), secs(t1, Clock::now()));
                 }
                 kld.run_s = secs(t1, Clock::now());
                 eng.stop();

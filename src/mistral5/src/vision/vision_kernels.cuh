@@ -11,7 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace basalt::vision {
+namespace xolotl::vision {
 
 /// x[t] += patch bias + bilinear position embedding (48x48 table) for the patch at merge-order row t.
 void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s);
@@ -107,4 +107,4 @@ void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream
 void launch_pool_finish(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps,
                         cudaStream_t s);
 
-}  // namespace basalt::vision
+}  // namespace xolotl::vision

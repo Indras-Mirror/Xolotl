@@ -1,4 +1,4 @@
-// src/program/bench_phases.hpp - the phases basalt-bench runs after its setup.
+// src/program/bench_phases.hpp - the phases xolotl-bench runs after its setup.
 #pragma once
 
 #include "bench_nvml.hpp"
@@ -14,7 +14,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                                      const std::vector<Nvml::Snap>& gpus_start, bool do_perf);
 void bench_quality(const Options& o, const std::string& work, const std::string& engine_bin,
                    const std::vector<std::string>& base_args, bool user_max_context, std::string& lossy,
-                   std::map<std::string, std::string>& info, basalt::program::quality::Summary& quality, bool do_quality);
+                   std::map<std::string, std::string>& info, xolotl::program::quality::Summary& quality, bool do_quality);
 void bench_kld(const Options& o, const std::string& work, const std::string& engine_bin, const std::vector<std::string>& args,
                const std::vector<std::string>& kld_flags, std::string& lossy, std::map<std::string, std::string>& info,
                KldGate& kld, bool do_kld);
@@ -22,7 +22,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                  const Nvml& nvml, const std::vector<Nvml::Snap>& gpus_start, const std::vector<Result>& results,
                  const std::string& peer_line, const std::string& engine_args_text, const std::string& lossy,
                  const std::vector<std::string>& perf_args, const std::string& community_model, const Hardware& hw,
-                 const basalt::program::quality::Summary& quality, const KldGate& kld, bool do_perf, bool do_quality,
+                 const xolotl::program::quality::Summary& quality, const KldGate& kld, bool do_perf, bool do_quality,
                  bool do_kld);
 
 }  // namespace bench_detail

@@ -1,14 +1,14 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
 
-#include "basalt/core/window_sync.hpp"
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/cpu/native_expert.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/compiler.hpp"
-#include "basalt/platform/cpu.hpp"
-#include "basalt/platform/memory.hpp"
+#include "xolotl/core/window_sync.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/cpu/native_expert.hpp"
+#include "xolotl/kernels/cpu/pool.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/compiler.hpp"
+#include "xolotl/platform/cpu.hpp"
+#include "xolotl/platform/memory.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/peer_direct.hpp"
 
@@ -21,7 +21,7 @@
 #include <thread>
 #include <vector>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace cpu = kernels::cpu;
 
 namespace {
@@ -111,7 +111,7 @@ struct TierExperts::Impl {
             std::lock_guard<std::mutex> lk(err_mu);
             if (error.empty()) error = why;
         }
-        basalt::log::error("basalt mistral5", "experts off the card: %s", why.c_str());
+        xolotl::log::error("xolotl mistral5", "experts off the card: %s", why.c_str());
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
@@ -186,7 +186,7 @@ struct TierExperts::Impl {
                 continue;
             }
             if (stop.load(std::memory_order_relaxed)) return;
-            basalt::platform::cpu_relax();
+            xolotl::platform::cpu_relax();
             if ((++spins & 63u) != 0) continue;
             const auto now = std::chrono::steady_clock::now();
             if (const uint32_t wk = wakes.load(std::memory_order_acquire); wk != seen) {
@@ -406,7 +406,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     if (!tier.peers().empty()) {
         std::string why;
         p.pd = PeerDirect::make(tier, m.pack(), why);
-        if (!p.pd) basalt::log::warn("basalt mistral5", "peer exchange through the host: %s", why.c_str());
+        if (!p.pd) xolotl::log::warn("xolotl mistral5", "peer exchange through the host: %s", why.c_str());
     }
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
         if (err.empty()) err = "mistral5: cannot write the expert tables";
@@ -417,7 +417,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.learn_layers = g.n_moe;
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
-        basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
+        xolotl::log::info("xolotl mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
                           tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
     }
     return out;
@@ -558,4 +558,4 @@ bool TierExperts::failed(std::string& err) const {
     return true;
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

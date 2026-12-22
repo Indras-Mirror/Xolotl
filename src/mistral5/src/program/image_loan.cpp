@@ -1,9 +1,9 @@
-// src/program/image_loan.cpp - see include/basalt/program/image_loan.hpp.
-#include "basalt/program/image_loan.hpp"
+// src/program/image_loan.cpp - see include/xolotl/program/image_loan.hpp.
+#include "xolotl/program/image_loan.hpp"
 
 #include <algorithm>
 
-namespace basalt::program {
+namespace xolotl::program {
 
 int64_t kv_startup_budget(int64_t free_bytes, int64_t tracked_bytes) {
     constexpr int64_t bucket = 32ll << 20;
@@ -116,4 +116,4 @@ KvCeiling kv_ceiling(const std::vector<int64_t>& backed, const std::vector<int64
     return out;
 }
 
-}  // namespace basalt::program
+}  // namespace xolotl::program

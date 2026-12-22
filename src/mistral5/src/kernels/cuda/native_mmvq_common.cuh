@@ -28,7 +28,7 @@
 
 #pragma once
 
-#include "basalt/kernels/native_mmvq.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -36,7 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int QK = 256;
@@ -139,4 +139,4 @@ __device__ __forceinline__ float warp_max(float x) {
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

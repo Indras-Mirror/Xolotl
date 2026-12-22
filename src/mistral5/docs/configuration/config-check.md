@@ -1,11 +1,11 @@
-# `basalt config check`
+# `xolotl config check`
 
-`basalt config check FILE` reads a `--config` file the way `basalt serve --config FILE` does and names every setting the server would
+`xolotl config check FILE` reads a `--config` file the way `xolotl serve --config FILE` does and names every setting the server would
 refuse, without starting the server, loading a model or touching a GPU. It uses the server's own reader (`serve/config.py`), so
 what it accepts is what the server accepts.
 
 ```sh
-bin/basalt config check basalt_config.json [--json] [--python PY]
+bin/xolotl config check xolotl_config.json [--json] [--python PY]
 ```
 
 The exit code is 0 when the file is fine, 1 when it has errors and 2 when it could not be checked (no Python, no such command line).
@@ -14,7 +14,7 @@ Each error is one line on standard error, `FILE: PLACE: MESSAGE`. With `--json` 
 
 ```json
 {
-  "file": "/path/basalt_config.json",
+  "file": "/path/xolotl_config.json",
   "ok": false,
   "errors": [
     {"path": "server.bogus", "message": "not a server option (engine flags go under \"engine\")"},
@@ -36,4 +36,4 @@ Each error is one line on standard error, `FILE: PLACE: MESSAGE`. With `--json` 
 - The engine flags under `engine` and in the model entries against the flags this binary lists (`--list-flags`).
 
 What only a start finds out is not checked: that the model files exist, that the port is free, which GPUs are there.
-`basalt doctor --config FILE` checks those.
+`xolotl doctor --config FILE` checks those.

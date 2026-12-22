@@ -1,11 +1,11 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
-#include "basalt/core/expert_tier.hpp"
+#include "xolotl/core/expert_tier.hpp"
 
-#include "basalt/core/device.hpp"
-#include "basalt/core/loader.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
+#include "xolotl/core/device.hpp"
+#include "xolotl/core/loader.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
@@ -48,7 +48,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             const int n = room > keep ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
             std::string se;
             if (n > 0 && !peers_[c]->open_scratch(n, max_blob, se))
-                basalt::log::warn(s_.area.c_str(), "second card GPU %d fetches no misses over its link: %s",
+                xolotl::log::warn(s_.area.c_str(), "second card GPU %d fetches no misses over its link: %s",
                                   peers_[c]->device(), se.c_str());
         }
     }
@@ -287,8 +287,8 @@ bool ExpertTier::open_route(std::string& err) {
     for (int l = 0; all && l < n_layers_; ++l)
         for (int e = 0; all && e < n_expert_; ++e) all = held(l, e);
     if (all) {
-        if (s_.route_tail_skip > 0) basalt::log::info(s_.area.c_str(), "route-tail-skip is off: every expert is held by a GPU");
-        if (s_.route_prior > 0.0f) basalt::log::info(s_.area.c_str(), "route-prior is off: every expert is held by a GPU");
+        if (s_.route_tail_skip > 0) xolotl::log::info(s_.area.c_str(), "route-tail-skip is off: every expert is held by a GPU");
+        if (s_.route_prior > 0.0f) xolotl::log::info(s_.area.c_str(), "route-prior is off: every expert is held by a GPU");
         return true;
     }
     const size_t n = (size_t) n_layers_ * n_expert_;
@@ -350,11 +350,11 @@ bool ExpertTier::land_ram(std::string& err) {
             if (a.allocation_pinned()) host_pinned += a.capacity();
         ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
         if (host_pinned)
-            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
+            xolotl::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;
         for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
         if (unpinned > 0)
-            basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
+            xolotl::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
                               ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not
         // bring it back: the start ends here rather than at the first request.
@@ -375,7 +375,7 @@ bool ExpertTier::land_ram(std::string& err) {
         loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                             ? ram_compact_span_[(size_t) l]
                             : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
-    basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
+    xolotl::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
     return true;
 }
@@ -602,4 +602,4 @@ bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     return finish_bulk();
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

@@ -15,7 +15,7 @@ GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
 # ggml_type values; 42 = Q2_0, the routed-expert encoding, absent from gguf-py; 43 = llama.cpp's F8_E4M3 (one E4M3 code per value, no
 # scale: the Hy4 Engram table), named F8_E4M3_RAW here because 44 = F8_E4M3 (one E4M3 code per value,
 # the tensor's FP32 scale a separate `<name>.scale`) and 45 = NVFP4_PLANES (NVFP4 as a code plane and a tiled scale plane,
-# include/basalt/kernels/nvfp4_planes.hpp), Basalt's own
+# include/xolotl/kernels/nvfp4_planes.hpp), Xolotl's own
 GGML_TYPES: dict[int, str] = {
     0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 4: "Q4_2", 5: "Q4_3", 6: "Q5_0", 7: "Q5_1",
     8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
@@ -114,7 +114,7 @@ class GGUFFile:
 
     def _value(self, fh):
         """The next metadata value, with the type the file declares it as. A reader that keeps only the value
-        loses that: `gguf_writer.GGUFWriter.add` then infers i64 for every int, which Basalt's loader accepts and
+        loses that: `gguf_writer.GGUFWriter.add` then infers i64 for every int, which Xolotl's loader accepts and
         llama.cpp's does not (`key general.file_type has wrong type i64 but expected type u32`)."""
         (t,) = struct.unpack("<I", fh.read(4))
         name, size = GGUF_META[t]

@@ -2,12 +2,12 @@
 // check it without linking the model.
 #pragma once
 
-#include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/model/adapter.hpp"
+#include "xolotl/artifact/gguf_reader.hpp"
+#include "xolotl/model/adapter.hpp"
 
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 inline constexpr const char* kArch = "mistral5";
 
@@ -42,4 +42,4 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     return d;
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

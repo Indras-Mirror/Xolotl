@@ -5,7 +5,7 @@ Hugging Face safetensors checkpoint (`baidu/ERNIE-5.5-Flash-Preview`), for tools
                       packed bit-exact as ggml MXFP4 (type 39: 17-byte blocks of 1 UE8M0 scale + 16 split-half nibble
                       bytes per 32 values) from the checkpoint's I8 paired nibbles and F8_E8M0 scales
   experts.layout      one `layer 39 39 offset blob_bytes` line per MoE layer
-  gguf                every other language-model tensor under Basalt's ernie55 names:
+  gguf                every other language-model tensor under Xolotl's ernie55 names:
                         - 128 x 128 blockwise FP8 projections -> exact f32 dequant -> Q8_0 (ggml reference rounding)
                         - token_embd.weight and output.weight kept as BF16
                         - compressor projections and indexer wk / weights_proj / flash_gate kept as BF16
@@ -581,7 +581,7 @@ def _job(args):
 
 
 def tokenizer_kv(ck: ErnieCheckpoint) -> dict:
-    """Extract ERNIE 5.5 byte-level BPE tokenizer into Basalt's gguf_kv keys (`tokenizer.ggml.pre = 'ernie55'`)."""
+    """Extract ERNIE 5.5 byte-level BPE tokenizer into Xolotl's gguf_kv keys (`tokenizer.ggml.pre = 'ernie55'`)."""
     d = ck.dir
     tj = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
     tcfg = json.loads((d / "tokenizer_config.json").read_text(encoding="utf-8"))
@@ -762,7 +762,7 @@ def build(a, Job, fingerprint, die) -> None:
                 }
             lic = kv.get("general.license", "apache-2.0")
             meta = {
-                "format": "basalt",
+                "format": "xolotl",
                 "version": 2,
                 "name": name,
                 "arch": ARCH,

@@ -1,9 +1,9 @@
 // src/kernels/cpu/mxfp4_avx2.cpp - MXFP4 multi-token expert rows in AVX2 (mxfp4_avx2_rows.inc) + AVX-VNNI dispatch.
-#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+#include "xolotl/kernels/cpu/mxfp4_avx2.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 
 #include <immintrin.h>
 
@@ -11,13 +11,13 @@
 #include <cmath>
 #include <cstring>
 
-#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
 
-#define BASALT_MXFP4_VNNI 0
-#define BASALT_MXFP4_EXPORT(name) name##_base
+#define XOLOTL_MXFP4_VNNI 0
+#define XOLOTL_MXFP4_EXPORT(name) name##_base
 #include "mxfp4_avx2_rows.inc"
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 
 bool mxfp4_256_fits(int n_embd, int n_ff) noexcept {
     return n_embd > 0 && n_ff > 0 && n_embd % (2 * QK_MXFP4) == 0 && n_ff % (2 * QK_MXFP4) == 0 && n_embd <= kMaxN &&
@@ -40,4 +40,4 @@ void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
     else mxfp4_256_down_rows_base(w, row_bytes, n, act, nt, out, r0, r1);
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

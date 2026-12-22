@@ -1,5 +1,5 @@
 // src/program/grammar/grammar_mask.cpp - the vocabulary trie walk: which tokens a grammar state allows, as a bitmask.
-#include "basalt/program/grammar/grammar.hpp"
+#include "xolotl/program/grammar/grammar.hpp"
 
 #include "grammar_arena.hpp"
 #include "grammar_pattern_set.hpp"
@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 uint32_t GrammarState::find_trie_node(const Vocab& v, std::string_view prefix) {
     if (v.nodes_.size() <= 2 || prefix.empty()) return 0;
@@ -732,4 +732,4 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     return dst.data();
 }
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

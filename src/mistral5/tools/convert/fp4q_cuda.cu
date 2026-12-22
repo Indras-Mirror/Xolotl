@@ -4,7 +4,7 @@
 // Build from tools/convert/:
 //   Linux:   nvcc -O3 -fmad=false -arch=sm_120 -I../../include -Xcompiler -fPIC --shared -o libfp4q_cuda.so fp4q_cuda.cu
 //   Windows: nvcc -O3 -fmad=false -arch=sm_120 -I../../include --shared -o fp4q_cuda.dll fp4q_cuda.cu
-#include "basalt/platform/export.hpp"
+#include "xolotl/platform/export.hpp"
 
 #include <cuda_runtime.h>
 
@@ -91,12 +91,12 @@ int64_t cap = 0;
 extern "C" {
 
 // ue: the 127 UE4M3 values (float32). 0 on success.
-BASALT_DLL_EXPORT int fp4q_init(const float* ue) {
+XOLOTL_DLL_EXPORT int fp4q_init(const float* ue) {
     return cudaMemcpyToSymbol(kUe, ue, sizeof(float) * 127) == cudaSuccess ? 0 : 1;
 }
 
 // rows x cols BF16 (host) -> codes [rows, cols / 2] and scales [rows, cols / 16] (host). 0 on success.
-BASALT_DLL_EXPORT int fp4q_rows(const uint16_t* w, int64_t rows, int64_t cols, float gs, uint8_t* codes, uint8_t* scales) {
+XOLOTL_DLL_EXPORT int fp4q_rows(const uint16_t* w, int64_t rows, int64_t cols, float gs, uint8_t* codes, uint8_t* scales) {
     const int64_t n = rows * cols, groups = n / 16;
     if (cols % 16 || n <= 0) return 2;
     if (n > cap) {

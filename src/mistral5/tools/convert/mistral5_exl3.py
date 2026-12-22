@@ -2,7 +2,7 @@
 """A Mistral 5 Nano pack with per-expert EXL3: the routed experts an XQ-EXL3 sidecar lists take its records, the others
 keep the base pack's MXFP4 blobs. Every other section is copied from the base pack byte for byte.
 
-    python3 tools/convert/mistral5_exl3.py --base Nano-MXFP4.basalt --exl3 DIR --out Nano-XQ-EXL3.basalt [--check 24]
+    python3 tools/convert/mistral5_exl3.py --base Nano-MXFP4.xolotl --exl3 DIR --out Nano-XQ-EXL3.xolotl [--check 24]
 
 DIR holds experts.exl3 and exl3_experts.txt ("moe expert offset bytes w1_k2 w2_k2 cb"; an unlisted expert stays MXFP4).
 A record is a 16-byte header {"EXL3", u16 2K, u16 codebook, u32 k, u32 n}, suh fp16 [k], svh fp16 [n], the trellis u16

@@ -1,15 +1,15 @@
 // src/models/mistral5/peer_direct.cpp - see peer_direct.hpp.
 #include "models/mistral5/peer_direct.hpp"
 
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/core/tier_policy.hpp"
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/core/peer_experts.hpp"
+#include "xolotl/core/tier_policy.hpp"
+#include "xolotl/kernels/expert_plan.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -22,8 +22,8 @@
 #include <thread>
 #include <vector>
 
-namespace basalt::models::mistral5 {
-namespace bk = basalt::kernels;
+namespace xolotl::models::mistral5 {
+namespace bk = xolotl::kernels;
 
 struct PeerDirect::Impl {
     // one peer card: its words and buffers (per layer where a window's choices and rows differ), its stream, and one graph
@@ -214,7 +214,7 @@ struct PeerDirect::Impl {
         cudaMemGetInfo(&free1, &total);
         if (s.graphs.empty() && !graph_logged) {
             graph_logged = true;
-            basalt::log::info("basalt mistral5", "peer exchange: a chain's graph takes %.1f MiB of card %d (at most %zu kept)",
+            xolotl::log::info("xolotl mistral5", "peer exchange: a chain's graph takes %.1f MiB of card %d (at most %zu kept)",
                               (double) (free0 > free1 ? free0 - free1 : 0) / 1048576.0, s.dev, kMaxGraphs);
         }
         s.graphs.emplace(n, e);
@@ -265,7 +265,7 @@ struct PeerDirect::Impl {
             }
             if (quit.load()) return;
             if (std::chrono::steady_clock::now() - last < std::chrono::milliseconds(20)) {
-                basalt::platform::cpu_relax();
+                xolotl::platform::cpu_relax();
                 continue;
             }
             std::unique_lock<std::mutex> lk(mu);
@@ -410,7 +410,7 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Pack&
         }
     }
     p.th = std::thread([&p] { p.run(); });
-    basalt::log::info("basalt mistral5", "peer exchange: %d layers' pairs on %zu second card%s go card to card (windows of 1..%d rows)",
+    xolotl::log::info("xolotl mistral5", "peer exchange: %d layers' pairs on %zu second card%s go card to card (windows of 1..%d rows)",
                       p.n_moe, p.sides.size(), p.sides.size() == 1 ? "" : "s", kPeerRows);
     return out;
 }
@@ -486,7 +486,7 @@ bool PeerDirect::settle(std::string& err) {
             err = "mistral5 peer exchange: the chains were not queued";
             return false;
         }
-        basalt::platform::cpu_relax();
+        xolotl::platform::cpu_relax();
     }
     if (p.bad.load()) {
         std::lock_guard<std::mutex> lk(p.mu);
@@ -506,4 +506,4 @@ void PeerDirect::end(cudaStream_t main) {
 
 int PeerDirect::lost() const { return *(const volatile int32_t*) impl_->lost_h; }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

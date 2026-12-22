@@ -1,8 +1,8 @@
 """Attach Inkling 2's DSpark drafter from `mtp.safetensors` to an existing inkling2 pack.
 
     python3 tools/convert/dspark_graft.py --mtp mtp.safetensors --config config.json \
-        --into PACK.basalt --undo-dir DIR
-    python3 tools/convert/dspark_graft.py --roll-back --into PACK.basalt --undo-dir DIR
+        --into PACK.xolotl --undo-dir DIR
+    python3 tools/convert/dspark_graft.py --roll-back --into PACK.xolotl --undo-dir DIR
 
 The checkpoint converter writes the drafter's tensors into the pack's `gguf` section as `dspark.*`.
 A pack that already exists has its `gguf` section, so this tool appends a separate `dspark/weights`
@@ -152,7 +152,7 @@ def graft(mtp: Path, config: Path, pack: Path, undo_dir: Path) -> None:
 
     entries: dict[str, dict] = {}
     digests: dict[str, str] = {}
-    with tempfile.TemporaryDirectory(prefix="basalt_dspark_graft_", dir=str(pack.parent)) as tmp:
+    with tempfile.TemporaryDirectory(prefix="xolotl_dspark_graft_", dir=str(pack.parent)) as tmp:
         section = Path(tmp) / "dspark.section"
         with section.open("wb") as out:
             for name, form, key, shape, trim in tensors:
@@ -210,7 +210,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mtp", metavar="FILE", help="the checkpoint's mtp.safetensors")
     ap.add_argument("--config", metavar="FILE", help="the checkpoint's config.json (its mtp_config)")
-    ap.add_argument("--into", metavar="PACK.basalt", required=True, help="the inkling2 pack to add the drafter to")
+    ap.add_argument("--into", metavar="PACK.xolotl", required=True, help="the inkling2 pack to add the drafter to")
     ap.add_argument("--undo-dir", metavar="DIR", required=True, help="a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="restore the pack as it was before --into")
     a = ap.parse_args()

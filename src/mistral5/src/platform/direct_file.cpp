@@ -1,7 +1,7 @@
-// src/platform/direct_file.cpp - see include/basalt/platform/direct_file.hpp.
-#include "basalt/platform/direct_file.hpp"
+// src/platform/direct_file.cpp - see include/xolotl/platform/direct_file.hpp.
+#include "xolotl/platform/direct_file.hpp"
 
-#include "basalt/platform/file.hpp"
+#include "xolotl/platform/file.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -17,7 +17,7 @@
 #include <vector>
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "xolotl/platform/win.hpp"
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -31,13 +31,13 @@
 #include <sys/syscall.h>
 #if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(__NR_io_uring_register) && \
     defined(IO_URING_OP_SUPPORTED)
-#define BASALT_HAS_IO_URING 1
+#define XOLOTL_HAS_IO_URING 1
 #endif
 #endif
 #endif
 #endif
 
-namespace basalt::platform {
+namespace xolotl::platform {
 
 double now_us() {
     using namespace std::chrono;
@@ -401,7 +401,7 @@ struct DirectFile::Impl {
     bool stop = false;
     std::vector<std::thread> pool;
 
-#if defined(BASALT_HAS_IO_URING)
+#if defined(XOLOTL_HAS_IO_URING)
     struct Uring {
         struct Req {
             uint64_t offset = 0;
@@ -738,7 +738,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
-#if defined(BASALT_HAS_IO_URING)
+#if defined(XOLOTL_HAS_IO_URING)
     if (impl_->uring.init(512)) return true;
 #endif
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
@@ -755,7 +755,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
 }
 
 void DirectFile::close() {
-#if defined(BASALT_HAS_IO_URING)
+#if defined(XOLOTL_HAS_IO_URING)
     impl_->uring.close_ring(impl_->no_buffering);
 #endif
     impl_->stop_pool();
@@ -784,7 +784,7 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
     while (accepted < count && valid_request(reqs[accepted])) ++accepted;
     if (accepted < count) err = "DirectFile: unaligned request";
     if (accepted == 0) return 0;
-#if defined(BASALT_HAS_IO_URING)
+#if defined(XOLOTL_HAS_IO_URING)
     if (impl_->uring.active) {
         auto& u = impl_->uring;
         if (u.submit_error != 0) {
@@ -819,7 +819,7 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
 }
 
 void DirectFile::wake() {
-#if defined(BASALT_HAS_IO_URING)
+#if defined(XOLOTL_HAS_IO_URING)
     {
         std::lock_guard<std::mutex> lk(impl_->uring.wake_mu);
         if (impl_->uring.evfd >= 0) {
@@ -837,7 +837,7 @@ void DirectFile::wake() {
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
     if (max <= 0 || !is_open()) return 0;
-#if defined(BASALT_HAS_IO_URING)
+#if defined(XOLOTL_HAS_IO_URING)
     if (impl_->uring.active) {
         auto& u = impl_->uring;
         using clock = std::chrono::steady_clock;
@@ -885,4 +885,4 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 }
 #endif
 
-}  // namespace basalt::platform
+}  // namespace xolotl::platform

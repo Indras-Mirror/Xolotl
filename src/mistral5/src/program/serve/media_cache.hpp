@@ -8,7 +8,7 @@
 #include <string>
 #include <utility>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 // A block owns shared immutable float rows and the metadata needed to read them.
 // A request keeps its ownership even when the cache evicts the handle.
@@ -51,4 +51,4 @@ public:
     }
 };
 
-} // namespace basalt::program::serve
+} // namespace xolotl::program::serve

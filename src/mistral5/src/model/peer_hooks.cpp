@@ -1,12 +1,12 @@
-// src/model/peer_hooks.cpp - see include/basalt/model/peer_hooks.hpp.
-#include "basalt/model/peer_hooks.hpp"
+// src/model/peer_hooks.cpp - see include/xolotl/model/peer_hooks.hpp.
+#include "xolotl/model/peer_hooks.hpp"
 
-#include "basalt/core/tier_policy.hpp"
+#include "xolotl/core/tier_policy.hpp"
 
 #include <algorithm>
 #include <cstdio>
 
-namespace basalt::model {
+namespace xolotl::model {
 
 PeerPlacement deal_peers(const GpuCards& c, const PeerSpec& s, const std::vector<uint64_t>& room, std::string& error) {
     PeerPlacement p;
@@ -111,4 +111,4 @@ std::string peer_part(const PeerPlacement& p, size_t card, int stage_layers) {
     return part;
 }
 
-}  // namespace basalt::model
+}  // namespace xolotl::model

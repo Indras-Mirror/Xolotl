@@ -5,16 +5,16 @@
 // caches (session_forward.cpp, segs_). Every session runs on the model's one stream.
 #include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/window_sync.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/core/window_sync.hpp"
+#include "xolotl/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
 
-namespace bk = basalt::kernels;
+namespace bk = xolotl::kernels;
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
@@ -85,7 +85,7 @@ void Session::stage_row_kv(int slot, bool mtp) {
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
     if (mtp) return;
-    GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
+    GdpSeg* gs = b.gseg_h + (size_t) slot * xolotl::kernels::kWindowSegsMax;
     for (size_t i = 0; i < segs_.size(); ++i) {
         const Session& t = *segs_[i].s;
         gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
@@ -196,4 +196,4 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
     return ok;
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

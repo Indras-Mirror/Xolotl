@@ -1,5 +1,5 @@
 // src/kernels/cpu/stq_pair_avx2.cpp - the STQ-Trellis (PAIR1) rows on AVX2 + FMA + F16C.  See
-// include/basalt/kernels/cpu/exl3_cpu.hpp for the format and stq_pair_cpu.cpp for the arithmetic.
+// include/xolotl/kernels/cpu/exl3_cpu.hpp for the format and stq_pair_cpu.cpp for the arithmetic.
 // Compiled for AVX2 only and reached behind cpu_avx2_ok(), so nothing here can fault on an older CPU.
 //
 // Fast path (mirrors exl3_avx2.cpp's INT16 vpmaddwd + reduce8 structure, zero L2 LUT / gather traffic):
@@ -20,17 +20,17 @@
 //    scaled by d[b] / 4096.
 // 5. Pair-major band pairing (`band` and `band + 1` together) reads each 2 KiB pair-major weight block and
 //    builds `qa`/`qb` once per 32 output rows instead of twice; non-unrolled g/k loops keep code compact in L1i.
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include <cstdlib>
 #include <immintrin.h>
 
-namespace basalt::kernels::cpu::exl3_detail {
+namespace xolotl::kernels::cpu::exl3_detail {
 namespace {
 
-#define STQ_FORCEINLINE BASALT_FORCEINLINE
+#define STQ_FORCEINLINE XOLOTL_FORCEINLINE
 
 struct OddChunk {
     alignas(32) uint8_t bctl[32];
@@ -95,7 +95,7 @@ inline OddTables make_odd_tables(int n) {
         for (int u = 0; u < 16; u += t.share) ok = ok && place(u, t.share, false);
         if (ok) break;
         if (t.share == 1) {
-            basalt::log::error("basalt", "stq pair avx2 tables: no window fits rate n=%d", n);
+            xolotl::log::error("xolotl", "stq pair avx2 tables: no window fits rate n=%d", n);
             std::abort();
         }
     }
@@ -173,7 +173,7 @@ STQ_FORCEINLINE void reduce8_f32(const __m256 (&acc)[8], __m256& lo, __m256& hi)
 }
 
 STQ_FORCEINLINE __m256i stq_dpwssd(__m256i acc, __m256i w, __m256i q) {
-#if defined(BASALT_STQ_VNNI) && BASALT_STQ_VNNI
+#if defined(XOLOTL_STQ_VNNI) && XOLOTL_STQ_VNNI
     return _mm256_dpwssd_avx_epi32(acc, w, q);
 #else
     return _mm256_add_epi32(acc, _mm256_madd_epi16(w, q));
@@ -529,7 +529,7 @@ void stq_rows_sh(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int
 
 }  // namespace
 
-#if defined(BASALT_STQ_VNNI) && BASALT_STQ_VNNI
+#if defined(XOLOTL_STQ_VNNI) && XOLOTL_STQ_VNNI
 void stq_rows_avx2_vnni(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
                         int r1) {
 #else
@@ -541,4 +541,4 @@ void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, i
     else stq_rows_sh<1>(n, w, n_in, a, nt, out, r0, r1);
 }
 
-}  // namespace basalt::kernels::cpu::exl3_detail
+}  // namespace xolotl::kernels::cpu::exl3_detail

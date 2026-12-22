@@ -4,7 +4,7 @@
 
 #include <cuda_runtime.h>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---------------------------------------------------------------- prompt: shared helpers
@@ -46,4 +46,4 @@ __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -1,10 +1,10 @@
 // src/core/conversation_store_write.cpp - writing a conversation into the store: entries, put, the writer thread and the container writes.
-#include "basalt/core/conversation_store.hpp"
+#include "xolotl/core/conversation_store.hpp"
 #include "conversation_store_format.hpp"
 
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/system.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +17,7 @@
 #include <new>
 
 
-namespace basalt::core {
+namespace xolotl::core {
 
 // ------------------------------------------------------------------------------------------------ writing
 
@@ -81,7 +81,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const Conv
 ConversationStore::Entry& ConversationStore::place_locked(std::unique_ptr<Entry> e) {
     ++revision_;
     e->used = ++clock_;
-    e->mtime = basalt::platform::file_time_now();
+    e->mtime = xolotl::platform::file_time_now();
     e->id = ++next_id_;
     entries_.push_back(std::move(e));
     return *entries_.back();
@@ -116,7 +116,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     std::unique_lock<std::mutex> lk(mu_);
     if (const uint64_t queued = queue_bytes_ + writing_bytes_; !conversation_queue_takes(queued, bytes, queue_cap)) {
         lk.unlock();
-        basalt::log::warn("basalt serve", "conversation cache: a conversation of %zu tokens (%llu MiB) is not written "
+        xolotl::log::warn("xolotl serve", "conversation cache: a conversation of %zu tokens (%llu MiB) is not written "
                           "to disk: %llu MiB still wait for the writer, whose queue holds %llu MiB "
                           "(--conversation-cache-disk-queue-mib)", image.live.ids.size(),
                           (unsigned long long) (bytes >> 20), (unsigned long long) (queued >> 20),
@@ -133,7 +133,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
             const bool say = !over_said_.exchange(true);
             lk.unlock();
             if (say)
-                basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to "
+                xolotl::log::warn("xolotl serve", "conversation cache: a conversation of %llu MiB is not written to "
                                   "disk: the folder holds %llu MiB of %llu MiB and no eviction can make room "
                                   "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
                                   (unsigned long long) (have >> 20), (unsigned long long) (budget_ >> 20));
@@ -253,7 +253,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         ~End() {
             // a failed allocation here leaves the files to a later pass
             try {
-                if (!published && !staged.empty()) basalt::platform::remove_file(staged);
+                if (!published && !staged.empty()) xolotl::platform::remove_file(staged);
             } catch (const std::bad_alloc&) {
             }
             std::lock_guard<std::mutex> lk(st.mu_);
@@ -267,7 +267,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
                 st.unlink_unread_locked();
             } catch (const std::bad_alloc&) {
             }
-            basalt::platform::unlock_file(st.writer_lock_);
+            xolotl::platform::unlock_file(st.writer_lock_);
             st.cv_.notify_all();
         }
     } end{*this, job, staged};
@@ -279,7 +279,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     if (ok) {
         ReadFd rf(staged);
         std::vector<uint64_t> hashes;
-        ok = rf.fd >= 0 && basalt::platform::file_size(staged, file_bytes) &&
+        ok = rf.fd >= 0 && xolotl::platform::file_size(staged, file_bytes) &&
              read_index(rf.fd, file_bytes, head, table, hashes, why);
         if (!ok && why.empty()) why = "cannot read " + staged;
     }
@@ -318,7 +318,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
             why = text;
         }
     }
-    if (ok && !basalt::platform::rename_replace(staged, dir_ + "/" + job.name)) {
+    if (ok && !xolotl::platform::rename_replace(staged, dir_ + "/" + job.name)) {
         ok = false;
         why = "cannot replace " + job.name;
     }
@@ -374,7 +374,7 @@ void ConversationStore::writer() {
         std::string why;
         uint64_t wrote = 0, whole = 0;
         const bool ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
-        if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
+        if (!ok) xolotl::log::warn("xolotl serve", "conversation cache: %s", why.c_str());
         std::unique_lock<std::mutex> lk(mu_);
         writing_bytes_ = 0;
         active_write_ = nullptr;
@@ -383,7 +383,7 @@ void ConversationStore::writer() {
         for (auto& e : entries_) if (e->job == job) mine = e.get();
         if (mine == nullptr) {
             // dropped while it was being written: the file is nobody's
-            if (ok) basalt::platform::remove_file(dir_ + "/" + job->name);
+            if (ok) xolotl::platform::remove_file(dir_ + "/" + job->name);
             release_locked(job->held);
         } else if (!ok) {
             for (size_t i = 0; i < entries_.size(); ++i)
@@ -396,7 +396,7 @@ void ConversationStore::writer() {
             ReadFd rf(dir_ + "/" + job->name);
             uint64_t file_bytes = 0;
             std::vector<uint64_t> hashes;
-            if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
+            if (rf.fd >= 0 && xolotl::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
                 read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
                 mine->bytes = file_bytes;
                 mine->blocks = job->blocks;
@@ -411,7 +411,7 @@ void ConversationStore::writer() {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
                 rf.close();
-                basalt::platform::remove_file(dir_ + "/" + job->name);
+                xolotl::platform::remove_file(dir_ + "/" + job->name);
                 release_locked(job->held);
                 ++stats_.dropped;
             }
@@ -419,7 +419,7 @@ void ConversationStore::writer() {
         if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
         evict_locked();
         unlink_unread_locked();
-        basalt::platform::unlock_file(writer_lock_);
+        xolotl::platform::unlock_file(writer_lock_);
         lk.unlock();
         job.reset();   // its image's RAM is free before a flush returns
         lk.lock();
@@ -431,7 +431,7 @@ void ConversationStore::writer() {
 // Writes `job` from `src`; false with the reason when the volume is short of room or the write failed.
 bool ConversationStore::write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole,
                                   std::string& why, std::string* staged) {
-    const uint64_t free_bytes = basalt::platform::disk_free_bytes(dir_);
+    const uint64_t free_bytes = xolotl::platform::disk_free_bytes(dir_);
     if (free_bytes >= kSpaceFloor && job.bytes <= free_bytes - kSpaceFloor)
         return write_job(job, src, wrote, whole, why, staged);
     char text[512];
@@ -479,8 +479,8 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     // One process writes at a time: from here until the index has the conversation (the caller then lets go), no other
     // removes a file this one finds there.
     {
-        basalt::platform::FileLock taken;
-        if (!basalt::platform::lock_file(dir_ + "/" + kWriterName, taken)) {
+        xolotl::platform::FileLock taken;
+        if (!xolotl::platform::lock_file(dir_ + "/" + kWriterName, taken)) {
             error = "cannot lock the conversation store for writing";
             return false;
         }
@@ -510,7 +510,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
             }
             PartFile& p = parts_[name];
             p.refs = 1;
-            p.mtime = basalt::platform::file_time_now();
+            p.mtime = xolotl::platform::file_time_now();
         }
         h.identity = identity_;
         h.key = key;
@@ -660,4 +660,4 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     return true;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

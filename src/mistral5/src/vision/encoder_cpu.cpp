@@ -1,5 +1,5 @@
-// src/vision/encoder_cpu.cpp - see basalt/vision/encoder_cpu.hpp.
-#include "basalt/vision/encoder_cpu.hpp"
+// src/vision/encoder_cpu.cpp - see xolotl/vision/encoder_cpu.hpp.
+#include "xolotl/vision/encoder_cpu.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -8,13 +8,13 @@
 #include <thread>
 #include <utility>
 
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include "cpu_pool.hpp"
 #include "gemm_cpu.hpp"
 #include "hy4_weights.hpp"
 
-namespace basalt::vision {
+namespace xolotl::vision {
 
 namespace {
 
@@ -558,4 +558,4 @@ bool CpuEncoder::encode_padded(const Image& img, std::vector<float>& out, const 
     return true;
 }
 
-}  // namespace basalt::vision
+}  // namespace xolotl::vision

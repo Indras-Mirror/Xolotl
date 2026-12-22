@@ -1,13 +1,13 @@
-// src/kernels/cuda/q80_screen.cu - see include/basalt/kernels/q80_screen.hpp.
+// src/kernels/cuda/q80_screen.cu - see include/xolotl/kernels/q80_screen.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose one-column Q8_0 arithmetic the exact rows repeat.
-#include "basalt/kernels/q80_screen.hpp"
-#include "basalt/kernels/dp4a.hpp"
-#include "basalt/kernels/head_proxy.cuh"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/q80p.cuh"
-#include "basalt/kernels/q80p_dot.cuh"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/q80_screen.hpp"
+#include "xolotl/kernels/dp4a.hpp"
+#include "xolotl/kernels/head_proxy.cuh"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/kernels/q80p.cuh"
+#include "xolotl/kernels/q80p_dot.cuh"
+#include "xolotl/log.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -16,7 +16,7 @@
 #include <algorithm>
 #include <cstdlib>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int WARP = 32;
@@ -494,21 +494,21 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "%s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
 void check_planes(int n_in, bool planes, const char* what) {
     if (planes && n_in != 2048) {
-        basalt::log::error("basalt", "%s: no planes for rows of %d values", what, n_in);
+        xolotl::log::error("xolotl", "%s: no planes for rows of %d values", what, n_in);
         std::exit(1);
     }
 }
 
 void check_width(int n_in, const char* what) {
     if (!q80_screen_supported(n_in)) {
-        basalt::log::error("basalt", "%s: no screen for rows of %d values", what, n_in);
+        xolotl::log::error("xolotl", "%s: no screen for rows of %d values", what, n_in);
         std::exit(1);
     }
 }
@@ -594,7 +594,7 @@ void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8
     check_planes(n_in, planes, "q80_screen_topk");
     if (ncols <= 0) return;
     if (k < 1 || k > kTopCand || stride < 2 + 2 * k) {
-        basalt::log::error("basalt", "q80_screen_topk: %d candidates in rows of %d floats", k, stride);
+        xolotl::log::error("xolotl", "q80_screen_topk: %d candidates in rows of %d floats", k, stride);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -626,4 +626,4 @@ void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8
     check("q80_screen_topk");
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

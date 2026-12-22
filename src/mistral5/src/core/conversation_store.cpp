@@ -1,4 +1,4 @@
-// src/core/conversation_store.cpp - see include/basalt/core/conversation_store.hpp.
+// src/core/conversation_store.cpp - see include/xolotl/core/conversation_store.hpp.
 //
 // Three kinds of file share one container (little-endian, every offset a multiple of 4096):
 //   header (4096 B)       magic, version, file kind, identity, keys, geometry, counts, table and hash-table places
@@ -16,12 +16,12 @@
 // are there and writes only the new ones.  Block and state files nobody refers to are removed between writes.
 // A conversation stores every checkpoint in its image. Earlier images stay available until the disk budget evicts
 // them, including checkpoints that a later image no longer holds.
-#include "basalt/core/conversation_store.hpp"
+#include "xolotl/core/conversation_store.hpp"
 #include "conversation_store_format.hpp"
 
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/system.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,7 +34,7 @@
 #include <new>
 
 
-namespace basalt::core {
+namespace xolotl::core {
 
 
 // ------------------------------------------------------------------------------------------------ open and index
@@ -52,37 +52,37 @@ ConversationStore::~ConversationStore() {
 
 bool ConversationStore::another_writes_locked() {
     if (writer_lock_.handle != -1) return false;
-    basalt::platform::FileLock probe;
-    if (!basalt::platform::try_lock_file(dir_ + "/" + kWriterName, probe)) return true;
-    basalt::platform::unlock_file(probe);
+    xolotl::platform::FileLock probe;
+    if (!xolotl::platform::try_lock_file(dir_ + "/" + kWriterName, probe)) return true;
+    xolotl::platform::unlock_file(probe);
     return false;
 }
 
 bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error) {
     if (open_) { error = "conversation store: already open"; return false; }
-    if (dir.empty() || !basalt::platform::make_dirs(dir)) {
+    if (dir.empty() || !xolotl::platform::make_dirs(dir)) {
         error = "conversation store: cannot create the directory " + dir;
         return false;
     }
     dir_ = dir;
     identity_ = identity;
     budget_ = budget;
-    basalt::platform::make_dirs(dir_ + "/" + kShared);
+    xolotl::platform::make_dirs(dir_ + "/" + kShared);
     std::lock_guard<std::mutex> lk(mu_);
     DirLock dl(*this);   // no conversation is placed while the directory is listed: each one listed has its files listed
-    std::vector<basalt::platform::DirFile> files;
-    if (!basalt::platform::list_files(dir_, files)) {
+    std::vector<xolotl::platform::DirFile> files;
+    if (!xolotl::platform::list_files(dir_, files)) {
         error = "conversation store: cannot list " + dir;
         return false;
     }
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.mtime < b.mtime; });
-    const int64_t now = basalt::platform::file_time_now();
+    const int64_t now = xolotl::platform::file_time_now();
     const std::string prefix = hex16(identity_) + "-";
     for (const auto& f : files) {
         const std::string path = dir_ + "/" + f.name;
         if (f.name.size() > 4 && f.name.compare(f.name.size() - 4, 4, ".tmp") == 0) {
             // a write cut short an hour ago or more (a newer one may be another process's write in progress)
-            if (now - f.mtime >= 3600) basalt::platform::remove_file(path);
+            if (now - f.mtime >= 3600) xolotl::platform::remove_file(path);
             continue;
         }
         if (f.name.size() <= 4 || f.name.compare(f.name.size() - 4, 4, kExt) != 0) continue;
@@ -101,8 +101,8 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             return false;
         }
         if (!e) {   // fail closed: a file of this identity that does not check out is removed
-            basalt::log::warn("basalt serve", "conversation cache: %s dropped (%s)", f.name.c_str(), why.c_str());
-            basalt::platform::remove_file(path);
+            xolotl::log::warn("xolotl serve", "conversation cache: %s dropped (%s)", f.name.c_str(), why.c_str());
+            xolotl::platform::remove_file(path);
             ++stats_.dropped;
             continue;
         }
@@ -114,9 +114,9 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         bool whole = true;
         for (const auto& r : e.refs) whole = whole && parts_.count(r) != 0;
         if (!whole) {
-            basalt::log::warn("basalt serve", "conversation cache: %s dropped (a block or state file is missing)",
+            xolotl::log::warn("xolotl serve", "conversation cache: %s dropped (a block or state file is missing)",
                               e.name.c_str());
-            basalt::platform::remove_file(dir_ + "/" + e.name);
+            xolotl::platform::remove_file(dir_ + "/" + e.name);
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             ++stats_.dropped;
             continue;
@@ -132,7 +132,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     return true;
 }
 
-std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const basalt::platform::DirFile& f,
+std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const xolotl::platform::DirFile& f,
                                                                       std::string& why, bool& stopped) {
     stopped = false;
     auto e = std::make_unique<Entry>();
@@ -205,11 +205,11 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
 }
 
 void ConversationStore::refresh_locked() {
-    refreshed_at_ = basalt::platform::file_time_now();
-    std::vector<basalt::platform::DirFile> files;
-    if (!basalt::platform::list_files(dir_, files)) return;
+    refreshed_at_ = xolotl::platform::file_time_now();
+    std::vector<xolotl::platform::DirFile> files;
+    if (!xolotl::platform::list_files(dir_, files)) return;
     const std::string prefix = hex16(identity_) + "-";
-    std::map<std::string, const basalt::platform::DirFile*> on_disk;
+    std::map<std::string, const xolotl::platform::DirFile*> on_disk;
     for (const auto& f : files) {
         if (f.name.size() <= 4 || f.name.compare(f.name.size() - 4, 4, kExt) != 0) continue;
         on_disk[f.name] = &f;
@@ -281,7 +281,7 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
     Match best;
     if (!open_ || n < 2) return best;
     std::lock_guard<std::mutex> lk(mu_);
-    if (basalt::platform::file_time_now() - refreshed_at_ >= kRefreshEvery) refresh_locked();
+    if (xolotl::platform::file_time_now() - refreshed_at_ >= kRefreshEvery) refresh_locked();
     uint64_t best_used = 0;
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& e = *entries_[i];
@@ -359,7 +359,7 @@ void ConversationStore::touch(const Match& m) {
     if (Entry* e = find_entry_locked(m)) {
         e->used = ++clock_;
         // the other processes on the directory read its use from the file's write time
-        if (!e->job && basalt::platform::touch_file(dir_ + "/" + e->name)) e->mtime = basalt::platform::file_time_now();
+        if (!e->job && xolotl::platform::touch_file(dir_ + "/" + e->name)) e->mtime = xolotl::platform::file_time_now();
     }
 }
 
@@ -422,7 +422,7 @@ void ConversationStore::drop_locked(size_t index, bool keep_file) {
         else if (!keep_file) {
             const auto path = dir_ + "/" + e.name;
             uint64_t bytes = 0;
-            if (!basalt::platform::remove_file(path) && basalt::platform::file_size(path, bytes))
+            if (!xolotl::platform::remove_file(path) && xolotl::platform::file_size(path, bytes))
                 unlinked_[e.name] += bytes;
         }
         release_locked(e.refs);
@@ -440,7 +440,7 @@ void ConversationStore::unlink_unread_locked() {
         if (again == entries_.end()) {
             const auto path = dir_ + "/" + name;
             uint64_t bytes = 0;
-            if (!basalt::platform::remove_file(path) && basalt::platform::file_size(path, bytes)) { ++it; continue; }
+            if (!xolotl::platform::remove_file(path) && xolotl::platform::file_size(path, bytes)) { ++it; continue; }
         }
         it = unlinked_.erase(it);
     }
@@ -452,7 +452,7 @@ void ConversationStore::gc_locked(int64_t min_age) {
     DirLock dl(*this);
     refresh_locked();
     if (another_writes_locked()) return;   // the files it takes up again are not told apart: that process's next pass
-    const int64_t now = basalt::platform::file_time_now();
+    const int64_t now = xolotl::platform::file_time_now();
     for (auto it = parts_.begin(); it != parts_.end();) {
         if (it->second.refs > 0 || reading_.count(it->first) || (min_age > 0 && now - it->second.mtime < min_age)) {
             ++it;
@@ -460,7 +460,7 @@ void ConversationStore::gc_locked(int64_t min_age) {
         }
         const std::string path = dir_ + "/" + it->first;
         uint64_t bytes = 0;
-        if (basalt::platform::remove_file(path) || !basalt::platform::file_size(path, bytes)) it = parts_.erase(it);
+        if (xolotl::platform::remove_file(path) || !xolotl::platform::file_size(path, bytes)) it = parts_.erase(it);
         else ++it;   // open somewhere (a read in progress): the next pass
     }
 }
@@ -594,7 +594,7 @@ bool ConversationStore::within_budget(uint64_t bytes) const {
     if (bytes <= budget_) return true;
     ++refused_budget_;
     if (!over_said_.exchange(true))
-        basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to disk: the "
+        xolotl::log::warn("xolotl serve", "conversation cache: a conversation of %llu MiB is not written to disk: the "
                           "budget is %llu MiB (--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
                           (unsigned long long) (budget_ >> 20));
     return false;
@@ -603,7 +603,7 @@ bool ConversationStore::within_budget(uint64_t bytes) const {
 bool ConversationStore::within_queue(uint64_t bytes, uint64_t queue_cap) const {
     if (bytes <= queue_cap) return true;
     if (!queue_said_.exchange(true))
-        basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to disk: larger "
+        xolotl::log::warn("xolotl serve", "conversation cache: a conversation of %llu MiB is not written to disk: larger "
                           "than the %llu MiB of RAM a write may hold (--conversation-cache-disk-queue-mib)",
                           (unsigned long long) (bytes >> 20), (unsigned long long) (queue_cap >> 20));
     return false;
@@ -624,22 +624,22 @@ bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
     if (!projected) {
         ++refused_budget_;
         if (!over_said_.exchange(true))
-            basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to disk: "
+            xolotl::log::warn("xolotl serve", "conversation cache: a conversation of %llu MiB is not written to disk: "
                               "the folder holds %llu MiB of %llu MiB and no eviction can make room "
                               "(--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
                             (unsigned long long) (counted >> 20), (unsigned long long) (budget_ >> 20));
         return false;
     }
-    const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
+    const uint64_t queued = queued_bytes(), free_bytes = xolotl::platform::disk_free_bytes(dir_);
     const bool room = free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
                       bytes <= free_bytes - kSpaceFloor - queued;
     if (!room) ++refused_volume_;
     if (!room && !full_said_.exchange(true))
-        basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, so conversations are not written "
+        xolotl::log::warn("xolotl serve", "conversation cache: %s has %.1f GiB free, so conversations are not written "
                           "to disk until it has room (%.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,
                           (double) kSpaceFloor / 1073741824.0);
     else if (room && full_said_.exchange(false))
-        basalt::log::info("basalt serve", "conversation cache: %s has room again", dir_.c_str());
+        xolotl::log::info("xolotl serve", "conversation cache: %s has room again", dir_.c_str());
     return room;
 }
 
@@ -666,7 +666,7 @@ ConversationsToStore conversation_cache_to_store(ConversationCache& cache, Conve
                 bool back = true;
                 if (image->from_slot) cache.put_slot(std::move(*image), SIZE_MAX);
                 else back = cache.put(std::move(*image));
-                basalt::log::warn("basalt serve", "conversation cache: %zu tokens not moved to disk (%s); %s", tokens,
+                xolotl::log::warn("xolotl serve", "conversation cache: %zu tokens not moved to disk (%s); %s", tokens,
                                   error.c_str(), back ? "they stay in RAM" : "dropped");
                 break;
             }
@@ -682,17 +682,17 @@ ConversationsToStore conversation_cache_to_store(ConversationCache& cache, Conve
 
 uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
     uint64_t h = seed, size = 0;
-    basalt::platform::file_size(path, size);
+    xolotl::platform::file_size(path, size);
     h = conversation_store_hash(&size, sizeof size, h);
-    const int fd = basalt::platform::open_fd_utf8(path);
+    const int fd = xolotl::platform::open_fd_utf8(path);
     std::vector<uint8_t> buf((size_t) 64 << 10);
     const uint64_t n = std::min<uint64_t>(buf.size(), size);
     for (int i = 0; i < 16 && fd >= 0 && n > 0; ++i) {
         const uint64_t off = (size - n) / 15 * (uint64_t) i;
-        if (!basalt::platform::pread_all(fd, buf.data(), n, off)) break;
+        if (!xolotl::platform::pread_all(fd, buf.data(), n, off)) break;
         h = conversation_store_hash(buf.data(), (size_t) n, h);
     }
-    basalt::platform::close_fd(fd);
+    xolotl::platform::close_fd(fd);
     return h;
 }
 
@@ -700,26 +700,26 @@ uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
 // large enough for the gaps, and an identity must not miss a byte of what it names.
 std::optional<uint64_t> conversation_store_hash_file_full(const std::string& path, uint64_t seed) {
     uint64_t h = seed, size = 0;
-    if (!basalt::platform::file_size(path, size)) return std::nullopt;
+    if (!xolotl::platform::file_size(path, size)) return std::nullopt;
     h = conversation_store_hash(&size, sizeof size, h);
-    const int fd = basalt::platform::open_fd_utf8(path);
+    const int fd = xolotl::platform::open_fd_utf8(path);
     if (fd < 0) return std::nullopt;
     std::vector<uint8_t> buf((size_t) 1 << 20);
     for (uint64_t off = 0; off < size;) {
         const uint64_t n = std::min<uint64_t>(buf.size(), size - off);
-        if (!basalt::platform::pread_all(fd, buf.data(), n, off)) {
-            basalt::platform::close_fd(fd);
+        if (!xolotl::platform::pread_all(fd, buf.data(), n, off)) {
+            xolotl::platform::close_fd(fd);
             return std::nullopt;
         }
         h = conversation_store_hash(buf.data(), (size_t) n, h);
         off += n;
     }
-    basalt::platform::close_fd(fd);
+    xolotl::platform::close_fd(fd);
     // The extent must not have changed under the read: a file that grew leaves its suffix unhashed, and an identity
     // of the old extent alone names a file that is no longer there.
     uint64_t after = 0;
-    if (!basalt::platform::file_size(path, after) || after != size) return std::nullopt;
+    if (!xolotl::platform::file_size(path, after) || after != size) return std::nullopt;
     return h;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

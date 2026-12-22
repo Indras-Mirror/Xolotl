@@ -146,7 +146,7 @@ class Plan:
               "expected the matching Glimmer DFlash drafter and vocabulary")
         prefix = A+"dflash."
         self.kv.update({A+key: val for key, val in k.items() if key.startswith("dflash.")})
-        # GGUF numbers tapped hidden states including the embedding. Basalt numbers completed layers.
+        # GGUF numbers tapped hidden states including the embedding. Xolotl numbers completed layers.
         self.kv.update({prefix+"target_layers": [i-1 for i in k["dflash.target_layers"]],
                         prefix+"mask_token_id": k["tokenizer.ggml.mask_token_id"],
                         prefix+"sliding_window": k["dflash.attention.sliding_window"],
@@ -255,7 +255,7 @@ def build(a, Job, fingerprint, die):
             plan.vision(Source(a.mmproj, "clip"))
         sources = [{"path": s.path.name, "size": s.path.stat().st_size,
                     "fingerprint_sha256_first_last_64mib_and_size": fingerprint(s.path)} for s in plan.sources]
-        meta = {"format": "basalt", "version": 2, "name": name, "arch": "museglimmer",
+        meta = {"format": "xolotl", "version": 2, "name": name, "arch": "museglimmer",
                 "converter": {"tool": "tools/convert/convert.py"}, "sources": sources, "gguf_kv": plan.kv}
         if a.verify:
             verify(a.verify, plan)

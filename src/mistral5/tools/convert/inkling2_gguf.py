@@ -7,7 +7,7 @@ tools/convert/convert.py.
                         quantized source:  the GGUF's blocks as stored, each layer in its own gate_up and down types
                                            (STORED_GATE_UP_TYPES / STORED_DOWN_TYPES), no scale tail
   experts.layout      one `layer gu_type d_type offset blob_bytes` line per layer
-  gguf                all other tensors in Basalt's inkling2 names:
+  gguf                all other tensors in Xolotl's inkling2 names:
                         attention projections -> Q8_0 (passthrough if Q8_0, else ggml reference rounding of the
                                                  BF16/F16 values or of the dequantized K-quant/IQ4_XS values)
                         token_embd, output    -> BF16 (dequantized if quantized; trimmed to vocab_size_unpadded)
@@ -143,7 +143,7 @@ def _scalar(val):
 
 
 def _map_kv(src_kv: dict, name: str, expert_type: int) -> dict:
-    """Translate `inkling2_loop.*` GGUF metadata to Basalt's `inkling2.*` metadata."""
+    """Translate `inkling2_loop.*` GGUF metadata to Xolotl's `inkling2.*` metadata."""
     src_arch = src_kv.get("general.architecture", "inkling2_loop")
     P = src_arch + "."
     A = ARCH + "."
@@ -211,7 +211,7 @@ def _map_kv(src_kv: dict, name: str, expert_type: int) -> dict:
         A + "image_token_id": int(src_kv.get(P + "image_token_id", 200054)),
     })
 
-    # Copy tokenizer.* keys from source GGUF; normalize llama.cpp's GPT4O pre-tokenizer to Basalt's `inkling2`.
+    # Copy tokenizer.* keys from source GGUF; normalize llama.cpp's GPT4O pre-tokenizer to Xolotl's `inkling2`.
     for k, v in src_kv.items():
         if k.startswith("tokenizer."):
             kv[k] = v
@@ -385,7 +385,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     t0 = time.monotonic()
     workers = max(1, a.workers)
 
-    with tempfile.TemporaryDirectory(prefix="basalt_ink_gguf_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="xolotl_ink_gguf_") as tmp:
         tmp_dir = pathlib.Path(tmp)
         import tokenizer
         tokenizer.extract_metadata(kv, tmp_dir)
@@ -482,7 +482,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                     data = _read_bf16_bytes(pstr, foff, nbytes, ti.type_name)
                 else:  # F32
                     if dname.endswith(".attn_rel_bias.weight") and len(shape) == 2 and shape[0] < shape[1]:
-                        # llama.cpp stores [d_rel, rel_extent]; Basalt expects [rel_extent, d_rel]
+                        # llama.cpp stores [d_rel, rel_extent]; Xolotl expects [rel_extent, d_rel]
                         arr = _read_f32(pstr, foff, nbytes, ti.type_name).reshape(shape[1], shape[0])
                         data = np.ascontiguousarray(arr.T, dtype="<f4").tobytes()
                         shape = [shape[1], shape[0]]
@@ -532,7 +532,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
 
             # 4. meta
             meta = {
-                "format": "basalt",
+                "format": "xolotl",
                 "version": 2,
                 "name": name,
                 "arch": ARCH,

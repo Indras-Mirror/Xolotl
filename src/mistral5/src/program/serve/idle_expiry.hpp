@@ -7,7 +7,7 @@
 
 #include <chrono>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 /// Wall seconds from `since` (when the conversation last became idle) to `now`; 0 for a zero `since` (never idle).
 inline double idle_wall_seconds(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point now) {
@@ -21,4 +21,4 @@ inline bool idle_expired_at(std::chrono::steady_clock::time_point since, std::ch
     return limit_s > 0 && idle_wall_seconds(since, now) >= limit_s;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

@@ -6,8 +6,8 @@
 #include "exl3_dequant.cuh"
 #include "exl3_rows.cuh"
 
-#include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -15,7 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 #define EXL3_RATES(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12) X(14) X(16)
@@ -29,7 +29,7 @@ void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 #define X(K2) case K2: launch_pdl(exl3_rows_kernel<K2, 0, NWARP>, grid, dim3(32 * NWARP), 0, s, a); break;
         EXL3_RATES(X)
 #undef X
-        default: basalt::log::error("basalt", "exl3_expert_grouped: bitrate %d/2", k2); std::exit(1);
+        default: xolotl::log::error("xolotl", "exl3_expert_grouped: bitrate %d/2", k2); std::exit(1);
     }
 }
 
@@ -39,7 +39,7 @@ void launch_pair_rows_w(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 #define X(N) case N: launch_pdl(exl3_rows_kernel<0, N, NWARP>, grid, dim3(32 * NWARP), 0, s, a); break;
         STQ_PAIR_RATES(X)
 #undef X
-        default: basalt::log::error("basalt", "exl3_expert_grouped: PAIR1 rate %d", n); std::exit(1);
+        default: xolotl::log::error("xolotl", "exl3_expert_grouped: PAIR1 rate %d", n); std::exit(1);
     }
 }
 
@@ -130,7 +130,7 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
         break;
             STQ_PAIR_RATES(X)
 #undef X
-            default: basalt::log::error("basalt", "exl3 dequantizer: PAIR1 type %d", type); std::exit(1);
+            default: xolotl::log::error("xolotl", "exl3 dequantizer: PAIR1 type %d", type); std::exit(1);
         }
         check("exl3 dequantizer");
         return;
@@ -143,10 +143,10 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
         break;
         EXL3_RATES(X)
 #undef X
-        default: basalt::log::error("basalt", "exl3 dequantizer: type %d", type); std::exit(1);
+        default: xolotl::log::error("xolotl", "exl3 dequantizer: type %d", type); std::exit(1);
     }
     check("exl3 dequantizer");
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

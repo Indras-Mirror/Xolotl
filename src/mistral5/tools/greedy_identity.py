@@ -1,11 +1,11 @@
 """Do two engine builds produce the same greedy tokens? Does a request's output depend on batching or its slot?
 
-    python3 tools/greedy_identity.py REF_BIN NEW_BIN --model FILE.basalt [--fixtures DIR] [--tokens N] [-- ENGINE ARGS...]
-    python3 tools/greedy_identity.py --slots BIN --model FILE.basalt [--fixtures DIR] [--tokens N] [-- ENGINE ARGS...]
+    python3 tools/greedy_identity.py REF_BIN NEW_BIN --model FILE.xolotl [--fixtures DIR] [--tokens N] [-- ENGINE ARGS...]
+    python3 tools/greedy_identity.py --slots BIN --model FILE.xolotl [--fixtures DIR] [--tokens N] [-- ENGINE ARGS...]
 
 Each binary runs as `--serve` with BASE plus any flags after `--` (which replace BASE values). The bench fixtures'
 prompts (conv, struct, prose: comma-separated token ids per line; the model's own folder of them when the fixtures have
-one, as basalt-bench picks) run at temperature 0 and every token is compared.
+one, as xolotl-bench picks) run at temperature 0 and every token is compared.
 For qwen4exp packs, adaptive swaps are off so placement cannot drift; pin the main card's tier too (`-- --expert-cache
 N`) when the builds' VRAM use differs, since auto-sized tiers change rounding. A second card's tier holds what fits:
 check that its expert count ("peer GPU 1: N experts" in both logs) matches.
@@ -48,7 +48,7 @@ BASE_SLOTS = ["--max-running", str(SLOTS), "--spec", "0", "--max-context", "8192
 
 
 def model_arch(model_path: str) -> str | None:
-    """Read general.architecture from a .basalt pack's meta section (None when unreadable or absent)."""
+    """Read general.architecture from a .xolotl pack's meta section (None when unreadable or absent)."""
     try:
         mf = ModelFile(model_path, versions=(1, 2, 3))
         meta = json.loads(mf.read("meta"))

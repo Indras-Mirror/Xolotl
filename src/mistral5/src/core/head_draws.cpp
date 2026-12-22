@@ -1,9 +1,9 @@
 // src/core/head_draws.cpp - a request's logit bias, the masked redraw of a row and the rows' log probabilities.
-#include "basalt/core/head_draws.hpp"
+#include "xolotl/core/head_draws.hpp"
 
-#include "basalt/kernels/logprobs.hpp"
+#include "xolotl/kernels/logprobs.hpp"
 
-namespace basalt::core {
+namespace xolotl::core {
 
 bool HeadDraws::device_bias(float*& dev, const float* host, cudaStream_t stream, std::string& err) {
     const size_t bytes = (size_t) n_vocab_ * sizeof(float);
@@ -91,4 +91,4 @@ HeadDraws::Logprobs HeadDraws::logprobs(const HeadRows& h, int row0, int n, cons
     return Logprobs::ok;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

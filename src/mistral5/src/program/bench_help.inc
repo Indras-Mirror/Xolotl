@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-#define BASALT_BENCH_HELP_RUN \
+#define XOLOTL_BENCH_HELP_RUN \
     "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\n" \
     "                     under a matching JSON-array schema and passes --grammar on unless overridden); they\n" \
     "                     always run in that order, because draft state carries across requests: one fixture\n" \
@@ -24,7 +24,7 @@
     "  --seed N           sampling seed (N >= 1) sent with every decode request, so the sampled fixtures\n" \
     "                     (conv, prose) give the same text on every run; without it each request is seeded\n" \
     "                     from the clock\n"
-#define BASALT_BENCH_HELP_COMMUNITY \
+#define XOLOTL_BENCH_HELP_COMMUNITY \
     "  --community        the fixed preset \"community-1\" for the public benchmark table: the three decode\n" \
     "                     fixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\n" \
     "                     where the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\n" \
@@ -41,23 +41,23 @@
     "  --submitter NAME   the name shown in the table, written into the row (required with --community)\n" \
     "  --community-dir DIR  the community folder the run file is written under, DIR/runs/MODEL/ID.json (default: docs/community\n" \
     "                     of the checkout this build came from); when it cannot be written the row is printed instead\n"
-#define BASALT_BENCH_HELP_HARDWARE \
+#define XOLOTL_BENCH_HELP_HARDWARE \
     "  --hardware         measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\n" \
     "                     host-to-device copy speed (the figures --community records), then exit; no model, no engine\n"
-#define BASALT_BENCH_HELP_ENGINE \
-    "  --model FILE       a .basalt model file\n" \
+#define XOLOTL_BENCH_HELP_ENGINE \
+    "  --model FILE       a .xolotl model file\n" \
     "  --config FILE      read the model, GPUs and engine flags from a single-model serve config (needs Python).\n" \
     "                     Command-line flags win. Cannot be used with --model, --community or --hardware\n" \
     "  --gpu A,B,..|all   the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n" \
     "                     --gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\n" \
-    "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n" \
+    "                     other --flag is an engine flag, passed on as given (same names as `xolotl`; the engine\n" \
     "                     rejects a bad one at startup); --print-command shows the command and exits\n" \
-    "  --engine BIN       engine binary (default: basalt beside this program, else the build's)\n" \
+    "  --engine BIN       engine binary (default: xolotl beside this program, else the build's)\n" \
     "  --set \"F V ...\"    FLAG VALUE pairs that replace or add engine arguments (repeatable)\n" \
     "  --spec N           speculation window for the engine (--spec N, e.g. 7; also --spec after --); without it\n" \
     "                     the engine default (speculation with the pack drafter, window 8); --spec 0 is a\n" \
     "                     plain-decode baseline\n"
-#define BASALT_BENCH_HELP_OUTPUT \
+#define XOLOTL_BENCH_HELP_OUTPUT \
     "  -o md|json         a markdown table (default), or the full detail as JSON on stdout: per-repetition\n" \
     "                     values, tokens, drafted, accepted, ms/window, verify ms by window width, GPU names,\n" \
     "                     driver, clocks, model, expert tiers, engine arguments, lossy flags\n" \

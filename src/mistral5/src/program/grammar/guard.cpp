@@ -1,16 +1,16 @@
 // src/program/grammar/guard.cpp - the pack's vocabulary and the per-request window check.
-#include "basalt/program/grammar/guard.hpp"
+#include "xolotl/program/grammar/guard.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 
-#include "basalt/program/grammar/schema.hpp"
-#include "basalt/program/json_scan.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/program/grammar/schema.hpp"
+#include "xolotl/program/json_scan.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 namespace {
 
@@ -553,7 +553,7 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
         return r;
     };
     const auto dead = [&] {
-        basalt::log::error("basalt grammar", "no token is allowed here (%s); the reply ends", describe().c_str());
+        xolotl::log::error("xolotl grammar", "no token is allowed here (%s); the reply ends", describe().c_str());
         on_ = false;
         return done(Redraw::dead);
     };
@@ -587,7 +587,7 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
     int32_t t = 0;
     if (!draw(bits, n_words, t)) return done(Redraw::failed);
     if (feed(t)) { token = t; return done(Redraw::drawn); }
-    basalt::log::warn("basalt grammar", "a masked draw was refused by the grammar (token %d, %s); drawing again", (int) t,
+    xolotl::log::warn("xolotl grammar", "a masked draw was refused by the grammar (token %d, %s); drawing again", (int) t,
                       describe().c_str());
     if (!mask_bits(user_bias, false, bits, n_words)) return dead();
     cap_forced_prefix(bits, fp_buf);
@@ -611,7 +611,7 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
         }
     }
     if (cand.empty()) {
-        basalt::log::error("basalt grammar", "every allowed token has a non-finite logit (%s); the reply ends",
+        xolotl::log::error("xolotl grammar", "every allowed token has a non-finite logit (%s); the reply ends",
                            describe().c_str());
         on_ = false;
         return done(Redraw::dead);
@@ -623,10 +623,10 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
         if (!feed((int32_t) cand[i])) continue;
         token = (int32_t) cand[i];
         ++fallbacks_;
-        basalt::log::warn("basalt grammar", "the draw was refused again; token %d is the likeliest the grammar accepts", (int) token);
+        xolotl::log::warn("xolotl grammar", "the draw was refused again; token %d is the likeliest the grammar accepts", (int) token);
         return done(Redraw::fallback);
     }
     return dead();
 }
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

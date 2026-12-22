@@ -1,7 +1,7 @@
 // src/kernels/cpu/iq_avx2_rows.inc - the i-quant expert rows in 256-bit lanes, several tokens at once.
 //
-// Included by iq_avx2.cpp (BASALT_IQ_VNNI 0: `madd` and `add`) and iq_avx2_vnni.cpp (BASALT_IQ_VNNI 1: the AVX-VNNI
-// instruction that does both), which name the exported functions through BASALT_IQ_EXPORT.  BASALT_IQ_BMI2 1 builds the
+// Included by iq_avx2.cpp (XOLOTL_IQ_VNNI 0: `madd` and `add`) and iq_avx2_vnni.cpp (XOLOTL_IQ_VNNI 1: the AVX-VNNI
+// instruction that does both), which name the exported functions through XOLOTL_IQ_EXPORT.  XOLOTL_IQ_BMI2 1 builds the
 // IQ3_S and IQ2_S grid indices with `pdep`; the build without it keeps the scalar index arithmetic, since `pdep` is
 // slow on some AVX2 CPUs.
 // The AVX-512 kernels' (iq_avx512.cpp) multi-token scheme on the CPUs without AVX-512: each 32-value chunk is decoded once - grid lookups, one sign vector,
@@ -14,7 +14,7 @@
 //
 // Formats: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23).  IQ1_M stays on ggml-cpu.
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 namespace {
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
@@ -94,7 +94,7 @@ inline float hsum8_ggml(__m256 v) {
 // The int16 products of a maddubs times a scale, summed in pairs into the int32 accumulator: one `madd` and one `add`,
 // or the single AVX-VNNI instruction that is exactly that (no saturation in either).
 inline __m256i iq_acc(__m256i acc, __m256i prod16, __m256i scale16) {
-#if BASALT_IQ_VNNI
+#if XOLOTL_IQ_VNNI
     return _mm256_dpwssd_avx_epi32(acc, prod16, scale16);
 #else
     return _mm256_add_epi32(acc, _mm256_madd_epi16(prod16, scale16));
@@ -104,7 +104,7 @@ inline __m256i iq_acc(__m256i acc, __m256i prod16, __m256i scale16) {
 // Four-wise sums of u8 x s8 products into int32 lanes (maddubs, then madd with ones; the pair sums cannot saturate for
 // the operands used here).
 inline __m256i iq_dot4(__m256i u8, __m256i s8) {
-#if BASALT_IQ_VNNI
+#if XOLOTL_IQ_VNNI
     return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u8, s8);
 #else
     return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), _mm256_set1_epi16(1));
@@ -127,7 +127,7 @@ template <int TY> struct Fmt32;
 template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
     static constexpr int bytes = 66;
     static constexpr float K = 0.125f;
-    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    XOLOTL_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t w0 = u32(q), w1 = u32(q + 4);
         g = _mm256_set_epi64x((long long) iq2xxs_grid[w0 >> 24], (long long) iq2xxs_grid[(w0 >> 16) & 255],
@@ -141,7 +141,7 @@ template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
 template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bit sign index), scales[8]
     static constexpr int bytes = 74;
     static constexpr float K = 0.125f;
-    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    XOLOTL_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         uint16_t v[8];
         std::memcpy(v, b + 2 + 16 * j, 16);
         const int o = 4 * half;
@@ -158,10 +158,10 @@ template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-
 template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
-    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    XOLOTL_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* qs = b + 2 + 8 * j + 4 * half;
         const uint8_t h = b[66 + 2 * j + half];
-#if BASALT_IQ_BMI2
+#if XOLOTL_IQ_BMI2
         // the four 10-bit indices as 16-bit fields of one register: qs[k] | (bits 2k, 2k+1 of qh) << 8
         const uint64_t a = _pdep_u64(u32(qs), 0x00FF00FF00FF00FFull) | _pdep_u64(h, 0x0300030003000300ull);
 #define G2(k) (long long) iq2s_grid[(uint16_t) (a >> (16 * (k)))]
@@ -179,7 +179,7 @@ template <> struct Fmt32<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign byt
 template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
-    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    XOLOTL_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         g = _mm256_set_epi32((int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
                              (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
@@ -193,10 +193,10 @@ template <> struct Fmt32<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 
 template <> struct Fmt32<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
-    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    XOLOTL_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
         const uint32_t h = b[66 + 2 * j + half];
-#if BASALT_IQ_BMI2
+#if XOLOTL_IQ_BMI2
         // the eight 9-bit indices as 16-bit fields of two registers: q[k] | (bit k of qh) << 8
         const uint64_t q8 = u64(q);
         const uint64_t lo = _pdep_u64(q8, 0x00FF00FF00FF00FFull) | _pdep_u64(h, 0x0100010001000100ull);
@@ -220,7 +220,7 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
     // becoming a float multiply per sub-block, and the codebook sign is carried the way iq4nl_rows does it.
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
-    BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
+    XOLOTL_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const int H = 2 * j + half;   // the eight 32-value sub-blocks, in the order the activation bytes come
         const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
         const __m256i m4 = _mm256_set1_epi8(0x0f);
@@ -235,7 +235,7 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
 };
 
 template <int TY, int NT, int Half>
-BASALT_FORCEINLINE void row_dot_half(const uint8_t* blk, int j, const block_q8_K* const* y, int i,
+XOLOTL_FORCEINLINE void row_dot_half(const uint8_t* blk, int j, const block_q8_K* const* y, int i,
                                      __m256i (&acci)[NT][2]) {
     __m256i g, sgn, sc;
     Fmt32<TY>::decode(blk, j, Half, g, sgn, sc);
@@ -318,7 +318,7 @@ struct SgnConsts {
 
 // one 32-value half for every token into the single int32 accumulator (NT >= 3)
 template <int NT>
-BASALT_FORCEINLINE void half_tokens(__m256i (&acc)[NT][1], const block_q8_K* const* y, int i, int off, __m256i g,
+XOLOTL_FORCEINLINE void half_tokens(__m256i (&acc)[NT][1], const block_q8_K* const* y, int i, int off, __m256i g,
                                     __m256i s, __m256i c) {
     for (int t = 0; t < NT; ++t) {
         const int8_t* yq = y[t][i].qs + off;
@@ -328,7 +328,7 @@ BASALT_FORCEINLINE void half_tokens(__m256i (&acc)[NT][1], const block_q8_K* con
 
 // one 64-value group's two halves for every token into dual int32 accumulators (NT <= 2)
 template <int NT>
-BASALT_FORCEINLINE void group_tokens(__m256i (&acc)[NT][2], const block_q8_K* const* y, int i, int off, __m256i g0,
+XOLOTL_FORCEINLINE void group_tokens(__m256i (&acc)[NT][2], const block_q8_K* const* y, int i, int off, __m256i g0,
                                      __m256i s0, __m256i c0, __m256i g1, __m256i s1, __m256i c1) {
     for (int t = 0; t < NT; ++t) {
         const int8_t* yq = y[t][i].qs + off;
@@ -613,7 +613,7 @@ inline bool core_gathers_fast() {
 }
 
 inline bool gather_here() {
-#if BASALT_IQ_VNNI
+#if XOLOTL_IQ_VNNI
     static const int kind = [] {   // 0: every core gathers fast, 1: no core does, 2: hybrid
         unsigned r[4] = {0, 0, 0, 0};
         platform::cpuid(0, 0, r);
@@ -721,7 +721,7 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
 // of tokens.
 constexpr int iq4nl_max_blocks = 64;
 
-#if BASALT_IQ_VNNI
+#if XOLOTL_IQ_VNNI
 // kvalues_iq4nl + 128: the weights as the unsigned operand of the VNNI dot
 alignas(16) constexpr uint8_t iq4nl_values[16] = {1, 24, 45, 63, 79, 93, 106, 118, 129, 141, 153, 166, 181, 197, 217, 241};
 #else
@@ -736,7 +736,7 @@ inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const bloc
     const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) iq4nl_values));
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);   // values 0..15 in the low lane, 16..31 high
-#if !BASALT_IQ_VNNI
+#if !XOLOTL_IQ_VNNI
     (void) seed;
 #endif
     __m256 acc[R][NT];
@@ -752,7 +752,7 @@ inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const bloc
             const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
             // lane 0 of the conversion is d; the other lanes hold nibble bytes and are not used
             const __m256 dx = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i*) blk)));
-#if BASALT_IQ_VNNI
+#if XOLOTL_IQ_VNNI
             for (int t = 0; t < NT; ++t) {
                 const __m256i q8_t = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
                 const __m256 dyv_t = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
@@ -785,7 +785,7 @@ inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const bloc
                 const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
                 // lane 0 of the conversion is d; the other lanes hold nibble bytes and are not used
                 const __m256 dx = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i*) blk)));
-#if BASALT_IQ_VNNI
+#if XOLOTL_IQ_VNNI
                 for (int t = 0; t < NT; ++t) {
                     const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8[t]);
                     acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
@@ -810,7 +810,7 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
                 int r0, int r1) {
     const int nb = n / QK4_NL;
     alignas(32) float dy[NT * iq4nl_max_blocks];
-#if BASALT_IQ_VNNI
+#if XOLOTL_IQ_VNNI
     __m256i seed[NT * iq4nl_max_blocks];
     const __m256i bias = _mm256_set1_epi8((char) 0x80);
 #else
@@ -819,7 +819,7 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
     for (int t = 0; t < NT; ++t)
         for (int ib = 0; ib < nb; ++ib) {
             dy[t * iq4nl_max_blocks + ib] = h2f(y[t][ib].d);
-#if BASALT_IQ_VNNI
+#if XOLOTL_IQ_VNNI
             const __m256i q8 = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
             seed[t * iq4nl_max_blocks + ib] =
                 _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), bias, q8));
@@ -835,12 +835,12 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
 
 }  // namespace
 
-void BASALT_IQ_EXPORT(iq256_gu_rows)(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+void XOLOTL_IQ_EXPORT(iq256_gu_rows)(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-    BASALT_IQ_EXPORT(iq256_gu_rows_mode)(rows_mode(), type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+    XOLOTL_IQ_EXPORT(iq256_gu_rows_mode)(rows_mode(), type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
 }
 
-void BASALT_IQ_EXPORT(iq256_gu_rows_mode)(int mode, int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+void XOLOTL_IQ_EXPORT(iq256_gu_rows_mode)(int mode, int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                                           const void* const* act, int nt, float* const* ff, int r0, int r1) {
     const int m = (type == 18 || type == 21 || type == 22) ? mode : 0;
     switch (type * 4 + m) {
@@ -857,12 +857,12 @@ void BASALT_IQ_EXPORT(iq256_gu_rows_mode)(int mode, int type, const uint8_t* blo
     }
 }
 
-void BASALT_IQ_EXPORT(iq256_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+void XOLOTL_IQ_EXPORT(iq256_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
-    BASALT_IQ_EXPORT(iq256_rows_mode)(rows_mode(), type, w, row_bytes, n, act, nt, out, r0, r1);
+    XOLOTL_IQ_EXPORT(iq256_rows_mode)(rows_mode(), type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
-void BASALT_IQ_EXPORT(iq256_rows_mode)(int mode, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
+void XOLOTL_IQ_EXPORT(iq256_rows_mode)(int mode, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
                                        int nt, float* const* out, int r0, int r1) {
     const int m = (type == 18 || type == 21 || type == 22) ? mode : 0;
     switch (type * 4 + m) {
@@ -879,7 +879,7 @@ void BASALT_IQ_EXPORT(iq256_rows_mode)(int mode, int type, const uint8_t* w, siz
     }
 }
 
-void BASALT_IQ_EXPORT(iq_exact_256_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
+void XOLOTL_IQ_EXPORT(iq_exact_256_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
                                          int nt, float* const* out, int r0, int r1) {
     const int m = (type == 18 || type == 21 || type == 22) ? rows_mode() : 0;
     switch (type * 4 + m) {
@@ -896,12 +896,12 @@ void BASALT_IQ_EXPORT(iq_exact_256_rows)(int type, const uint8_t* w, size_t row_
     }
 }
 
-void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
+void XOLOTL_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,
                         int r0, int r1) {
     if (nt <= 0) return;
     // the tokens' block scales are held on the stack: rows of at most iq4nl_max_blocks blocks (iq4nl256_fits)
     if (n < 0 || n % QK4_NL != 0 || n / QK4_NL > iq4nl_max_blocks) {
-        basalt::log::error("basalt", "iq4nl256_down_rows: rows of %d values; at most %d, in blocks of %d", n,
+        xolotl::log::error("xolotl", "iq4nl256_down_rows: rows of %d values; at most %d, in blocks of %d", n,
                            iq4nl_max_blocks * QK4_NL, QK4_NL);
         std::exit(1);
     }
@@ -924,4 +924,4 @@ void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, in
     }
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

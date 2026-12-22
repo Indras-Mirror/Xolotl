@@ -4,7 +4,7 @@
 // Each 32-value sub-block looks up four 8-weight rows from iq1s_grid once and selects its scale via SIMD shuffle,
 // then sweeps all tokens in the tile while preserving every integer sum and float FMA order.
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 namespace {
 
 static_assert(QK_K == 256, "IQ1 kernels assume 256-value superblocks");
@@ -29,20 +29,20 @@ inline float hsum_float_8(const __m256 x) {
 // - AVX-VNNI: vpdpbusd accumulates directly into 8x int32 lanes.
 // - Plain AVX2: vpmaddubsw yields 16x int16 pair sums in [-3840, +3810]; summing all 8 sub-blocks stays within
 //   [-30720, +30480] (no int16 overflow), and one vpmaddwd with ones widens to exact 8x int32 per superblock.
-BASALT_FORCEINLINE __m256i iq1_sub_acc(__m256i acc, __m256i q8b, __m256i sgn, __m256i vsc8) {
-#if BASALT_IQ1_VNNI
+XOLOTL_FORCEINLINE __m256i iq1_sub_acc(__m256i acc, __m256i q8b, __m256i sgn, __m256i vsc8) {
+#if XOLOTL_IQ1_VNNI
     return _mm256_dpbusd_avx_epi32(acc, vsc8, _mm256_sign_epi8(q8b, sgn));
 #else
     return _mm256_add_epi16(acc, _mm256_maddubs_epi16(vsc8, _mm256_sign_epi8(q8b, sgn)));
 #endif
 }
 
-#if BASALT_IQ1_VNNI
-BASALT_FORCEINLINE __m256i iq1_acc_merge(__m256i a, __m256i b) { return _mm256_add_epi32(a, b); }
+#if XOLOTL_IQ1_VNNI
+XOLOTL_FORCEINLINE __m256i iq1_acc_merge(__m256i a, __m256i b) { return _mm256_add_epi32(a, b); }
 #endif
 
-BASALT_FORCEINLINE __m256i iq1_acc_to_i32(__m256i acc) {
-#if BASALT_IQ1_VNNI
+XOLOTL_FORCEINLINE __m256i iq1_acc_to_i32(__m256i acc) {
+#if XOLOTL_IQ1_VNNI
     return acc;
 #else
     return _mm256_madd_epi16(acc, _mm256_set1_epi16(1));
@@ -51,7 +51,7 @@ BASALT_FORCEINLINE __m256i iq1_acc_to_i32(__m256i acc) {
 
 // Zero-header compile-time unroll so epilogue loops index YMM register arrays by constant index without stack spills.
 template<int I, int N, typename Fn>
-BASALT_FORCEINLINE void unroll_range(Fn&& fn) {
+XOLOTL_FORCEINLINE void unroll_range(Fn&& fn) {
     if constexpr (I < N) {
         fn.template operator()<I>();
         unroll_range<I + 1, N>(fn);
@@ -65,16 +65,16 @@ BASALT_FORCEINLINE void unroll_range(Fn&& fn) {
 template<int NT, bool Stack>
 struct Acc8 {
     __m256 v[NT];
-    BASALT_FORCEINLINE void zero() {
+    XOLOTL_FORCEINLINE void zero() {
         const __m256 z = _mm256_setzero_ps();
         unroll_range<0, NT>([&]<int T>() { v[T] = z; });
     }
     template<int T>
-    BASALT_FORCEINLINE void fmadd(__m256 a, __m256 b) {
+    XOLOTL_FORCEINLINE void fmadd(__m256 a, __m256 b) {
         v[T] = _mm256_fmadd_ps(a, b, v[T]);
     }
     template<int T>
-    BASALT_FORCEINLINE __m256 load() const {
+    XOLOTL_FORCEINLINE __m256 load() const {
         return v[T];
     }
 };
@@ -82,16 +82,16 @@ struct Acc8 {
 template<int NT>
 struct Acc8<NT, true> {
     alignas(32) float v[NT][8];
-    BASALT_FORCEINLINE void zero() {
+    XOLOTL_FORCEINLINE void zero() {
         const __m256 z = _mm256_setzero_ps();
         unroll_range<0, NT>([&]<int T>() { _mm256_store_ps(v[T], z); });
     }
     template<int T>
-    BASALT_FORCEINLINE void fmadd(__m256 a, __m256 b) {
+    XOLOTL_FORCEINLINE void fmadd(__m256 a, __m256 b) {
         _mm256_store_ps(v[T], _mm256_fmadd_ps(a, b, _mm256_load_ps(v[T])));
     }
     template<int T>
-    BASALT_FORCEINLINE __m256 load() const {
+    XOLOTL_FORCEINLINE __m256 load() const {
         return _mm256_load_ps(v[T]);
     }
 };
@@ -121,16 +121,16 @@ struct Iq1mScaleIdx {
 };
 static constexpr Iq1mScaleIdx kIq1mScaleIdx{};
 
-BASALT_FORCEINLINE __m256i iq1s_vls(__m256i ls_vec, int ib) {
+XOLOTL_FORCEINLINE __m256i iq1s_vls(__m256i ls_vec, int ib) {
     return _mm256_shuffle_epi8(ls_vec, _mm256_load_si256((const __m256i*) kIq1sScaleIdx.v[ib]));
 }
 
-BASALT_FORCEINLINE __m256i iq1m_vsc8(__m256i scv, int ib) {
+XOLOTL_FORCEINLINE __m256i iq1m_vsc8(__m256i scv, int ib) {
     return _mm256_shuffle_epi8(scv, _mm256_load_si256((const __m256i*) kIq1mScaleIdx.v[ib]));
 }
 
-BASALT_FORCEINLINE __m256i decode_iq1s_q1b(const uint8_t* qs, uint16_t h) {
-#if BASALT_IQ1_BMI2
+XOLOTL_FORCEINLINE __m256i decode_iq1s_q1b(const uint8_t* qs, uint16_t h) {
+#if XOLOTL_IQ1_BMI2
     uint32_t qs4;
     std::memcpy(&qs4, qs, 4);
     const uint64_t idx = _pdep_u64(qs4, 0x00ff00ff00ff00ffULL) | _pdep_u64(h, 0x0700070007000700ULL);
@@ -148,7 +148,7 @@ BASALT_FORCEINLINE __m256i decode_iq1s_q1b(const uint8_t* qs, uint16_t h) {
 
 // ---- IQ1_S x Q8_K (ggml_vec_dot_iq1_s_q8_K)
 template<int NT>
-BASALT_NOINLINE void iq1s_rows_nt(const uint8_t* w, size_t row_bytes, int nb, int nsub, const void* const* act,
+XOLOTL_NOINLINE void iq1s_rows_nt(const uint8_t* w, size_t row_bytes, int nb, int nsub, const void* const* act,
                                   float* const* out, int r0, int r1) {
     const block_q8_K* y_base[NT];
     float* out_p[NT];
@@ -178,7 +178,7 @@ BASALT_NOINLINE void iq1s_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
             const uint8_t* qs = xi->qs;
             const uint16_t* qh = xi->qh;
 
-#if BASALT_IQ1_VNNI
+#if XOLOTL_IQ1_VNNI
             if constexpr (NT <= 2) {
                 // Two independent accumulator chains per token hide vpdpbusd latency across sub-block pairs.
                 __m256i sumi0[NT], sumi1[NT];
@@ -249,9 +249,9 @@ struct alignas(32) Iq1mSub {
     __m256i delta;
 };
 
-BASALT_FORCEINLINE void decode_iq1m_q1b_delta(const uint8_t* qs, const uint8_t* qh, __m256i mone8, __m256i& q1b,
+XOLOTL_FORCEINLINE void decode_iq1m_q1b_delta(const uint8_t* qs, const uint8_t* qh, __m256i mone8, __m256i& q1b,
                                               __m256i& delta) {
-#if BASALT_IQ1_BMI2
+#if XOLOTL_IQ1_BMI2
     uint32_t qs4;
     uint16_t qh2;
     std::memcpy(&qs4, qs, 4);
@@ -277,10 +277,10 @@ BASALT_FORCEINLINE void decode_iq1m_q1b_delta(const uint8_t* qs, const uint8_t* 
 #endif
 }
 
-#if BASALT_IQ1_VNNI
-BASALT_FORCEINLINE void decode_iq1m_pair(const uint8_t* qs, const uint8_t* qh, __m256i mone8, Iq1mSub& sub0,
+#if XOLOTL_IQ1_VNNI
+XOLOTL_FORCEINLINE void decode_iq1m_pair(const uint8_t* qs, const uint8_t* qh, __m256i mone8, Iq1mSub& sub0,
                                          Iq1mSub& sub1) {
-#if BASALT_IQ1_BMI2
+#if XOLOTL_IQ1_BMI2
     uint32_t qs0, qs1, qh4;
     std::memcpy(&qs0, qs, 4);
     std::memcpy(&qs1, qs + 4, 4);
@@ -306,7 +306,7 @@ BASALT_FORCEINLINE void decode_iq1m_pair(const uint8_t* qs, const uint8_t* qh, _
 #endif
 
 template<int NT>
-BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, int nsub, const void* const* act,
+XOLOTL_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, int nsub, const void* const* act,
                                   float* const* out, int r0, int r1) {
     const __m256i mone8 = _mm256_set1_epi8(1);
     const __m256i mask14 = _mm256_set1_epi8(14);
@@ -332,7 +332,7 @@ BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
             uint64_t sc64;
             std::memcpy(&sc64, xi->scales, 8);
             iq1m_scale_t scale;
-#if BASALT_IQ1_BMI2
+#if XOLOTL_IQ1_BMI2
             scale.u16 = (uint16_t) _pext_u64(sc64, 0xf000f000f000f000ULL);
 #else
             scale.u16 = (uint16_t) (((sc64 >> 12) & 0x000fULL) | ((sc64 >> 24) & 0x00f0ULL) |
@@ -344,7 +344,7 @@ BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
             const uint8_t* qs = xi->qs;
             const uint8_t* qh = xi->qh;
 
-#if BASALT_IQ1_VNNI
+#if XOLOTL_IQ1_VNNI
             if constexpr (NT == 1) {
                 __m256i s1a = _mm256_setzero_si256(), s1b = _mm256_setzero_si256();
                 __m256i s2a = _mm256_setzero_si256(), s2b = _mm256_setzero_si256();
@@ -428,7 +428,7 @@ BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
                 }
                 // Second spill-free token group 4..NT-1 consuming decoded sub-blocks from L1.
                 constexpr int G1 = NT - 4;
-#if BASALT_IQ1_VNNI
+#if XOLOTL_IQ1_VNNI
                 if constexpr (G1 == 1) {
                     __m256i s1a = _mm256_setzero_si256(), s1b = _mm256_setzero_si256();
                     __m256i s2a = _mm256_setzero_si256(), s2b = _mm256_setzero_si256();
@@ -483,7 +483,7 @@ BASALT_NOINLINE void iq1m_rows_nt(const uint8_t* w, size_t row_bytes, int nb, in
 
 }  // namespace
 
-void BASALT_IQ1_EXPORT(iq1_256_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
+void XOLOTL_IQ1_EXPORT(iq1_256_rows)(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
                                      int nt, float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     const int nb = n / QK_K;
@@ -524,4 +524,4 @@ void BASALT_IQ1_EXPORT(iq1_256_rows)(int type, const uint8_t* w, size_t row_byte
     }
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

@@ -2,7 +2,7 @@
 // calls on a window's rows.
 #include "session_internal.hpp"
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
@@ -382,7 +382,7 @@ Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, flo
 Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= kWindow) return fail("copy_logits: row out of range");
     cudaStreamSynchronize(st_.stream);
-    if (basalt::core::device_copy(out, st_.logits + (size_t) output_row_[row] * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (xolotl::core::device_copy(out, st_.logits + (size_t) output_row_[row] * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
         return fail("the logits copy failed");
     return {};
 }
@@ -618,4 +618,4 @@ void Session::draw(int T, cudaStream_t stream) {
                            st_.picks, stream);
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

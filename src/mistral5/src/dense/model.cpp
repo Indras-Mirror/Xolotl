@@ -1,29 +1,29 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
-#include "basalt/core/device_copy.hpp"
-#include "basalt/core/alloc_granule.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/pooled_kv.hpp"
-#include "basalt/core/vmm.hpp"
+#include "xolotl/core/device_copy.hpp"
+#include "xolotl/core/alloc_granule.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/core/pooled_kv.hpp"
+#include "xolotl/core/vmm.hpp"
 #include "internal.hpp"
 
-#include "basalt/kernels/gdn_prompt.hpp"
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/logprobs.hpp"
-#include "basalt/kernels/moe_ffn.hpp"
-#include "basalt/kernels/nvfp4_planes.hpp"
-#include "basalt/prefill/moe_fp4.hpp"
-#include "basalt/prefill/fp4_dense.hpp"
-#include "basalt/prefill/fp8_gemm.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/log.hpp"
-#include "basalt/vision/encoder_cuda.hpp"
-#include "basalt/vision/mmproj.hpp"
+#include "xolotl/kernels/gdn_prompt.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/logprobs.hpp"
+#include "xolotl/kernels/moe_ffn.hpp"
+#include "xolotl/kernels/nvfp4_planes.hpp"
+#include "xolotl/prefill/moe_fp4.hpp"
+#include "xolotl/prefill/fp4_dense.hpp"
+#include "xolotl/prefill/fp8_gemm.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/vision/encoder_cuda.hpp"
+#include "xolotl/vision/mmproj.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 Arena::~Arena() {
     if (base_ && owned_) cudaFree(base_);
@@ -367,7 +367,7 @@ bool Model::ensure_chunk(std::string& err) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        if (fits && (fixed || (xolotl::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             return false;
@@ -376,7 +376,7 @@ bool Model::ensure_chunk(std::string& err) {
         rows /= 2;
     }
     if (rows < kChunk)
-        basalt::log::info("basalt dense", "%s: prompt chunks of %d tokens (the device is short of memory for %d)", o.arch.c_str(),
+        xolotl::log::info("xolotl dense", "%s: prompt chunks of %d tokens (the device is short of memory for %d)", o.arch.c_str(),
                           rows, kChunk);
     chunk = rows;
     const size_t T = (size_t) rows, H = (size_t) gg.n_embd, AQ = (size_t) gg.n_head * gg.head_dim, C = (size_t) gg.conv_channels();
@@ -591,7 +591,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
             !core::check_kv_floors({{&m.kv_pool, (uint64_t) shape.plan.slots * kSessionGraphs}}, err))
             return false;
     }
-    basalt::log::info("basalt dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",
+    xolotl::log::info("xolotl dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",
                       (double) budget / 1073741824.0, (double) pool_conv_bytes(m, 1) / 1048576.0,
                       (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
     return true;
@@ -661,7 +661,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             return nullptr;
         }
         m->mmproj->release();
-        basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in %s RAM, on the card per request",
+        xolotl::log::info("xolotl dense", "image encoder: %.2f GiB staged in %s RAM, on the card per request",
                           (double) m->encoder->weights_bytes() / 1073741824.0,
                           m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
@@ -806,4 +806,4 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 
 void destroy(Model* m) { delete m; }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

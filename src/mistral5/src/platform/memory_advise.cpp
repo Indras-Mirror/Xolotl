@@ -1,9 +1,9 @@
-// src/platform/memory_advise.cpp - see include/basalt/platform/memory.hpp.
+// src/platform/memory_advise.cpp - see include/xolotl/platform/memory.hpp.
 // This file: advice to the kernel (read-ahead, huge pages and their budget, dropping a mapped view), aligned
 // allocations, the page size.
 #include "memory_internal.hpp"
 
-namespace basalt::platform {
+namespace xolotl::platform {
 
 #if defined(_WIN32)
 namespace {
@@ -467,4 +467,4 @@ uint64_t system_page_size() {
 #endif
 }
 
-}  // namespace basalt::platform
+}  // namespace xolotl::platform

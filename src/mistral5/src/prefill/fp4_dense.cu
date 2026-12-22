@@ -1,4 +1,4 @@
-﻿// src/prefill/fp4_dense.cu - see include/basalt/prefill/fp4_dense.hpp.
+﻿// src/prefill/fp4_dense.cu - see include/xolotl/prefill/fp4_dense.hpp.
 // The tile structure follows Infernix's nvfp4_a4_tma_kernel (src/ops/linear/nvfp4/nvfp4_a4_tma.cuh, nvfp4_schedule.cuh,
 // src/ops/common/mbarrier.cuh, mma.cuh): TMA loads into a mbarrier full/empty pipeline, a producer warpgroup beside
 // eight consumer warps (setmaxnreg), the block-scaled m16n8k64 MMA, 128 weight rows x 256 tokens x K 128 per stage,
@@ -11,10 +11,10 @@
 // asked for a few stages before the K loop ends), the consumers write their rounded values into the tile and TMA
 // stores write it out, so no thread waits on a load or a store of its own; the tile's token scales are copied into
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
-#include "basalt/prefill/fp4_dense.hpp"
+#include "xolotl/prefill/fp4_dense.hpp"
 
-#include "basalt/kernels/nvfp4_planes.hpp"
-#include "basalt/kernels/silu.cuh"
+#include "xolotl/kernels/nvfp4_planes.hpp"
+#include "xolotl/kernels/silu.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -29,9 +29,9 @@
 #include <cstring>
 #include <type_traits>
 
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::prefill::fp4_dense {
+namespace xolotl::prefill::fp4_dense {
 namespace {
 
 constexpr int kBT = 256;                  // tokens per block
@@ -40,7 +40,7 @@ constexpr int kScaleTileBytes = kBT * 16;        // 256 tokens x 16 groups
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-    basalt::log::error("basalt", "fp4 dense: %s: %s", what, cudaGetErrorString(e));
+    xolotl::log::error("xolotl", "fp4 dense: %s: %s", what, cudaGetErrorString(e));
     std::exit(1);
 }
 }
@@ -179,14 +179,14 @@ void check(const void* a, const void* b, int64_t rows, int64_t K, int64_t tokens
     const auto al = [](const void* v, size_t n) { return (reinterpret_cast<uintptr_t>(v) & (n - 1)) == 0; };
     if (rows <= 0 || rows % 128 || K <= 0 || K % 256 || tokens <= 0 || ld < rows || (ld & (bf16 ? 7 : 1)) || !al(a, 16) || !al(b, 16) ||
         !al(act, 16) || !al(dst, bf16 ? 16 : 8) || (bf16 && !al(gs, 16))) {
-        basalt::log::error("basalt", "fp4 dense: %s: rows %lld K %lld tokens %lld ld %lld", what, (long long) rows, (long long) K,
+        xolotl::log::error("xolotl", "fp4 dense: %s: rows %lld K %lld tokens %lld ld %lld", what, (long long) rows, (long long) K,
                            (long long) tokens, (long long) ld);
         std::exit(1);
     }
 }
 
 // ------------------------------------------------------------------------------------------------- device
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
 
 constexpr int kStages = 3;
 constexpr int kConsumerWarps = 8;         // 4 token quarters x 2 row halves
@@ -706,7 +706,7 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
                CUtensorMapDataType type = CU_TENSOR_MAP_DATA_TYPE_UINT8) {
     const EncodeFn f = encode_fn();
     if (f == nullptr) {
-        basalt::log::error("basalt", "fp4 dense: cuTensorMapEncodeTiled is unavailable");
+        xolotl::log::error("xolotl", "fp4 dense: cuTensorMapEncodeTiled is unavailable");
         std::exit(1);
     }
     CUtensorMap m;
@@ -714,7 +714,7 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
     const cuuint32_t box[2] = {box_c, box_r}, es[2] = {1, 1};
     if (f(&m, type, 2, const_cast<void*>(base), dim, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
           swizzle, promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
-        basalt::log::error("basalt", "fp4 dense: tensor map of %s failed", what);
+        xolotl::log::error("xolotl", "fp4 dense: tensor map of %s failed", what);
         std::exit(1);
     }
     TmaDesc d;
@@ -758,9 +758,9 @@ template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(
     ck(cudaGetLastError(), "product");
 }
 
-#elif BASALT_CUDA_CC >= 89
+#elif XOLOTL_CUDA_CC >= 89
 #include "fp4_dense_ada.cuh"
-#endif  // BASALT_CUDA_CC >= 100
+#endif  // XOLOTL_CUDA_CC >= 100
 
 }  // namespace
 
@@ -771,7 +771,7 @@ size_t act_bytes(int64_t rows, int64_t cols) {
 void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream) {
     if (rows <= 0) return;
     if (cols % 256 || (ld & 3) || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
-        basalt::log::error("basalt", "fp4 dense: quantize %lld columns, ld %lld", (long long) cols, (long long) ld);
+        xolotl::log::error("xolotl", "fp4 dense: quantize %lld columns, ld %lld", (long long) cols, (long long) ld);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
@@ -785,7 +785,7 @@ void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, con
                      void* stream) {
     if (rows <= 0) return;
     if (cols % 256 || (ld & 3) || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
-        basalt::log::error("basalt", "fp4 dense: quantize_static %lld columns, ld %lld", (long long) cols, (long long) ld);
+        xolotl::log::error("xolotl", "fp4 dense: quantize_static %lld columns, ld %lld", (long long) cols, (long long) ld);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
@@ -800,7 +800,7 @@ void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t
                               void* act, float* gs, void* stream) {
     if (rows <= 0) return;
     if (cols % 256 || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
-        basalt::log::error("basalt", "fp4 dense: rms_norm_quantize_static %lld columns", (long long) cols);
+        xolotl::log::error("xolotl", "fp4 dense: rms_norm_quantize_static %lld columns", (long long) cols);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
@@ -815,7 +815,7 @@ void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t
                    void* stream) {
     if (rows <= 0) return;
     if (cols % 256 || (ld & 3) || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
-        basalt::log::error("basalt", "fp4 dense: quantize %lld columns, ld %lld", (long long) cols, (long long) ld);
+        xolotl::log::error("xolotl", "fp4 dense: quantize %lld columns, ld %lld", (long long) cols, (long long) ld);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
@@ -830,7 +830,7 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
                        void* stream) {
     if (rows <= 0) return;
     if (cols % 256 || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15)) {
-        basalt::log::error("basalt", "fp4 dense: rms_norm_quantize %lld columns", (long long) cols);
+        xolotl::log::error("xolotl", "fp4 dense: rms_norm_quantize %lld columns", (long long) cols);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
@@ -843,7 +843,7 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens,
              float* dst, int64_t ld, bool add, void* stream) {
     check(w, w, rows, K, tokens, act, dst, ld, "product");
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
@@ -851,48 +851,48 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
     p.ld = ld;
     if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
     else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
-#elif BASALT_CUDA_CC >= 89
+#elif XOLOTL_CUDA_CC >= 89
     if (add) launch_ada<false, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
     else launch_ada<false, false>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
 #else
     (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) add; (void) stream;
-    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+    xolotl::log::error("xolotl", "fp4 dense requires sm_89+"); std::exit(1);
 #endif
 }
 
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                   int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
     check(w, w, rows, K, tokens, act, dst, ld, "product_bf16", true, gs);
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
     launch<false, false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
-#elif BASALT_CUDA_CC >= 89
+#elif XOLOTL_CUDA_CC >= 89
     launch_ada<false, false, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
 #else
     (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream;
-    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+    xolotl::log::error("xolotl", "fp4 dense requires sm_89+"); std::exit(1);
 #endif
 }
 
 void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                       int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
     check(w, w, rows, K, tokens, act, dst, ld, "product_add_bf16", true, gs);
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
     launch<false, true, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
-#elif BASALT_CUDA_CC >= 89
+#elif XOLOTL_CUDA_CC >= 89
     launch_ada<false, true, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
 #else
     (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream;
-    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+    xolotl::log::error("xolotl", "fp4 dense requires sm_89+"); std::exit(1);
 #endif
 }
 
@@ -901,7 +901,7 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
     if (rows <= 0) return;
     if (cols % 256 || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(act) & 15) ||
         (xn && (reinterpret_cast<uintptr_t>(xn) & 15))) {
-        basalt::log::error("basalt", "fp4 dense: rms_norm_quantize %lld columns", (long long) cols);
+        xolotl::log::error("xolotl", "fp4 dense: rms_norm_quantize %lld columns", (long long) cols);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
@@ -918,7 +918,7 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu", true, gs);
     if (amax && cudaMemsetAsync(amax, 0, (size_t) tokens * sizeof(float), (cudaStream_t) stream) != cudaSuccess)
         ck(cudaGetLastError(), "swiglu amax");
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
     Params p{};
     p.amax = amax;
     p.gs = gs;
@@ -927,18 +927,18 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     p.hdst = reinterpret_cast<__nv_bfloat16*>(dst);
     p.ld = ld;
     launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
-#elif BASALT_CUDA_CC >= 89
+#elif XOLOTL_CUDA_CC >= 89
     launch_ada<true, false>(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, dst, ld, amax, (cudaStream_t) stream);
 #else
     (void) w_gate; (void) w_up; (void) s_gate; (void) s_up; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream; (void) amax;
-    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+    xolotl::log::error("xolotl", "fp4 dense requires sm_89+"); std::exit(1);
 #endif
 }
 
 void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
                 const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream) {
     check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu_f32");
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
     Params p{};
     p.gs = gs;
     p.ws[0] = s_gate;
@@ -957,10 +957,10 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
                             float* out_gs, void* stream) {
     check(w_gate, w_up, rows, K, tokens, act, out, rows, "swiglu_quantize_static");
     if (rows % 256 || out == act || out_gs == gs) {
-        basalt::log::error("basalt", "fp4 dense: swiglu_quantize_static: %lld rows, or its output over its input", (long long) rows);
+        xolotl::log::error("xolotl", "fp4 dense: swiglu_quantize_static: %lld rows, or its output over its input", (long long) rows);
         std::exit(1);
     }
-#if BASALT_CUDA_CC < 100
+#if XOLOTL_CUDA_CC < 100
     // below sm_100: SwiGLU in fp32 to scratch, then quantize_static rounds it
     float* f32 = nullptr;
     ck(cudaMallocAsync((void**) &f32, (size_t) tokens * (size_t) rows * sizeof(float), (cudaStream_t) stream),
@@ -982,4 +982,4 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
 #endif
 }
 
-}  // namespace basalt::prefill::fp4_dense
+}  // namespace xolotl::prefill::fp4_dense

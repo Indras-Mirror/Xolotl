@@ -1,10 +1,10 @@
 // src/core/conversation_store_format.hpp - the conversation store container format and its readers and writers, shared by the store translation units.
 #pragma once
 
-#include "basalt/core/conversation_store.hpp"
+#include "xolotl/core/conversation_store.hpp"
 
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
 
 #include <array>
 #include <cstddef>
@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 namespace conversation_store_format {
 
@@ -97,12 +97,12 @@ using Aligned = ConversationStoreBuffer;
 struct ReadFd {
     int fd = -1;
     explicit ReadFd(const std::string& path) {
-        fd = basalt::platform::open_unbuffered(path);
-        if (fd < 0) fd = basalt::platform::open_fd_utf8(path);
+        fd = xolotl::platform::open_unbuffered(path);
+        if (fd < 0) fd = xolotl::platform::open_fd_utf8(path);
     }
     ~ReadFd() { close(); }
     void close() {   // before the file is removed: an open file cannot be deleted everywhere
-        basalt::platform::close_fd(fd);
+        xolotl::platform::close_fd(fd);
         fd = -1;
     }
     ReadFd(const ReadFd&) = delete;
@@ -275,11 +275,11 @@ class ConversationStore::DirLock {
 public:
     explicit DirLock(ConversationStore& st) : st_(st) {
         if (st_.dir_lock_depth_++ == 0 &&
-            !basalt::platform::lock_file(st_.dir_ + "/" + kLockName, st_.dir_lock_))
-            basalt::log::warn("basalt serve", "conversation cache: cannot lock %s/%s", st_.dir_.c_str(), kLockName);
+            !xolotl::platform::lock_file(st_.dir_ + "/" + kLockName, st_.dir_lock_))
+            xolotl::log::warn("xolotl serve", "conversation cache: cannot lock %s/%s", st_.dir_.c_str(), kLockName);
     }
     ~DirLock() {
-        if (--st_.dir_lock_depth_ == 0) basalt::platform::unlock_file(st_.dir_lock_);
+        if (--st_.dir_lock_depth_ == 0) xolotl::platform::unlock_file(st_.dir_lock_);
     }
     DirLock(const DirLock&) = delete;
     DirLock& operator=(const DirLock&) = delete;
@@ -315,4 +315,4 @@ struct ConversationStore::Entry {
     std::shared_ptr<Job> job;                 ///< queued, not yet written
 };
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

@@ -3,7 +3,7 @@
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
 
-namespace basalt::kernels::wgemm::detail {
+namespace xolotl::kernels::wgemm::detail {
 namespace {
 constexpr int F = (int) Format::Nvfp4, CH = 256, ST = 4, MW = 1;
 }
@@ -24,7 +24,7 @@ const Kernel& nvfp4_swiglu() {
 // warps split a tile's columns; the same sums in the same order
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
 // below sm_90 there are no tensor copies: the same blocks load weights with plain loads
-constexpr bool kTM = BASALT_CUDA_CC >= 90;
+constexpr bool kTM = XOLOTL_CUDA_CC >= 90;
 const Kernel& nvfp4_wide(int nt) {
     static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, kTM>(),
                         k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, kTM>(),
@@ -42,4 +42,4 @@ const Kernel& nvfp4_swiglu_wide(int nt) {
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
-}  // namespace basalt::kernels::wgemm::detail
+}  // namespace xolotl::kernels::wgemm::detail

@@ -1,7 +1,7 @@
 // src/program/grammar/schema_convert_visit.cpp - object rules and the schema node visitor.
 #include "schema_convert_internal.hpp"
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair<std::string, const SchemaNode*>>& properties,
                               const std::unordered_set<std::string>& required, const std::string& name,
@@ -475,4 +475,4 @@ std::string SchemaConverter::Impl::visit(const SchemaNode& schema, const std::st
     return "";
 }
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

@@ -5,15 +5,15 @@
 #include "gqa_mma.cuh"
 #include "gqa_prompt_common.cuh"
 
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/kv_cells.cuh"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/kv_cells.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---------------------------------------------------------------- prompt, fp16 cache
@@ -165,4 +165,4 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

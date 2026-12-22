@@ -1,10 +1,10 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
-#include "basalt/core/weights.hpp"
-#include "basalt/core/loader.hpp"
-#include "basalt/core/load_progress.hpp"
+#include "xolotl/core/weights.hpp"
+#include "xolotl/core/loader.hpp"
+#include "xolotl/core/load_progress.hpp"
 
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -16,7 +16,7 @@
 #include <cstring>
 #include <limits>
 
-namespace basalt::core {
+namespace xolotl::core {
 namespace {
 
 bool add_u64(uint64_t a, uint64_t b, uint64_t& out) {
@@ -512,4 +512,4 @@ bool WeightTable::set_native(const std::string& name, const void* data, int type
     return true;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::prefill::fp4 {
+namespace xolotl::prefill::fp4 {
 namespace {
 struct GemmArgs {
     const uint8_t* blob[kMaxExperts];
@@ -544,4 +544,4 @@ __global__ void tails_kernel(GemmArgs a, size_t off, int n, float* dst) {
 }
 
 }  // namespace
-}  // namespace basalt::prefill::fp4
+}  // namespace xolotl::prefill::fp4

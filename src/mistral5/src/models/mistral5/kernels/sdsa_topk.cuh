@@ -7,7 +7,7 @@
 
 #include <cstdint>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
 constexpr int kTopThreads = 1024;
@@ -453,4 +453,4 @@ __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __rest
 }
 
 }  // namespace
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

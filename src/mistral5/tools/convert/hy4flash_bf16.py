@@ -416,7 +416,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
                          "sha256": hashlib.sha256((hf_dir / n).read_bytes()).hexdigest()}
                         for n in ("config.json", "LICENSE", "tokenizer.json", "chat_template.jinja")]
             meta = {
-                "format": "basalt", "version": 2, "name": name,
+                "format": "xolotl", "version": 2, "name": name,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": sources,
                 "gguf_kv": kv,

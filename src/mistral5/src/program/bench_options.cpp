@@ -1,4 +1,4 @@
-// src/program/bench_options.cpp - basalt-bench usage text and command-line parsing.
+// src/program/bench_options.cpp - xolotl-bench usage text and command-line parsing.
 
 #include "bench_options.hpp"
 
@@ -8,26 +8,26 @@ namespace bench_detail {
 
 void usage(const std::string& engine) {
     std::printf(
-        "basalt-bench - the standard benchmark: decode fixtures, prefill depths, quality suite, wikitext KLD gate\n"
+        "xolotl-bench - the standard benchmark: decode fixtures, prefill depths, quality suite, wikitext KLD gate\n"
         "\n"
-        "usage: basalt-bench (--model FILE.basalt | --config FILE) [options] [-- ENGINE ARGS...]\n"
+        "usage: xolotl-bench (--model FILE.xolotl | --config FILE) [options] [-- ENGINE ARGS...]\n"
         "\n"
         "what to run (default: -p 16384 -t conv,struct,prose; giving one of -p / -t runs only what is given)\n"
-        BASALT_BENCH_HELP_RUN
+        XOLOTL_BENCH_HELP_RUN
         "\n"
         "community row\n"
-        BASALT_BENCH_HELP_COMMUNITY
+        XOLOTL_BENCH_HELP_COMMUNITY
         "\n"
-        BASALT_BENCH_HELP_HARDWARE
+        XOLOTL_BENCH_HELP_HARDWARE
         "\n"
         "engine\n"
-        BASALT_BENCH_HELP_ENGINE
+        XOLOTL_BENCH_HELP_ENGINE
         "  -- ARGS...         the same engine arguments, after --: replacing and adding flags\n"
         "  built in (only what the measurement needs, each replaced by giving the flag): --max-context sized\n"
         "  to the fixtures\n"
         "\n"
         "output\n"
-        BASALT_BENCH_HELP_OUTPUT
+        XOLOTL_BENCH_HELP_OUTPUT
         "  progress goes to stderr\n"
         "\n"
         "fixtures (--fixtures DIR, default %s)\n"
@@ -52,9 +52,9 @@ void usage(const std::string& engine) {
     // the engine's flags are defined once, in the engine: print its own help
     std::string bin = engine.empty() ? engine_default() : engine;
     if (!bin.empty() && fs::exists(bin)) {
-        std::printf("\nEngine flags (passed to basalt):\n");
+        std::printf("\nEngine flags (passed to xolotl):\n");
         std::fflush(stdout);
-        if (const auto help = basalt::platform::capture_output({bin, "--help"}, true)) std::fputs(help->c_str(), stdout);
+        if (const auto help = xolotl::platform::capture_output({bin, "--help"}, true)) std::fputs(help->c_str(), stdout);
     }
 }
 
@@ -116,7 +116,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--quality-top") { o.quality_top = std::atoi(next("--quality-top").c_str()); o.quality_mod_set = true; }
         else if (a == "--quality-role") {
             const std::string r = next("--quality-role");
-            if (err.empty() && !basalt::program::quality::parse_role_filter(r, o.quality_role)) {
+            if (err.empty() && !xolotl::program::quality::parse_role_filter(r, o.quality_role)) {
                 err = "--quality-role takes assistant, other, or all";
                 return false;
             }
@@ -207,9 +207,9 @@ bool config_defaults(const Options& o, const std::string& engine, std::vector<st
         err = "the config file names the model; do not give --model";
         return false;
     }
-    const std::string root = basalt::platform::install_root();
-    const std::string python = basalt::platform::python_interpreter(root);
-    const auto reply = basalt::platform::capture_output(
+    const std::string root = xolotl::platform::install_root();
+    const std::string python = xolotl::platform::python_interpreter(root);
+    const auto reply = xolotl::platform::capture_output(
         {python, "-I", "-S", root + "/serve/config.py", o.config, fs::absolute(engine).string()}, true);
     if (!reply || !reply->starts_with("--model") || !reply->ends_with(std::string("\0\0", 2))) {
         err = reply && !reply->empty() ? *reply : "cannot read the config with " + python + " and serve/config.py";

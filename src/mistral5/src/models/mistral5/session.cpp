@@ -2,21 +2,21 @@
 // session_bytes.
 #include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/alloc_granule.hpp"
-#include "basalt/core/device_take.hpp"
-#include "basalt/core/window_sync.hpp"
-#include "basalt/kernels/mx_screen.hpp"
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/logprobs.hpp"
+#include "xolotl/core/alloc_granule.hpp"
+#include "xolotl/core/device_take.hpp"
+#include "xolotl/core/window_sync.hpp"
+#include "xolotl/kernels/mx_screen.hpp"
+#include "xolotl/kernels/expert_plan.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/prompt_iq.hpp"
 
 #include <algorithm>
 
-namespace basalt::models::mistral5 {
-namespace bk = basalt::kernels;
+namespace xolotl::models::mistral5 {
+namespace bk = xolotl::kernels;
 
 namespace {
 
@@ -459,4 +459,4 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
     return s;
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

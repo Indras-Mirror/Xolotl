@@ -1,9 +1,9 @@
-// src/program/quality_suite.cpp - safetensors BF16 reference reader, Basalt score_top row parser,
-// per-row KLD / top-1 / dp / PPL computation, and conversation-level bootstrap for basalt-bench --quality.
+// src/program/quality_suite.cpp - safetensors BF16 reference reader, Xolotl score_top row parser,
+// per-row KLD / top-1 / dp / PPL computation, and conversation-level bootstrap for xolotl-bench --quality.
 #include "quality_suite.hpp"
 
-#include "basalt/platform/file.hpp"
-#include "basalt/program/json_scan.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/program/json_scan.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::program::quality {
+namespace xolotl::program::quality {
 
 namespace {
 
@@ -29,7 +29,7 @@ constexpr uint64_t kMaxHeaderBytes = 128ull * 1024ull * 1024ull;
 struct FdGuard {
     int fd = -1;
     ~FdGuard() {
-        if (fd >= 0) basalt::platform::close_fd(fd);
+        if (fd >= 0) xolotl::platform::close_fd(fd);
     }
 };
 
@@ -61,9 +61,9 @@ float f16_to_f32(uint16_t h) {
     return out;
 }
 
-bool skip_json_value(basalt::program::json::Scan& sc);
+bool skip_json_value(xolotl::program::json::Scan& sc);
 
-bool skip_json_array(basalt::program::json::Scan& sc) {
+bool skip_json_array(xolotl::program::json::Scan& sc) {
     if (!sc.eat('[')) return false;
     if (sc.eat(']')) return true;
     for (;;) {
@@ -73,7 +73,7 @@ bool skip_json_array(basalt::program::json::Scan& sc) {
     }
 }
 
-bool skip_json_object(basalt::program::json::Scan& sc) {
+bool skip_json_object(xolotl::program::json::Scan& sc) {
     if (!sc.eat('{')) return false;
     if (sc.eat('}')) return true;
     for (;;) {
@@ -84,7 +84,7 @@ bool skip_json_object(basalt::program::json::Scan& sc) {
     }
 }
 
-bool skip_json_value(basalt::program::json::Scan& sc) {
+bool skip_json_value(xolotl::program::json::Scan& sc) {
     sc.ws();
     if (sc.i >= sc.s.size()) return false;
     const char c = sc.s[sc.i];
@@ -125,7 +125,7 @@ struct TensorInfo {
     uint64_t off_end = 0;
 };
 
-bool parse_tensor_info(basalt::program::json::Scan& sc, TensorInfo& info) {
+bool parse_tensor_info(xolotl::program::json::Scan& sc, TensorInfo& info) {
     if (!sc.eat('{')) return false;
     bool has_dtype = false, has_shape = false, has_off = false;
     if (!sc.eat('}')) {
@@ -196,7 +196,7 @@ bool read_tensor_bytes(int fd, uint64_t data_base, uint64_t fsize, const std::st
     }
     elem_count = static_cast<size_t>(count);
     raw.resize(static_cast<size_t>(nbytes));
-    if (nbytes > 0 && !basalt::platform::pread_all(fd, raw.data(), nbytes, data_base + info.off_begin)) {
+    if (nbytes > 0 && !xolotl::platform::pread_all(fd, raw.data(), nbytes, data_base + info.off_begin)) {
         err = "tensor '" + name + "': failed to read bytes";
         return false;
     }
@@ -363,18 +363,18 @@ bool role_matches(uint8_t role, RoleFilter filter) {
 bool load_reference(const std::string& path, Reference& ref, std::string& err) {
     ref = Reference{};
     uint64_t fsize = 0;
-    if (!basalt::platform::file_size(path, fsize) || fsize < 8) {
+    if (!xolotl::platform::file_size(path, fsize) || fsize < 8) {
         err = path + ": cannot open or not a safetensors file";
         return false;
     }
     FdGuard g;
-    g.fd = basalt::platform::open_fd_utf8(path);
+    g.fd = xolotl::platform::open_fd_utf8(path);
     if (g.fd < 0) {
         err = path + ": cannot open";
         return false;
     }
     uint64_t header_len = 0;
-    if (!basalt::platform::pread_all(g.fd, &header_len, 8, 0)) {
+    if (!xolotl::platform::pread_all(g.fd, &header_len, 8, 0)) {
         err = path + ": truncated header length";
         return false;
     }
@@ -383,12 +383,12 @@ bool load_reference(const std::string& path, Reference& ref, std::string& err) {
         return false;
     }
     std::string header(static_cast<size_t>(header_len), '\0');
-    if (!basalt::platform::pread_all(g.fd, header.data(), header_len, 8)) {
+    if (!xolotl::platform::pread_all(g.fd, header.data(), header_len, 8)) {
         err = path + ": truncated header";
         return false;
     }
 
-    basalt::program::json::Scan sc{header, 0};
+    xolotl::program::json::Scan sc{header, 0};
     if (!sc.eat('{')) {
         err = path + ": malformed safetensors JSON header";
         return false;
@@ -503,7 +503,7 @@ int64_t first_scored_pos(const Reference& ref, int64_t conv_idx, RoleFilter role
     return -1;
 }
 
-bool parse_basalt_rows(const char* data, size_t len, std::vector<ParsedRow>& out, std::string& err) {
+bool parse_xolotl_rows(const char* data, size_t len, std::vector<ParsedRow>& out, std::string& err) {
     out.clear();
     const char* p = data;
     const char* const end = data + len;
@@ -631,7 +631,7 @@ bool Scorer::add_conversation(int64_t conv_idx, const std::vector<ParsedRow>& ro
         } else if (a + p0 >= 0 && a + p0 < n_tok && ref_.tokens[static_cast<size_t>(a + p0)] == tg) {
             shift_ = 0;
         } else {
-            err = "cannot align Basalt pos/target with the reference tokens";
+            err = "cannot align Xolotl pos/target with the reference tokens";
             return false;
         }
     }
@@ -647,7 +647,7 @@ bool Scorer::add_conversation(int64_t conv_idx, const std::vector<ParsedRow>& ro
         const int64_t key = shift_ ? (i - a) : (i - a + 1);
         const auto it = pos_map.find(key);
         if (it == pos_map.end()) {
-            err = "conv " + std::to_string(conv_idx) + ": missing Basalt row at pos " + std::to_string(key);
+            err = "conv " + std::to_string(conv_idx) + ": missing Xolotl row at pos " + std::to_string(key);
             return false;
         }
         const ParsedRow& prow = rows[it->second];
@@ -878,4 +878,4 @@ bool summarize(const std::vector<ScoredRow>& scored, RoleFilter role, int boot, 
     return true;
 }
 
-}  // namespace basalt::program::quality
+}  // namespace xolotl::program::quality

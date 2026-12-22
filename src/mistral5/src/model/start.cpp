@@ -1,17 +1,17 @@
 // src/model/start.cpp - ModelAdapter::start, the start every session model runs (adapter.hpp).  Its own translation unit:
 // only a program that starts a model (and links core, which places the bytes) pulls it in.
-#include "basalt/core/load_progress.hpp"
-#include "basalt/core/loader.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/log.hpp"
-#include "basalt/model/adapter.hpp"
-#include "basalt/platform/memory.hpp"
+#include "xolotl/core/load_progress.hpp"
+#include "xolotl/core/loader.hpp"
+#include "xolotl/core/progress.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/model/adapter.hpp"
+#include "xolotl/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
-namespace basalt::model {
+namespace xolotl::model {
 
 Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     std::unique_ptr<LoadedModel> m = make_model();
@@ -24,7 +24,7 @@ Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     if constexpr (platform::kBoundHostRegistration) {
         // Pre-allocate pinned file-read staging before m->plan() consumes the adapter's shared-memory budget.
         if (std::string stage_err; !loader.preallocate_staging(stage_err)) {
-            basalt::log::warn("basalt loader", "preallocating pinned file read staging declined (%s); will allocate on demand",
+            xolotl::log::warn("xolotl loader", "preallocating pinned file read staging declined (%s); will allocate on demand",
                               stage_err.c_str());
         }
     }
@@ -46,4 +46,4 @@ Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     return {};
 }
 
-}  // namespace basalt::model
+}  // namespace xolotl::model

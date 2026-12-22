@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace basalt::prefill::fp4 {
+namespace xolotl::prefill::fp4 {
 namespace {
 // ------------------------------------------------------------------- TMA expert batch (Qwen4-35B-A3B widths)
 // The schedule of NInfer's shape-specialised NVFP4 expert kernel (h2048_i512_e256_k8, src/ops/moe/kernels/cuda/
@@ -385,19 +385,19 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
     using S = Shape<GATE>;
     const EncodeFn f = encode_fn();
     if (f == nullptr) {
-        basalt::log::error("basalt", "prefill fp4: cuTensorMapEncodeTiled is unavailable");
+        xolotl::log::error("xolotl", "prefill fp4: cuTensorMapEncodeTiled is unavailable");
         core::end_engine(1);
     }
     static thread_local Maps maps;
     const uint64_t row_bytes = (uint64_t) a.k / 64 * 36;
     for (int j = 0; j < a.n; ++j) {
         if (a.blob[j] == nullptr) {
-            basalt::log::error("basalt", "prefill fp4: an expert blob is null");
+            xolotl::log::error("xolotl", "prefill fp4: an expert blob is null");
             core::end_engine(1);
         }
         const uint8_t* base = a.blob[j] + w_off;
         if (((uintptr_t) base & 15u) != 0) {
-            basalt::log::error("basalt", "prefill fp4: an expert matrix is not 16-byte aligned");
+            xolotl::log::error("xolotl", "prefill fp4: an expert matrix is not 16-byte aligned");
             core::end_engine(1);
         }
         const cuuint64_t dim[2] = {row_bytes, (cuuint64_t) map_rows}, str[1] = {row_bytes};
@@ -411,7 +411,7 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
             const ErrorNameFn en = error_name_fn();
             const char* name = nullptr;
             if (en != nullptr) (void) en(enc, &name);
-            basalt::log::error("basalt", "prefill fp4: expert tensor map failed (%s %d)", name != nullptr ? name : "?", (int) enc);
+            xolotl::log::error("xolotl", "prefill fp4: expert tensor map failed (%s %d)", name != nullptr ? name : "?", (int) enc);
             core::end_engine(1);
         }
     }
@@ -433,4 +433,4 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
 
 }  // namespace tma
 }  // namespace
-}  // namespace basalt::prefill::fp4
+}  // namespace xolotl::prefill::fp4

@@ -1,4 +1,4 @@
-// src/prefill/fp8_gemm.cu - see include/basalt/prefill/fp8_gemm.hpp.
+// src/prefill/fp8_gemm.cu - see include/xolotl/prefill/fp8_gemm.hpp.
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 // The product follows Infernix's fp8_a8_tma_mma_kernel (src/ops/linear/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh,
 // src/ops/common/mbarrier.cuh, mma.cuh): one producer warp streams 128-byte-swizzled TMA tiles (128 tokens x 128 K of
@@ -17,7 +17,7 @@
 // ends), the consumers write their rounded values into the tile and TMA stores write it out, so no thread waits on a
 // load or a store of its own; the tile's token scales are copied into shared memory at the block's start for the same
 // reason.  FP32 outputs go straight from the accumulators.
-#include "basalt/prefill/fp8_gemm.hpp"
+#include "xolotl/prefill/fp8_gemm.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -29,9 +29,9 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::prefill::fp8 {
+namespace xolotl::prefill::fp8 {
 namespace {
 
 constexpr int MAX_SEG = 3;
@@ -39,7 +39,7 @@ constexpr int MAX_SEG = 3;
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "prefill fp8: %s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "prefill fp8: %s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -60,7 +60,7 @@ __device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
 }
 
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
 constexpr int BT = 128, BR = 256, BK = 128, ST = 2;     // tokens, weight rows, K per stage, stages
 constexpr int WT = 2, WR = 4;                           // consumer warps over tokens, rows
 constexpr int NCONS = WT * WR * 32, NT = NCONS + 32;    // consumer threads; plus the producer warp
@@ -569,7 +569,7 @@ float* act_scales(void* act, int64_t rows, int64_t cols) { return (float*) ((uin
 void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
     if (rows <= 0) return;
     if (cols % 64 != 0 || ld % 4 != 0) {
-        basalt::log::error("basalt", "prefill fp8: rows of %lld values (ld %lld)", (long long) cols, (long long) ld);
+        xolotl::log::error("xolotl", "prefill fp8: rows of %lld values (ld %lld)", (long long) cols, (long long) ld);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
@@ -581,7 +581,7 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
 void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* xn, void* stream) {
     if (rows <= 0) return;
     if (cols % 64 != 0 || cols % 4 != 0) {
-        basalt::log::error("basalt", "prefill fp8: rows of %lld values (norm)", (long long) cols);
+        xolotl::log::error("xolotl", "prefill fp8: rows of %lld values (norm)", (long long) cols);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
@@ -594,7 +594,7 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
                        void* stream) {
     if (rows <= 0) return;
     if (cols % 64 != 0 || cols % 4 != 0) {
-        basalt::log::error("basalt", "prefill fp8: rows of %lld values (norm)", (long long) cols);
+        xolotl::log::error("xolotl", "prefill fp8: rows of %lld values (norm)", (long long) cols);
         std::exit(1);
     }
     uint8_t* codes = (uint8_t*) act;
@@ -604,7 +604,7 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
     ck("quantize");
 }
 
-#if BASALT_CUDA_CC >= 100
+#if XOLOTL_CUDA_CC >= 100
 namespace {
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
@@ -631,7 +631,7 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     if (f == nullptr || f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
                           CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
-        basalt::log::error("basalt", "prefill fp8: tensor map for a [%lld x %lld] matrix", (long long) rows, (long long) cols);
+        xolotl::log::error("xolotl", "prefill fp8: tensor map for a [%lld x %lld] matrix", (long long) rows, (long long) cols);
         std::exit(1);
     }
     std::memcpy(out, &m, sizeof m);
@@ -645,7 +645,7 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
     const cuuint32_t box[2] = {(cuuint32_t) SLAB_ROWS, (cuuint32_t) BT}, es[2] = {1, 1};
     if (f == nullptr || f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT16, 2, dst, dim, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
                           CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
-        basalt::log::error("basalt", "prefill fp8: tensor map for [%lld x %lld] output rows", (long long) tokens, (long long) rows);
+        xolotl::log::error("xolotl", "prefill fp8: tensor map for [%lld x %lld] output rows", (long long) tokens, (long long) rows);
         std::exit(1);
     }
     std::memcpy(out, &m, sizeof m);
@@ -655,17 +655,17 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
-        basalt::log::error("basalt", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
+        xolotl::log::error("xolotl", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "prefill fp8: device %d out of range", dev); std::exit(1); }
+    if (dev < 0 || dev >= 64) { xolotl::log::error("xolotl", "prefill fp8: device %d out of range", dev); std::exit(1); }
     if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(gemm_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess) {
-            basalt::log::error("basalt", "prefill fp8: shared-memory opt-in failed");
+            xolotl::log::error("xolotl", "prefill fp8: shared-memory opt-in failed");
             std::exit(1);
         }
         raised[dev].store(true, std::memory_order_release);
@@ -679,7 +679,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         // BF16 rows are written by tensor stores: 16-byte aligned, a multiple of 16 bytes apart
         if (s.rows <= 0 || s.rows % 128 != 0 || ((uintptr_t) s.w & 15) != 0 || ((uintptr_t) s.dst & (bf16 ? 15 : 7)) != 0 ||
             s.ld_dst % (bf16 ? 8 : 2) != 0 || s.ld_dst < s.rows) {
-            basalt::log::error("basalt", "prefill fp8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
+            xolotl::log::error("xolotl", "prefill fp8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
                                (long long) w_cols, (long long) s.ld_dst);
             std::exit(1);
         }
@@ -704,7 +704,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
-        basalt::log::error("basalt", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
+        xolotl::log::error("xolotl", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
     const bool bf16 = epi == Epilogue::StoreBf16 || epi == Epilogue::AddBf16;
@@ -716,7 +716,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         const Segment& s = seg[i];
         if (s.rows <= 0 || s.rows % 128 != 0 || ((uintptr_t) s.w & 15) != 0 || ((uintptr_t) s.dst & (bf16 ? 15 : 7)) != 0 ||
             s.ld_dst % (bf16 ? 8 : 2) != 0 || s.ld_dst < s.rows) {
-            basalt::log::error("basalt", "prefill fp8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
+            xolotl::log::error("xolotl", "prefill fp8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
                                (long long) w_cols, (long long) s.ld_dst);
             std::exit(1);
         }
@@ -742,4 +742,4 @@ void gemm(const uint8_t* w, int64_t w_rows, int64_t w_cols, const float* w_scale
     gemm_segmented(&s, 1, w_cols, act, rows, epi, stream);
 }
 
-}  // namespace basalt::prefill::fp8
+}  // namespace xolotl::prefill::fp8

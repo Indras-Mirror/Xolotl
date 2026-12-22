@@ -1,16 +1,16 @@
-"""The Python half of `basalt doctor` (and of the checks `basalt serve` runs first): the interpreter, the packages uv.lock
+"""The Python half of `xolotl doctor` (and of the checks `xolotl serve` runs first): the interpreter, the packages uv.lock
 pins, the model files the settings name and the ports the server would listen on.
 
     python -m serve.doctor --tag TAG [--quiet] [--json --machine JSON [--models-dir DIR]] [server args...]
 
-The server arguments are the ones `basalt serve` passes on (--engine-bin, --config, --model, --host, --port, ...), read
+The server arguments are the ones `xolotl serve` passes on (--engine-bin, --config, --model, --host, --port, ...), read
 the way the server reads them. Each problem is one line `TAG: error: <what>: <fix>` on stderr; without --quiet each
 check that passes says so on one line `TAG: <what>`. Exit code PROBLEMS (3) when there is a problem, 0 otherwise: any other
-code means this module did not run to the end (a Python without the server's files, say), which `basalt doctor` reports as
+code means this module did not run to the end (a Python without the server's files, say), which `xolotl doctor` reports as
 such.
 
 With --json nothing is written to stderr; one JSON object goes to stdout (docs/configuration/doctor-json.md): the report
-`basalt doctor --json` made of the machine (--machine, its own JSON) with this module's checks and the disk free for the
+`xolotl doctor --json` made of the machine (--machine, its own JSON) with this module's checks and the disk free for the
 model folder added. The exit code is the same.
 
 The interpreter and package checks use the standard library alone and are written for any Python 3, so an old or bare
@@ -33,8 +33,8 @@ DISK_WARN_BYTES = 10 << 30                  # less free space than this where th
 PROBLEMS = 3                                # the exit code that says the problems were named; src/program/cli/doctor_run.cpp
 
 
-def serves_basalt(host: str, port: int) -> bool:
-    """Whether what listens on host:port is a Basalt server: its /health says `"service": "basalt"` (also while it starts, 503)."""
+def serves_xolotl(host: str, port: int) -> bool:
+    """Whether what listens on host:port is a Xolotl server: its /health says `"service": "xolotl"` (also while it starts, 503)."""
     target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
     url = f"http://[{target}]:{port}/health" if ":" in target else f"http://{target}:{port}/health"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -46,7 +46,7 @@ def serves_basalt(host: str, port: int) -> bool:
     except (OSError, ValueError):
         return False
     try:
-        return json.loads(body).get("service") == "basalt"
+        return json.loads(body).get("service") == "xolotl"
     except (ValueError, AttributeError):
         return False
 
@@ -118,7 +118,7 @@ def environment_problems() -> list[str]:
     try:
         wanted = locked_versions((ROOT / "uv.lock").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Basalt again"]
+        return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Xolotl again"]
     line = package_problem(wanted, installed_version, managed=externally_managed())
     return [line] if line else []
 
@@ -133,12 +133,12 @@ def settings_checks(argv: list[str]) -> list[Check]:
     ap = build_parser()
     config = ap.parse_known_args(argv)[0].config
     if config and not os.path.isfile(config):
-        return [("config", False, f"config file not found: {config} (--config): give the path of your basalt_config.json")]
+        return [("config", False, f"config file not found: {config} (--config): give the path of your xolotl_config.json")]
     try:
         settings = model_settings(ap, argv)
     except ValueError as e:
         return [("config", False, f"--config: {e}")]
-    checks: list[Check] = [("model", False, f"{line}: give the path of an existing .basalt model file")
+    checks: list[Check] = [("model", False, f"{line}: give the path of an existing .xolotl model file")
                            for line in model_file_problems(settings)]
     if not checks:
         checks = [("model", True, f"model: {m.model}") for m, *_rest in settings if m.model]
@@ -148,7 +148,7 @@ def settings_checks(argv: list[str]) -> list[Check]:
     except ValueError as e:
         checks.append(("port", False, str(e)))
     except OSError as e:
-        if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
+        if serves_xolotl(a.host, a.port):           # a Xolotl server already runs there: the port is in the right hands
             checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
         else:
             hint = "" if config else ", pass the same --config FILE as serve"
@@ -212,7 +212,7 @@ def python_checks(argv: list[str], models_dir: str | None) -> tuple[list[dict], 
             for id_, ok, text in settings_checks(argv):
                 add(id_, ok, text)
         except SystemExit:                          # argparse has printed what is wrong with the arguments
-            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/basalt serve --help` lists them")
+            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/xolotl serve --help` lists them")
         folders = [Path(models_dir)] if models_dir else model_dirs(argv)
         if folders:
             disk, (id_, ok, text) = disk_report(folders[0])
@@ -231,7 +231,7 @@ def json_report(machine: dict, argv: list[str], models_dir: str | None) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    tag, quiet, as_json, machine, models_dir = "basalt doctor", False, False, None, None
+    tag, quiet, as_json, machine, models_dir = "xolotl doctor", False, False, None, None
     rest = []
     i = 0
     while i < len(argv):

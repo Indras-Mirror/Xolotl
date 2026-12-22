@@ -7,7 +7,7 @@
 // say what the guard is and what each outcome logs.
 #pragma once
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 /// The guard's answer to the current state, over the steps `S` gives:
 ///   bool enabled()            serving wants the guard (init_stay_awake's predicate)
@@ -41,4 +41,4 @@ void set_asleep(S& s, bool next) {
     sync_stay_awake(s);
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

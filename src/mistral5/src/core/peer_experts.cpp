@@ -1,18 +1,18 @@
 // src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
 #include "peer_experts_internal.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/core/window_clock.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/core/load_progress.hpp"
+#include "xolotl/core/peer_experts.hpp"
+#include "xolotl/core/window_clock.hpp"
 
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/moe_ffn.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/quantize_act.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
+#include "xolotl/kernels/elementwise.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/moe_ffn.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
+#include "xolotl/kernels/quantize_act.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -23,21 +23,21 @@
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::core {
+namespace xolotl::core {
 
 static bool g_peer_portable = false;
 void set_peer_portable(bool on) { g_peer_portable = on; }
 bool peer_portable() { return g_peer_portable; }
 
-int64_t peer_experts_detail::g_cap = basalt::kernels::cpu::MAXT * 16;   // entries per layer: MAXT tokens x up to 16 routed experts, unless the model asks for more
+int64_t peer_experts_detail::g_cap = xolotl::kernels::cpu::MAXT * 16;   // entries per layer: MAXT tokens x up to 16 routed experts, unless the model asks for more
 
 namespace {
 
 /// Bytes of one token's activation row on the card: the q8_1 blocks, or the tile products' f16 / bf16 values (the wider).
 size_t act_row_bytes(int64_t n_embd) {
-    return std::max<size_t>((size_t) (n_embd / 32) * 36, basalt::kernels::moe::tile_row_bytes(n_embd));
+    return std::max<size_t>((size_t) (n_embd / 32) * 36, xolotl::kernels::moe::tile_row_bytes(n_embd));
 }
 
 }  // namespace
@@ -128,7 +128,7 @@ size_t g_min_scratch = 0;
 }  // namespace
 
 size_t peer_experts_detail::scratch_bytes(int64_t n_ff) {
-    return std::max<size_t>(g_min_scratch, basalt::kernels::native_expert_scratch_bytes(g_cap, n_ff));
+    return std::max<size_t>(g_min_scratch, xolotl::kernels::native_expert_scratch_bytes(g_cap, n_ff));
 }
 
 
@@ -149,7 +149,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     On on(device);
     size_t budget_b = 0, total_b = 0;
     const uint64_t reserve = (uint64_t) std::max(reserve_mib, 128) << 20;
-    if (!ck(basalt::core::gpu_mem_info_after_reserve((size_t) reserve, &budget_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
+    if (!ck(xolotl::core::gpu_mem_info_after_reserve((size_t) reserve, &budget_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
     const uint64_t budget = budget_b;
     std::vector<std::pair<int32_t, int32_t>> pick;
     uint64_t used = 0;
@@ -165,7 +165,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
 }
 
 uint64_t PeerExperts::slot_bytes(int64_t layer) {
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     const uint64_t b = lay.blob_bytes(layer);
     return lay.native ? (b + 255) / 256 * 256 : lay.max_blob;
 }
@@ -174,9 +174,9 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
                           std::string& err) {
     close();
     // the peer path feeds q8_1 activations and has no EXL3 kernels (the load refuses these packs earlier)
-    for (const auto& f : basalt::kernels::cpu::expert_layout().fmt)
-        if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::exl3_supported(f.d_type) ||
-            basalt::kernels::cpu::stq_pair_supported(f.gu_type) || basalt::kernels::cpu::stq_pair_supported(f.d_type)) {
+    for (const auto& f : xolotl::kernels::cpu::expert_layout().fmt)
+        if (xolotl::kernels::cpu::exl3_supported(f.gu_type) || xolotl::kernels::cpu::exl3_supported(f.d_type) ||
+            xolotl::kernels::cpu::stq_pair_supported(f.gu_type) || xolotl::kernels::cpu::stq_pair_supported(f.d_type)) {
             err = "peer experts: EXL3/STQ experts are not supported (use single GPU or --gpu-mode split)";
             return false;
         }
@@ -227,7 +227,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     On on(device);
     device_ = device;
     const size_t row_bytes = (size_t) n_embd * sizeof(float);
-    const size_t scratch = basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
+    const size_t scratch = xolotl::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
     constexpr int kMarks = 256;   // marks outstanding at once: a few exchanges per layer of two windows
     marks_.assign(kMarks, nullptr);
     bool made = true;
@@ -258,7 +258,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
 
 bool PeerExperts::ensure_stq_scratch(std::string& err) {
     if (device_ < 0 || n_embd_ <= 0 || n_ff_ <= 0) return true;
-    const size_t need = basalt::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd_, n_ff_);
+    const size_t need = xolotl::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd_, n_ff_);
     if (d_scratch_ != nullptr && d_scratch_bytes_ >= need) return true;
     On on(device_);
     if (queued_ && !idle(err)) return false;
@@ -288,7 +288,7 @@ bool PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::v
 uint64_t PeerExperts::room() const {
     On on(device_);
     size_t free_b = 0, total_b = 0;
-    return basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (uint64_t) free_b : 0;
+    return xolotl::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (uint64_t) free_b : 0;
 }
 
 bool PeerExperts::open_slots(const std::vector<int64_t>& slot_bytes, std::string& err) {
@@ -343,7 +343,7 @@ bool PeerExperts::prepare_for_copy_pump(std::string& err) {
 }
 
 bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err) {
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     const int device = device_;
     const int64_t n_layers = n_layers_, n_expert = n_expert_;
     ExpertSource& src = *src_;
@@ -382,7 +382,7 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
 }
 
 bool PeerExperts::verify_fill(std::string& err) {
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     On on(device_);
     if (!cache_.verify_slot(res_[(size_t) (first_.first * n_expert_ + first_.second)], src_->blob(first_.first, first_.second), err,
                             (int64_t) lay.blob_bytes(first_.first))) {
@@ -394,17 +394,17 @@ bool PeerExperts::verify_fill(std::string& err) {
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                          const int32_t* kind, std::string& err, float* out) {
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     if (!lay.native) {
         err = "peer experts: only native packs are supported";
         return false;
     }
     const auto& f = lay.fmt[(size_t) layer];
-    auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
+    auto L = xolotl::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
     L.gate_softcap = f.gate_softcap;
     L.up_softcap = f.up_softcap;
     L.gelu = f.gelu;
-    if (f.relu2_cap > 0.f) basalt::kernels::native_expert_gateless(L, f.relu2_cap);
+    if (f.relu2_cap > 0.f) xolotl::kernels::native_expert_gateless(L, f.relu2_cap);
     return launch_layout(layer, L, x, ids, n_tok, k, kind, err, out);
 }
 bool PeerExperts::idle(std::string& err) {
@@ -442,7 +442,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         inflight.assign((size_t) (n_layers_ * n_expert_), 0);
         for (const auto& p : pending_) inflight[(size_t) p.first] = 1;
     }
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     struct Swap { float gain; int32_t layer, in, out; };
     std::vector<Swap> swaps;
     std::vector<std::pair<float, int32_t>> cand, vict;
@@ -553,7 +553,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
         if (x.slot == slot) { ++refill_skips_.source_in_flight; return true; }  // issue_pending retires its victim
         if (x.layer == lout && x.in == out) { ++refill_skips_.destination_in_flight; return true; }
     }
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     On on(device_);
     if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), blob, (size_t) lay.blob_bytes(lout), cudaMemcpyHostToDevice,
                             refill_), "reassign", err))
@@ -567,7 +567,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
 bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err) {
     const uint8_t* p = slot_ptr(layer, expert);
     if (p == nullptr) { err = "peer experts: an expert to copy out is not resident"; return false; }
-    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) xolotl::kernels::cpu::expert_layout().blob_bytes(layer),
                                   stream), "copy to the primary", err);
 }
 
@@ -586,7 +586,7 @@ bool PeerExperts::lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& 
 
 bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
     if (lent.empty()) return true;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     On on(device_);
     for (const auto& [i, slot] : lent) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
@@ -627,7 +627,7 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
         if (holder[(size_t) slot] >= 0) res_[(size_t) holder[(size_t) slot]] = kNotResident;
         if (res_[(size_t) i] >= 0) res_[(size_t) i] = kNotResident;
     }
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     On on(device_);
     std::vector<std::pair<int32_t, int32_t>> done;
     for (const auto& [slot, i] : change) {
@@ -669,7 +669,7 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
     // every source and destination looked up here: the thread only copies
     struct Copy { const uint8_t* src; uint8_t* dst; uint64_t bytes; };
     std::vector<Copy> copies;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     for (const auto& [i, slot] : asleep_) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
@@ -713,7 +713,7 @@ bool PeerExperts::issue_pending(bool wait) {
     if (wait) cudaEventSynchronize(evict_ev_);
     else if (cudaEventQuery(evict_ev_) != cudaSuccess) return false;
     // the victims are in RAM now: they are computed from there while their slots take the incoming experts
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     for (const Evict& x : evicting_) {
         const bool placed = x.off == kHasPlace;
         // the slot may have been reassigned or its victim promoted since the round was planned
@@ -729,7 +729,7 @@ bool PeerExperts::issue_pending(bool wait) {
         if (b == nullptr ||
             cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_bytes(x.layer), cudaMemcpyHostToDevice,
                             refill_) != cudaSuccess) {
-            basalt::log::warn("basalt", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
+            xolotl::log::warn("xolotl", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
                          (int) x.in);
             continue;
         }
@@ -756,4 +756,4 @@ void PeerExperts::apply_pending(bool wait) {
     pending_.clear();
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

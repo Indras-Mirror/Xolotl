@@ -16,7 +16,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace basalt::program::tokenizer {
+namespace xolotl::program::tokenizer {
 
 struct CasedSplit {
     bool contractions = true;    ///< the (?i:'s|'t|'re|'ve|'m|'ll|'d)? suffix of the letter alternatives
@@ -26,4 +26,4 @@ struct CasedSplit {
 /// The byte offsets where the pieces of `text` end.
 void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, const CasedSplit& how);
 
-}  // namespace basalt::program::tokenizer
+}  // namespace xolotl::program::tokenizer

@@ -1,4 +1,4 @@
-// src/kernels/cuda/gdn_window.cu - see include/basalt/kernels/gdn_window.hpp: the recurrence stage.
+// src/kernels/cuda/gdn_window.cu - see include/xolotl/kernels/gdn_window.hpp: the recurrence stage.
 //
 // Built with the flags of verify_kernels.cu, whose kernels it fuses: gdn_conv_l2_multi (conv1d + SiLU + q/k L2
 // norm), gdn_ab_multi (alpha/beta gates), gdn_step_norm_multi (the recurrence and the gated RMS norm).  The q8_1 of
@@ -10,10 +10,10 @@
 // adds the four warps' butterflies in rank order through distributed shared memory; rank 0 computes alpha, rank 1
 // beta, and the others read them the same way.  The state and every constant are loaded before the grid
 // dependency wait (the window never writes the state).
-#include "basalt/kernels/gdn_window.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/window_segs.hpp"
-#include "basalt/kernels/q8_1_finite.hpp"
+#include "xolotl/kernels/gdn_window.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/kernels/window_segs.hpp"
+#include "xolotl/kernels/q8_1_finite.hpp"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -22,11 +22,11 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
 namespace cg = cooperative_groups;
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int S = 128;   // state size
@@ -198,7 +198,7 @@ __device__ __forceinline__ void rec_sync() {
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
 // instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900) || (defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90)
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900) || (defined(XOLOTL_CUDA_CC) && XOLOTL_CUDA_CC < 90)
 #define DM_REC_NO_CLUSTERS 1
 using DmRecClusterPtr = void*;
 #else
@@ -864,7 +864,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
-        basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
+        xolotl::log::error("xolotl", "dec_gdn_rec: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
@@ -881,10 +881,10 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
 #else
     (void) a; (void) n_tok; (void) stream;
-    basalt::log::error("basalt", "dec_gdn_rec requires sm_90+ thread-block clusters");
+    xolotl::log::error("xolotl", "dec_gdn_rec requires sm_90+ thread-block clusters");
     std::exit(1);
 #endif
 }
@@ -894,24 +894,24 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
 #if !DM_REC_NO_CLUSTERS
     if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || !rows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 ||
         a.h_v % a.h_k != 0 || a.nk != 0) {
-        basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
+        xolotl::log::error("xolotl", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
 #else
     (void) a; (void) rows; (void) state_off; (void) n_rows; (void) max_n; (void) stream; (void) dst; (void) off_c; (void) off_hv;
-    basalt::log::error("basalt", "dec_gdn_rec_seg requires sm_90+ thread-block clusters");
+    xolotl::log::error("xolotl", "dec_gdn_rec_seg requires sm_90+ thread-block clusters");
     std::exit(1);
 #endif
 }
 
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     if (n_tok < 1 || n_tok > kDecBatchRows || !gates || !dec_gdn_rec_supported(a.n_embd) || a.h_v < 1) {
-        basalt::log::error("basalt", "dec_gdn_gates: invalid arguments");
+        xolotl::log::error("xolotl", "dec_gdn_gates: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) a.h_v, (unsigned) ((n_tok + 3) / 4));
@@ -920,7 +920,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     else if (a.n_embd == 2048) launch_pdl(gates_kernel<8>, grid, dim3(128), 0, s, a, n_tok, gates);
     else launch_pdl(gates_kernel<10>, grid, dim3(128), 0, s, a, n_tok, gates);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_gates: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "dec_gdn_gates: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
@@ -928,7 +928,7 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
                            bool with_norm) {
     if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
         !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
-        basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
+        xolotl::log::error("xolotl", "dec_gdn_rec_seg_split: invalid arguments");
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -943,7 +943,7 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
     else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8>);
     else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16>);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg_split: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "dec_gdn_rec_seg_split: %s", cudaGetErrorString(e)); std::exit(1); }
     if (with_norm) dec_gdn_rec_norm(a, n_tok, stream);
 }
 
@@ -951,7 +951,7 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
         mapped_heads(a) < 1) {
-        basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
+        xolotl::log::error("xolotl", "dec_gdn_rec_split: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
@@ -968,15 +968,15 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
         by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
     const unsigned blocks = (unsigned) ((n_tok * mapped_heads(a) + 3) / 4);
     launch_pdl(rec_norm_kernel, dim3(blocks), dim3(128), 0, (cudaStream_t) stream, a, n_tok);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_norm: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "dec_gdn_rec_norm: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 #endif
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

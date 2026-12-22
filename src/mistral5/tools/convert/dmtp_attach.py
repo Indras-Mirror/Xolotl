@@ -1,4 +1,4 @@
-"""--dmtp DIR --into PACK.basalt: the DMTP block drafter joins a qwen4exp pack as the `dmtp` section.
+"""--dmtp DIR --into PACK.xolotl: the DMTP block drafter joins a qwen4exp pack as the `dmtp` section.
 
 DIR holds the drafter's model.safetensors (a DFlash2DraftModel over hyper-connections, with an attention output gate,
 the T1 prefix conditioner and the candidate selector: BF16 tensors) and its config.json.  The file is stored whole;

@@ -18,13 +18,13 @@
 #include <string>
 #include <vector>
 
-#include "basalt/prefill/moe_mxfp8.hpp"
+#include "xolotl/prefill/moe_mxfp8.hpp"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 struct RouterArgs;
 }
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 class Session;
 struct Work;
@@ -100,7 +100,7 @@ public:
     /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
     /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
-    void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
+    void route(const float* x, int rows, const uint16_t* router, const float* bias, const xolotl::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// The routed experts of MoE layer `l` on latent rows `lat` with choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
@@ -200,4 +200,4 @@ private:
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
 };
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

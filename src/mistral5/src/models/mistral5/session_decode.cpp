@@ -2,16 +2,16 @@
 // experts' reports and SLEEP.
 #include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/device_copy.hpp"
-#include "basalt/core/tier_reports.hpp"
-#include "basalt/core/window_sync.hpp"
-#include "basalt/kernels/logprobs.hpp"
+#include "xolotl/core/device_copy.hpp"
+#include "xolotl/core/tier_reports.hpp"
+#include "xolotl/core/window_sync.hpp"
+#include "xolotl/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
 
-namespace basalt::models::mistral5 {
-namespace bk = basalt::kernels;
+namespace xolotl::models::mistral5 {
+namespace bk = xolotl::kernels;
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
@@ -122,4 +122,4 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     return {};
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

@@ -5,9 +5,9 @@
 #include <cstdint>
 // src/kernels/cuda/fp4_cvt.cuh - the E2M1 / E4M3 -> FP16 conversions, shared by the tile experts (expert_tile.cuh) and
 // the v3 prompt attention (qsa_prompt_attn.cu) and the decode verify attention (qsa_dec_attn.cu). cvt.rn.f16x2.e2m1x2 / cvt.rn.f16x2.e4m3x2 exist only on the arch- and
-// family-specific targets, so only translation units built for BASALT_CUDA_ARCH_A include this header.
+// family-specific targets, so only translation units built for XOLOTL_CUDA_ARCH_A include this header.
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 // the four bytes of a word as four f16 pairs of E2M1 codes, exactly: byte j (first code in its low nibble) as d[j] (the
 // conversions read the bytes in place, no shifts)
@@ -56,4 +56,4 @@ __device__ __forceinline__ __half2 nv4_scale_pair(uint32_t db) {
     return *reinterpret_cast<const __half2*>(&hr);   // the codes convert to their true E2M1 values: the scale stays raw
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

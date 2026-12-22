@@ -9,7 +9,7 @@ template<int NT>
 void q2k_dot(const block_q2_K* x, int nb, const void* const* act, float* res) {
     const __m256i m3 = _mm256_set1_epi8(3);
     const __m128i m4 = _mm_set1_epi8(0xF);
-#if !BASALT_KQ_AVX2_VNNI
+#if !XOLOTL_KQ_AVX2_VNNI
     if constexpr (NT == 1) {
         const block_q8_K* y = (const block_q8_K*) act[0];
         __m256 acc = _mm256_setzero_ps();
@@ -58,7 +58,7 @@ void q2k_dot(const block_q2_K* x, int nb, const void* const* act, float* res) {
     {
     const __m128i ev_idx = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
     const __m128i od_idx = _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1, -1, -1, -1, -1, -1, -1, -1);
-#if !BASALT_KQ_AVX2_VNNI
+#if !XOLOTL_KQ_AVX2_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
     AccStore<NT, (NT > 2)> acc;
@@ -111,7 +111,7 @@ void q2k_dot(const block_q2_K* x, int nb, const void* const* act, float* res) {
         for (int t = 0; t < NT; ++t) {
             const block_q8_K* y = (const block_q8_K*) ((const uint8_t*) act[t] + y_off);
             const uint8_t* yq = (const uint8_t*) y->qs;
-#if BASALT_KQ_AVX2_VNNI
+#if XOLOTL_KQ_AVX2_VNNI
             const __m256i z = _mm256_setzero_si256();
             __m256i a0 = _mm256_dpbusd_avx_epi32(z, q2s0, _mm256_loadu_si256((const __m256i*) (yq + 0)));
             __m256i a1 = _mm256_dpbusd_avx_epi32(z, q2s1, _mm256_loadu_si256((const __m256i*) (yq + 32)));

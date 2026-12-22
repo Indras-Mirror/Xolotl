@@ -1,14 +1,14 @@
 // src/models/mistral5/kernels/q8_1_put.cuh - a q8_1 code written from a warp of 32 consecutive values, the bits of
-// basalt::kernels::native_quantize_q8_1: the glue kernels that feed a product leave its codes beside their output.
+// xolotl::kernels::native_quantize_q8_1: the glue kernels that feed a product leave its codes beside their output.
 #pragma once
 
-#include "basalt/kernels/q8_1_finite.hpp"
+#include "xolotl/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 
 #include <cstdint>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 struct Q81 {   // a q8_1 block, as native_quantize_q8_1 writes it
     half2 ds;
@@ -24,9 +24,9 @@ __device__ __forceinline__ void q8_1_put(float xi, Q81* y, int64_t i) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
         sum += __shfl_xor_sync(0xffffffffu, sum, o);
     }
-    const float d = basalt::kernels::q8_1_finite(amax / 127.0f);
-    y[i / 32].qs[i % 32] = basalt::kernels::q8_1_quant(xi, d, amax);
-    if (i % 32 == 0) y[i / 32].ds = basalt::kernels::q8_1_ds(d, sum);
+    const float d = xolotl::kernels::q8_1_finite(amax / 127.0f);
+    y[i / 32].qs[i % 32] = xolotl::kernels::q8_1_quant(xi, d, amax);
+    if (i % 32 == 0) y[i / 32].ds = xolotl::kernels::q8_1_ds(d, sum);
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

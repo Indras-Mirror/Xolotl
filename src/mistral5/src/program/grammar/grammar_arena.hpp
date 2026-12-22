@@ -1,7 +1,7 @@
 // src/program/grammar/grammar_arena.hpp - the interned pushdown stacks of a grammar state: nodes, closures, memoized character steps.
 #pragma once
 
-#include "basalt/program/grammar/grammar.hpp"
+#include "xolotl/program/grammar/grammar.hpp"
 
 #include "grammar_internal.hpp"
 
@@ -12,7 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 namespace grammar_arena_detail {
 
@@ -481,4 +481,4 @@ struct GrammarState::Arena {
     }
 };
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

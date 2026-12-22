@@ -117,7 +117,7 @@ function chatSnapshotInput(M, benchRaw, time, chat) {
   // every configured model: its status, cards, context, slots and its own rate
   const recent = runs && Array.isArray(M.loaded_requests) ? M.loaded_requests : [];
   v.models = (Array.isArray(M.models) ? M.models : []).filter(m => m && chatTxt(m.id)).map(m => {
-    const c = m.basalt || {}, run = runs && runs.find(x => x.model === m.id);
+    const c = m.xolotl || {}, run = runs && runs.find(x => x.model === m.id);
     return { id: m.id, status: chatStatus(m), state: run && (run.state === "reading" || run.state === "generating") ? run.state : "",
       gpuIds: Array.isArray(c.gpu_ids) ? c.gpu_ids.filter(chatOk) : [], ctx: chatPos(m.context_length) ? m.context_length : null,
       slots: chatPos(c.slots) ? c.slots : null, running: chatOk(m.running) ? m.running : null, queued: chatOk(m.queued) ? m.queued : null,
@@ -147,7 +147,7 @@ function chatSnapshot(v) {
   const n = (x, d = 0) => x.toFixed(d), gib = mib => `${(mib / 1024).toFixed(1)}`;
   const L = [`Live server state${chatTxt(v.time) ? ` (as of ${chatTxt(v.time)})` : ""}`];
   const ver = [chatTxt(v.version) && (/^v/.test(v.version) ? v.version : `v${v.version}`), chatTxt(v.commit) && `commit ${v.commit}`].filter(Boolean).join(", ");
-  if (ver) L.push(`Basalt: ${ver}`);
+  if (ver) L.push(`Xolotl: ${ver}`);
   const gpus = Array.isArray(v.gpus) ? v.gpus : [];
   const gp = gpus.map(g => {
     const nm = `${chatOk(g && g.index) ? `GPU ${g.index} ` : ""}${chatTxt(g && g.name) || "GPU"}`;
@@ -198,7 +198,7 @@ function chatSnapshot(v) {
   return L.filter(Boolean).join("\n");
 }
 const SALTY_PROMPT = [
-  "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
+  "You are Salty, the assistant built into Xolotl's web console. Xolotl is an LLM inference server.",
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
   "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the server's config file and command line, which live_state shows.",
@@ -208,7 +208,7 @@ const SALTY_PROMPT = [
   "Keep answers short."].join("\n\n");
 const SALTY_TOOLS = [
   { type: "function", function: { name: "live_state", description: "The live state of this server: version, GPUs and VRAM, every configured model with its status, cards, slots, own decode speed and recent requests, the combined decode speed, the model the chat talks to, the shown model's context, slots, decode and prefill speed, last prompt and expert tier shares, the last Benchmark, and the whole config file and command line the server was started with.", parameters: { type: "object", properties: {} } } },
-  { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
+  { type: "function", function: { name: "search_docs", description: "Search Xolotl's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
   { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } }];
 const SALTY_MAX_ROUNDS = 6;
 // sent as the last message of the request after the final tool round, which offers no tools: the model answers from what it has
@@ -306,7 +306,7 @@ if (typeof module !== "undefined") module.exports = { chatEsc, chatRender, chatS
 
 const BTChat = typeof document === "undefined" ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);
-  const KEY = "basalt.chat";
+  const KEY = "xolotl.chat";
   const get = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
   const put = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* private mode */ } };
   let S = { msgs: [], think: true, ctx: false, open: false, draft: "" };
@@ -521,12 +521,12 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       usage(); buddy();
     });
   }
-  const key = () => (typeof BTLock !== "undefined" && BTLock ? BTLock.key() : get("basalt.key")) || "";
+  const key = () => (typeof BTLock !== "undefined" && BTLock ? BTLock.key() : get("xolotl.key")) || "";
   const auth = () => key() ? { Authorization: `Bearer ${key()}` } : {};
   // Salty needs the docs the server ships: without them its toggle is off and says why
   let docsErr = "";
   function probeDocs() {
-    fetch("api/docs/search?q=basalt", { headers: auth() }).then(async r => {
+    fetch("api/docs/search?q=xolotl", { headers: auth() }).then(async r => {
       docsErr = r.status === 503 ? await r.json().then(j => (j.error || {}).message || "docs not found", () => "docs not found") : "";
       if (root) chrome();
     }, () => {});
@@ -580,7 +580,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     el.textContent = max ? `~${kfmt(used)} / ${kfmt(max)}` : used ? `~${kfmt(used)}` : "";
   }
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
-  const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock(), sending || target()));
+  const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("xolotl.bench"), clock(), sending || target()));
   function chrome() {
     buddy();                                          // Salty switched on or off: the ninja comes and goes with it
     const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");

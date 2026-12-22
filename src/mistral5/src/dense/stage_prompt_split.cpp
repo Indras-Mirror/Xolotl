@@ -2,12 +2,12 @@
 // the main card reads the next chunk's first layers) and the layer split's start.
 #include "stage_internal.hpp"
 
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/pooled_kv.hpp"
-#include "basalt/core/staged_copy.hpp"
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/window_gemm.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/core/pooled_kv.hpp"
+#include "xolotl/core/staged_copy.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/window_gemm.hpp"
+#include "xolotl/log.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 namespace {
 
@@ -136,7 +136,7 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
     }
     const size_t pinned = Stage::kSlots * (T * H * 2 + L.kv_bytes) + L.tap_rows.size() * T * H * 2 + L.state_bytes +
                           core::StagedCopy::kBufs * kStatePiece;
-    basalt::log::info("basalt dense", "prompt split: CUDA%d reads layers %d-%d of prompts over %d tokens; %.2f GiB of page-locked "
+    xolotl::log::info("xolotl dense", "prompt split: CUDA%d reads layers %d-%d of prompts over %d tokens; %.2f GiB of page-locked "
                       "hand-off buffers", dev, l_min, g.n_layers - 1, 2 * kChunk, (double) pinned / 1073741824.0);
     return p;
 }
@@ -153,7 +153,7 @@ uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter,
 
 bool plan_prompt_split(Model& m, int dev, int l_min, const Weights& w, std::string& err) {
     if (m.o.max_context <= 2 * (int64_t) kChunk) {
-        basalt::log::info("basalt dense", "prompt split: off (a context of %lld holds no prompt over %d tokens)", (long long) m.o.max_context,
+        xolotl::log::info("xolotl dense", "prompt split: off (a context of %lld holds no prompt over %d tokens)", (long long) m.o.max_context,
                           2 * kChunk);
         return true;
     }
@@ -310,7 +310,7 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
             err = m.o.arch + ": the prompt split failed: " + cudaGetErrorString(e);
             return false;
         }
-        basalt::log::info("basalt dense", "prompt split: stopped, %d of %d tokens read", reaped * T, n);
+        xolotl::log::info("xolotl dense", "prompt split: stopped, %d of %d tokens read", reaped * T, n);
         return true;
     }
     {   // the stage's recurrent state after its last chunk goes back
@@ -378,11 +378,11 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
         return false;
     }
     if (stopped) {
-        basalt::log::info("basalt dense", "prompt split: stopped after %d of %d tokens", (int) std::min<int64_t>(n, (int64_t) (reaped + 1) * T), n);
+        xolotl::log::info("xolotl dense", "prompt split: stopped after %d of %d tokens", (int) std::min<int64_t>(n, (int64_t) (reaped + 1) * T), n);
         return true;
     }
     if (progress) progress(n);
-    basalt::log::info("basalt dense", "prompt split: %d tokens, layers %d-%d of chunks 1-%d on CUDA%d", n, l0, g.n_layers - 1, lc,
+    xolotl::log::info("xolotl dense", "prompt split: %d tokens, layers %d-%d of chunks 1-%d on CUDA%d", n, l0, g.n_layers - 1, lc,
                       L.dev);
     return true;
 }
@@ -440,7 +440,7 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
     m.split_model = L.model.get();
     m.split_dev = dev;
     const int last = (layer_end > 0 ? layer_end : g.n_layers) - 1;
-    basalt::log::info("basalt dense", "layer split: CUDA%d runs layers %d-%d of every window and prompt chunk; its products planned as "
+    xolotl::log::info("xolotl dense", "layer split: CUDA%d runs layers %d-%d of every window and prompt chunk; its products planned as "
                       "CUDA%d's (buffers on CUDA%d)", dev, cut, last, m.home, main_dev);
     m.split = std::move(p);
     return true;
@@ -474,4 +474,4 @@ bool split_session(Model& m, SessionState& st, std::string& err) {
     return true;
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

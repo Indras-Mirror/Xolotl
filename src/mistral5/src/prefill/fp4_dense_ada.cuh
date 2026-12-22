@@ -103,7 +103,7 @@ __global__ void __launch_bounds__(128) fp4_dense_ada_kernel(const __grid_constan
             const uint8_t* wp = branch ? p.w1 : p.w0;
             const uint8_t* wsp = branch ? w1_scales : w0_scales;
             const uint2 codes = *reinterpret_cast<const uint2*>(wp + (size_t) wr * (p.K / 2) + (k0 / 2) + lg * 8);
-            const uint8_t sb = wsp[basalt::kernels::nvfp4p::scale_index(wr, g, p.K)];
+            const uint8_t sb = wsp[xolotl::kernels::nvfp4p::scale_index(wr, g, p.K)];
             uint4 o0, o1;
             ada_decode_16_f16(codes, sb, o0, o1);
             *reinterpret_cast<uint4*>(b_smem + ada_sw128(branch * kAdaBR + r, lg * 32)) = o0;

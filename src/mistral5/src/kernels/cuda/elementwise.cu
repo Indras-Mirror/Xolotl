@@ -1,10 +1,10 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/dp4a.hpp"
-#include "basalt/kernels/doorbell.cuh"
+#include "xolotl/kernels/elementwise.hpp"
+#include "xolotl/kernels/dp4a.hpp"
+#include "xolotl/kernels/doorbell.cuh"
 
-#include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/f16_bits.hpp"
+#include "xolotl/kernels/bf16_bits.hpp"
+#include "xolotl/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -12,9 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int THREADS = 256;
@@ -115,7 +115,7 @@ void sync_if_needed(void* stream, const char* what) {
     if (stream != nullptr) return;
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "%s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -123,7 +123,7 @@ void sync_if_needed(void* stream, const char* what) {
 bool check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s launch: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "%s launch: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -290,7 +290,7 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
                       const int32_t* count) {
     if (n <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
-        basalt::log::error("basalt", "scatter_rows_f32: width must be a multiple of 4 and both pointers 16-byte aligned");
+        xolotl::log::error("xolotl", "scatter_rows_f32: width must be a multiple of 4 and both pointers 16-byte aligned");
         std::exit(1);
     }
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
@@ -310,7 +310,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
                            const int32_t* count, void* stream) {
     if (rows <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
-        basalt::log::error("basalt", "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned");
+        xolotl::log::error("xolotl", "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned");
         std::exit(1);
     }
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
@@ -319,7 +319,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
-        basalt::log::error("basalt", "copy_from_mapped: n must be a multiple of 4 and both pointers 16-byte aligned");
+        xolotl::log::error("xolotl", "copy_from_mapped: n must be a multiple of 4 and both pointers 16-byte aligned");
         std::exit(1);
     }
     const int64_t n4 = n / 4;
@@ -351,7 +351,7 @@ void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, cons
                          int64_t rows_n, int64_t width, void* stream) {
     if (rows_n <= 0 || width <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) acc & 15) != 0 || ((uintptr_t) rows & 15) != 0) {
-        basalt::log::error("basalt", "accum_weighted_rows: width must be a multiple of 4 and buffers 16-byte aligned");
+        xolotl::log::error("xolotl", "accum_weighted_rows: width must be a multiple of 4 and buffers 16-byte aligned");
         std::exit(1);
     }
     const int64_t width4 = width / 4;
@@ -374,7 +374,7 @@ __global__ void copy_2d_to_mapped_kernel(float4* __restrict__ dst, const float4*
 void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream) {
     if (rows <= 0 || cols <= 0) return;
     if ((cols & 3) != 0 || (dst_ld & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
-        basalt::log::error("basalt", "copy_2d_to_mapped: cols and dst_ld must be multiples of 4 and both pointers 16-byte aligned");
+        xolotl::log::error("xolotl", "copy_2d_to_mapped: cols and dst_ld must be multiples of 4 and both pointers 16-byte aligned");
         std::exit(1);
     }
     const int64_t cols4 = cols / 4;
@@ -499,4 +499,4 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     sync_if_needed(stream, "rms_norm_weighted");
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

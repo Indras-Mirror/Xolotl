@@ -1,11 +1,11 @@
-"""Generate a tiny synthetic glm5-next .basalt pack for session tests and dev, at a fixed path.
+"""Generate a tiny synthetic glm5-next .xolotl pack for session tests and dev, at a fixed path.
 
 Reuses the GGUF builder and the conversion path that tools/convert/test_convert_glm5next.py already proves the
 converter handles end to end, so this fixture is exactly a small real pack: KDA + sparse-MLA layers, a dense layer, a
 drafter (mtp) block, routed experts, and the tokenizer. The tokenizer export is stubbed (a geometry/section fixture
 needs no real vocabulary). A C++ session test opens the produced pack with the same loader the engine uses.
 
-    python3 tools/convert/glm5next_tiny_pack.py [out.basalt]   # default /tmp/glm5next_tiny.basalt
+    python3 tools/convert/glm5next_tiny_pack.py [out.xolotl]   # default /tmp/glm5next_tiny.xolotl
 """
 import json
 import sys
@@ -59,7 +59,7 @@ def main(argv):
             raise SystemExit("--embed-type takes F32 or Q8_0")
         del args[i:i + 2]
     rest = [a for a in args if not a.startswith("--")]
-    out = build(rest[0] if rest else "/tmp/glm5next_tiny.basalt", quant_dense, embed_type)
+    out = build(rest[0] if rest else "/tmp/glm5next_tiny.xolotl", quant_dense, embed_type)
     m = ModelFile(str(out))
     g = json.loads(m.read("meta"))["geometry"]
     print(f"tiny GLM pack -> {out}  ({out.stat().st_size} bytes), routed experts IQ2_XXS/IQ3_XXS"

@@ -1,18 +1,18 @@
 // src/core/expert_source_complement.cpp - the file-backed source: planning, pinning and releasing the RAM complement.
-#include "basalt/core/expert_source.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "xolotl/core/expert_source.hpp"
+#include "xolotl/core/load_progress.hpp"
+#include "xolotl/core/peer_experts.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
 
-#include "basalt/core/pinned.hpp"
-#include "basalt/core/loader.hpp"
-#include "basalt/core/ram_load.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/direct_file.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/platform/system.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/quantize_act.hpp"
+#include "xolotl/core/pinned.hpp"
+#include "xolotl/core/loader.hpp"
+#include "xolotl/core/ram_load.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/direct_file.hpp"
+#include "xolotl/platform/memory.hpp"
+#include "xolotl/platform/system.hpp"
+#include "xolotl/kernels/elementwise.hpp"
+#include "xolotl/kernels/quantize_act.hpp"
 
 #include <cuda_runtime.h>
 
@@ -33,16 +33,16 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::core {
+namespace xolotl::core {
 
 namespace {
 
 // the RAM a copy may take: what page-locked memory may take when it is `pinned`
 bool available_memory_bytes(uint64_t& bytes, bool pinned) {
-    basalt::platform::HostMemory m;
-    if (!basalt::platform::host_available_memory(m)) return false;
+    xolotl::platform::HostMemory m;
+    if (!xolotl::platform::host_available_memory(m)) return false;
     bytes = pinned ? m.pinnable : m.available;
     return m.available > 0;
 }
@@ -126,17 +126,17 @@ bool FileExpertSource::plan_cache_complement(
         uint64_t physical = 0;
         if (available_memory_bytes(physical, pin)) {
             uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
-            const uint64_t total = basalt::platform::total_physical_memory();
+            const uint64_t total = xolotl::platform::total_physical_memory();
             room = detail::pinned_arena_roof(room, total);
             if (total > 0)
-                basalt::log::info("basalt",
+                xolotl::log::info("xolotl",
                                   "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
                                   "%.2f GiB total RAM, %.2f GiB pinnable",
                                   (double) room / 1073741824.0,
                                   (unsigned long long) detail::kPinnedArenaRoofPercent,
                                   (double) total / 1073741824.0, (double) physical / 1073741824.0);
             else
-                basalt::log::info("basalt",
+                xolotl::log::info("xolotl",
                                   "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
                                   "(no total RAM reading, no roof)",
                                   (double) room / 1073741824.0, (double) physical / 1073741824.0);
@@ -160,9 +160,9 @@ bool FileExpertSource::plan_cache_complement(
         if (!what_fits && !pin) {
             // A forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free
             // now: the page cache the load drops is not free RAM, and the budget is what the copy will hold.
-            basalt::platform::HostMemory hm;
-            const bool have_hm = basalt::platform::host_available_memory(hm);
-            const uint64_t total = basalt::platform::total_physical_memory();
+            xolotl::platform::HostMemory hm;
+            const bool have_hm = xolotl::platform::host_available_memory(hm);
+            const uint64_t total = xolotl::platform::total_physical_memory();
             const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
             const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
             room = std::max(room_avail, ram_tier_room(phys_total, headroom_bytes, pin));
@@ -171,14 +171,14 @@ bool FileExpertSource::plan_cache_complement(
         if (synthesized_budget) budget_room = std::min(budget_room, budget_bytes);   // the derived roof caps the whole arena, swap places included
         if (budget_bytes > room) {
             if (what_fits || pin) {
-                basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB %s "
+                xolotl::log::info("xolotl", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB %s "
                                      "minus %.0f GiB reserve and the page tracking)",
                              (double) room / 1073741824.0, (double) physical / 1073741824.0,
                              pin ? "pinnable" : "available",
                              (double) headroom_bytes / 1073741824.0);
                 budget_bytes = room;
             } else {
-                basalt::log::warn("basalt", "FileExpertSource: forcing --resident-budget-gib %.2f over estimated room %.2f GiB "
+                xolotl::log::warn("xolotl", "FileExpertSource: forcing --resident-budget-gib %.2f over estimated room %.2f GiB "
                                      "(%.2f GiB available minus %.0f GiB reserve and the page tracking)",
                              (double) budget_bytes / 1073741824.0, (double) room_avail / 1073741824.0,
                              (double) physical / 1073741824.0, (double) headroom_bytes / 1073741824.0);
@@ -212,13 +212,13 @@ bool FileExpertSource::plan_cache_complement(
     const uint64_t lend_room =
         what_fits ? 0 : detail::complement_lend_room(synthesized_budget, peer_start, budget_bytes, bytes + spare_bytes);
     if (synthesized_budget && peer_start && lend_from_slot >= 0 && !what_fits)
-        basalt::log::info("basalt", "FileExpertSource: no lend region in the page-locked complement: the experts run on "
+        xolotl::log::info("xolotl", "FileExpertSource: no lend region in the page-locked complement: the experts run on "
                              "more than one card, so the complement and the swap places take the roof alone");
     if (lend_room > 0) {
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
         // the files, and the prompt path's lend region is kept in what the budget has left (a budget that holds the
         // experts but not the free places keeps them as before: the swaps would lose their places)
-        basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB holds the %.2f GiB of experts the GPU cache does "
+        xolotl::log::info("xolotl", "FileExpertSource: RAM budget %.2f GiB holds the %.2f GiB of experts the GPU cache does "
                              "not hold; the prompt path's lend region takes the rest of it",
                      (double) budget_bytes / 1073741824.0, (double) bytes / 1073741824.0);
         lend_cap = lend_room;
@@ -249,9 +249,9 @@ bool FileExpertSource::plan_cache_complement(
                 err = "FileExpertSource: the RAM has no room for any expert of the complement";
                 return false;
             }
-            basalt::log::info("basalt", "FileExpertSource: the complement starts empty for a later top-up");
+            xolotl::log::info("xolotl", "FileExpertSource: the complement starts empty for a later top-up");
         }
-        basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB: %lld of the %.2f GiB of experts the GPU cache does "
+        xolotl::log::info("xolotl", "FileExpertSource: RAM budget %.2f GiB: %lld of the %.2f GiB of experts the GPU cache does "
                              "not hold, by profile rank; the rest are read from the files",
                      (double) budget_bytes / 1073741824.0, (long long) held, (double) bytes / 1073741824.0);
         offsets.swap(ranked);
@@ -273,14 +273,14 @@ bool FileExpertSource::plan_cache_complement(
         budget = std::min(synthesized_budget ? budget_room : ram_tier_room(physical, headroom_bytes, pin), lend_cap);
         if (forced_budget) {
             // a forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free now
-            basalt::platform::HostMemory hm;
-            const bool have_hm = basalt::platform::host_available_memory(hm);
-            const uint64_t total = basalt::platform::total_physical_memory();
+            xolotl::platform::HostMemory hm;
+            const bool have_hm = xolotl::platform::host_available_memory(hm);
+            const uint64_t total = xolotl::platform::total_physical_memory();
             const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
             const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
             budget = std::max(budget, std::min(ram_tier_room(phys_total, headroom_bytes, pin), lend_cap));
             if (bytes > budget) {
-                basalt::log::warn("basalt", "FileExpertSource: proceeding with forced resident complement %.2f GiB over "
+                xolotl::log::warn("xolotl", "FileExpertSource: proceeding with forced resident complement %.2f GiB over "
                                      "estimated total-room %.2f GiB",
                              (double) bytes / 1073741824.0, (double) budget / 1073741824.0);
                 budget = bytes;
@@ -335,7 +335,7 @@ bool FileExpertSource::plan_cache_complement(
             quota_reserved = detail::select_victim_reserve(primary_gpu_pairs, pair_slot, *victim_quota,
                                                            std::max(keep_from, prompt_lo), prompt_hi, reserved);
             if (quota_reserved > 0)
-                basalt::log::info("basalt", "FileExpertSource: victim quota leaves %lld prompt-lend experts "
+                xolotl::log::info("xolotl", "FileExpertSource: victim quota leaves %lld prompt-lend experts "
                                              "unbacked as eligible promotion victims",
                                   (long long) quota_reserved);
         }
@@ -362,7 +362,7 @@ bool FileExpertSource::plan_cache_complement(
     const uint64_t spare_at = bytes;
     if (bytes == 0 || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
         if (spares_want_ > 0 && bytes > 0)
-            basalt::log::warn("basalt", "FileExpertSource: the adaptive swaps have no free place: the %.2f GiB of experts "
+            xolotl::log::warn("xolotl", "FileExpertSource: the adaptive swaps have no free place: the %.2f GiB of experts "
                                         "leave no room in the RAM budget for the %.2f GiB of places",
                          (double) bytes / 1073741824.0, (double) spare_bytes / 1073741824.0);
         spare_sizes.clear();
@@ -371,8 +371,8 @@ bool FileExpertSource::plan_cache_complement(
     // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first, so the
     // arena below does not have to reclaim them while the drive is being read.
     if (bytes > 0) {
-        (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
-        basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+        (void) xolotl::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
+        xolotl::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     }
 
     // The copy is allocated here and given its pages by the reads that fill it; it is pinned once they have landed
@@ -387,17 +387,17 @@ bool FileExpertSource::plan_cache_complement(
     auto release = [&]() {   // nothing is pinned or locked before the reads
         if (arena == nullptr) return;
         if (allocation.data()) allocation.reset();
-        else basalt::platform::free_aligned(arena);
+        else xolotl::platform::free_aligned(arena);
         arena = nullptr;
     };
     if (bytes > 0) {
-        basalt::log::info("basalt", "FileExpertSource: allocating %.2f GiB %s cache complement",
+        xolotl::log::info("xolotl", "FileExpertSource: allocating %.2f GiB %s cache complement",
                      (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
         if (pin) {
             // Allocation-backed pins need no portable registration. Ordinary spans are registered after the read.
             const bool huge = !pin_reaches_cma(bytes);
             if (!huge)
-                basalt::log::info("basalt", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
+                xolotl::log::info("xolotl", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
                                             "pages, so its pin moves no huge page");
             if (allocation.allocate(bytes, true, huge, complement_all_devices_)) arena = allocation.data();
             if (arena != nullptr) {
@@ -407,7 +407,7 @@ bool FileExpertSource::plan_cache_complement(
             }
         }
         if (arena == nullptr) {
-            arena = basalt::platform::alloc_aligned((size_t) bytes, kArenaAlign);
+            arena = xolotl::platform::alloc_aligned((size_t) bytes, kArenaAlign);
             if (arena == nullptr) {
                 err = "FileExpertSource: pageable resident complement allocation failed";
                 return false;
@@ -484,7 +484,7 @@ bool FileExpertSource::plan_cache_complement(
         for (const auto& [b, n] : spare_sizes)
             for (int64_t i = 0; i < n; ++i, at += stride(b)) spare_free_.emplace_back(at, b);
         if (!spare_sizes.empty())
-            basalt::log::info("basalt", "FileExpertSource: %lld free places for the adaptive swaps (%zu blob sizes, %.0f MiB)",
+            xolotl::log::info("xolotl", "FileExpertSource: %lld free places for the adaptive swaps (%zu blob sizes, %.0f MiB)",
                          (long long) spare_free_.size(), spare_sizes.size(), (double) (at - spare_at) / 1048576.0);
     }
     complement_ready_ = true;
@@ -528,7 +528,7 @@ void FileExpertSource::pin_landed_complement() {
         }
     } else {
         // no memory the driver could register: the copy is locked in the working set instead
-        const basalt::platform::LockResult lr = basalt::platform::lock_resident((uint8_t*) arena, bytes);
+        const xolotl::platform::LockResult lr = xolotl::platform::lock_resident((uint8_t*) arena, bytes);
         locked = lr.locked_bytes;
         note += (note.empty() ? "" : "; ") + lr.note;
     }
@@ -559,9 +559,9 @@ void FileExpertSource::release_complement() {
             if (complement_slice_at_.empty()) (void) cudaHostUnregister(complement_arena_);
             else for (uint64_t off : complement_slice_at_) (void) cudaHostUnregister((uint8_t*) complement_arena_ + off);
         }
-        if (complement_locked_ > 0) basalt::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
+        if (complement_locked_ > 0) xolotl::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
         if (complement_allocation_.data()) complement_allocation_.reset();
-        else basalt::platform::free_aligned(complement_arena_);
+        else xolotl::platform::free_aligned(complement_arena_);
     }
     complement_arena_ = nullptr;
     complement_host_ = nullptr;
@@ -575,12 +575,12 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     const bool pin = pc.pin;
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
-    if (!unbuffered) basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
-    basalt::log::info("basalt", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
+    if (!unbuffered) xolotl::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+    xolotl::log::info("xolotl", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.
-    basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
-    basalt::log::info("basalt", "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s",
+    xolotl::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
+    xolotl::log::info("xolotl", "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
                  (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pc.pin_t0).count(),
@@ -592,12 +592,12 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
                       ? " (the others are read from the file when lent; " +
                             std::to_string(complement_quota_reserved_) + " left unbacked by the victim quota)"
                       : " (the others are read from the file when lent: not enough RAM for them)";
-        basalt::log::info("basalt", "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "
+        xolotl::log::info("xolotl", "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "
                              "too%s", (long long) complement_lent_slots_, (long long) (n_slots - lend_from_slot),
                           why.c_str());
     }
     if (pc.additional_gpu > 0) {
-        basalt::log::info("basalt", "FileExpertSource: %zu experts held only by another GPU are not kept here (read from the "
+        xolotl::log::info("xolotl", "FileExpertSource: %zu experts held only by another GPU are not kept here (read from the "
                              "file when needed)",
                      pc.additional_gpu);
     }
@@ -733,4 +733,4 @@ bool FileExpertSource::repin_finish(std::string& err) {
     return true;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

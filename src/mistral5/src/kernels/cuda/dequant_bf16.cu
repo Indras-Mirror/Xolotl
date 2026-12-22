@@ -1,20 +1,20 @@
-// src/kernels/cuda/dequant_bf16.cu - see include/basalt/kernels/dequant_bf16.hpp.
+// src/kernels/cuda/dequant_bf16.cu - see include/xolotl/kernels/dequant_bf16.hpp.
 //
 // Arithmetic transcribed from ggml/src/ggml-quants.c at the pinned llama.cpp (MIT License, Copyright (c) 2023-2026
 // The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs.
-#include "basalt/kernels/dequant_bf16.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/packed_byte.hpp"
-#include "basalt/core/progress.hpp"
+#include "xolotl/kernels/dequant_bf16.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/packed_byte.hpp"
+#include "xolotl/core/progress.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 __device__ __forceinline__ float h2f(const uint8_t* p) {
@@ -210,7 +210,7 @@ template <typename T>
 void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, T* out, void* stream) {
     int be = 0, bb = 0;
     if (!geometry(type, be, bb) || cols % be != 0 || rows <= 0) {
-        basalt::log::error("basalt", "dequant: unsupported type %d or shape %lld x %lld", type, (long long) rows,
+        xolotl::log::error("xolotl", "dequant: unsupported type %d or shape %lld x %lld", type, (long long) rows,
                      (long long) cols);
         std::exit(1);
     }
@@ -238,7 +238,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     }
 #undef DEQUANT_CASE
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dequant launch: %s", cudaGetErrorString(e)); core::end_engine(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "dequant launch: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
 
 }  // namespace
@@ -277,4 +277,4 @@ void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
     launch<float>(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

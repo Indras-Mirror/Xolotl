@@ -1,6 +1,6 @@
-// src/artifact/dequant.cpp - the `basalt-dequant` CLI (dequantize a GGUF tensor and dump F32).
-// The dequantizers themselves are header-only in include/basalt/artifact/dequant.hpp.
-#include "basalt/artifact/dequant.hpp"
+// src/artifact/dequant.cpp - the `xolotl-dequant` CLI (dequantize a GGUF tensor and dump F32).
+// The dequantizers themselves are header-only in include/xolotl/artifact/dequant.hpp.
+#include "xolotl/artifact/dequant.hpp"
 
 #ifdef DEQUANT_SELFTEST
 int main(int argc, char** argv) {
@@ -9,9 +9,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        basalt::GgufFile g(argv[1]);
+        xolotl::GgufFile g(argv[1]);
         const uint64_t payload = g.file_size() - g.data_start();
-        auto safe_elements = [](const basalt::TensorInfo& t) -> uint64_t {
+        auto safe_elements = [](const xolotl::TensorInfo& t) -> uint64_t {
             uint64_t n = 1;
             for (uint64_t d : t.shape) {
                 if (d != 0 && n > (std::numeric_limits<uint64_t>::max)() / d)
@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
             }
             return n;
         };
-        auto check_bounds = [&](const basalt::TensorInfo& t, uint64_t nb, uint64_t bsz) {
+        auto check_bounds = [&](const xolotl::TensorInfo& t, uint64_t nb, uint64_t bsz) {
             if (t.offset > payload || nb > (payload - t.offset) / bsz)
                 throw std::runtime_error("tensor '" + t.name + "' extends past end of file");
         };
@@ -34,8 +34,8 @@ int main(int argc, char** argv) {
             for (uint64_t b = 0; b < nblocks && b < 64; ++b) {
                 const uint8_t* blk = base + b * 18;
                 float out[64];
-                basalt::dequantize_q2_0(blk, out);
-                const float d = basalt::fp16_to_fp32(basalt::read_u16(blk));
+                xolotl::dequantize_q2_0(blk, out);
+                const float d = xolotl::fp16_to_fp32(xolotl::read_u16(blk));
                 // STRUCTURAL INVARIANT: every value must be exactly one of {-d, 0, d, 2d}.
                 for (int j = 0; j < 64; ++j) {
                     const float v = out[j];
@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
                 double sum = 0, sumabs = 0;
                 for (uint64_t b = 0; b < nblocks && b < 64; ++b) {
                     float out[64];
-                    basalt::dequantize_q2_0(base + b * 18, out);
+                    xolotl::dequantize_q2_0(base + b * 18, out);
                     for (int j = 0; j < 64; ++j) {
                         sum += out[j];
                         sumabs += std::fabs(out[j]);
@@ -87,19 +87,19 @@ int main(int argc, char** argv) {
             for (uint64_t b = 0; b < nb && b < 64; ++b) {
                 float out[256];
                 if (t.type == 20)
-                    basalt::dequantize_iq4_nl(base + b * (uint64_t)bsz, out);
+                    xolotl::dequantize_iq4_nl(base + b * (uint64_t)bsz, out);
                 else if (t.type == 14)
-                    basalt::dequantize_q6_K(base + b * (uint64_t)bsz, out);
+                    xolotl::dequantize_q6_K(base + b * (uint64_t)bsz, out);
                 else if (t.type == 12)
-                    basalt::dequantize_q4_K(base + b * (uint64_t)bsz, out);
+                    xolotl::dequantize_q4_K(base + b * (uint64_t)bsz, out);
                 else if (t.type == 13)
-                    basalt::dequantize_q5_K(base + b * (uint64_t)bsz, out);
+                    xolotl::dequantize_q5_K(base + b * (uint64_t)bsz, out);
                 else if (t.type == 11)
-                    basalt::dequantize_q3_K(base + b * (uint64_t)bsz, out);
+                    xolotl::dequantize_q3_K(base + b * (uint64_t)bsz, out);
                 else if (t.type == 23)
-                    basalt::dequantize_iq4_xs(base + b * (uint64_t)bsz, out);
+                    xolotl::dequantize_iq4_xs(base + b * (uint64_t)bsz, out);
                 else
-                    basalt::dequantize_q5_0(base + b * (uint64_t)bsz, out);
+                    xolotl::dequantize_q5_0(base + b * (uint64_t)bsz, out);
                 for (int j = 0; j < nel; ++j) {
                     sum += out[j];
                     sumabs += std::fabs(out[j]);
@@ -110,19 +110,19 @@ int main(int argc, char** argv) {
             if (nb > 0) {
                 float f8[256];
                 if (t.type == 20)
-                    basalt::dequantize_iq4_nl(base, f8);
+                    xolotl::dequantize_iq4_nl(base, f8);
                 else if (t.type == 14)
-                    basalt::dequantize_q6_K(base, f8);
+                    xolotl::dequantize_q6_K(base, f8);
                 else if (t.type == 12)
-                    basalt::dequantize_q4_K(base, f8);
+                    xolotl::dequantize_q4_K(base, f8);
                 else if (t.type == 13)
-                    basalt::dequantize_q5_K(base, f8);
+                    xolotl::dequantize_q5_K(base, f8);
                 else if (t.type == 11)
-                    basalt::dequantize_q3_K(base, f8);
+                    xolotl::dequantize_q3_K(base, f8);
                 else if (t.type == 23)
-                    basalt::dequantize_iq4_xs(base, f8);
+                    xolotl::dequantize_iq4_xs(base, f8);
                 else
-                    basalt::dequantize_q5_0(base, f8);
+                    xolotl::dequantize_q5_0(base, f8);
                 std::printf("  REF first8:");
                 for (int j = 0; j < 8; ++j) std::printf(" %.6g", f8[j]);
                 std::printf("\n");

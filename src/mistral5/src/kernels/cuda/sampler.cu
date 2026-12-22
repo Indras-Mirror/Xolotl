@@ -29,8 +29,8 @@
 // A list longer than 64 (top_k 0 = the whole vocabulary, or top_k > 64) takes the WIDE PATH: each row's penalised
 // logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
 // the same arithmetic over the sorted list.
-#include "basalt/kernels/sampler.hpp"
-#include "basalt/core/diag.hpp"
+#include "xolotl/kernels/sampler.hpp"
+#include "xolotl/core/diag.hpp"
 #include "philox.cuh"
 
 #include <cub/device/device_radix_sort.cuh>
@@ -43,7 +43,7 @@
 #include <cstring>
 #include <mutex>
 #include <vector>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -57,7 +57,7 @@
 #include "sampler_sort.cuh"
 #include "sampler_wide.cuh"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 size_t sampler_wide_bytes(int n_vocab) {
     size_t temp = 0;
@@ -106,7 +106,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -150,7 +150,7 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_top_prob_cluster_kernel, logits, n_vocab, map, out,
                                              probs);
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_greedy_top_prob launch: %s", cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "sample_greedy_top_prob launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -191,7 +191,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (qprob == nullptr) n_query = 0;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
-        basalt::log::error("basalt", "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)",
+        xolotl::log::error("xolotl", "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)",
                      p.penalty_last_n, (const void*) history, history_len);
         std::exit(1);
     }
@@ -222,7 +222,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax, &done);
         if ((p.row_seeds != nullptr || p.row_counters != nullptr) && !(k > kSelMax || split == 3)) {
-            basalt::log::error("basalt", "sample_tokens: row_seeds and row_counters are for the wide path (a list longer than %d)", kSelMax);
+            xolotl::log::error("xolotl", "sample_tokens: row_seeds and row_counters are for the wide path (a list longer than %d)", kSelMax);
             std::exit(1);
         }
         const dim3 grid((unsigned) n_blocks, (unsigned) n_tokens);
@@ -247,7 +247,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_tokens launch: %s", cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "sample_tokens launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();
@@ -294,14 +294,14 @@ void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int*
     if (d_params == nullptr ||
         cudaMemcpyAsync(d_params, host_params, (size_t) n_rows * sizeof(SamplerParams), cudaMemcpyHostToDevice, cs) !=
             cudaSuccess) {
-        basalt::log::error("basalt", "sample_rows_sorted: the params upload failed");
+        xolotl::log::error("xolotl", "sample_rows_sorted: the params upload failed");
         std::exit(1);
     }
     const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
     unsigned* done = nullptr;
     int2* scratch = split_scratch(stream, (size_t) (n_rows > 16 ? n_rows : 16) * n_blocks * kSelMax, &done);
     if (scratch == nullptr) {
-        basalt::log::error("basalt", "sample_rows_sorted: no scratch");
+        xolotl::log::error("xolotl", "sample_rows_sorted: no scratch");
         std::exit(1);
     }
     SamplerParams unused;
@@ -309,7 +309,7 @@ void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int*
         logits, n_vocab, history, history_len, unused, 0, n_blocks, scratch, done, out, nullptr, 0, nullptr, d_params);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "sample_rows_sorted launch: %s", cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "sample_rows_sorted launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -327,4 +327,4 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
 }
 
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

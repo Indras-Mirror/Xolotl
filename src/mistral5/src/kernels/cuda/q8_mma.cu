@@ -1,11 +1,11 @@
-// src/kernels/cuda/q8_mma.cu - see include/basalt/kernels/q8_mma.hpp.
+// src/kernels/cuda/q8_mma.cu - see include/xolotl/kernels/q8_mma.hpp.
 //
 // Adapted from NInfer (Neroued and contributors), Apache-2.0: src/ops/linear/kernels/q8/q8_a16_mma.cuh (q8_a16_mma_kernel),
 // q8_schedule.cuh (Q8A16MmaSchedule) and the tile tables of src/ops/linear/split/q8/shapes/n6144_k2048.cu,
 // src/ops/linear/swiglu/q8/shapes/n12288_k2048.cu and src/ops/dynamic_grouped_conv/add/add.cpp. The output here is FP32
 // rows [token][row] in place of BF16, and the gate/up pair runs as two products.
-#include "basalt/kernels/q8_mma.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/q8_mma.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -13,7 +13,7 @@
 
 #include <cstdint>
 
-namespace basalt::kernels::q8mma {
+namespace xolotl::kernels::q8mma {
 namespace {
 
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
@@ -659,4 +659,4 @@ void run(Table t, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, v
     dispatch(t, Args{segs, n, (int) K, T, x, (cudaStream_t) stream});
 }
 
-}  // namespace basalt::kernels::q8mma
+}  // namespace xolotl::kernels::q8mma

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// MXFP8 (E4M3 codes, UE8M0 sub-block scales) row . Q8_0 row on NEON: Basalt's own, the Arm64 counterpart of the MXFP8
+// MXFP8 (E4M3 codes, UE8M0 sub-block scales) row . Q8_0 row on NEON: Xolotl's own, the Arm64 counterpart of the MXFP8
 // rows in ggml_cpu_dots.c. Included by ggml_cpu_dots_neon.c.
 //
 // Every row here gives the bits of the table-lookup scalar row below. An E4M3 code is its fp16 bit pattern shifted,

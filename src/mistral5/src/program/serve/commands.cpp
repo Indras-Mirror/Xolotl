@@ -5,7 +5,7 @@
 #include "trace_reply.hpp"
 #include "../cli/tokens.hpp"
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 namespace {
 // the busy clock runs while a request or a batch window does
@@ -26,14 +26,14 @@ struct BusyClock {
 // arms the stall watchdog over a request, batch window, or heavy idle GPU/disk command
 struct BusyScope {
     bool prev;
-    explicit BusyScope(const char* where = "request") : prev(basalt::core::progress().busy.load()) {
-        basalt::core::progress_beat();
-        basalt::core::progress_at(where);
-        basalt::core::progress().busy.store(true);
+    explicit BusyScope(const char* where = "request") : prev(xolotl::core::progress().busy.load()) {
+        xolotl::core::progress_beat();
+        xolotl::core::progress_at(where);
+        xolotl::core::progress().busy.store(true);
     }
     ~BusyScope() {
-        basalt::core::progress().busy.store(prev);
-        if (!prev) basalt::core::progress_at("idle");
+        xolotl::core::progress().busy.store(prev);
+        if (!prev) xolotl::core::progress_at("idle");
     }
 };
 
@@ -72,7 +72,7 @@ bool Runtime::batch_on() { for (const BSlot& b : bs) if (b.active) return true; 
 
 void Runtime::gaps_flush() {
     trace_reply(false);   // a TRACE whose dump ended between the windows is answered here
-    for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);
+    for (const std::string& l : gaps.take_lines()) xolotl::log::raw_text(l);
     const Clock::time_point now = Clock::now();
     if (stats.on && gaps.xgap_due(now)) {
         std::fputs(gaps.xgap_line(now, gap_start, decode_busy_s, decode_tokens).c_str(), stdout);
@@ -81,17 +81,17 @@ void Runtime::gaps_flush() {
 }
 
 void Runtime::trace_reply(bool wait) {
-    auto& rec = basalt::core::trace::Recorder::get();
-    using basalt::core::trace::DumpState;
+    auto& rec = xolotl::core::trace::Recorder::get();
+    using xolotl::core::trace::DumpState;
     if (const uint64_t g = trace_gap_ticket_.load()) {   // a finished gap dump is said in the log, never as a TRACE
         std::string gpath, gerr;
         const DumpState gs = rec.take_result(g, gpath, gerr);
         if (gs != DumpState::pending) {   // a result dropped from the recorder's kept ones cannot come either
             trace_gap_ticket_.store(0);
             if (gs == DumpState::done) {
-                if (gerr.empty()) basalt::log::warn("basalt trace", "dump %s", gpath.c_str());
-                else basalt::log::warn("basalt trace", "dump failed: %s", gerr.c_str());
-            } else basalt::log::warn("basalt trace", "dump failed: the result is gone");
+                if (gerr.empty()) xolotl::log::warn("xolotl trace", "dump %s", gpath.c_str());
+                else xolotl::log::warn("xolotl trace", "dump failed: %s", gerr.c_str());
+            } else xolotl::log::warn("xolotl trace", "dump failed: the result is gone");
         }
     }
     const int st = trace_state_.load();
@@ -122,9 +122,9 @@ void Runtime::trace_reply(bool wait) {
 }
 
 void Runtime::trace_on_gap(const WindowRecord& rec) {
-    const double bar = basalt::core::diagnostics().trace_gap_ms;
+    const double bar = xolotl::core::diagnostics().trace_gap_ms;
     if (rec.excluded || !(bar > 0) || !(rec.gap_ms >= bar)) return;   // cold windows (expert loads) never dump
-    auto& r = basalt::core::trace::Recorder::get();
+    auto& r = xolotl::core::trace::Recorder::get();
     if (!r.running() || trace_state_.load() != 0 || trace_gap_ticket_.load() != 0) return;
     // the once-a-minute limit: the loser of this race skips
     const int64_t now_ms = (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -168,7 +168,7 @@ Flow Runtime::dispatch() {
         if (admit_hold) hold_r = next_line_within(line, kAdmitHoldMs);
         if (hold_r < 0) {
             if (!drain_split_pipeline()) return Flow::error;
-            basalt::log::info("basalt serve", "input pipe closed");
+            xolotl::log::info("xolotl serve", "input pipe closed");
             return Flow::quit;
         }
         bool held = hold_r == 1;
@@ -180,7 +180,7 @@ Flow Runtime::dispatch() {
         if (!held && !try_next_line(line)) {
             if (stdin_lost.load()) {
                 if (!drain_split_pipeline()) return Flow::error;
-                basalt::log::info("basalt serve", "input pipe closed");
+                xolotl::log::info("xolotl serve", "input pipe closed");
                 return Flow::quit;
             }
             const BusyScope busy_scope("batch window");
@@ -223,7 +223,7 @@ Flow Runtime::dispatch() {
         std::string pe;
         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
             const int r = next_idle_line(park_wait_ms > 0 ? park_wait_ms : 1000);
-            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if (r < 0) { xolotl::log::info("xolotl serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
                 const BusyScope busy_scope("spill to disk");
@@ -251,12 +251,12 @@ Flow Runtime::dispatch() {
         // with --conversation-idle-seconds the wait wakes now and then, so an abandoned conversation expires on a quiet engine
         while (!asleep && !got && o.conversation_idle_seconds > 0) {
             const int r = next_idle_line(kExpireCheckMs);
-            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if (r < 0) { xolotl::log::info("xolotl serve", "input pipe closed"); return Flow::quit; }
             if ((got = r == 1 || try_next_line(line))) break;
             const BusyScope busy_scope("expire idle");
             expire_idle_conversations();
         }
-        if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+        if (!got && next_idle_line(-1) < 0) { xolotl::log::info("xolotl serve", "input pipe closed"); return Flow::quit; }
     }
     finish_park_prefault(true);
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
@@ -332,7 +332,7 @@ Flow Runtime::dispatch() {
             }
             // asleep, the driver holds the engine's GPU state in RAM until the wake: the RAM guard judges no reading
             // then (no shed, no admission wait from it), and judges a fresh one at the wake
-            void pause_ram_guard(bool paused) { basalt::platform::ram_guard_pause(paused); }
+            void pause_ram_guard(bool paused) { xolotl::platform::ram_guard_pause(paused); }
             void send_facts() {
                 rt.stats_tick(true);
                 rt.kv_ceiling_note();
@@ -360,7 +360,7 @@ Flow Runtime::dispatch() {
         std::fflush(stdout);
         return Flow::next;
     }
-    basalt::platform::ram_guard_pause(false);   // a request without a WAKE first: the guard judges again,
+    xolotl::platform::ram_guard_pause(false);   // a request without a WAKE first: the guard judges again,
     set_asleep(false);                          // and the idle work runs again
     park_prefault_idle_ = false;
     admit_slot = -1;
@@ -407,4 +407,4 @@ Flow Runtime::dispatch() {
     return flow;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

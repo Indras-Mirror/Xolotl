@@ -1,14 +1,14 @@
 // src/core/file_reads.cpp - expert blobs read from the pack into RAM places, off the caller's thread.
-#include "basalt/core/file_reads.hpp"
+#include "xolotl/core/file_reads.hpp"
 
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstring>
 
-namespace basalt::core {
+namespace xolotl::core {
 namespace {
 
 constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
@@ -44,7 +44,7 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, bool map
             return false;
         }
     } else {
-        basalt::log::warn("basalt", "file experts read through the file cache: %s", why.c_str());
+        xolotl::log::warn("xolotl", "file experts read through the file cache: %s", why.c_str());
     }
     try {
         thread_ = std::thread([this] { run(); });
@@ -167,4 +167,4 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     return ok;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

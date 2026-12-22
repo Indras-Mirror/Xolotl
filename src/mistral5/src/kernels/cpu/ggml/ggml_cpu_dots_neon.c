@@ -3,7 +3,7 @@
 // Taken from ggml/src/ggml-cpu/arch/arm/quants.c of llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp) by
 // tools/port/extract_ggml_neon.py: the SVE branches and the formats no pack uses are stripped, NEON with FMA and the
-// dot product is taken as present, and NVFP4, MXFP4 and MXFP8 are Basalt's own (ggml_nvfp4_neon.inc,
+// dot product is taken as present, and NVFP4, MXFP4 and MXFP8 are Xolotl's own (ggml_nvfp4_neon.inc,
 // ggml_mxfp4_neon.inc, ggml_mxfp8_neon.inc).  Copyright (c) 2023-2026 The ggml
 // authors.  MIT licence: see THIRD_PARTY_LICENSES.
 //
@@ -13,7 +13,7 @@
 // once, which the engine never asks for.
 #define GGML_COMMON_DECL_C
 #define GGML_COMMON_IMPL_C
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 
 #include "ggml_impl.h"
 

@@ -8,7 +8,7 @@ when there are two visible GPUs, --gpu 0,1 --gpu-mode peer (--gpu-mode goes only
 that names one card drops it). `--architecture qwen4exp` also disables adaptive swaps so placement stays
 fixed. Flags passed after the tool's options replace these defaults.
 
-  python3 tools/ppl_gate.py --model FILE.basalt --architecture qwen4exp|inkling2|other \
+  python3 tools/ppl_gate.py --model FILE.xolotl --architecture qwen4exp|inkling2|other \
                              --base base.kld --out DIR [--engine-bin BIN] [--chunks 20] [--t 3]
                              [--gpu 0 ...]
   python3 tools/ppl_gate.py --report DIR/rows.tsv          # summary of a finished run
@@ -28,7 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-ENGINE_BIN = Path(__file__).resolve().parents[1] / "bin" / "basalt"
+ENGINE_BIN = Path(__file__).resolve().parents[1] / "bin" / "xolotl"
 SHUTDOWN_TIMEOUT_S = 60
 
 
@@ -126,7 +126,7 @@ def base_stats(path: str) -> str:
     """What the base file says on its own: llama.cpp's perplexity over the scored rows, without the engine.
 
     The rows are the base file's own (positions n_ctx/2 .. n_ctx-2, log-probs as uint16 over [min, max]), and
-    `nll_base` is the same arithmetic the engine applies to them (`row()` in basalt/program/ppl_gate.hpp), so
+    `nll_base` is the same arithmetic the engine applies to them (`row()` in xolotl/program/ppl_gate.hpp), so
     this is the target the engine's `nll` has to come near - and if the engine's own `nll_base` column
     disagrees, one of the two reads the file differently. Stdlib only: it seeks to the head and the target
     code instead of touching all 154880 columns of every row.
@@ -340,11 +340,11 @@ def run(a) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--model", help="the .basalt file")
+    ap.add_argument("--model", help="the .xolotl file")
     ap.add_argument("--architecture", choices=("qwen4exp", "inkling2", "other"),
                     help="model architecture; selects architecture-specific measurement controls")
     ap.add_argument("--engine-bin", default=str(ENGINE_BIN) if ENGINE_BIN.is_file() else None,
-                    help="the engine binary (default: bin/basalt in the repo)")
+                    help="the engine binary (default: bin/xolotl in the repo)")
     ap.add_argument("--base")
     ap.add_argument("--out")
     ap.add_argument("--chunks", type=int, default=0, help="the first N chunks (0: all)")

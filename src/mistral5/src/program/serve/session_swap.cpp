@@ -5,22 +5,22 @@
 #include <cctype>
 #include <iomanip>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 // Slot `b` preempted: its cells to RAM and its pool pages back (swap preemption); false when they could not be saved.
 bool SessionRuntime::swap_out(int b) {
     BSlot& sl = bs[(size_t) b];
-    basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    basalt::core::RunningState rs;
-    basalt::model::Result r = s.running_state(sl.p, true, rs);
+    xolotl::model::ModelSession& s = *sessions_[(size_t) b];
+    xolotl::core::RunningState rs;
+    xolotl::model::Result r = s.running_state(sl.p, true, rs);
     if (r.ok()) r = s.save_cells(sl.swap, sl.p);
     if (r.ok()) {   // the running state too (its head, then its regions): the session's own buffers go back with its cells
         sl.swap_state.resize(rs.bytes());
         std::copy(rs.head.begin(), rs.head.end(), sl.swap_state.begin());
-        if (std::string e; !basalt::core::running_copy_out(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
+        if (std::string e; !xolotl::core::running_copy_out(rs, sl.swap_state.data(), e)) r = {xolotl::model::Status::Error, e};
     }
     if (!r.ok()) {
-        basalt::log::warn("basalt serve", "KV pool: slot %d could not be preempted (%s)", b, r.message.c_str());
+        xolotl::log::warn("xolotl serve", "KV pool: slot %d could not be preempted (%s)", b, r.message.c_str());
         sl.swap.clear();
         sl.swap_state.clear();
         return false;
@@ -28,7 +28,7 @@ bool SessionRuntime::swap_out(int b) {
     s.kv_trim(0);
     sl.swapped = true;
     ++preempted_total_;
-    basalt::log::info("basalt serve", "KV pool: slot %d preempted at %lld positions, its cells in RAM (%s)", b, (long long) sl.p,
+    xolotl::log::info("xolotl serve", "KV pool: slot %d preempted at %lld positions, its cells in RAM (%s)", b, (long long) sl.p,
                       s.kv_pool_line().c_str());
     return true;
 }
@@ -37,7 +37,7 @@ bool SessionRuntime::swap_out(int b) {
 // slots (preempted: they resume, oldest first, once the pool backs them); a shorter one waits for a slot's end.
 // `refused` is the pool's refusal of the request: returned as it is when no slot is preempted, so the request ends
 // with the pool's own reason.
-basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basalt::model::Result refused) {
+xolotl::model::Result SessionRuntime::preempt_for(int b, int64_t positions, xolotl::model::Result refused) {
     std::vector<int> order;
     int64_t longest = 0;
     for (int i = 0; i < (int) bs.size(); ++i)
@@ -45,13 +45,13 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
             order.push_back(i);
             longest = std::max(longest, bs[(size_t) i].p);
         }
-    basalt::model::Result r = std::move(refused);
+    xolotl::model::Result r = std::move(refused);
     if (order.empty() || positions <= longest) return r;
     std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return bs[(size_t) x].t0 > bs[(size_t) y].t0; });
     for (const int y : order) {
         if (!swap_out(y)) continue;
         r = pool_back(b, positions, b != 0);
-        if (r.status != basalt::model::Status::Refused) break;
+        if (r.status != xolotl::model::Status::Refused) break;
     }
     return r;
 }
@@ -59,25 +59,25 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
 // A preempted slot back on the card when the pool backs its cells and its next window; false while it cannot.
 bool SessionRuntime::swap_in(int b) {
     BSlot& sl = bs[(size_t) b];
-    basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    xolotl::model::ModelSession& s = *sessions_[(size_t) b];
     const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
-    if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
-    basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
-    basalt::core::RunningState rs;
+    if (pool_back(b, want, true).status == xolotl::model::Status::Refused) return false;
+    xolotl::model::Result r = s.restore_cells(sl.swap, sl.p);
+    xolotl::core::RunningState rs;
     if (r.ok()) r = s.running_state(sl.p, false, rs);
-    if (r.ok() && rs.bytes() != sl.swap_state.size()) r = {basalt::model::Status::Error, "the running state's size"};
-    if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
+    if (r.ok() && rs.bytes() != sl.swap_state.size()) r = {xolotl::model::Status::Error, "the running state's size"};
+    if (std::string e; r.ok() && !xolotl::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {xolotl::model::Status::Error, e};
     if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
     if (r.ok() && (int64_t) sl.ids.size() >= sl.p) r = s.set_history(sl.ids.data(), sl.p);
     if (!r.ok()) {
-        basalt::log::warn("basalt serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
+        xolotl::log::warn("xolotl serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
         return false;
     }
     sl.swap.clear();
     sl.swap_state.clear();
     sl.swapped = false;
-    basalt::log::info("basalt serve", "KV pool: slot %d resumes at %lld positions (%s)", b, (long long) sl.p, s.kv_pool_line().c_str());
+    xolotl::log::info("xolotl serve", "KV pool: slot %d resumes at %lld positions (%s)", b, (long long) sl.p, s.kv_pool_line().c_str());
     return true;
 }
 
@@ -145,9 +145,9 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
-        basalt::model::Result r = pool_back(b, want, true);
+        xolotl::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+        for (auto it = order.rbegin(); r.status == xolotl::model::Status::Refused && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
             if (!y.active || y.swapped) continue;
             // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
@@ -156,18 +156,18 @@ bool SessionRuntime::next_batch_window() {
             if (!drain_split_pipeline()) return false;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true);
-                if (r.status != basalt::model::Status::Refused) continue;
+                if (r.status != xolotl::model::Status::Refused) continue;
             }
             if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
             r = pool_back(b, want, true);
         }
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];
         if (r.ok()) {
-            if (waited) basalt::log::info("basalt serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
+            if (waited) xolotl::log::info("xolotl serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
             ++ready;
             continue;
         }
-        if (r.status != basalt::model::Status::Refused) {
+        if (r.status != xolotl::model::Status::Refused) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
@@ -177,12 +177,12 @@ bool SessionRuntime::next_batch_window() {
         }
         pool_ready_[(size_t) b] = 0;
         newest = b;
-        if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
+        if (!waited) xolotl::log::info("xolotl serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
     }
     if (ready == 0 && newest >= 0 && disk.writing_here()) return true;   // beside a write: its end may make room
     if (ready == 0 && newest >= 0) {
-        basalt::log::warn("basalt serve", "KV pool: every running slot waits for room; slot %d's request ends at %lld positions",
+        xolotl::log::warn("xolotl serve", "KV pool: every running slot waits for room; slot %d's request ends at %lld positions",
                           newest, (long long) bs[(size_t) newest].p);
         end_slot(newest, "room");
         pool_ready_[(size_t) newest] = 1;
@@ -203,7 +203,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
-    std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
+    std::vector<xolotl::model::ModelSession::ImageKvHold> holds(sessions_.size());
     for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
         const BSlot& sl = bs[b];
         if (!sl.swapped)
@@ -217,27 +217,27 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     }
     session().images_begin(holds);
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
-    const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
+    const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, xolotl::model::ImageGrid grid) {
         const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
         const int32_t hdr[5] = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
         return std::fwrite(hdr, sizeof hdr, 1, fo) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), fo) == rows.size();
     };
     if (video) {
         std::string vpath, opath;
-        basalt::vision::VideoOptions vo;
-        const basalt::vision::Geometry geo;
+        xolotl::vision::VideoOptions vo;
+        const xolotl::vision::Geometry geo;
         vo.group_tokens = geo.max_tokens;
-        basalt::vision::Video v;
+        xolotl::vision::Video v;
         const auto te = Clock::now();
         if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
         if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
-        else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
+        else if (!xolotl::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
         } else if (!session().reads_patches()) {   // the model's own processor
-            std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+            std::FILE* fo = xolotl::platform::open_file_utf8(opath, "wb");
             const int we = errno;
             if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
             int groups = 0;
-            basalt::model::ImageGrid grid;
+            xolotl::model::ImageGrid grid;
             std::vector<double> times;
             const auto put = [&](const std::vector<float>& rows, int n) {
                 if (write_record(fo, rows, n, {0, 0})) return true;
@@ -245,29 +245,29 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 return false;
             };
             if (fo) {
-                const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
+                const xolotl::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
                 if (!er.ok() && fail.empty()) fail = er.message;
                 std::fclose(fo);
             }
             if (fail.empty())
                 replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) +
-                                  " " + std::to_string(ms_since(te)) + " " + basalt::vision::times_text(times));
-        } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
+                                  " " + std::to_string(ms_since(te)) + " " + xolotl::vision::times_text(times));
+        } else if (!xolotl::vision::read_video(vpath, vo, v, fail)) {
         } else {
             std::vector<float> patches, rows;
-            basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
+            xolotl::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
             std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
             const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
             if (groups <= 0) {
                 fail = "video has no frames";
             } else {
                 const size_t per = patches.size() / (size_t) groups;
-                std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+                std::FILE* fo = xolotl::platform::open_file_utf8(opath, "wb");
                 const int we = errno;                       // the code from the failed open, taken at the failing call
                 if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
-                    const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
+                    const xolotl::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
                     if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
                     else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
                 }
@@ -275,7 +275,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 if (fail.empty())
                     replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
                                       std::to_string(ms_since(te)) + " " +
-                                      basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
+                                      xolotl::vision::times_text(xolotl::vision::group_times(v.indices, v.fps)));
             }
         }
     } else {
@@ -298,7 +298,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         if (words.empty() || words.size() % 2 != 0) fail = usage;
         for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
             std::vector<uint8_t> bytes;
-            if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
+            if (std::FILE* fi = xolotl::platform::open_file_utf8(words[i], "rb")) {
                 uint8_t buf[16384];
                 for (size_t got = 0; (got = std::fread(buf, 1, sizeof buf, fi)) > 0;)
                     bytes.insert(bytes.end(), buf, buf + got);
@@ -306,15 +306,15 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             }
             std::vector<float> rows;
             int rows_n = 0;
-            basalt::model::ImageGrid grid;
+            xolotl::model::ImageGrid grid;
             const auto te = Clock::now();
-            const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
+            const xolotl::model::Result er = bytes.empty() ? xolotl::model::Result{xolotl::model::Status::Error, "cannot read the image " + words[i]}
                                                            : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
-            if (basalt::core::diagnostics().decode_timing)
-                basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
+            if (xolotl::core::diagnostics().decode_timing)
+                xolotl::log::info("xolotl serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
                                   i / 2 + 1, words.size() / 2, grid.nx, grid.ny, rows_n, ms_since(te));
-            std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
+            std::FILE* fo = xolotl::platform::open_file_utf8(words[i + 1], "wb");
             const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
             if (fo) std::fclose(fo);
@@ -336,10 +336,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     }
     session().images_done();
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
-    if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
+    if (!fail.empty()) xolotl::log::info("xolotl serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

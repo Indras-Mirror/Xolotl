@@ -1,13 +1,13 @@
 // src/model/memory_plan.cpp - the dry run's shared driver: the verdict, the largest contexts and the "memory" JSON.
-#include "basalt/model/memory_plan.hpp"
+#include "xolotl/model/memory_plan.hpp"
 
 #include <algorithm>
 
-#include "basalt/core/ram_load.hpp"
-#include "basalt/core/tier_policy.hpp"
+#include "xolotl/core/ram_load.hpp"
+#include "xolotl/core/tier_policy.hpp"
 #include <cstdio>
 
-namespace basalt::model {
+namespace xolotl::model {
 
 void ModelAdapter::plan_memory(const MemoryAsk& ask, MemoryPlan& out) const {
     (void) ask;
@@ -307,4 +307,4 @@ std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
     return "{" + plan_json(plan) + ",\"largest_context\":{" + largest + "}}";
 }
 
-}  // namespace basalt::model
+}  // namespace xolotl::model

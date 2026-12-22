@@ -1,9 +1,9 @@
 """The level of a log line, read from the marker its writer put on it. No message text is searched for words.
 
 Markers, one per kind of writer:
-  engine   basalt <area>: <text>            info
-           basalt <area>: warning: <text>   warning
-           basalt <area>: error: <text>     error      (older engines: "basalt warning: <text>", "basalt error: <text>")
+  engine   xolotl <area>: <text>            info
+           xolotl <area>: warning: <text>   warning
+           xolotl <area>: error: <text>     error      (older engines: "xolotl warning: <text>", "xolotl error: <text>")
   server   [server] <text>                  info
            [server] warning: <text>         warning    (a startup block line reads `warning  <text>`)
            [server] error: <text>           error
@@ -19,8 +19,8 @@ STAMP_FORMAT = "%m-%d %H:%M:%S "       # what the server puts before each engine
 STAMP = re.compile(r"\d\d-\d\d \d\d:\d\d:\d\d ")
 INFO, WARN, ERR = "info", "warn", "err"
 _NAMES = {"warning": WARN, "error": ERR}
-ENGINE = re.compile(r"(?P<tag>basalt(?:-[a-z]+)?(?: [\w-]+)*):(?: (?P<lvl>warning|error):)? (?P<text>.*)", re.S)
-LEGACY = re.compile(r"basalt (?P<lvl>warning|error): (?P<text>.*)", re.S)
+ENGINE = re.compile(r"(?P<tag>xolotl(?:-[a-z]+)?(?: [\w-]+)*):(?: (?P<lvl>warning|error):)? (?P<text>.*)", re.S)
+LEGACY = re.compile(r"xolotl (?P<lvl>warning|error): (?P<text>.*)", re.S)
 SERVER = re.compile(r"\[server\] (?:(?P<lvl>warning|error)(?:: | {2,}))?")
 TRACEBACK = "Traceback (most recent call last):"
 CHAINED = ("During handling of the above exception", "The above exception was the direct cause")
@@ -33,7 +33,7 @@ def unstamp(line: str) -> str:
 
 
 class EngineLine(NamedTuple):
-    tag: str        # "basalt generate"; "basalt" for a line of no area
+    tag: str        # "xolotl generate"; "xolotl" for a line of no area
     level: str      # INFO, WARN or ERR
     text: str       # the message, without the tag and the marker
 
@@ -43,7 +43,7 @@ def engine_line(line: str) -> EngineLine | None:
     line = unstamp(line)
     m = LEGACY.fullmatch(line)
     if m:
-        return EngineLine("basalt", _NAMES[m["lvl"]], m["text"])
+        return EngineLine("xolotl", _NAMES[m["lvl"]], m["text"])
     m = ENGINE.fullmatch(line)
     if m:
         return EngineLine(m["tag"], _NAMES.get(m["lvl"], INFO), m["text"])

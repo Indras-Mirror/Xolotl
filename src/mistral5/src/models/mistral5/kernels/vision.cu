@@ -1,6 +1,6 @@
 // src/models/mistral5/kernels/vision.cu - the image encoder's glue between its cuBLAS products
-// (basalt/models/mistral5/kernels.hpp). A block per row where a row reduces, its sums in a fixed order.
-#include "basalt/models/mistral5/kernels.hpp"
+// (xolotl/models/mistral5/kernels.hpp). A block per row where a row reduces, its sums in a fixed order.
+#include "xolotl/models/mistral5/kernels.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
 constexpr int kThreads = 256;
@@ -168,4 +168,4 @@ void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream) {
     check("v_gelu_bf16");
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

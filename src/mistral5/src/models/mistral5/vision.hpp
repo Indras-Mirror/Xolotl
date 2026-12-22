@@ -8,7 +8,7 @@
 // block's rows back (the break and end rows from the token embedding), so the prompt holds one [IMG] per row.
 #pragma once
 
-#include "basalt/vision/preprocess.hpp"
+#include "xolotl/vision/preprocess.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 struct Pack;
 
@@ -62,4 +62,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

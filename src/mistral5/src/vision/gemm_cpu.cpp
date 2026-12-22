@@ -4,7 +4,7 @@
 
 #include "cpu_pool.hpp"
 
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::vision {
+namespace xolotl::vision {
 
 namespace {
 
@@ -127,7 +127,7 @@ inline int panel_tiles_for(int K) {
 }  // namespace
 
 // Probed outside the AVX-512 translation unit so hosts without AVX-512 never enter EVEX-compiled code.
-bool cpu_has_bf16() { return basalt::platform::cpu_has_avx512_bf16(); }
+bool cpu_has_bf16() { return xolotl::platform::cpu_has_avx512_bf16(); }
 
 void gemm_bf16w(const float* X, const uint16_t* W, float* Y, int M, int N, int K, int threads, bool round_x) {
     if (M <= 0 || N <= 0 || K < 0) return;
@@ -213,4 +213,4 @@ void gemm_f32w(const float* X, const float* W, float* Y, int M, int N, int K, in
     });
 }
 
-}  // namespace basalt::vision
+}  // namespace xolotl::vision

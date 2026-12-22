@@ -57,7 +57,7 @@ def _enc_path(path) -> str:
 
 
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
-    """The engine's choice for the gpu, gpu-mode and gpu-share settings (`basalt --gpu-plan`) for a model with its flags: the
+    """The engine's choice for the gpu, gpu-mode and gpu-share settings (`xolotl --gpu-plan`) for a model with its flags: the
     cards, main first, as "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", the "mode" and the "shares", plus the
     lines to print once. The engine parses the flags by the model's own rules first and loads nothing. ValueError with the
     engine's reason."""
@@ -113,7 +113,7 @@ def _labeled_dir() -> Path | None:
             return None
         try:
             for _ in range(10):
-                directory = Path(tempfile.gettempdir()) / f"basalt-vision-{uuid.uuid4().hex[:8]}"
+                directory = Path(tempfile.gettempdir()) / f"xolotl-vision-{uuid.uuid4().hex[:8]}"
                 if kernel32.CreateDirectoryW(str(directory),
                                              ctypes.byref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), psd,
                                                                             False))):
@@ -173,7 +173,7 @@ def _vision_dir(exe=None) -> Path:
         directory = _labeled_dir()
         if directory is not None:
             return directory
-    return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
+    return Path(tempfile.mkdtemp(prefix="xolotl-vision-"))
 
 
 class VideoRows(NamedTuple):
@@ -211,7 +211,7 @@ class MediaManifest(os.PathLike):
 
 
 class Vision:
-    """The resident `basalt-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
+    """The resident `xolotl-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
     cached by content hash."""
 
     mode = "cpu"
@@ -431,7 +431,7 @@ class Vision:
             import io
             from PIL import Image, UnidentifiedImageError
         except ImportError:
-            raise ValueError("this image format needs Pillow (`uv sync` in the Basalt folder); JPEG, PNG, BMP and "
+            raise ValueError("this image format needs Pillow (`uv sync` in the Xolotl folder); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             Image.init()                                 # plugin sets differ between builds
@@ -931,7 +931,7 @@ def child_env(cfg: dict) -> dict:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     if cfg.get("ram_table_share"):
-        env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
+        env["XOLOTL_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env
 
 

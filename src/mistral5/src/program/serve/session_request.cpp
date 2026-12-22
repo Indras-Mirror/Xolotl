@@ -2,7 +2,7 @@
 // the commit, and the request flow's hooks.
 #include "session_runtime.hpp"
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
@@ -17,11 +17,11 @@ void SessionRequest::decode_state_begin() {
 }
 
 void SessionRequest::decode_stats_begin() {
-    if (basalt::core::DecodeHostTiming::current != nullptr)
+    if (xolotl::core::DecodeHostTiming::current != nullptr)
         adapt0_ = rt_.session().decode_adapt_stats();
     // the request begins: the baseline its expert counts are read against
     counts0_ = rt_.session().expert_counts();
-    draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
+    draft_log_ = xolotl::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
     if (draft_log_ != nullptr) {
         std::fprintf(draft_log_, "R temp=%g S=%d\n", (double) req_temperature, max_window());
         std::fflush(draft_log_);
@@ -51,9 +51,9 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
-    const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
+    const bool allow_override = sfx_match >= xolotl::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
+    const xolotl::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
                                                     : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
     if (pk.lookup) {
         T = std::min(pk.t, most);
@@ -86,9 +86,9 @@ void SessionRequest::note_grammar_draft(bool pruned, bool added) {
 int SessionRequest::before_window(int T, int64_t at) {
     const int b = rt_.active_slot();
     const int64_t want = std::min<int64_t>(at + T, runtime_.o.max_context);
-    const basalt::model::Result r = rt_.pool_back(b, want, b != 0);
+    const xolotl::model::Result r = rt_.pool_back(b, want, b != 0);
     if (r.ok()) return 0;
-    if (r.status != basalt::model::Status::Refused) {
+    if (r.status != xolotl::model::Status::Refused) {
         runtime_.err = r.message;
         return 2;
     }
@@ -103,11 +103,11 @@ int32_t* SessionRequest::history_stage() {
 
 bool SessionRequest::run_window(int T, int e0, int&) {
     if (!round_.ok()) {   // the round before the window failed: the window does not run
-        refused_ = round_.status == basalt::model::Status::Refused;
+        refused_ = round_.status == xolotl::model::Status::Refused;
         error_ = round_.message;
         return false;
     }
-    basalt::model::DecodeRequest d;
+    xolotl::model::DecodeRequest d;
     d.tokens = window.data();
     d.n_tokens = T;
     d.pos = p;
@@ -122,11 +122,11 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     req_sp.counter = draws_;
     tree_acc_ = -1;
     if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
-    const basalt::model::Result r = rt_.session().decode_window(d);
+    const xolotl::model::Result r = rt_.session().decode_window(d);
     if (r.ok() && tree_acc_ >= 0)
         for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
-    refused_ = r.status == basalt::model::Status::Refused;
-    if (refused_) basalt::log::warn("basalt serve", "%s", r.message.c_str());
+    refused_ = r.status == xolotl::model::Status::Refused;
+    if (refused_) xolotl::log::warn("xolotl serve", "%s", r.message.c_str());
     if (!r.ok()) error_ = r.message;
     return r.ok();
 }
@@ -139,7 +139,7 @@ int SessionRequest::accept_drafts(int T) {
 }
 
 bool SessionRequest::resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e) {
-    const basalt::model::Result r = rt_.session().resample_row(row, allow_mask, bias, tok);
+    const xolotl::model::Result r = rt_.session().resample_row(row, allow_mask, bias, tok);
     if (!r.ok()) e = r.message;
     return r.ok();
 }
@@ -158,15 +158,15 @@ void SessionRequest::note_draft_probs(bool from_sfx, int n_neural) {
 bool SessionRequest::commit(int keep, std::string& e, int phase) {
     if (phase != 2) return true;
     draws_ += (uint64_t) keep;
-    basalt::model::ModelSession* s = &rt_.session();
-    const basalt::model::Result r = s->decode_kept(&s, &keep, 1);
+    xolotl::model::ModelSession* s = &rt_.session();
+    const xolotl::model::Result r = s->decode_kept(&s, &keep, 1);
     if (!r.ok()) e = r.message;
     return r.ok();
 }
 
 void SessionRequest::window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point tw2) {
     const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
-    if (basalt::core::DecodeHostTiming::current != nullptr) {
+    if (xolotl::core::DecodeHostTiming::current != nullptr) {
         timing_rows_ += T;
         timing_verify_ += msd(tw0, tw1);
         timing_commit_ += msd(tw1, tw2);
@@ -180,7 +180,7 @@ void SessionRequest::window_timing(int T, int a, bool from_sfx, Clock::time_poin
 
 void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
     if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
-    const basalt::model::ModelSession& s = rt_.session();
+    const xolotl::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
     if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms);
     if (!from_grammar) {
@@ -194,8 +194,8 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
 }
 
 Flow SessionRequest::decode() {
-    using Host = basalt::core::DecodeHostTiming;
-    const Host::Scope scope(basalt::core::diagnostics().decode_timing ? &host_timing_ : nullptr);
+    using Host = xolotl::core::DecodeHostTiming;
+    const Host::Scope scope(xolotl::core::diagnostics().decode_timing ? &host_timing_ : nullptr);
     const Flow flow = decode_loop(*this);
     rt_.finish_park_prefault(true);
     return flow;
@@ -218,14 +218,14 @@ bool SessionRequest::release_room() {
 }
 
 bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
-    const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
+    const xolotl::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
     if (!r.ok()) runtime_.err = r.message;
     return r.ok();
 }
 
 Flow SessionRequest::set_sampling() {
     hist_n = req_sp.penalty_last_n;
-    const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
+    const xolotl::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
     if (!r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());
         return Flow::next;
@@ -237,7 +237,7 @@ Flow SessionRequest::set_sampling() {
 void SessionRequest::slot_init(BSlot& sl) {
     if (!rt_.lookup_on()) return;
     if (!sl.sfx)
-        sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
+        sl.sfx = std::make_unique<xolotl::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                (size_t) runtime_.o.max_context + 4096);
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
@@ -249,14 +249,14 @@ Flow SessionRequest::restore_image() {
     bool sized = incoming->live.state_a.size() == rt_.running_bytes_at(positions);
     for (const ConvCheckpoint& c : incoming->checkpoints)
         sized = sized && c.state_a.size() == rt_.running_bytes_at((int64_t) c.ids.size());
-    basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
+    xolotl::model::Result r = !sized ? xolotl::model::Result{xolotl::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);
     if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
     if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {
-        basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
+        xolotl::log::warn("xolotl serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
         drop_incoming();
         runtime_.live.clear();
         runtime_.live_imgs.clear();
@@ -283,7 +283,7 @@ Flow SessionRequest::prompt_end() {
 }
 
 SessionRequest::DoneCounts SessionRequest::done_counts() {
-    const basalt::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
+    const xolotl::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
     DoneCounts dc;
     dc.hits = c.hits - counts0_.hits;
     dc.lookups = c.lookups - counts0_.lookups;
@@ -294,7 +294,7 @@ SessionRequest::DoneCounts SessionRequest::done_counts() {
 
 void SessionRequest::progress_line(const char* tag, int64_t at_pos) {
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
-    basalt::protocol::emit("%s %lld %lld %.0f %.1f\n", tag, (long long) at_pos, (long long) n, ms,
+    xolotl::protocol::emit("%s %lld %lld %.0f %.1f\n", tag, (long long) at_pos, (long long) n, ms,
                            ms > 0.0 ? 1000.0 * (double) (at_pos - resume) / ms : 0.0);
 }
 
@@ -303,4 +303,4 @@ Flow SessionRuntime::run_request() {
     return request.execute();
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

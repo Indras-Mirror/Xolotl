@@ -1,10 +1,10 @@
-// src/ngram/ple_reader.cpp - see include/basalt/ngram/ple_reader.hpp.
-#include "basalt/ngram/ple_reader.hpp"
+// src/ngram/ple_reader.cpp - see include/xolotl/ngram/ple_reader.hpp.
+#include "xolotl/ngram/ple_reader.hpp"
 
-#include "basalt/core/spin_wait.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
+#include "xolotl/core/spin_wait.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/memory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace basalt::ngram {
+namespace xolotl::ngram {
 
 using platform::Completion;
 using platform::DirectFile;
@@ -884,4 +884,4 @@ uint64_t PleReader::cache_size() const {
     return impl_->cache.used;
 }
 
-}  // namespace basalt::ngram
+}  // namespace xolotl::ngram

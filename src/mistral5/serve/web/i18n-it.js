@@ -1,5 +1,5 @@
-window.BASALT_LOCALES = window.BASALT_LOCALES || {};
-window.BASALT_LOCALES.it = {
+window.XOLOTL_LOCALES = window.XOLOTL_LOCALES || {};
+window.XOLOTL_LOCALES.it = {
   name: "Italiano",
   strings: {
   "totals.pricingAndTotals": "Prezzi e totali",
@@ -210,8 +210,8 @@ window.BASALT_LOCALES.it = {
   "static.main.logLevel": "Livello log",
   "static.main.openLogsTitle": "Apri i log (L)",
   "static.main.pricingAndTotals": "Prezzi e totali",
-  "static.main.supportBasalt": "Sostieni Basalt",
-  "static.monitor.basaltRequests": "Richieste di Basalt-Ada",
+  "static.main.supportXolotl": "Sostieni Xolotl",
+  "static.monitor.xolotlRequests": "Richieste di Xolotl-Ada",
   "static.monitor.requests": "Richieste",
   "static.monitor.clearAll": "Cancella tutto",
   "topbar.chat": "Chat",
@@ -456,9 +456,9 @@ window.BASALT_LOCALES.it = {
   "support.altBefore": "Per aiutare non servono soldi: anche un",
   "support.altLinkText": "benchmark della community",
   "support.close": "Chiudi",
-  "support.ledeFree": "Basalt è gratis e ha licenza MIT.",
+  "support.ledeFree": "Xolotl è gratis e ha licenza MIT.",
   "support.ledeSponsorship": "Le sponsorizzazioni coprono i token per lo sviluppo e il tempo di test su più hardware.",
-  "support.title": "Sostieni Basalt",
+  "support.title": "Sostieni Xolotl",
   "tabs.activeOf": "{active} di {total}",
   "tabs.gpuOne": "{n} GPU",
   "tabs.gpus": "{n} GPU",

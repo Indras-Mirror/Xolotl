@@ -9,7 +9,7 @@
 #include "mxfp4_cpasync.cuh"
 #include "iq_kernels_quant.cuh"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int kStNff = 4096;                    // the down row's inputs
@@ -172,4 +172,4 @@ inline bool mxfp4_down_staged_usable(const NativeExpertLayout& L) {
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

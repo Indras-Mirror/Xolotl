@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// MXFP4 row . Q8_0 row on NEON with the dot product: Basalt's own, the Arm64 counterpart of ggml_vec_dot_mxfp4_q8_0 in
+// MXFP4 row . Q8_0 row on NEON with the dot product: Xolotl's own, the Arm64 counterpart of ggml_vec_dot_mxfp4_q8_0 in
 // ggml_cpu_dots.c.  Included by ggml_cpu_dots_neon.c.
 
 // MXFP4 x Q8_0: each 32-value block has one E8M0 scale and meets one Q8_0 block (QK_MXFP4 == QK8_0).

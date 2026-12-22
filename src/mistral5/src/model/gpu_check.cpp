@@ -1,12 +1,12 @@
 // src/model/gpu_check.cpp - the several-GPUs conformance check (gpu_check.hpp): a run's logits and greedy tokens, recorded and compared.
-#include "basalt/model/gpu_check.hpp"
+#include "xolotl/model/gpu_check.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 
-namespace basalt::model {
+namespace xolotl::model {
 
 namespace {
 
@@ -138,4 +138,4 @@ std::string gpu_compare_line(const GpuCompare& c) {
     return b;
 }
 
-}  // namespace basalt::model
+}  // namespace xolotl::model

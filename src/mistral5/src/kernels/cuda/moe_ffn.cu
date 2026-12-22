@@ -1,8 +1,8 @@
 // src/kernels/cuda/moe_ffn.cu - the routed-expert FFN steps of moe_ffn.hpp (the decode experts' products: moe_tile.cu).
-#include "basalt/kernels/moe_ffn.hpp"
+#include "xolotl/kernels/moe_ffn.hpp"
 
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/log.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <cstdlib>
 
-namespace basalt::kernels::moe {
+namespace xolotl::kernels::moe {
 namespace {
 
 constexpr int kMaxExperts = 512;       // top_k's shared probabilities
@@ -166,7 +166,7 @@ __global__ void combine_kernel(uint16_t* __restrict__ resid, const Y* __restrict
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "%s: %s", what, cudaGetErrorString(e));
         std::abort();
     }
 }
@@ -182,7 +182,7 @@ size_t blob_bytes(int hidden, int ff) { return (tail_offset(hidden, ff) + 16 + 1
 void router(const float* x, const uint16_t* w, int T, int hidden, int rows, float* logits, int ld, void* stream) {
     if (T <= 0) return;
     if (hidden != 2048) {
-        basalt::log::error("basalt", "moe router: hidden %d (the kernel is built for 2048)", hidden);
+        xolotl::log::error("xolotl", "moe router: hidden %d (the kernel is built for 2048)", hidden);
         std::abort();
     }
     // a window's tokens over block rows of about four each, so many rows do not walk one block's tokens in turn
@@ -194,7 +194,7 @@ void router(const float* x, const uint16_t* w, int T, int hidden, int rows, floa
 void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t* idx, float* wgt, void* stream) {
     if (T <= 0) return;
     if (n_expert > kMaxExperts || n_used > kMaxUsed || n_used > n_expert) {
-        basalt::log::error("basalt", "moe top_k: %d experts, %d used", n_expert, n_used);
+        xolotl::log::error("xolotl", "moe top_k: %d experts, %d used", n_expert, n_used);
         std::abort();
     }
     launch_pdl(top_k_kernel, dim3(T), dim3(256), 0, (cudaStream_t) stream, logits, ld, n_expert, n_used, idx, wgt);
@@ -204,7 +204,7 @@ void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t
 void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream) {
     if (T <= 0) return;
     if (n_expert > kMaxExperts || (size_t) T * n_used > 32768) {
-        basalt::log::error("basalt", "moe group: %d experts, %d pairs", n_expert, T * n_used);
+        xolotl::log::error("xolotl", "moe group: %d experts, %d pairs", n_expert, T * n_used);
         std::abort();
     }
     group_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(idx, T * n_used, n_used, n_expert, bounds, tok, dst, exp);
@@ -225,4 +225,4 @@ void combine_f16(uint16_t* resid, const uint16_t* y, const float* wgt, const flo
     check("moe combine");
 }
 
-}  // namespace basalt::kernels::moe
+}  // namespace xolotl::kernels::moe

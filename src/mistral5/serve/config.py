@@ -11,7 +11,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-if __name__ == "__main__":  # basalt-bench runs this file from the caller's working directory
+if __name__ == "__main__":  # xolotl-bench runs this file from the caller's working directory
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import ROOT, flag_table
@@ -209,11 +209,11 @@ def read_config(path: str) -> dict:
     if isinstance(version, bool) or not isinstance(version, int):
         raise ValueError('"version" must be a whole number')
     if version > CONFIG_VERSION:
-        raise ValueError(f"this is a v{version} config; this Basalt reads v{CONFIG_VERSION}")
+        raise ValueError(f"this is a v{version} config; this Xolotl reads v{CONFIG_VERSION}")
     if version < CONFIG_VERSION or "models" not in raw or "v" in raw:
         old = Path(os.path.abspath(path))
         new = old.with_name(f"{old.stem}.v{CONFIG_VERSION}{old.suffix}")
-        raise ValueError(f"Basalt requires v{CONFIG_VERSION} config, please upgrade: "
+        raise ValueError(f"Xolotl requires v{CONFIG_VERSION} config, please upgrade: "
                          f"python3 {ROOT / 'tools/migrations/config_v1_to_v2.py'} {old} -o {new}")
     extra = set(raw) - {"version", "server", "engine", "models"}
     if extra:
@@ -291,7 +291,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         try:
             name = config_name(key)
             if name == "engine-bin":
-                raise ValueError("server.engine-bin: engine-bin is set by basalt serve")
+                raise ValueError("server.engine-bin: engine-bin is set by xolotl serve")
             if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
                 raise ValueError(f'server.{key}: a model setting, set it under "engine" or in a model entry')
             if name not in known:
@@ -827,7 +827,7 @@ def bench_args(path: str, engine_bin: str) -> list[str]:
     """Engine arguments for a benchmark. Server options and request settings stay with the server."""
     settings = model_settings(build_parser(), ["--config", path])
     if len(settings) != 1:
-        raise ValueError("basalt-bench needs exactly one model in the config file")
+        raise ValueError("xolotl-bench needs exactly one model in the config file")
     args, _, words, _ = settings[0]
     known = engine_flags_of(engine_bin)
     if known is None:

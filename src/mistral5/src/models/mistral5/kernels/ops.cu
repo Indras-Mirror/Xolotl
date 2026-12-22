@@ -1,9 +1,9 @@
 // src/models/mistral5/kernels/ops.cu - the wide residual, the glue between the products and the gated DeltaProduct
-// (basalt/models/mistral5/kernels.hpp). A block per row (or per row and head), its sums in a fixed order, so a row's bits
+// (xolotl/models/mistral5/kernels.hpp). A block per row (or per row and head), its sums in a fixed order, so a row's bits
 // do not depend on the rows beside it.
-#include "basalt/models/mistral5/kernels.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
 
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/pdl.hpp"
 #include <cuda_pipeline.h>
 #include "q8_1_put.cuh"
 
@@ -15,10 +15,10 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
-namespace bk = basalt::kernels;
+namespace bk = xolotl::kernels;
 
 constexpr int kThreads = 256;
 
@@ -538,7 +538,7 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
     }
 }
 
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
 // gdp_scan_kernel's recurrence for a prompt slice: a row's dots of the state with k_0..k_{n-1} and q are taken together
 // before the row's steps (the state before the steps, decayed after the sum), the steps' coupling is the inner products
 // of gdp_gram: step j sees k_j . s + sum_{i<j} d_i (k_i . k_j), and the output is q . s + sum_j d_j (k_j . q).
@@ -961,7 +961,7 @@ void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpSh
 
 void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream) {
-#if BASALT_CUDA_CC < 90
+#if XOLOTL_CUDA_CC < 90
     gdp_scan(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
 #else
     if (rows <= 0) return;
@@ -990,4 +990,4 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     check("gdp_gate_norm");
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

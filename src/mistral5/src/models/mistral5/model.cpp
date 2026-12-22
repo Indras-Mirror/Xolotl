@@ -7,23 +7,23 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/expert_tier.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/loader.hpp"
-#include "basalt/core/mapped_table.hpp"
-#include "basalt/core/ram_load.hpp"
-#include "basalt/core/start_refusal.hpp"
-#include "basalt/core/tier_policy.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/mx_screen.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/log.hpp"
-#include "basalt/model/batch_rows.hpp"
-#include "basalt/model/flag_defaults.hpp"
-#include "basalt/models/vram_reserve.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/program/flag_rules.hpp"
-#include "basalt/spec/draft_vocab.hpp"
+#include "xolotl/core/expert_tier.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/core/loader.hpp"
+#include "xolotl/core/mapped_table.hpp"
+#include "xolotl/core/ram_load.hpp"
+#include "xolotl/core/start_refusal.hpp"
+#include "xolotl/core/tier_policy.hpp"
+#include "xolotl/kernels/elementwise.hpp"
+#include "xolotl/kernels/mx_screen.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/model/batch_rows.hpp"
+#include "xolotl/model/flag_defaults.hpp"
+#include "xolotl/models/vram_reserve.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/program/flag_rules.hpp"
+#include "xolotl/spec/draft_vocab.hpp"
 
 #include <cuda_runtime.h>
 
@@ -31,7 +31,7 @@
 #include <cstdio>
 #include <iterator>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
 constexpr uint64_t kGiB = 1ull << 30;
@@ -105,7 +105,7 @@ bool Mistral5Model::draft_vocab(std::string& err) {
         return false;
     }
     if (ids.empty()) {
-        basalt::log::info("basalt mistral5", "draft head: the whole vocabulary%s%s", note.empty() ? "" : " (the list is ",
+        xolotl::log::info("xolotl mistral5", "draft head: the whole vocabulary%s%s", note.empty() ? "" : " (the list is ",
                           note.empty() ? "" : (note + ")").c_str());
         return true;
     }
@@ -129,7 +129,7 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     }
     dhead_ = {w, n, K};
     dmap_ = map;
-    basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
+    xolotl::log::info("xolotl mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
                       (double) mx8_bytes(n, K) / 1048576.0);
     return true;
 }
@@ -149,7 +149,7 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
     cudaMemcpyAsync(dctx_ids_ + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
     kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
-    basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
+    xolotl::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
     cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
 }
 
@@ -308,7 +308,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         it.off = t->offset;
         it.bytes = t->bytes;
         core::MappedTable embd;
-        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt mistral5", "the token embedding",
+        if (!core::alloc_mapped_or_vram(t->bytes, it, "xolotl mistral5", "the token embedding",
                                         [&](uint64_t b) { return device_buf(b); }, embd, err))
             return fail(err);
         embd_host_ = static_cast<uint16_t*>(embd.host);
@@ -374,7 +374,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             }
             w.abl = {q, L.k, L.s0, L.s1};
         }
-        basalt::log::info("basalt mistral5", "ablation: %s", af.summary.c_str());
+        xolotl::log::info("xolotl mistral5", "ablation: %s", af.summary.c_str());
     }
     // the MTP block: drafts with --spec 2 or more
     if (g.mtp_layers > 0 && req.spec >= 2) {
@@ -391,17 +391,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;
-        if (!basalt::kernels::mx_screen_supported((int) E) ||
-            !(head_screen_ = (uint8_t*) device_buf(basalt::kernels::mx_screen_bytes((int) E, dv))))
-            return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
-        basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
-                          (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+        if (!xolotl::kernels::mx_screen_supported((int) E) ||
+            !(head_screen_ = (uint8_t*) device_buf(xolotl::kernels::mx_screen_bytes((int) E, dv))))
+            return fail("the draft head's 2-bit copy: " + std::to_string(xolotl::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
+        xolotl::log::info("xolotl mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
+                          (double) xolotl::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
+        xolotl::log::info("xolotl mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }
 
@@ -410,10 +410,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    xolotl::core::gpu_mem_info(&free_b, &total_b);
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
-    program::log_vram_reserve("basalt mistral5", reserve);
+    program::log_vram_reserve("xolotl mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
     if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
     slots_ = std::max(1, req.sessions);
@@ -427,7 +427,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const uint64_t need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
                           batch_bytes(g, batch_rows_, want) + kModuleRoom;
     reserve_mib_ = reserve.mib;
-    basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
+    xolotl::log::info("xolotl mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
                       (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
@@ -439,7 +439,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts %.2f GiB on the cards (%lld of %d a layer), "
+    xolotl::log::info("xolotl mistral5", "weights: %.2f GiB on the card, experts %.2f GiB on the cards (%lld of %d a layer), "
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
@@ -459,7 +459,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     const int layers = (int) pack_.experts.size();
     stage_slot_ = slot;
     core::ExpertTierSpec s;
-    s.area = "basalt mistral5";
+    s.area = "xolotl mistral5";
     s.name = "mistral5";
     s.n_layers = layers;
     s.n_expert = g.n_expert;
@@ -498,7 +498,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
         const uint64_t bytes = unit * (g.n_expert + 1);   // one swap spare per layer
         s.peer_prefill_reserve_bytes = core::host_vmm_peer_reserve(req.gpus.cards[1].device, req.peer_reserve_mib * kMiB, bytes, unit);
         if (s.peer_prefill_reserve_bytes)
-            basalt::log::info(s.area.c_str(), "peer headroom for prompt copies: %.1f MiB extra",
+            xolotl::log::info(s.area.c_str(), "peer headroom for prompt copies: %.1f MiB extra",
                               (double) s.peer_prefill_reserve_bytes / kMiB);
     }
     s.expert_cache = req.expert_cache;
@@ -561,7 +561,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
             max_off = std::max(max_off, off);
         }
         prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
-        basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
+        xolotl::log::info("xolotl mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
     (void) req;
@@ -570,7 +570,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
     }
     if (head_screen_) {   // the draft head is on the card now
-        basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
+        xolotl::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
@@ -589,4 +589,4 @@ uint64_t Mistral5Model::prompt_room() const {
     return prompt_reserve_bytes_ > held ? prompt_reserve_bytes_ - held : 0;
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

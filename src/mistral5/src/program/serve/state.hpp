@@ -8,33 +8,33 @@
 #include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
 #include "stay_awake_sync.hpp"
-#include "basalt/core/checkpoint_transfer.hpp"
-#include "basalt/core/conversation_cache.hpp"
-#include "basalt/core/conversation_prefault.hpp"
-#include "basalt/core/conversation_memory.hpp"
-#include "basalt/core/conversation_store.hpp"
-#include "basalt/core/device.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/logit_bias.hpp"
-#include "basalt/core/model_file.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/core/trace_recorder.hpp"
-#include "basalt/kernels/sampler.hpp"
-#include "basalt/log.hpp"
-#include "basalt/model/adapter.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/platform/process.hpp"
-#include "basalt/platform/system.hpp"
-#include "basalt/program/conv_cache.hpp"
-#include "basalt/program/grammar/guard.hpp"
-#include "basalt/program/script_guard.hpp"
-#include "basalt/program/options.hpp"
-#include "basalt/program/ppl_gate.hpp"
-#include "basalt/program/tokenizer.hpp"
-#include "basalt/spec/draft_policy.hpp"
-#include "basalt/spec/suffix_drafter.hpp"
+#include "xolotl/core/checkpoint_transfer.hpp"
+#include "xolotl/core/conversation_cache.hpp"
+#include "xolotl/core/conversation_prefault.hpp"
+#include "xolotl/core/conversation_memory.hpp"
+#include "xolotl/core/conversation_store.hpp"
+#include "xolotl/core/device.hpp"
+#include "xolotl/core/diag.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/core/logit_bias.hpp"
+#include "xolotl/core/model_file.hpp"
+#include "xolotl/core/progress.hpp"
+#include "xolotl/core/trace_recorder.hpp"
+#include "xolotl/kernels/sampler.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/model/adapter.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/memory.hpp"
+#include "xolotl/platform/process.hpp"
+#include "xolotl/platform/system.hpp"
+#include "xolotl/program/conv_cache.hpp"
+#include "xolotl/program/grammar/guard.hpp"
+#include "xolotl/program/script_guard.hpp"
+#include "xolotl/program/options.hpp"
+#include "xolotl/program/ppl_gate.hpp"
+#include "xolotl/program/tokenizer.hpp"
+#include "xolotl/spec/draft_policy.hpp"
+#include "xolotl/spec/suffix_drafter.hpp"
 
 #include <cuda_runtime.h>
 
@@ -64,12 +64,12 @@
 #include <thread>
 #include <vector>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
-namespace cli = basalt::program::cli;
+namespace cli = xolotl::program::cli;
 using Clock = std::chrono::steady_clock;
-using ImgKey = basalt::core::ConversationImageKey;
-using ConvCheckpoint = basalt::core::ConversationCheckpoint;
+using ImgKey = xolotl::core::ConversationImageKey;
+using ConvCheckpoint = xolotl::core::ConversationCheckpoint;
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
@@ -88,13 +88,13 @@ struct SlotWin;
 // a streaming state's residency map).
 inline constexpr int kVramStallMib = 256;
 inline constexpr int kVramFloorMib = 128;
-inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
+inline int vram_floor_mib() { return xolotl::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
 
 // At namespace scope, not nested in Runtime::BSlot: a nested type's default member initialisers are not
 // usable until the outermost class is complete, and is_constructible_v<DecodeTiming> — the constraint
 // behind std::optional::emplace() — read before that returns false and keeps it.
 struct DecodeTiming {
-    basalt::core::DecodeHostTiming::AdaptStats adapt0;
+    xolotl::core::DecodeHostTiming::AdaptStats adapt0;
     int64_t rows{}, first_tokens{};
     double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
 };
@@ -104,28 +104,28 @@ struct DecodeTiming {
 struct StayAwakeSyncSteps {
     bool& enabled_flag;
     bool& asleep_flag;
-    basalt::platform::StayAwake& guard;
+    xolotl::platform::StayAwake& guard;
     bool enabled() const { return enabled_flag; }
     bool asleep() const { return asleep_flag; }
     void write_asleep(bool next) { asleep_flag = next; }
     bool held() const { return static_cast<bool>(guard); }
     void release() { guard.release(); }
     bool acquire() {
-        guard = basalt::platform::StayAwake::acquire("Basalt serving on integrated GPU");
+        guard = xolotl::platform::StayAwake::acquire("Xolotl serving on integrated GPU");
         return static_cast<bool>(guard);
     }
-    void granted() { basalt::log::info("basalt serve", "keeping the system and display awake while serving"); }
-    void refused() { basalt::log::warn("basalt serve", "stay-awake request refused: display sleep may stall serving"); }
+    void granted() { xolotl::log::info("xolotl serve", "keeping the system and display awake while serving"); }
+    void refused() { xolotl::log::warn("xolotl serve", "stay-awake request refused: display sleep may stall serving"); }
 };
 
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
 class Runtime {
 public:
-    Runtime(basalt::program::CommonOptions& options, basalt::core::ModelFile& file, std::string& error, const int64_t& vocab,
-            std::optional<basalt::program::grammar::PackVocab>& vocab_tables)
+    Runtime(xolotl::program::CommonOptions& options, xolotl::core::ModelFile& file, std::string& error, const int64_t& vocab,
+            std::optional<xolotl::program::grammar::PackVocab>& vocab_tables)
         : o(options), model_file(file), err(error), n_vocab(vocab), grammar_vocab(vocab_tables) {
-        gaps.configure(basalt::core::diagnostics().gap_warnings, basalt::core::diagnostics().gap_warnings_bar_ms,
-                        basalt::core::diagnostics().gap_warnings_all);
+        gaps.configure(xolotl::core::diagnostics().gap_warnings, xolotl::core::diagnostics().gap_warnings_bar_ms,
+                        xolotl::core::diagnostics().gap_warnings_all);
     }
     // the stdin reader thread and split-pipeline worker use this object's state: they end before the object does
     virtual ~Runtime();
@@ -143,8 +143,8 @@ public:
     virtual void print_info() = 0;   // the INFO line
     virtual void at_exit() {}
     /// The pack's tokenizer rule, set before the input starts.
-    basalt::model::ModelAdapter::PreTokenizer pre_{};
-    std::vector<basalt::model::ModelAdapter::PreTokenizer> pres_;   // the ones the pack's tokenizer.json may name
+    xolotl::model::ModelAdapter::PreTokenizer pre_{};
+    std::vector<xolotl::model::ModelAdapter::PreTokenizer> pres_;   // the ones the pack's tokenizer.json may name
     static constexpr int kPenaltyWindowCap = 4096;
     // ---- what a model answers: one call per batch window at most, the rest per command or per request
     virtual bool next_batch_window() = 0;
@@ -157,11 +157,11 @@ public:
     /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check
     /// that decided and the host RAM available at that instant.
-    bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
+    bool capture_admit(uint64_t need, uint64_t floor, xolotl::core::Admission* verdict = nullptr);
     /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
     /// `verdict` gets the check that decided, as capture_admit's.
-    bool capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
+    bool capture_admit_shedding(uint64_t need, uint64_t floor, xolotl::core::Admission* verdict = nullptr);
     uint64_t untiered_park_floor() const;
     size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
     size_t park_prefault_segments(int64_t positions);
@@ -177,7 +177,7 @@ public:
     int next_idle_line(int ms);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
-    void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
+    void refuse_parking(const xolotl::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
     /// A capture was admitted: an episode of refusals ends, with one summary line.
     void parking_admitted();
     /// capture_admit, then refuse_parking or parking_admitted by its verdict. With `shed`, a refusal by physical RAM
@@ -214,7 +214,7 @@ public:
     /// K/V left in its files).  When RAM refuses it while the RAM tier holds conversations, those leave for the disk
     /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the
     /// writer.  The disk tier's index may change.  `verdict` gets the last check, as capture_admit's.
-    bool admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
+    bool admit_streamed(uint64_t need, uint64_t floor, xolotl::core::Admission* verdict = nullptr);
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
     /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
@@ -307,12 +307,12 @@ public:
                                                 ///< trace_reply on the command thread clears it)
     std::atomic<int64_t> trace_gap_ms_at_{INT64_MIN};   ///< the last gap dump's steady ms: the once-a-minute limit
                                                         ///< (compare_exchange by any thread that runs rounds)
-    basalt::program::CommonOptions& o;
-    basalt::core::ModelFile& model_file;
+    xolotl::program::CommonOptions& o;
+    xolotl::core::ModelFile& model_file;
     std::string& err;
     const int64_t& n_vocab;
-    std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;
-    std::shared_ptr<const basalt::program::ScriptVocab> script_vocab;
+    std::optional<xolotl::program::grammar::PackVocab>& grammar_vocab;
+    std::shared_ptr<const xolotl::program::ScriptVocab> script_vocab;
     // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens it
     // has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the saved
     // points; every one of them is a prefix of `live` (the loop drops the rest), so they form a chain - the radix
@@ -326,14 +326,14 @@ public:
     bool live_ok{};
     std::vector<ConvCheckpoint> checks{};
     /// The checkpoint save in flight (see ckd_finish).  Declared after `checks`: its wait runs before their bytes are freed.
-    basalt::core::CheckpointDeferral ckd{};
+    xolotl::core::CheckpointDeferral ckd{};
     /// A model split across two cards: the second card's part of that save, on its device.
-    basalt::core::CheckpointDeferral ckd_peer{};
+    xolotl::core::CheckpointDeferral ckd_peer{};
     int ckd_peer_dev = -1;
     /// Cards after the second: one spare each, so their part of a save does not wait on the copy. Six is the rest of an
     /// 8-card split.
     static constexpr int kFurtherCkpt = 6;
-    basalt::core::CheckpointDeferral ckd_further[kFurtherCkpt]{};
+    xolotl::core::CheckpointDeferral ckd_further[kFurtherCkpt]{};
     int ckd_further_dev[kFurtherCkpt] = {};
     int ckd_further_n = 0;
     /// A checkpoint of `to` tokens already in the chain is used again (and keeps the higher `source`): true.
@@ -343,7 +343,7 @@ public:
     void keep_check(ConvCheckpoint&& c);
     /// Session `s`'s running state at `to` (the conversation `ids[0..to)`, its pictures `imgs`) into `c`: snapshotted on
     /// the device now, it moves to the host while the work goes on (ckd).
-    bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
+    bool capture_check(xolotl::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
                        std::vector<ImgKey> imgs, ConvCheckpoint& c);
     /// The session's running state was refused (a model that keeps no checkpoint, or none at that position) by the last
     /// capture_check or conversation capture: the caller goes on without that checkpoint or parked copy instead of
@@ -364,10 +364,10 @@ public:
     uint64_t check_bytes{};
     uint64_t check_clock{};
     bool cvec_cached{};
-    std::optional<basalt::core::ConversationCache> conversations;
+    std::optional<xolotl::core::ConversationCache> conversations;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
-    std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
-    std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
+    std::shared_ptr<xolotl::core::ConversationPrefault> park_prefault_;
+    std::atomic<std::shared_ptr<xolotl::core::ConversationPrefault>> park_prefault_job_;
     std::thread park_prefault_worker_;
     std::atomic<uint64_t> park_prefault_wake_{0};
     std::atomic<bool> park_prefault_stop_{false}, park_prefault_disabled_{false};
@@ -382,13 +382,13 @@ public:
     void wake_park_prefault();
     void run_park_prefault();
     void release_park_heap();
-    basalt::core::RefusalEpisodes parking_refusals;
+    xolotl::core::RefusalEpisodes parking_refusals;
     // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
     // refused= stays the total; these name which gate turned the capture away
-    basalt::core::ParkFigures park_figures;
+    xolotl::core::ParkFigures park_figures;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
-    basalt::core::ConversationStore disk{};
+    xolotl::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
     // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
     int64_t disk_min_floor() const {
@@ -409,7 +409,7 @@ public:
     // says so
     std::string ckpt_why{};
     // GENT: the request text arrives as bytes and the reader thread turns it into ids, from the pack's tokenizer tables
-    basalt::program::Tokenizer text_tokenizer{};
+    xolotl::program::Tokenizer text_tokenizer{};
     std::string text_tokenizer_note{};
     /// The raw bytes an ordinary token stands for; empty for special/control tokens or when the tokenizer is unavailable.
     std::string_view token_bytes(int32_t id) const {
@@ -496,18 +496,18 @@ public:
         std::vector<ImgKey> partial_imgs;
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there
-        std::unique_ptr<basalt::program::grammar::Guard> guard;
+        std::unique_ptr<xolotl::program::grammar::Guard> guard;
         int64_t grammar_resamples = 0;
-        basalt::program::ScriptGuard script_guard{};
+        xolotl::program::ScriptGuard script_guard{};
         std::vector<float> bias;
         int lp_top = -1;   ///< the request's logprobs=K: a BP line ahead of the BT line for every kept pick (-1: off)
         // the drafter's side of the slot: the drafts its session left for the slot's next window and their chances, its
         // prompt-lookup history and last proposal
-        int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
-        float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
+        int32_t dr[xolotl::spec::DraftPolicy::kMaxT] = {};
+        float dprob[xolotl::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
-        std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
-        int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
+        std::unique_ptr<xolotl::spec::SuffixDrafter> sfx;
+        int32_t sbuf[xolotl::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
@@ -532,7 +532,7 @@ public:
         // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
         // backs it again.
         bool swapped = false;
-        std::vector<basalt::core::ConversationKv> swap;
+        std::vector<xolotl::core::ConversationKv> swap;
         std::vector<uint8_t> swap_state;
     };
     std::vector<BSlot> bs{};
@@ -540,7 +540,7 @@ public:
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
-    virtual basalt::model::ModelSession& slot_session(int b) = 0;
+    virtual xolotl::model::ModelSession& slot_session(int b) = 0;
     /// Slot `b`'s running state at its position, as its conversation's turn checkpoint (a prompt it read in its windows):
     /// the slot keeps it, its shortest one and its turn end before it, as an admission leaves them
     /// (select_slot_checkpoints).
@@ -562,13 +562,13 @@ public:
     };
     std::unique_ptr<SplitPipe, SplitPipeDeleter> split_pipe_{};
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
-    std::optional<basalt::spec::DraftPolicy> bpolicy{};
+    std::optional<xolotl::spec::DraftPolicy> bpolicy{};
     int64_t gp_rounds_ = 0;
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
     int64_t dc_rounds_ = 0;
     DraftCost dcost{};       ///< a round's draft rows priced from the windows' calibrated cost model
-    std::vector<basalt::kernels::SamplerParams> slot_sampling{};
+    std::vector<xolotl::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
@@ -587,7 +587,7 @@ public:
     void release_unheld_slots();
     /// The decode expert cache hit rate line of a request's summary.
     static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
-    static void log_grammar_counts(const basalt::program::grammar::Guard& g, int64_t resamples);
+    static void log_grammar_counts(const xolotl::program::grammar::Guard& g, int64_t resamples);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
     // no request works there) keeps its KV in VRAM until the work beside it has run kParkAfterBusy seconds: the
     // expert-cache slots its cells hold have then cost that work about what moving it out and back costs, both
@@ -648,10 +648,10 @@ public:
     /// GPU state in host memory (sleep_order.hpp), so the idle engine starts nothing that calls the GPU.
     bool asleep{};
     bool stay_awake_enabled{};
-    basalt::platform::StayAwake stay_awake{};
+    xolotl::platform::StayAwake stay_awake{};
     void init_stay_awake() {
-        stay_awake_enabled = basalt::core::current_device_integrated() && basalt::platform::gpu_memory_pages() &&
-                             basalt::platform::StayAwake::supported();
+        stay_awake_enabled = xolotl::core::current_device_integrated() && xolotl::platform::gpu_memory_pages() &&
+                             xolotl::platform::StayAwake::supported();
         sync_stay_awake();
     }
     // the decisions live in stay_awake_sync.hpp over the steps above, so they can be tested without an engine
@@ -677,8 +677,8 @@ public:
     // two do not fit side by side; copy_from_slot restores from it
     struct SlotHeld {
         int b = -1;
-        std::vector<basalt::core::ConversationCheckpoint> ck;
-        std::vector<std::vector<basalt::core::ConversationKv>> kv;
+        std::vector<xolotl::core::ConversationCheckpoint> ck;
+        std::vector<std::vector<xolotl::core::ConversationKv>> kv;
     };
     SlotHeld slot_held{};
     std::vector<ImgKey> imgs_below(const std::vector<ImgKey>& all, int64_t L);
@@ -694,4 +694,4 @@ public:
     bool try_next_line(std::string& out);
 };
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

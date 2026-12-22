@@ -1,13 +1,13 @@
-// src/kernels/cuda/route_tail_skip.cu - see basalt/kernels/route_lossy.hpp.
-#include "basalt/kernels/route_lossy.hpp"
+// src/kernels/cuda/route_tail_skip.cu - see xolotl/kernels/route_lossy.hpp.
+#include "xolotl/kernels/route_lossy.hpp"
 
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdlib>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // One block, one thread per window entry.
@@ -47,9 +47,9 @@ void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int
                                                                                n_expert, counts);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "route_tail_skip: %s", cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "route_tail_skip: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

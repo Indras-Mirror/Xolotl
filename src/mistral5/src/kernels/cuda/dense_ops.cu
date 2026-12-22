@@ -1,11 +1,11 @@
-// src/kernels/cuda/dense_ops.cu - see include/basalt/kernels/dense_ops.hpp.
-#include "basalt/kernels/dense_ops.hpp"
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/kv_cells.cuh"
-#include "basalt/kernels/kv_fp4.cuh"
-#include "basalt/kernels/pdl.hpp"
+// src/kernels/cuda/dense_ops.cu - see include/xolotl/kernels/dense_ops.hpp.
+#include "xolotl/kernels/dense_ops.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/kv_cells.cuh"
+#include "xolotl/kernels/kv_fp4.cuh"
+#include "xolotl/kernels/pdl.hpp"
 #define GGML_COMMON_DECL_CUDA
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 #include "philox.cuh"
 
 #include <cooperative_groups.h>
@@ -30,7 +30,7 @@
 #include "dense_ops_candidates.cuh"
 #include "dense_ops_attn_gate.cuh"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 void rms_norm_rows(const float* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream,
                    int64_t ld_out) {
@@ -99,7 +99,7 @@ void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64
 
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
     if (T <= 0) return;
-    if (K % 8 != 0) { basalt::log::error("basalt", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
+    if (K % 8 != 0) { xolotl::log::error("xolotl", "bf16_rows_dot: K %lld", (long long) K); std::exit(1); }
     if (tiles && N <= 64 && K >= 1024 && K % RT_KC == 0) {   // few outputs over a long K: a warp per 8 outputs, x staged once
         bf16_rows_dot_tiles_kernel<<<dim3((unsigned) ((T + RD_T - 1) / RD_T), (unsigned) ((N + 8 * RT_W - 1) / (8 * RT_W))), 32 * RT_W, 0,
                                      (cudaStream_t) stream>>>(x, w, y, T, N, K);
@@ -113,7 +113,7 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
 
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
     if (T <= 0) return;
-    if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
+    if (K % FD_K != 0) { xolotl::log::error("xolotl", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
     if (K % 32 == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
         if (T < 1024) {
             f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6>
@@ -135,9 +135,9 @@ void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
-        basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
+        xolotl::log::error("xolotl", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
@@ -145,7 +145,7 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
     else gdn_gating_proj_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
 #else
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD) != 0) {
-        basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
+        xolotl::log::error("xolotl", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT));
@@ -158,9 +158,9 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
     const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
-        basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
+        xolotl::log::error("xolotl", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
@@ -168,7 +168,7 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
     else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
 #else
     if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD) != 0) {
-        basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
+        xolotl::log::error("xolotl", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT));
@@ -178,12 +178,12 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
     check("gdn_gating_proj");
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels
 
 #include "dense_ops_attn_prep_entry.cuh"
 #include "dense_ops_candidates_entry.cuh"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream) {
     const int64_t n = T * n_head * HD;
@@ -195,7 +195,7 @@ void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, in
 void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream) {
     if (T <= 0) return;
     if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_e4m3: %d heads", n_head);
+        xolotl::log::error("xolotl", "attn_gate_e4m3: %d heads", n_head);
         std::abort();
     }
     attn_gate_token_kernel<float><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(attn, q_full, n_head, codes, scales);
@@ -205,7 +205,7 @@ void attn_gate_e4m3(const uint16_t* attn, const uint16_t* q_full, int64_t T, int
                     void* stream) {
     if (T <= 0) return;
     if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_e4m3: %d heads", n_head);
+        xolotl::log::error("xolotl", "attn_gate_e4m3: %d heads", n_head);
         std::abort();
     }
     attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
@@ -215,7 +215,7 @@ void attn_gate_e4m3(const uint16_t* attn, const uint16_t* q_full, int64_t T, int
 void attn_gate_e4m3(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream) {
     if (T <= 0) return;
     if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_e4m3: %d heads", n_head);
+        xolotl::log::error("xolotl", "attn_gate_e4m3: %d heads", n_head);
         std::abort();
     }
     attn_gate_token_kernel<__nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
@@ -226,7 +226,7 @@ void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int
                     void* stream) {
     if (T <= 0) return;
     if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_bf16: %d heads", n_head);
+        xolotl::log::error("xolotl", "attn_gate_bf16: %d heads", n_head);
         std::abort();
     }
     attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
@@ -238,7 +238,7 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
                     void* stream) {
     if (T <= 0) return;
     if (n_head * HD > 256 * 4 * 8) {
-        basalt::log::error("basalt", "attn_gate_bf16: %d heads", n_head);
+        xolotl::log::error("xolotl", "attn_gate_bf16: %d heads", n_head);
         std::abort();
     }
     attn_gate_token_kernel<__nv_bfloat16, float, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
@@ -267,4 +267,4 @@ void dequant_q8_1_rows(const void* xq, float* out, int64_t n, void* stream) {
 }
 
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

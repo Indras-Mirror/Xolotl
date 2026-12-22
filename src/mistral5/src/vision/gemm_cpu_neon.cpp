@@ -8,7 +8,7 @@
 
 #include "cpu_pool.hpp"
 
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::vision {
+namespace xolotl::vision {
 
 namespace {
 
@@ -151,4 +151,4 @@ void gemm_f32w(const float* X, const float* W, float* Y, int M, int N, int K, in
     });
 }
 
-}  // namespace basalt::vision
+}  // namespace xolotl::vision

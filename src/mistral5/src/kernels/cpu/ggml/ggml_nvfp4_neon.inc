@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// NVFP4 row . Q8_0 row on NEON with the dot product: Basalt's own, the Arm64 counterpart of the NVFP4 kernel in
+// NVFP4 row . Q8_0 row on NEON with the dot product: Xolotl's own, the Arm64 counterpart of the NVFP4 kernel in
 // ggml_cpu_dots.c.  Included by ggml_cpu_dots_neon.c.
 
 // UE4M3 scale as ggml decodes it (half the value, kvalues_fp4 being doubled; 0x7F as 0; bit 7 ignored), built from

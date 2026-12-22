@@ -1,5 +1,5 @@
 // src/kernels/cuda/window_gemm.cuh - the decode window products' kernel for NVFP4, BF16 and Q8 matrices (see
-// include/basalt/kernels/window_gemm.hpp; FP8 runs window_gemm_sliced.cuh).  No kernel is instantiated here.
+// include/xolotl/kernels/window_gemm.hpp; FP8 runs window_gemm_sliced.cuh).  No kernel is instantiated here.
 //
 // A work item is RS rows of each of NM matrices (NM 2: a SwiGLU pair, gate rows in the first warps, up rows in the
 // others) over one slice of K; a warp owns 16 MW rows.  The grid is at most one wave of blocks, each taking items
@@ -16,9 +16,9 @@
 // see THIRD_PARTY_LICENSES): weights staged before the PDL wait, dependents started once the weights are read.
 #pragma once
 
-#include "basalt/kernels/narrow_bf16.cuh"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/window_gemm.hpp"
+#include "xolotl/kernels/narrow_bf16.cuh"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/kernels/window_gemm.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -26,7 +26,7 @@
 
 #include <type_traits>
 
-namespace basalt::kernels::wgemm::detail {
+namespace xolotl::kernels::wgemm::detail {
 
 // a tensor map's bytes as a kernel argument (the descriptor type's own alignment is not representable on every host
 // compiler: the argument carries the bytes at the boundary the hardware needs)
@@ -531,4 +531,4 @@ struct Kernel {
     const void* entry() const { return fn_tm ? (const void*) fn_tm : (const void*) fn; }
 };
 
-}  // namespace basalt::kernels::wgemm::detail
+}  // namespace xolotl::kernels::wgemm::detail

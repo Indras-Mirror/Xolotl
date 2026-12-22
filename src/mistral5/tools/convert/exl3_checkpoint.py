@@ -1,4 +1,4 @@
-"""The language model of a .basalt pack read from an EXL3 checkpoint (ExLlamaV3's safetensors, as in the
+"""The language model of a .xolotl pack read from an EXL3 checkpoint (ExLlamaV3's safetensors, as in the
 Qwen3.8-Flash-Next-exl3 and Qwen4-35B-A3B-exl3 repositories on Hugging Face), for tools/convert/convert.py --exl3.
 The format is in exl3.py.
 

@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 struct AblFile {
     struct Layer {
@@ -27,4 +27,4 @@ struct Abl {
     float s0 = 0, s1 = 0;
 };
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

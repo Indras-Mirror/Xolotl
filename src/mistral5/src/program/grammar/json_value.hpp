@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 struct Member;
 
@@ -327,4 +327,4 @@ private:
     }
 };
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

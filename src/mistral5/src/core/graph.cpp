@@ -1,13 +1,13 @@
 // src/core/graph.cpp - the GraphRegistry implementation.
-#include "basalt/core/graph.hpp"
-#include "basalt/core/window_clock.hpp"
+#include "xolotl/core/graph.hpp"
+#include "xolotl/core/window_clock.hpp"
 
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include <chrono>
 #include <cstdio>
 
-namespace basalt::core {
+namespace xolotl::core {
 namespace {
 
 /// Fills `err` from the CUDA runtime, naming the call that failed.  A bare "invalid argument" with no call
@@ -103,7 +103,7 @@ bool CapturedGraph::wait_ms(int timeout_ms) const {
         if (q == cudaSuccess) return true;
         if (q != cudaErrorNotReady) return false;   // a real error, not "not finished"
         if (std::chrono::steady_clock::now() >= deadline) return false;
-        for (int i = 0; i < 64; ++i) basalt::platform::cpu_relax();
+        for (int i = 0; i < 64; ++i) xolotl::platform::cpu_relax();
     }
 }
 
@@ -149,4 +149,4 @@ bool GraphRegistry::launch(LayerType type, int n_tokens, int timeout_ms, std::st
     return true;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

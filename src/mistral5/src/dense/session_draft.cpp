@@ -2,7 +2,7 @@
 // batch's.
 #include "session_internal.hpp"
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 // The drafter's chain after `anchor` (the token at `pos`): step 0 pairs main's last normed row (cell pos - 1) with
 // the anchor, each later step its own output with the draft before it; all on the stream, read by draft_end.
@@ -298,4 +298,4 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
     return {};
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

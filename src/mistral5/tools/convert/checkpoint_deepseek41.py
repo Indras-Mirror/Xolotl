@@ -581,7 +581,7 @@ def build(a, Job, source_record) -> None:
             job.chunks("vision/mmproj", mmproj.chunks())
             sizes = {e[0]: e[2] for e in w.entries}
             meta = {
-                "format": "basalt", "version": 2, "name": name,
+                "format": "xolotl", "version": 2, "name": name,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": c.ck.records,
                 "gguf_kv": kv,

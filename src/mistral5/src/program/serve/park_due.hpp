@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 /// Seconds until the earliest entry of `idle` (idle-since seconds on the busy clock, as `idle_slots` returns them,
 /// oldest first) has been idle for `grace` seconds; <0 when the list is empty, so nothing is waiting to ripen; and 0
@@ -27,4 +27,4 @@ inline double park_due_after(const std::vector<std::pair<double, int>>& idle, do
 /// latency, so the loop wakes at the ripening rather than a whole timeout after it.
 inline int park_wait_ms_for(double due) { return due <= 0.0 ? 0 : (int) (due * 1000.0) + 50; }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

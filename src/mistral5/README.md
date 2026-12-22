@@ -1,6 +1,6 @@
 # xolotl-mistral: Xolotl's Mistral 5 Nano engine
 
-Runs NemoChonk-Nano-95B-A7B (Mistral 5 Nano) from one `.basalt` pack: our XQ-EXL3 mixes and the original MXFP4 experts, with MTP
+Runs NemoChonk-Nano-95B-A7B (Mistral 5 Nano) from one `.xolotl` pack: our XQ-EXL3 mixes and the original MXFP4 experts, with MTP
 drafting, vision, run-time ablation and up to 1M context. The main card is an RTX 40 series (`sm_89`); older cards
 (RTX 30, `sm_86` / `sm_80`) can help by holding experts. RTX 30 as the main card, the Flash-422B model and Mistral's own safetensors: use
 [`src/mistral5_hf`](../mistral5_hf/README.md).
@@ -31,7 +31,7 @@ an RTX 30 card.
 ## Run
 
 ```sh
-src/mistral5/bin/xolotl-mistral serve PACK.basalt --port 8160 --max-context 524288 --kv int8 --vision dynamic
+src/mistral5/bin/xolotl-mistral serve PACK.xolotl --port 8160 --max-context 524288 --kv int8 --vision dynamic
 ```
 
 - `--gpu 0,1 --gpu-mode peer`: a second card holds experts. Where RAM has room, prompts read those experts from a RAM copy instead of
@@ -55,6 +55,5 @@ CPU's and the prompt path's arithmetic against a double-precision reference.
 
 Built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) at `349ca9f799`, the RTX 40 fork of
 [Basalt](https://github.com/jesdga95/basalt) (MIT; [LICENSE](LICENSE), [third-party licences](THIRD_PARTY_LICENSES)). Only what the Mistral 5
-model needs is here. Internal names (the `basalt` namespace, CMake targets, the pack format) are kept so upstream fixes stay easy to take
-over. Xolotl added: per-expert mixes of EXL3 and MXFP4 on the card, a second card and the CPU, the trellis-to-MXFP8 prompt path, run-time
+model needs is here. Names are Xolotl's; packs written by Basalt's own converter still open. Xolotl added: per-expert mixes of EXL3 and MXFP4 on the card, a second card and the CPU, the trellis-to-MXFP8 prompt path, run-time
 ablation, and the RAM copy of a second card's experts.

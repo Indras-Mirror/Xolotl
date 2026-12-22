@@ -2,11 +2,11 @@
 // codeword decode, the trellis tile and window helpers, and the 128-point Hadamard transform.
 // The trellis layout, the mul1 codebook and the tile order are ExLlamaV3's (exllamav3_ext/quant, commit
 // bd1f519172406a9560bd5c90e61000691bb69a07; MIT, Copyright (c) 2025 Turboderp, see THIRD_PARTY_LICENSES).  The
-// kernels are Basalt's own.
+// kernels are Xolotl's own.
 #pragma once
 
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/log.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -14,12 +14,12 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
 constexpr int kHad = cpu::kExl3Had;
@@ -253,4 +253,4 @@ __device__ __forceinline__ float fwht128(float v, float* sm, int i) {
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

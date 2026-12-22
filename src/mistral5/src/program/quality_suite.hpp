@@ -1,5 +1,5 @@
-// src/program/quality_suite.hpp - safetensors BF16 reference reader, Basalt score_top row parser,
-// per-row KLD / top-1 / dp / PPL computation, and conversation-level bootstrap for basalt-bench --quality.
+// src/program/quality_suite.hpp - safetensors BF16 reference reader, Xolotl score_top row parser,
+// per-row KLD / top-1 / dp / PPL computation, and conversation-level bootstrap for xolotl-bench --quality.
 #pragma once
 
 #include <cstdint>
@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::program::quality {
+namespace xolotl::program::quality {
 
 enum class RoleFilter { Assistant, Other, All };
 
@@ -32,14 +32,14 @@ struct Reference {
 /// Loads a quality-suite .safetensors reference from `path` (supports I64/I32/U8/F32/F16 dtypes).
 bool load_reference(const std::string& path, Reference& ref, std::string& err);
 
-/// Selects conversation indices to run, matching tools/quality_suite/common.py:smoke_convs and basalt_score.py.
+/// Selects conversation indices to run, matching tools/quality_suite/common.py:smoke_convs and xolotl_score.py.
 /// `skipped` receives the count of conversations excluded because their length exceeds `max_context`.
 std::vector<int64_t> select_conversations(const Reference& ref, bool smoke, int64_t max_context, int64_t& skipped);
 
 /// First relative position (i - conv_off[conv_idx]) with a stored reference row matching `role`, or -1 if none.
 int64_t first_scored_pos(const Reference& ref, int64_t conv_idx, RoleFilter role);
 
-/// One parsed line from Basalt `--ppl-out` (`pos target lp_target lse id:lp ...`).
+/// One parsed line from Xolotl `--ppl-out` (`pos target lp_target lse id:lp ...`).
 struct ParsedRow {
     int64_t pos = 0;
     int32_t target = 0;
@@ -50,9 +50,9 @@ struct ParsedRow {
 };
 
 /// Parses text rows from one conversation chunk written by `GEN 1 score=0 score_top=K`.
-bool parse_basalt_rows(const char* data, size_t len, std::vector<ParsedRow>& out, std::string& err);
+bool parse_xolotl_rows(const char* data, size_t len, std::vector<ParsedRow>& out, std::string& err);
 
-/// Per-row metrics for one reference row aligned with a Basalt output row.
+/// Per-row metrics for one reference row aligned with a Xolotl output row.
 struct ScoredRow {
     int64_t conv = 0;
     uint8_t role = 0;
@@ -123,4 +123,4 @@ struct Summary {
 bool summarize(const std::vector<ScoredRow>& scored, RoleFilter role, int boot, uint64_t seed,
                Summary& out, std::string& err);
 
-}  // namespace basalt::program::quality
+}  // namespace xolotl::program::quality

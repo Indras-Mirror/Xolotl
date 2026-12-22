@@ -1,4 +1,4 @@
-// src/program/bench_nvml.hpp - the NVML reader and the host hardware figures basalt-bench records.
+// src/program/bench_nvml.hpp - the NVML reader and the host hardware figures xolotl-bench records.
 #pragma once
 
 #include "bench_common.hpp"
@@ -21,7 +21,7 @@ public:
     };
 
     bool open() {
-        lib_ = basalt::platform::DynLib::open_nvml();
+        lib_ = xolotl::platform::DynLib::open_nvml();
         if (!lib_) return false;
         init_ = lib_.sym<int (*)()>("nvmlInit_v2");
         shut_ = lib_.sym<int (*)()>("nvmlShutdown");
@@ -95,7 +95,7 @@ private:
         if (maxwid_ && maxwid_(h, &c) == 0) s.pcie_width = (int) c;
         return s;
     }
-    basalt::platform::DynLib lib_;
+    xolotl::platform::DynLib lib_;
     bool ok_ = false;
     std::vector<void*> dev_;
     int (*enf_)(void*, unsigned*) = nullptr;
@@ -125,15 +125,15 @@ struct Hardware {
     std::vector<std::string> integrated;               // normalized PCI bus ids of integrated GPUs
 
     bool is_integrated(const std::string& bus_id) const {
-        const std::string k = basalt::program::normalize_bus_id(bus_id);
+        const std::string k = xolotl::program::normalize_bus_id(bus_id);
         return !k.empty() && std::find(integrated.begin(), integrated.end(), k) != integrated.end();
     }
 };
 
 inline double h2d_of(const Hardware& h, const std::string& bus_id) {
-    const std::string k = basalt::program::normalize_bus_id(bus_id);
+    const std::string k = xolotl::program::normalize_bus_id(bus_id);
     for (const auto& x : h.h2d)
-        if (basalt::program::normalize_bus_id(x.first) == k) return x.second;
+        if (xolotl::program::normalize_bus_id(x.first) == k) return x.second;
     return 0;
 }
 

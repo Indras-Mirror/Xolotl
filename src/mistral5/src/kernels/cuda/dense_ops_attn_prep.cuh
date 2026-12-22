@@ -4,11 +4,11 @@
 
 #include "dense_ops_common.cuh"
 
-#include "basalt/kernels/dense_ops.hpp"
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/kv_cells.cuh"
-#include "basalt/kernels/kv_fp4.cuh"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/dense_ops.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/kv_cells.cuh"
+#include "xolotl/kernels/kv_fp4.cuh"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
@@ -195,4 +195,4 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

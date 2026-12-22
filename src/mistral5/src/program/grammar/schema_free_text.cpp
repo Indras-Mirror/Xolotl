@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 namespace {
 
 std::string hex_escape(unsigned char c) {
@@ -215,4 +215,4 @@ std::string free_text_rule(SchemaConverter& c, const std::string& text_end, cons
     return add_free_text_any(c, tags, strict ? "free-text-s-" : "free-text-x-", no_end, reserve_object, text_end);
 }
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

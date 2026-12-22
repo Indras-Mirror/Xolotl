@@ -1,10 +1,10 @@
 // src/core/conversation_store_load.cpp - reading a conversation back from the store: checked files, K/V reads left in their files, load.
-#include "basalt/core/conversation_store.hpp"
+#include "xolotl/core/conversation_store.hpp"
 #include "conversation_store_format.hpp"
 
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/system.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +17,7 @@
 #include <new>
 
 
-namespace basalt::core {
+namespace xolotl::core {
 
 namespace {
 
@@ -70,7 +70,7 @@ public:
             if (end == Read::kFault) store_.drop_read(name_, entry_id_, part, error);
             return false;
         }
-        for (const auto& f : opened_) basalt::platform::touch_file(store_.dir_ + "/" + f.name);
+        for (const auto& f : opened_) xolotl::platform::touch_file(store_.dir_ + "/" + f.name);
         std::lock_guard<std::mutex> lk(store_.mu_);
         store_.stats_.read_bytes += got;
         return true;
@@ -139,7 +139,7 @@ void ConversationStore::drop_read(const std::string& name, uint64_t entry_id, co
     if (!part.empty()) error += " (" + part + ")";
     std::lock_guard<std::mutex> lk(mu_);
     if (!part.empty()) {
-        basalt::platform::remove_file(dir_ + "/" + part);
+        xolotl::platform::remove_file(dir_ + "/" + part);
         parts_.erase(part);
     }
     bool dropped_self = false;
@@ -290,7 +290,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         f.rf = std::make_unique<ReadFd>(path);
         uint64_t file_bytes = 0;
         std::string why;
-        const bool ok = f.rf->fd >= 0 && basalt::platform::file_size(path, file_bytes) &&
+        const bool ok = f.rf->fd >= 0 && xolotl::platform::file_size(path, file_bytes) &&
                         read_index(f.rf->fd, file_bytes, f.h, f.tab, f.hashes, why) && f.h.identity == identity_ &&
                         f.h.file_kind == kind && f.h.key == key;
         opened.push_back(std::move(f));
@@ -541,15 +541,15 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     } else {
         for (auto& f : opened) {
             f.rf->close();
-            basalt::platform::touch_file(dir_ + "/" + f.name);
+            xolotl::platform::touch_file(dir_ + "/" + f.name);
         }
     }
     std::lock_guard<std::mutex> lk(mu_);
-    if (Entry* e = find_entry_locked(m)) e->mtime = basalt::platform::file_time_now();   // touched above
+    if (Entry* e = find_entry_locked(m)) e->mtime = xolotl::platform::file_time_now();   // touched above
     ++stats_.restored;
     if (kv_read && *kv_read) ++stats_.kv_in_files;   // its K/V came to no image: a ConversationKvRead hands it over
     stats_.read_bytes += read;
     return true;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

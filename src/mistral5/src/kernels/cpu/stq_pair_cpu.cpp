@@ -1,5 +1,5 @@
 // src/kernels/cpu/stq_pair_cpu.cpp - the STQ-Trellis (PAIR1) reference: the pair codebook, the tile codewords, the
-// reference dequantizer and the scalar rows.  See include/basalt/kernels/cpu/exl3_cpu.hpp for the format; the AVX2 and
+// reference dequantizer and the scalar rows.  See include/xolotl/kernels/cpu/exl3_cpu.hpp for the format; the AVX2 and
 // AVX-512 kernels are in stq_pair_avx2.cpp and stq_pair_avx512.cpp and compute the same floats.
 //
 // PAIR1 is EXL3's trellis with a pair codebook: one codeword (the odd weight's 16-bit window) decodes to two fp16
@@ -8,19 +8,19 @@
 // (|qi| <= 16384) with a scale d[b] = amax / 16384 per 128-value block.  Every ISA (scalar, AVX2, AVX2-VNNI, AVX-512)
 // accumulates the same 4-quarter int32 sums (8 products/lane, strictly overflow-free) and reduces them in identical
 // order before fma(s, d[b] / 4096, acc), making all CPU ISAs bit-exact with one another.
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/cpu/swiglu.hpp"
-#include "basalt/kernels/f16_bits.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
+#include "xolotl/kernels/cpu/swiglu.hpp"
+#include "xolotl/kernels/f16_bits.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 namespace {
 
 // PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64; scale 4096).
@@ -170,7 +170,7 @@ void rows_scalar(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int
 
 const StqPair& stq_pair_row(int n) {
     if (n < kStqPairMinN || n > kStqPairMaxN || n % 2) {
-        basalt::log::error("basalt", "stq_pair_row: rate n %d is not an even PAIR1 rate", n);
+        xolotl::log::error("xolotl", "stq_pair_row: rate n %d is not an even PAIR1 rate", n);
         std::abort();
     }
     return kPairRows[(n - kStqPairMinN) / 2];
@@ -202,7 +202,7 @@ void stq_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* 
     const int n = stq_pair_n(type);
     if (n == 0 || !exl3_isa_ok(isa) || nt < 1 || nt > kExl3MaxTokens || n_in > kExl3MaxN || n_in % kExl3Had ||
         (r0 | r1) % 16) {
-        basalt::log::error("basalt", "stq_rows: type %d, isa %d, %d tokens, n_in %d, rows [%d, %d) are not supported", type,
+        xolotl::log::error("xolotl", "stq_rows: type %d, isa %d, %d tokens, n_in %d, rows [%d, %d) are not supported", type,
                            (int) isa, nt, n_in, r0, r1);
         std::abort();
     }
@@ -362,4 +362,4 @@ void stq_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const f
         down_group(isa, f, blob, h + t0, std::min(nt - t0, kExl3MaxTokens), out + t0, r0, r1);
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

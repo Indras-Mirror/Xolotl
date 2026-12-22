@@ -1,18 +1,18 @@
 // src/core/arena_expert_source.cpp - the shared-arena expert source.
-#include "basalt/core/expert_source.hpp"
-#include "basalt/core/load_progress.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "xolotl/core/expert_source.hpp"
+#include "xolotl/core/load_progress.hpp"
+#include "xolotl/core/peer_experts.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
 
-#include "basalt/core/pinned.hpp"
-#include "basalt/core/loader.hpp"
-#include "basalt/core/ram_load.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/direct_file.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/platform/system.hpp"
-#include "basalt/kernels/elementwise.hpp"
-#include "basalt/kernels/quantize_act.hpp"
+#include "xolotl/core/pinned.hpp"
+#include "xolotl/core/loader.hpp"
+#include "xolotl/core/ram_load.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/direct_file.hpp"
+#include "xolotl/platform/memory.hpp"
+#include "xolotl/platform/system.hpp"
+#include "xolotl/kernels/elementwise.hpp"
+#include "xolotl/kernels/quantize_act.hpp"
 
 #include <cuda_runtime.h>
 
@@ -33,9 +33,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::core {
+namespace xolotl::core {
 
 namespace {
 
@@ -48,10 +48,10 @@ void hash_text(uint64_t& h, const std::string& s) {
 }
 
 // The fingerprint of the model's experts: the index and the layout in full, the experts sampled.
-bool shared_arena_range_hash(const ExpertFiles& files, const basalt::kernels::cpu::ExpertLayout& lay, uint64_t& out,
+bool shared_arena_range_hash(const ExpertFiles& files, const xolotl::kernels::cpu::ExpertLayout& lay, uint64_t& out,
                              std::string& err) {
     uint64_t h = 1469598103934665603ull;
-    hash_text(h, "basalt-shared-expert-arena-pack-v1");
+    hash_text(h, "xolotl-shared-expert-arena-pack-v1");
     hash_u64(h, (uint64_t) lay.n_layers);
     hash_u64(h, (uint64_t) lay.n_expert);
     hash_u64(h, lay.total);
@@ -96,7 +96,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     close();
     const std::string& path = files_in.experts.path;
     // the layout (the per-layer blobs) was loaded by the driver
-    const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
+    const xolotl::kernels::cpu::ExpertLayout& lay = xolotl::kernels::cpu::expert_layout();
     if (lay.n_layers != n_layers || lay.n_expert != n_expert) {
         err = "ArenaExpertSource: the expert layout was loaded for a different geometry";
         return false;
@@ -128,7 +128,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     // still exiting) is refused as well, with the numbers: the arena is locked resident, so the room is needed up front.
     ram_warning_.clear();
     // (a shared arena, --shared-expert-arena, may already be in RAM for another engine: not checked)
-    if (basalt::platform::HostMemory hm; shared_arena_file.empty() && basalt::platform::host_available_memory(hm)) {
+    if (xolotl::platform::HostMemory hm; shared_arena_file.empty() && xolotl::platform::host_available_memory(hm)) {
         const uint64_t need = want + (uint64_t) blob;
         const double gib = 1073741824.0;
         char buf[512];
@@ -178,7 +178,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         return false;
     }
     // read through the file cache, which a warm restart serves from
-    const int fd = basalt::platform::open_fd_utf8(path);
+    const int fd = xolotl::platform::open_fd_utf8(path);
     if (fd < 0) {
         delete a;
         err = "ArenaExpertSource: cannot open " + path;
@@ -199,7 +199,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     std::string read_err;
     const bool read_ok = arena_loader.run(arena_plan, read_err);
     const double arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
-    basalt::platform::close_fd(fd);
+    xolotl::platform::close_fd(fd);
     if (!read_ok) {
         delete a;
         err = "ArenaExpertSource: the expert load was refused: " + read_err;
@@ -244,7 +244,7 @@ void ArenaExpertSource::close() {
 
 void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     map_.prefetch(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
 }
 
@@ -252,19 +252,19 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
 // MappedFile::release).
 uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     return map_.release(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     return lay.blob_offset(layer, expert) + lay.blob_size(layer, expert) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const auto& lay = xolotl::kernels::cpu::expert_layout();
     if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
@@ -274,7 +274,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
 const uint8_t* ArenaExpertSource::resident_blob(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_ || layer * n_expert_ + expert >= blobs_)
         return nullptr;
-    return base_ + basalt::kernels::cpu::expert_layout().blob_offset(layer, expert);
+    return base_ + xolotl::kernels::cpu::expert_layout().blob_offset(layer, expert);
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
@@ -285,7 +285,7 @@ const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     ++reads_;
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.
-    return base_ + basalt::kernels::cpu::expert_layout().blob_offset(layer, expert);
+    return base_ + xolotl::kernels::cpu::expert_layout().blob_offset(layer, expert);
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

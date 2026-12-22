@@ -1,7 +1,7 @@
-// src/prefill/moe_mmq.cu - see include/basalt/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) lives in
+// src/prefill/moe_mmq.cu - see include/xolotl/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) lives in
 // src/prefill/mmq/; mmq_host.cu supplies the host symbols it references.
-#include "basalt/prefill/moe_mmq.hpp"
-#include "basalt/prefill/moe_mxfp8.hpp"
+#include "xolotl/prefill/moe_mmq.hpp"
+#include "xolotl/prefill/moe_mxfp8.hpp"
 
 #include "mmq/mmq.cuh"
 #include "mmq/quantize.cuh"
@@ -9,14 +9,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::prefill::mmq {
+namespace xolotl::prefill::mmq {
 namespace {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "prefill mmq: %s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "prefill mmq: %s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -190,7 +190,7 @@ void with_type(ggml_type t, F&& f) {
         case GGML_TYPE_Q6_K: f(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}); break;
         case GGML_TYPE_NVFP4: f(std::integral_constant<ggml_type, GGML_TYPE_NVFP4>{}); break;
         default:
-            basalt::log::error("basalt", "prefill mmq: type %d is not covered", (int) t);
+            xolotl::log::error("xolotl", "prefill mmq: type %d is not covered", (int) t);
             std::exit(1);
     }
 }
@@ -237,7 +237,7 @@ bool fits(int t, int64_t w_rows) {
             static bool said[GGML_TYPE_COUNT] = {};
             if (t >= 0 && t < GGML_TYPE_COUNT && !said[t]) {
                 said[t] = true;
-                basalt::log::warn("basalt", "prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
+                xolotl::log::warn("xolotl", "prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
                                      "(%zu bytes of shared memory per block): that product takes the non-MMQ path ", ggml_type_name((ggml_type) t), (long long) w_rows, id, smpbo);
             }
             return false;
@@ -260,7 +260,7 @@ size_t read_past_bytes(int t, int64_t cols) {
 size_t gu_slot_bytes(int gate_type, int up_type, int64_t n_ff, int64_t n_embd) {
     if (up_type == gate_type) return matrix_bytes(gate_type, 2 * n_ff, n_embd);
     if (gate_type == kMxfp8 || up_type == kMxfp8) {
-        basalt::log::error("basalt", "prefill mmq: a gate/up slot of MXFP8 beside type %d", gate_type == kMxfp8 ? up_type : gate_type);
+        xolotl::log::error("xolotl", "prefill mmq: a gate/up slot of MXFP8 beside type %d", gate_type == kMxfp8 ? up_type : gate_type);
         std::exit(1);
     }
     const size_t a = ggml_type_size((ggml_type) gate_type), b = ggml_type_size((ggml_type) up_type);
@@ -301,7 +301,7 @@ void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
     if (p.type == kMxfp8) {
         if (p.n > kMxfp8Experts) {
-            basalt::log::error("basalt", "prefill mmq: %d MXFP8 matrices in one product", p.n);
+            xolotl::log::error("xolotl", "prefill mmq: %d MXFP8 matrices in one product", p.n);
             std::exit(1);
         }
         mxfp8::plan_blocks(p.bounds, p.n, (int32_t*) blk_off_, stream);
@@ -343,7 +343,7 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
     if (rows <= 0) return;
     if (d_type == kMxfp8) {
         if (tails || exact_exp || !(limit > 0.0f)) {
-            basalt::log::error("basalt", "prefill mmq: an MXFP8 down product takes the plain clamped SwiGLU");
+            xolotl::log::error("xolotl", "prefill mmq: an MXFP8 down product takes the plain clamped SwiGLU");
             std::exit(1);
         }
         return mxfp8::swiglu_clamped_quantize(gate, up, rows, n_ff, limit, xq, stream);
@@ -474,4 +474,4 @@ void iota(int32_t* dst, int64_t n, void* stream) {
     ck(cudaGetLastError(), "iota");
 }
 
-}  // namespace basalt::prefill::mmq
+}  // namespace xolotl::prefill::mmq

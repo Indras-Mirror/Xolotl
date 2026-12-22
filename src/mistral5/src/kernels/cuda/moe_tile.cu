@@ -2,13 +2,13 @@
 // products over moe_plan's groups, FP32 accumulation. NVFP4 runs on the pipelined kernels of kernels/cuda/expert_tma.cuh
 // with f16 activation rows at xh_pos; MXFP8 on expert_tile.cuh's own kernels with bf16 rows at xh_pos. An entry's bits
 // do not depend on the tile shape or the pairs beside it (expert_tile.cuh), so the shapes below serve every window.
-#include "basalt/kernels/moe_ffn.hpp"
+#include "xolotl/kernels/moe_ffn.hpp"
 
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/kernels/expert_rows.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/log.hpp"
-#if BASALT_CUDA_CC >= 90
+#include "xolotl/kernels/expert_plan.hpp"
+#include "xolotl/kernels/expert_rows.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/log.hpp"
+#if XOLOTL_CUDA_CC >= 90
 #include "kernels/cuda/expert_tma.cuh"
 #else
 #include "kernels/cuda/expert_tile.cuh"
@@ -22,16 +22,16 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::kernels::moe {
+namespace xolotl::kernels::moe {
 namespace {
 
-namespace xt = basalt::kernels::xt;
+namespace xt = xolotl::kernels::xt;
 
 constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
 
 void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "%s: %s", what, cudaGetErrorString(e));
         std::abort();
     }
 }
@@ -60,7 +60,7 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
 // Gate/up: below kWideGateUp pairs 32 gate and 32 up rows an item by 8 entries over four stages (twice the items: a
 // small window's few experts still fill a card of many SMs) on the FP32 rows themselves, from there 64 + 64 rows by 16
 // entries over three (a wide window reads an expert's rows once) on the rows kernel's f16 rows. Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
@@ -153,7 +153,7 @@ void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t 
     }
 }
 
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
 bool compact_sm() {
     static thread_local int cached_dev = -1;
     static thread_local bool cached = false;
@@ -194,7 +194,7 @@ void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* 
                 dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
 // the kernel's shared memory set and its persistent grid (resident blocks on every SM), once per device
 template<class C>
 int grid_of(const void* kern, int items) {
@@ -236,7 +236,7 @@ void nv_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uin
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
     if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
         (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
-        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d, "
+        xolotl::log::error("xolotl", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d, "
                            "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
         std::abort();
     }
@@ -259,7 +259,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
     const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
     if (p.pairs < kWideGateUp && !small_bulk) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
@@ -282,7 +282,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
 }
 
 namespace {
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
 template<class C>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     auto* kern = xt::down_tma<kFf, C, true>;
@@ -313,7 +313,7 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
     const cudaStream_t s = (cudaStream_t) stream;
     if (p.pairs < kWideDown) {
         if (compact_sm()) down_one<DownBulk>(e, p, h, y, s);
@@ -477,4 +477,4 @@ void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, u
     }
 }
 
-}  // namespace basalt::kernels::moe
+}  // namespace xolotl::kernels::moe

@@ -1,8 +1,8 @@
-"""A .basalt pack's language-model sections read straight from an NVFP4 safetensors checkpoint (NVIDIA Model
+"""A .xolotl pack's language-model sections read straight from an NVFP4 safetensors checkpoint (NVIDIA Model
 Optimizer's layout, as in nvidia/Qwen3.8-Flash-Next-NVFP4, or its FP4-Local layout, as in
 nvidia/Qwen3.8-Flash-Next-FP4-Local), for tools/convert/convert.py.
 
-  experts / experts.layout  each routed expert's NVFP4 gate | up | down rows moved into Basalt's blocks (codes and
+  experts / experts.layout  each routed expert's NVFP4 gate | up | down rows moved into Xolotl's blocks (codes and
                             UE4M3 scales unchanged; scales stored as a CSF stream pair are decoded first) with the
                             FP32 tail {s_gate, s_up, s_down, 0} from `weight_scale_2`; a BF16 checkpoint's experts
                             (per-expert matrices or transformers' fused tensors) are quantized to NVFP4 first

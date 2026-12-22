@@ -3,14 +3,14 @@
 Mistral's **Mistral 5 Nano Preview** ([Hugging Face](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
 under the Mistral 5 Ecosystem Open-Weight License, a modified MIT: see the checkpoint's `LICENSE.md` for its commercial
 terms): 95B parameters, about 7B active a token, text and images. Runs with the same command as any model:
-`basalt serve PACK`. What it supports next to the others: [models](index.md).
+`xolotl serve PACK`. What it supports next to the others: [models](index.md).
 
 ## Pack
 
-The pack is [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) on Hugging Face:
+The pack is [jesdga/Mistral-5-Nano-Xolotl](https://huggingface.co/jesdga/Mistral-5-Nano-Xolotl) on Hugging Face:
 
 ```sh
-hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+hf download jesdga/Mistral-5-Nano-Xolotl Mistral-5-Nano-Preview-MXFP4.xolotl --local-dir models
 ```
 
 Or build it yourself from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`, `tekken.json`):
@@ -19,7 +19,7 @@ Or build it yourself from Mistral's consolidated release (`consolidated-*.safete
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./Mistral-5-Nano-Preview
 python3 tools/convert/convert.py \
   --checkpoint ./Mistral-5-Nano-Preview \
-  --out models/Mistral-5-Nano-Preview-MXFP4.basalt \
+  --out models/Mistral-5-Nano-Preview-MXFP4.xolotl \
   --workers 16
 ```
 
@@ -44,7 +44,7 @@ For a split quant, put both shards in the same directory and pass the first shar
 python3 tools/convert/convert.py \
   --gguf ./NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf \
   --hf-dir ./Mistral-5-Nano-Preview \
-  --out models/NemoChonk-UD-IQ2_XXS.basalt
+  --out models/NemoChonk-UD-IQ2_XXS.xolotl
 ```
 
 Use the matching Mistral release directory for `params.json`, `tekken.json` and the MTP and vision weights.
@@ -198,7 +198,7 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 
 ## Speed
 
-`basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
+`xolotl-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
 two runs). RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
 Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
 

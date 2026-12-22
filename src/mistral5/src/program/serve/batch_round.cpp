@@ -7,22 +7,22 @@
 #include "prompt_parts.hpp"
 #include "state.hpp"
 
-#include "basalt/core/diag.hpp"
-#include "basalt/core/trace.hpp"
-#include "basalt/core/window_clock.hpp"
-#include "basalt/model/batch_driver.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/protocol.hpp"
+#include "xolotl/core/diag.hpp"
+#include "xolotl/core/trace.hpp"
+#include "xolotl/core/window_clock.hpp"
+#include "xolotl/model/batch_driver.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/protocol.hpp"
 
 #include <cstdlib>
 #include <iterator>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
-// A/B switch while the draft cost model is measured: BASALT_EXP_DRAFT_COST=1 prices a round's draft rows (DraftCost)
+// A/B switch while the draft cost model is measured: XOLOTL_EXP_DRAFT_COST=1 prices a round's draft rows (DraftCost)
 static bool draft_cost_on() {
     static const bool on = [] {
-        const char* v = std::getenv("BASALT_EXP_DRAFT_COST");
+        const char* v = std::getenv("XOLOTL_EXP_DRAFT_COST");
         return v != nullptr && v[0] == '1';
     }();
     return on;
@@ -35,15 +35,15 @@ namespace {
 struct SplitPipeJob {
     std::vector<int> slots;
     std::vector<SlotWin> wins;
-    std::vector<basalt::model::ModelSession*> ss;
-    std::vector<basalt::model::DecodeRequest> rq;
+    std::vector<xolotl::model::ModelSession*> ss;
+    std::vector<xolotl::model::DecodeRequest> rq;
     Clock::time_point t0{};
     int spec_cap = 0;
     int per_slot_cap = 0;
     int n_act = 0;
     int share = 0;   // the slots that share the job's rows (pipeline_share_slots): its drafts' cap, not n_act
     bool confident = false;
-    basalt::model::Result res{};
+    xolotl::model::Result res{};
 };
 
 void rebind_win_ptrs(SlotWin& w) {
@@ -154,7 +154,7 @@ void Runtime::stop_split_pipeline() {
 namespace {
 
 struct DraftPlan {
-    std::vector<basalt::model::ModelSession*> ds;
+    std::vector<xolotl::model::ModelSession*> ds;
     std::vector<int32_t> anchors;
     std::vector<int64_t> dpos;
     std::vector<int> dn;
@@ -191,14 +191,14 @@ bool Runtime::drain_split_pipeline() {
             dp.dn.push_back(job->wins[k].want);
         }
     }
-    if (const basalt::model::Result r = job->ss[0]->decode_kept(job->ss.data(), kept.data(), (int) job->ss.size()); !r.ok()) {
+    if (const xolotl::model::Result r = job->ss[0]->decode_kept(job->ss.data(), kept.data(), (int) job->ss.size()); !r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());
         return false;
     }
     if (!dp.ds.empty()) {
-        const basalt::model::Result r =
+        const xolotl::model::Result r =
             dp.ds[0]->draft_batch(dp.ds.data(), dp.anchors.data(), dp.dpos.data(), dp.dn.data(), (int) dp.ds.size());
-        if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
+        if (!r.ok() && r.status != xolotl::model::Status::NotImplemented) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
@@ -236,7 +236,7 @@ bool Runtime::batch_round() {
         std::printf("ERR %s\n", m.c_str());
         return false;
     };
-    const auto use_draft_cost = [&](const basalt::model::ModelSession& s, int slots) {
+    const auto use_draft_cost = [&](const xolotl::model::ModelSession& s, int slots) {
         if (o.reproducible || s.max_window() <= 1 || s.split_pipeline_capable()) return false;
         if (s.full_draft_windows(slots)) return draft_cost_on();
         return s.measured_rounds() && s.routed_experts().first > 0;
@@ -363,7 +363,7 @@ bool Runtime::batch_round() {
                 dp.dn.push_back(job.wins[k].want);
             }
         }
-        if (const basalt::model::Result r = job.ss[0]->decode_kept(job.ss.data(), kept.data(), (int) job.ss.size()); !r.ok())
+        if (const xolotl::model::Result r = job.ss[0]->decode_kept(job.ss.data(), kept.data(), (int) job.ss.size()); !r.ok())
             return failed(r.message);
         stats_lookups_end();
         return true;
@@ -371,11 +371,11 @@ bool Runtime::batch_round() {
     // Phase B of completing a finished stage-1 job (runs on card 0 concurrently with the next microbatch's card-1 stage 1).
     const auto draft_and_end_job = [&](SplitPipeJob& job, DraftPlan& dp, bool card1_busy) -> bool {
         if (!dp.ds.empty()) {
-            for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(card1_busy);
-            const basalt::model::Result r =
+            for (xolotl::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(card1_busy);
+            const xolotl::model::Result r =
                 dp.ds[0]->draft_batch(dp.ds.data(), dp.anchors.data(), dp.dpos.data(), dp.dn.data(), (int) dp.ds.size());
-            for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(false);
-            if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
+            for (xolotl::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(false);
+            if (!r.ok() && r.status != xolotl::model::Status::NotImplemented) return failed(r.message);
             for (size_t k = 0; k < job.slots.size(); ++k) job.wins[k].drafting = r.ok() && job.wins[k].want > 0;
         }
         for (size_t k = 0; k < job.slots.size(); ++k)
@@ -417,7 +417,7 @@ bool Runtime::batch_round() {
                 std::vector<SlotWin> one_win(1);
                 slot_window_begin(next_b, one_win[0], 1 << 20);
                 auto next_job = make_job(one_slot, one_win, {0}, 1 << 20, 1 << 20, 1, false);
-                const basalt::model::Result r0 =
+                const xolotl::model::Result r0 =
                     next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), 1);
                 std::unique_ptr<SplitPipeJob> prev = split_pipe_->wait_stage1();
                 if (!r0.ok()) return failed(r0.message);
@@ -447,7 +447,7 @@ bool Runtime::batch_round() {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
-                const basalt::model::Result r0 =
+                const xolotl::model::Result r0 =
                     next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), (int) next_job->ss.size());
                 std::unique_ptr<SplitPipeJob> prev = split_pipe_->wait_stage1();
                 if (!r0.ok()) return failed(r0.message);
@@ -506,10 +506,10 @@ bool Runtime::batch_round() {
             auto job_a = make_job(sa, wa, {0}, 1 << 20, 1 << 20, 1, false);
             auto job_b = make_job(sb, wb, {0}, 1 << 20, 1 << 20, 1, false);
             stats_lookups_begin();
-            if (const basalt::model::Result r0 = job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), 1); !r0.ok())
+            if (const xolotl::model::Result r0 = job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), 1); !r0.ok())
                 return failed(r0.message);
             split_pipe_->launch(std::move(job_a));
-            const basalt::model::Result r0b = job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), 1);
+            const xolotl::model::Result r0b = job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), 1);
             std::unique_ptr<SplitPipeJob> done_a = split_pipe_->wait_stage1();
             if (!r0b.ok()) return failed(r0b.message);
             DraftPlan dp;
@@ -525,7 +525,7 @@ bool Runtime::batch_round() {
             return draft_and_end_job(*done_a, dp, /*card1_busy=*/true);
         }
         // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
-        if (const basalt::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
+        if (const xolotl::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
@@ -534,15 +534,15 @@ bool Runtime::batch_round() {
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin();
-            basalt::core::WindowParts wp0{}, wp1{};
+            xolotl::core::WindowParts wp0{}, wp1{};
             w.have_parts = slot_session(b).window_parts(wp0);
             double win_ms = 0;
             w.tw0 = Clock::now();
             {
-                const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
+                const xolotl::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
                 {
-                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
-                    if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+                    const xolotl::core::trace::Scope ws(xolotl::core::trace::Site::batch_window, &win_ms);
+                    if (const xolotl::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
                 }
                 w.tw1 = Clock::now();
                 if (w.have_parts) slot_session(b).window_parts(wp1);   // while the window is still owned: the parts are this thread's own
@@ -560,7 +560,7 @@ bool Runtime::batch_round() {
         return true;
     }
     const int n_act = (int) act.size();
-    if (const basalt::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
+    if (const xolotl::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());
         return false;
     }
@@ -593,12 +593,12 @@ bool Runtime::batch_round() {
             auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
             auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);
             stats_lookups_begin();
-            if (const basalt::model::Result r0 =
+            if (const xolotl::model::Result r0 =
                     job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), (int) job_a->ss.size());
                 !r0.ok())
                 return failed(r0.message);
             split_pipe_->launch(std::move(job_a));
-            const basalt::model::Result r0b =
+            const xolotl::model::Result r0b =
                 job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), (int) job_b->ss.size());
             std::unique_ptr<SplitPipeJob> done_a = split_pipe_->wait_stage1();
             if (!r0b.ok()) return failed(r0b.message);
@@ -617,7 +617,7 @@ bool Runtime::batch_round() {
     }
 
     std::vector<std::vector<size_t>> groups =
-        bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+        bandits ? gpolicy.groups(rows, batch_cap, xolotl::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
     if (any_reading) {
         // Forced rows ignore draft shares. Above the model's preferred width the expert plan can change.
         const int prefix_cap = slot_session(act[0]).round_rows(1);
@@ -648,10 +648,10 @@ bool Runtime::batch_round() {
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
-        basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
+        xolotl::log::info("xolotl batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
-        basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
+        xolotl::log::info("xolotl batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0, round_fin = 0;
     const bool full_windows = slot_session(act[0]).full_draft_windows(n_act);
     double round_win_ms = 0.0, round_draft_ms = 0.0;
@@ -664,9 +664,9 @@ bool Runtime::batch_round() {
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
-        std::vector<basalt::model::ModelSession*> ss;
+        std::vector<xolotl::model::ModelSession*> ss;
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
-        basalt::core::WindowParts wp0{}, wp1{};
+        xolotl::core::WindowParts wp0{}, wp1{};
         const bool have_parts = ss[0]->window_parts(wp0);
         double win_ms = 0;
         int group_rows = 0;
@@ -674,16 +674,16 @@ bool Runtime::batch_round() {
         const Clock::time_point tw0 = Clock::now();
         Clock::time_point tw1;   // set inside the Owner block below: the per-slot loop after it reads it
         {
-            const basalt::core::window_clock::Owner owner;   // this thread owns the group's window: its timers fill the parts
+            const xolotl::core::window_clock::Owner owner;   // this thread owns the group's window: its timers fill the parts
             {
                 if (group.size() == 1) {
-                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
-                    if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
+                    const xolotl::core::trace::Scope ws(xolotl::core::trace::Site::batch_window, &win_ms);
+                    if (const xolotl::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
                 } else {
-                    std::vector<basalt::model::DecodeRequest> rq;
+                    std::vector<xolotl::model::DecodeRequest> rq;
                     for (const size_t i : group) rq.push_back(wins[i].d);
-                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
-                    if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
+                    const xolotl::core::trace::Scope ws(xolotl::core::trace::Site::batch_window, &win_ms);
+                    if (const xolotl::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
                 }
             }
             tw1 = Clock::now();
@@ -693,7 +693,7 @@ bool Runtime::batch_round() {
         for (const size_t i : group) group_busy = group_busy || !wins[i].reading;
         if (group_busy) decode_busy_s += win_ms / 1000;
         gap_work_ms += win_ms;   // once per call: a group counts once, not once per slot
-        basalt::core::WindowParts gp{};   // the group's parts: one difference for all of its slots
+        xolotl::core::WindowParts gp{};   // the group's parts: one difference for all of its slots
         if (have_parts) gp = parts_diff(wp1, wp0);
         for (const size_t i : group) {
             wins[i].win_ms = win_ms;
@@ -711,7 +711,7 @@ bool Runtime::batch_round() {
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
-        std::vector<basalt::model::ModelSession*> ds;
+        std::vector<xolotl::model::ModelSession*> ds;
         std::vector<int32_t> anchors;
         std::vector<int64_t> dpos;
         std::vector<int> dn;
@@ -750,28 +750,28 @@ bool Runtime::batch_round() {
             }
         }
         const Clock::time_point kept0 = Clock::now();
-        if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
+        if (const xolotl::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
         gap_work_ms += ms_since(kept0);
         // the drafts and their reads are many short launches: a prompt chunk reading beside holds its next layers meanwhile
-        basalt::model::beside_yield().store(true, std::memory_order_release);
+        xolotl::model::beside_yield().store(true, std::memory_order_release);
         struct Resume {
-            ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
+            ~Resume() { xolotl::model::beside_yield().store(false, std::memory_order_release); }
         } resume;
         // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
         for (const size_t i : group) slot_window_emit(act[i], wins[i]);
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
-            const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
+            const xolotl::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
             const double draft_ms = ms_since(draft0);
             gap_work_ms += draft_ms;
             round_draft_ms += draft_ms;
-            if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
+            if (!r.ok() && r.status != xolotl::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
         stats_lookups_end();
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;
-        basalt::model::beside_yield().store(false, std::memory_order_release);
+        xolotl::model::beside_yield().store(false, std::memory_order_release);
     }
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
@@ -781,4 +781,4 @@ bool Runtime::batch_round() {
     return true;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

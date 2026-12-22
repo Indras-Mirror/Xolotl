@@ -1,4 +1,4 @@
-// src/program/bench_common.hpp - types, constants and small helpers the basalt-bench program's files share.
+// src/program/bench_common.hpp - types, constants and small helpers the xolotl-bench program's files share.
 #pragma once
 
 #include <algorithm>
@@ -22,56 +22,56 @@
 #include <string>
 #include <vector>
 
-#include "basalt/platform/cpu.hpp"
-#include "basalt/platform/dynlib.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/platform/process.hpp"
-#include "basalt/platform/system.hpp"
-#include "basalt/program/community_row.hpp"
-#include "basalt/program/model_registry.hpp"
-#include "basalt/program/host_rates.hpp"
-#include "basalt/program/engine_session.hpp"
-#include "basalt/program/gpu_select.hpp"
-#include "basalt/program/options.hpp"
+#include "xolotl/platform/cpu.hpp"
+#include "xolotl/platform/dynlib.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/memory.hpp"
+#include "xolotl/platform/process.hpp"
+#include "xolotl/platform/system.hpp"
+#include "xolotl/program/community_row.hpp"
+#include "xolotl/program/model_registry.hpp"
+#include "xolotl/program/host_rates.hpp"
+#include "xolotl/program/engine_session.hpp"
+#include "xolotl/program/gpu_select.hpp"
+#include "xolotl/program/options.hpp"
 #include "quality_suite.hpp"
-#include "basalt_version.h"
+#include "xolotl_version.h"
 
 #include <errno.h>
 #include <optional>
 
-#ifndef BASALT_BENCH_ENGINE
-#define BASALT_BENCH_ENGINE ""
+#ifndef XOLOTL_BENCH_ENGINE
+#define XOLOTL_BENCH_ENGINE ""
 #endif
-#ifndef BASALT_BENCH_FIXTURES
-#define BASALT_BENCH_FIXTURES "data/bench"
+#ifndef XOLOTL_BENCH_FIXTURES
+#define XOLOTL_BENCH_FIXTURES "data/bench"
 #endif
-#if __has_include("basalt_git.h")
-#include "basalt_git.h"
-#include "basalt/log.hpp"
+#if __has_include("xolotl_git.h")
+#include "xolotl_git.h"
+#include "xolotl/log.hpp"
 #endif
-#ifndef BASALT_BENCH_GIT
-#define BASALT_BENCH_GIT "unknown"
+#ifndef XOLOTL_BENCH_GIT
+#define XOLOTL_BENCH_GIT "unknown"
 #endif
-#ifndef BASALT_BENCH_DIRTY
-#define BASALT_BENCH_DIRTY 0
+#ifndef XOLOTL_BENCH_DIRTY
+#define XOLOTL_BENCH_DIRTY 0
 #endif
-#ifndef BASALT_BENCH_BUILD_TYPE
-#define BASALT_BENCH_BUILD_TYPE "unknown"
+#ifndef XOLOTL_BENCH_BUILD_TYPE
+#define XOLOTL_BENCH_BUILD_TYPE "unknown"
 #endif
-#ifndef BASALT_BENCH_CUDA
-#define BASALT_BENCH_CUDA "unknown"
+#ifndef XOLOTL_BENCH_CUDA
+#define XOLOTL_BENCH_CUDA "unknown"
 #endif
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
-using namespace basalt::program;
+using namespace xolotl::program;
 
 namespace bench_detail {
 
 // Without --engine / --fixtures: the install's own (an unpacked release has them beside this program), else the build's.
-inline std::string engine_default() { return default_engine(basalt::platform::module_path(), BASALT_BENCH_ENGINE); }
-inline std::string fixtures_default() { return default_fixtures(basalt::platform::install_root(), BASALT_BENCH_FIXTURES); }
+inline std::string engine_default() { return default_engine(xolotl::platform::module_path(), XOLOTL_BENCH_ENGINE); }
+inline std::string fixtures_default() { return default_fixtures(xolotl::platform::install_root(), XOLOTL_BENCH_FIXTURES); }
 
 inline std::string fmt(const char* f, ...) {
     va_list ap;

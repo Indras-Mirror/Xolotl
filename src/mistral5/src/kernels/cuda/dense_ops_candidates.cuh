@@ -4,8 +4,8 @@
 
 #include "dense_ops_common.cuh"
 
-#include "basalt/kernels/dense_ops.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/dense_ops.hpp"
+#include "xolotl/kernels/pdl.hpp"
 #include "philox.cuh"
 
 #include <cuda_runtime.h>
@@ -13,7 +13,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // candidate k's score at position p: its log probability plus the selector's dot v (0 without a predecessor)
@@ -226,4 +226,4 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

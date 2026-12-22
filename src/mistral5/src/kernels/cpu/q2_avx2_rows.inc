@@ -1,12 +1,12 @@
 // src/kernels/cpu/q2_avx2_rows.inc - the Q2_0 expert rows in 256-bit lanes, several tokens at once.
 //
-// Included by q2_avx2.cpp (BASALT_Q2_VNNI 0: `maddubs` and `madd`) and q2_avx2_vnni.cpp (BASALT_Q2_VNNI 1: the AVX-VNNI
-// instruction that does both), which name the exported function through BASALT_Q2_EXPORT.  The arithmetic is the
+// Included by q2_avx2.cpp (XOLOTL_Q2_VNNI 0: `maddubs` and `madd`) and q2_avx2_vnni.cpp (XOLOTL_Q2_VNNI 1: the AVX-VNNI
+// instruction that does both), which name the exported function through XOLOTL_Q2_EXPORT.  The arithmetic is the
 // AVX-512 kernels': codes 0..3 against the int8 activation per 32-value chunk, times the weight scale and the chunk
 // scale, minus the weight scale times the chunk's `hx` (the -1 code offset).  The four-wise integer sums are exact on
 // both builds (codes 0..3, activations -127..127), so the two give the same bits.
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 namespace {
 
 inline float h2f(const uint8_t* p) {
@@ -26,7 +26,7 @@ inline __m256i unpack32(const uint8_t* codes8) {
 
 // Four-wise sums of u8 x s8 products into int32 lanes.
 inline __m256i q2_dot4(__m256i u8, __m256i s8) {
-#if BASALT_Q2_VNNI
+#if XOLOTL_Q2_VNNI
     return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u8, s8);
 #else
     return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), _mm256_set1_epi16(1));
@@ -129,7 +129,7 @@ void rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
 
 }  // namespace
 
-void BASALT_Q2_EXPORT(q2_0_gguf_rows_multi_avx2)(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
+void XOLOTL_Q2_EXPORT(q2_0_gguf_rows_multi_avx2)(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
                                                  int nt, float* const* out, int r0, int r1) {
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int k = nt - t0 < MAXT ? nt - t0 : MAXT;
@@ -147,4 +147,4 @@ void BASALT_Q2_EXPORT(q2_0_gguf_rows_multi_avx2)(const uint8_t* w, size_t row_by
     }
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

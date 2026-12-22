@@ -4,7 +4,7 @@ Three settings say how a run uses its cards. The engine never picks a mode or a 
 the proportions, and a mode the model cannot run, or a card that would hold nothing, is refused with the reason before the load.
 
 They mean the same in the server (`"gpu"`, `"gpu-mode"` and `"gpu-share"` in a model entry, or `--gpu`, `--gpu-mode`, `--gpu-share`),
-in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode pool`.
+in `xolotl` itself and in `xolotl-bench`. The server also supports `gpu-mode pool`.
 
 | Setting | Values | Default |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1)
 ```
 
 The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
-prints the choice and shares as one JSON object, and exits. The `basalt serve` subcommand starts the Python server.
+prints the choice and shares as one JSON object, and exits. The `xolotl serve` subcommand starts the Python server.
 
 ### What fits: the plan's memory section
 
@@ -42,7 +42,7 @@ keeps all routed experts on the cards with the whole context in use.
 To plan the dynamic image reader, add the bare engine switch `--vision`. The server launcher spells it `--vision dynamic`.
 
 ```
-basalt --model pack.basalt --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
+xolotl --model pack.xolotl --serve --kv int8 --max-context 262144 --gpu 1 --gpu-plan
 ```
 
 The memory section of that answer on a 16 GB card, two of its five `largest_context` entries kept (bytes throughout):
@@ -120,7 +120,7 @@ free memory (the cards' figures, the verdict, `largest_context`, the split's cut
 as `reclaimed`. The memory a server's processes hold is in `nvidia-smi --query-compute-apps=pid,gpu_uuid,used_memory`.
 
 ```
-basalt --model pack.basalt --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100 --gpu-plan
+xolotl --model pack.xolotl --serve --kv int8 --gpu 0,1 --gpu-mode peer --plan-reclaim-mib 0:21504,1:3100 --gpu-plan
 ```
 
 A card the plan does not use is left out; the flag is refused without `--gpu-plan`.
@@ -149,7 +149,7 @@ peer`. More cards than a mode takes is refused with the most it takes. One mode 
 
 ## Request pooling
 
-With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU engine per selected card. In a config file
+With `xolotl serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU engine per selected card. In a config file
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
 its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
@@ -202,7 +202,7 @@ main card that holds every expert a peer holds copies only.
   that declines crosses to the second card as it does without it. The second card's prompt lane and its page-locked row buffers are
   opened once, on the first layer of a read that needs a non-zero share, and stay open for every read after them, until the prompt
   path is torn down; a read whose shares are all zero never opens them. If the lane cannot be opened for a layer the arena does not
-  cover, the whole prompt read fails (a `basalt::log::warn` line with the reason is the operator's clue) - a large prompt can fail
+  cover, the whole prompt read fails (a `xolotl::log::warn` line with the reason is the operator's clue) - a large prompt can fail
   on a card that is out of room rather than run slower.
 - **Prompt layers (Flash-Next, Qwen3.8-27B).** A long fresh part of a prompt is read as a pipeline over the cards while no other
   conversation decodes: the main card reads the first layers of a chunk and hands it on, a peer reads the next layers while the cards
@@ -242,7 +242,7 @@ What a peer does and does not change:
 - **GLM-5.3-Flash:** over the perplexity gate's real text a GeForce RTX 4070 Ti SUPER peer took 51.6% of the main tier's expert lookups
   and ran the gate 28% faster (422.4 against 586.5 s), with perplexity inside the tier's own run-to-run band - 5.5328 against 5.5217,
   where two one-card runs of the same rows agree on 92.55% of the picks. Nothing pinned, which is what a user runs,
-  `basalt-bench` over two 1,200-token fixtures in alternating arms reads 15.2 against **20.1** tok/s over `conv` and
+  `xolotl-bench` over two 1,200-token fixtures in alternating arms reads 15.2 against **20.1** tok/s over `conv` and
   16.8 against **23.2** over `prose` (+32% and +38%), the peer taking 48% of the lookups off the host's path. With the
   tier frozen, so the peer computes only the experts it holds, a decode run is 12.5% faster - the frozen arm
   understates the peer by 3x ([GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards)).

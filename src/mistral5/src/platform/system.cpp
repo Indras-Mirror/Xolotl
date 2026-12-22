@@ -1,8 +1,8 @@
-// src/platform/system.cpp - see include/basalt/platform/system.hpp.
-#include "basalt/platform/system.hpp"
+// src/platform/system.cpp - see include/xolotl/platform/system.hpp.
+#include "xolotl/platform/system.hpp"
 
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/process.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/process.hpp"
 
 #include <cctype>
 #include <cerrno>
@@ -14,7 +14,7 @@
 #include <string>
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "xolotl/platform/win.hpp"
 #include <fcntl.h>   // _O_BINARY
 #include <io.h>      // _fileno, _setmode
 #include <psapi.h>   // K32GetProcessMemoryInfo
@@ -28,7 +28,7 @@
 extern "C" { extern char** environ; }
 #endif
 
-namespace basalt::platform {
+namespace xolotl::platform {
 
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr) {
     if (argv.empty()) return std::nullopt;
@@ -190,7 +190,7 @@ bool gpu_memory_pages() { return true; }
 bool StayAwake::supported() noexcept { return true; }
 
 StayAwake StayAwake::acquire(const char* reason) {
-    std::wstring wreason = to_wide(reason != nullptr && reason[0] != '\0' ? reason : "Basalt serving");
+    std::wstring wreason = to_wide(reason != nullptr && reason[0] != '\0' ? reason : "Xolotl serving");
     REASON_CONTEXT ctx{};
     ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
     ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
@@ -370,4 +370,4 @@ ThreadWaits threads_in_disk_wait() {
 
 #endif
 
-}  // namespace basalt::platform
+}  // namespace xolotl::platform

@@ -2,10 +2,10 @@
 // The dump file is written to a .tmp name and renamed, so a reader never sees a half file; the dir keeps the
 // newest 20 dumps - the `error` ones their own newest 3 -, their names leading with the zero-padded epoch ms
 // so the name order is the time order.
-#include "basalt/core/trace_recorder.hpp"
+#include "xolotl/core/trace_recorder.hpp"
 
-#include "basalt/core/trace.hpp"
-#include "basalt/platform/system.hpp"
+#include "xolotl/core/trace.hpp"
+#include "xolotl/platform/system.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -14,7 +14,7 @@
 #include <filesystem>
 #include <fstream>
 
-namespace basalt::core::trace {
+namespace xolotl::core::trace {
 
 namespace fs = std::filesystem;
 
@@ -26,9 +26,9 @@ std::string us3(uint64_t ns) {
     return std::to_string(ns / 1000ull) + "." + std::string(3 - frac.size(), '0') + frac;
 }
 
-/// The reason a dump name carries (basalt-trace-<epoch ms>-<pid>-<seq>-<reason>.json), "" when it is not one.
+/// The reason a dump name carries (xolotl-trace-<epoch ms>-<pid>-<seq>-<reason>.json), "" when it is not one.
 std::string dump_reason(const std::string& name) {
-    if (name.rfind("basalt-trace-", 0) != 0 || name.size() <= 5 || name.compare(name.size() - 5, 5, ".json") != 0)
+    if (name.rfind("xolotl-trace-", 0) != 0 || name.size() <= 5 || name.compare(name.size() - 5, 5, ".json") != 0)
         return std::string();
     size_t pos = 13;   // after the prefix: the ms, the pid and the seq fields lead the reason
     for (int field = 0; field < 3; ++field) {
@@ -51,7 +51,7 @@ std::string chrome_json(const Event* ev, size_t n, int pid, const char* reason, 
     // every piece is appended: a name of any length goes in whole, nothing is ever cut to a fixed buffer
     const std::string pid_s = std::to_string(pid);
     std::string out = "{\"traceEvents\":[{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":" + pid_s +
-                      ",\"tid\":0,\"args\":{\"name\":\"basalt\"}}";
+                      ",\"tid\":0,\"args\":{\"name\":\"xolotl\"}}";
     for (int lane = 0; lane < kLanes; ++lane) {
         if (!lane_used[lane]) continue;
         const std::string tname = lane == 0 ? "command" : "lane " + std::to_string(lane);
@@ -273,7 +273,7 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
     std::error_code ec;
     fs::create_directories(dir_, ec);
     if (ec) { err = "cannot create " + dir_ + ": " + ec.message(); return; }
-    const int pid = (int) basalt::platform::process_id();
+    const int pid = (int) xolotl::platform::process_id();
     const std::string json = chrome_json(win.data(), win.size(), pid, reason.c_str(), window_s_, dropped());
     // the name leads with the epoch ms zero-padded to 13 digits, then the pid and a per-process sequence number:
     // the name order is the time order, and two dumps never share a name
@@ -281,7 +281,7 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
                                   std::chrono::system_clock::now().time_since_epoch()).count();
     char stamp[24];
     std::snprintf(stamp, sizeof stamp, "%013llu", (unsigned long long) epoch_ms);
-    const std::string dump_name = std::string("basalt-trace-") + stamp + "-" + std::to_string(pid) + "-" +
+    const std::string dump_name = std::string("xolotl-trace-") + stamp + "-" + std::to_string(pid) + "-" +
                                   std::to_string(++dump_seq_) + "-" + reason + ".json";
     path = dir_ + "/" + dump_name;
     const std::string tmp = path + ".tmp";
@@ -308,7 +308,7 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
     std::vector<std::string> names;
     for (fs::directory_iterator it(dir_, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
-        if (name.rfind("basalt-trace-", 0) == 0 && name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0)
+        if (name.rfind("xolotl-trace-", 0) == 0 && name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0)
             names.push_back(name);
     }
     std::sort(names.begin(), names.end());   // the leading fixed-width epoch ms makes the name order the time order
@@ -332,4 +332,4 @@ void Recorder::write_dump(const std::string& reason, std::string& path, std::str
     }
 }
 
-}  // namespace basalt::core::trace
+}  // namespace xolotl::core::trace

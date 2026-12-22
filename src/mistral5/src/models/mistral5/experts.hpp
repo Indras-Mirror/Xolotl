@@ -2,9 +2,9 @@
 // table of blobs, the others computed by the CPU pool beside the card's (adapted from the Gemma 4 port's hand-off).
 #pragma once
 
-#include "basalt/core/expert_tier.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/models/mistral5/kernels.hpp"
+#include "xolotl/core/expert_tier.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -12,7 +12,7 @@
 #include <memory>
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 class Mistral5Model;
 
@@ -86,4 +86,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

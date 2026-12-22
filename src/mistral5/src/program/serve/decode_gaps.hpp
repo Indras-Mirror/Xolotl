@@ -21,10 +21,10 @@
 #include <string>
 #include <vector>
 
-#include "basalt/core/window_parts.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/core/window_parts.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 using GapClock = std::chrono::steady_clock;
 
@@ -61,15 +61,15 @@ struct WindowRecord {
     double idle_ms = 0;                ///< command thread waiting for input/napping within the gap
     double command_ms = 0;             ///< command thread busy between windows within the gap (not idle)
     bool have_parts = false;           ///< `parts` holds this window's difference of WindowParts
-    basalt::core::WindowParts parts;   ///< differences over the window (not running totals)
+    xolotl::core::WindowParts parts;   ///< differences over the window (not running totals)
     bool excluded = false;             ///< first window after admission or a read, park/cancel, cold (graph capture)
 };
 
 /// The difference of a window's WindowParts running totals: a value below the one before means the model reset
 /// them, so the window starts again from the newer one.
-inline basalt::core::WindowParts parts_diff(const basalt::core::WindowParts& now, const basalt::core::WindowParts& before) {
+inline xolotl::core::WindowParts parts_diff(const xolotl::core::WindowParts& now, const xolotl::core::WindowParts& before) {
     const auto d = [](auto x, auto y) { const auto v = x - y; return v < 0 ? x : v; };
-    basalt::core::WindowParts p;
+    xolotl::core::WindowParts p;
     p.gpu_wait_ms = d(now.gpu_wait_ms, before.gpu_wait_ms);
     p.cpu_offload_ms = d(now.cpu_offload_ms, before.cpu_offload_ms);
     p.host_ms = d(now.host_ms, before.host_ms);
@@ -168,7 +168,7 @@ public:
         int64_t over = 0;
         for (int c = 0; c < kCauses; ++c) over += q.counts[c];
         if (over == 0) return "";
-        return basalt::log::render(basalt::log::Level::warning, "basalt gap",
+        return xolotl::log::render(xolotl::log::Level::warning, "xolotl gap",
                                    "summary slot=%d over_bar=%lld gap_max_ms=%.1f window_gpu=%lld cpu_offload=%lld "
                                    "kv=%lld emit=%lld idle=%lld command=%lld other=%lld",
                                    slot, (long long) over, q.gap_max_ms, (long long) q.counts[0],
@@ -285,7 +285,7 @@ private:
             budget_start_ms_ = now;   // the first line opens the hour's budget window
         else if (now - budget_start_ms_ >= kHourMs) {   // the hour turned: report what it suppressed, budget afresh
             if (capped_)
-                pending_.push_back(basalt::log::render(basalt::log::Level::warning, "basalt gap",
+                pending_.push_back(xolotl::log::render(xolotl::log::Level::warning, "xolotl gap",
                                                        "gap warnings: %lld lines suppressed in the last hour",
                                                        (long long) capped_dropped_));
             lines_ = 0;
@@ -302,7 +302,7 @@ private:
         std::string line;
         if (lines_ >= kHourCap) {
             capped_ = true;
-            line = basalt::log::render(basalt::log::Level::warning, "basalt gap", "gap warnings capped for this hour");
+            line = xolotl::log::render(xolotl::log::Level::warning, "xolotl gap", "gap warnings capped for this hour");
         } else {
             const int64_t sup = suppressed_[r.slot][c];
             suppressed_[r.slot][c] = 0;
@@ -310,7 +310,7 @@ private:
             ++lines_;
             const char* site = r.site ? r.site : "";
             line = r.have_parts
-                       ? basalt::log::render(basalt::log::Level::warning, "basalt gap",
+                       ? xolotl::log::render(xolotl::log::Level::warning, "xolotl gap",
                                              "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f gpu_wait_ms=%.1f "
                                              "cpu_offload_ms=%.1f host_ms=%.1f launch_ms=%.1f side_gpu_wait_ms=%.1f "
@@ -320,7 +320,7 @@ private:
                                              r.parts.cpu_offload_ms, r.parts.host_ms, r.parts.launch_ms,
                                              r.parts.side_gpu_wait_ms, r.parts.side_cpu_ms,
                                              (long long) now, (long long) sup)
-                       : basalt::log::render(basalt::log::Level::warning, "basalt gap",
+                       : xolotl::log::render(xolotl::log::Level::warning, "xolotl gap",
                                              "slot=%d cause=%s gap_ms=%.1f bar_ms=%g site=%s window_ms=%.1f round_ms=%.1f "
                                              "emit_ms=%.1f kv_ms=%.1f idle_ms=%.1f command_ms=%.1f t=%lld "
                                              "suppressed=%lld",
@@ -354,4 +354,4 @@ private:
     std::vector<std::string> pending_;
 };
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

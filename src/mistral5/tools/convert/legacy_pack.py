@@ -1,8 +1,8 @@
 """Adapt a newer-upstream qwen4exp pack (hc_fp8 / dense_i8 / head_i8 / tensors-dflash2) to this fork's format.
 
-    python3 tools/convert/convert.py --legacy-pack --into PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --legacy-pack --into PACK.xolotl --undo-dir DIR
 
-Newer upstream packs (`jesdga95/basalt`) store the hyper-connection down/up matrices only as E4M3FN rows in
+Newer upstream packs (`jesdga95/xolotl`) store the hyper-connection down/up matrices only as E4M3FN rows in
 `hc_fp8`, the native projections only as per-row int8 in `dense_i8`/`head_i8`, and the DFlash2 drafter as
 HF-named tensors in a `dflash2` section. This fork's engine reads none of those: it needs an `hc8` section, the
 projections as GGUF tensors in `meta.tensors`, and `dflash2/data` with fork tensor names. This module backfills

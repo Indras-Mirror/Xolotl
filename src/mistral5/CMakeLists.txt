@@ -1,54 +1,54 @@
-# basalt: a local inference engine for one NVIDIA GPU.
+# xolotl: a local inference engine for one NVIDIA GPU.
 cmake_minimum_required(VERSION 3.24)
 # The compute capability defaults by target architecture (120 on x86-64, 121 on Arm64), which is known only after
 # project(): cmake/target_arch.cmake sets it there when the caller named none.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(_basalt_cuda_arch_default ON)
+  set(_xolotl_cuda_arch_default ON)
 endif()
 # The generator, its build tool and nvcc, before project() runs any of them (cmake/requirements.cmake).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
-basalt_check_build_tools()
+xolotl_check_build_tools()
 # Set the default after reading the toolchain and before enabling the languages.
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
-project(basalt VERSION 0.10.0 LANGUAGES C CXX CUDA)
+project(xolotl VERSION 0.10.0 LANGUAGES C CXX CUDA)
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
 endif()
-basalt_check_host_compiler()
+xolotl_check_host_compiler()
 include(cmake/target_arch.cmake)
 # The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
-file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
-     CONTENT "#define BASALT_VERSION \"@PROJECT_VERSION@\"\n" @ONLY)
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/xolotl_version.h
+     CONTENT "#define XOLOTL_VERSION \"@PROJECT_VERSION@\"\n" @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
-option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
+option(XOLOTL_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
 # Covers the project's own C++ and CUDA sources only; off by default so a newer compiler's new warning cannot break a user build.
 option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
-option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
+option(XOLOTL_NVTX "NVTX ranges and marks in domain xolotl (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
-if(BASALT_NVTX)
-  find_path(BASALT_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)
-  if(BASALT_NVTX_INCLUDE_DIR)
-    add_compile_definitions(BASALT_NVTX=1)
-    include_directories(SYSTEM ${BASALT_NVTX_INCLUDE_DIR})
+if(XOLOTL_NVTX)
+  find_path(XOLOTL_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)
+  if(XOLOTL_NVTX_INCLUDE_DIR)
+    add_compile_definitions(XOLOTL_NVTX=1)
+    include_directories(SYSTEM ${XOLOTL_NVTX_INCLUDE_DIR})
     # The NVTX headers include <windows.h>, so trace.hpp carries it into engine code: the two defines of
     # platform/win.hpp keep its min and max macros from breaking std::min and std::max there.
     if(WIN32)
       add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
   else()
-    message(STATUS "basalt: NVTX off, the CUDA toolkit has no nvtx3/nvToolsExt.h")
+    message(STATUS "xolotl: NVTX off, the CUDA toolkit has no nvtx3/nvToolsExt.h")
   endif()
 endif()
 if(BUILD_TESTING)
@@ -57,16 +57,16 @@ endif()
 
 # Every test is registered through one of these so it carries a label: `cpu` tests run with no GPU or driver present,
 # `gpu` tests need a device. `ctest -L cpu` is what the hosted CI runs.
-function(_basalt_labelled_test label)
+function(_xolotl_labelled_test label)
   add_test(${ARGN})
   cmake_parse_arguments(_t "" "NAME" "" ${ARGN})
   set_property(TEST ${_t_NAME} APPEND PROPERTY LABELS ${label})
 endfunction()
-function(basalt_cpu_test)
-  _basalt_labelled_test(cpu ${ARGN})
+function(xolotl_cpu_test)
+  _xolotl_labelled_test(cpu ${ARGN})
 endfunction()
-function(basalt_gpu_test)
-  _basalt_labelled_test(gpu ${ARGN})
+function(xolotl_gpu_test)
+  _xolotl_labelled_test(gpu ${ARGN})
 endfunction()
 
 # the toolkit libraries (cudart, cuBLAS) come from the CUDA compiler's own toolkit: without a root, FindCUDAToolkit can take
@@ -80,8 +80,8 @@ find_package(CUDAToolkit REQUIRED)
 # Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
 # When PEER_ADA or PEER_AMPERE is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally
 # compile for sm_89 (Ada) or sm_86 / sm_80 (Ampere) so a non-Blackwell card can serve as the expert tier.
-# cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (BASALT_CUDA_CC).
-message(STATUS "basalt: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
+# cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (XOLOTL_CUDA_CC).
+message(STATUS "xolotl: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
 # The CUDA runtime is linked statically everywhere (CUDA code takes it so by default, CMAKE_CUDA_RUNTIME_LIBRARY), so a
 # program never needs a cudart library at run time; only the driver's own library loads. cuBLAS is reached through
 # `cublas_library` (cmake/cublas.cmake), never linked.
@@ -118,7 +118,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cublas.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/python_env.cmake)
 
-# BASALT_MODELS: which models this build contains (all by default).
+# XOLOTL_MODELS: which models this build contains (all by default).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/flag_table.cmake)
 
@@ -127,12 +127,12 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/flag_table.cmake)
 # opens at one call site and fails at another. The manifest says the process code page is UTF-8 and that long paths
 # are in use; it is listed as a source, so CMake hands it to its own manifest step, which embeds it in the
 # RT_MANIFEST resource. Nothing changes on Linux, where a path is bytes.
-set(_basalt_manifest ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/basalt.exe.manifest)
-function(basalt_embed_manifest target)
+set(_xolotl_manifest ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/xolotl.exe.manifest)
+function(xolotl_embed_manifest target)
   if(MSVC)
-    target_sources(${target} PRIVATE ${_basalt_manifest})
+    target_sources(${target} PRIVATE ${_xolotl_manifest})
     # a manifest edit has to relink the program, and the link command is the only thing that reads the file
-    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${_basalt_manifest})
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${_xolotl_manifest})
   endif()
 endfunction()
 

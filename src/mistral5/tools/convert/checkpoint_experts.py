@@ -13,8 +13,8 @@ from fp8_fp4_codecs import _E4M3_CHUNK, _FP8_ROW_CHUNK, _e4m3_f32_into, _e4m3_f6
 
 # ------------------------------------------------------------------ routed experts
 def nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
-    """Model Optimizer's NVFP4 rows -> Basalt's blocks. `codes` [rows, cols/2]: value 2i in the low nibble of byte i,
-    2i+1 in the high one; `scales` [rows, cols/16] UE4M3. A Basalt block of 64 values is 4 scale bytes then 32 code
+    """Model Optimizer's NVFP4 rows -> Xolotl's blocks. `codes` [rows, cols/2]: value 2i in the low nibble of byte i,
+    2i+1 in the high one; `scales` [rows, cols/16] UE4M3. A Xolotl block of 64 values is 4 scale bytes then 32 code
     bytes where sub-block s keeps value j in the low nibble of byte 8 s + j and value j + 8 in its high nibble."""
     rows, cols = codes.shape[0], codes.shape[1] * 2
     nb = cols // 64
@@ -84,7 +84,7 @@ def mxfp4_experts_job(batch) -> bytes | str:
 
 
 def mxfp8_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
-    """MXFP8 rows -> Basalt's blocks (type 46). `codes` [rows, cols] E4M3; `scales` [rows, cols/32] UE8M0. A block of
+    """MXFP8 rows -> Xolotl's blocks (type 46). `codes` [rows, cols] E4M3; `scales` [rows, cols/32] UE8M0. A block of
     128 values is the 4 scale bytes of its 32-value sub-blocks, then the 128 code bytes."""
     rows, cols = codes.shape
     return np.concatenate([scales.reshape(rows, cols // 128, 4), codes.reshape(rows, cols // 128, 128)], axis=2).reshape(-1)

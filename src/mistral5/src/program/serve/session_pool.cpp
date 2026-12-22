@@ -2,31 +2,31 @@
 // back, the yields, and the memory replies.
 #include "session_runtime.hpp"
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 /// A checkpoint's or a parked conversation's running state back into the session.
-basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
-    basalt::core::RunningState rs;
-    if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
-    if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
+xolotl::model::Result SessionRuntime::restore_running_from(const xolotl::core::CheckpointBytes& from, int64_t pos) {
+    xolotl::core::RunningState rs;
+    if (const xolotl::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
+    if (from.size() != rs.bytes()) return {xolotl::model::Status::Error, "a checkpoint's running state has the wrong size"};
     std::string e;
     const uint8_t* at = from.data() + rs.head.size();
-    if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
+    if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {xolotl::model::Status::Error, e};
     if (!rs.peer_regions.empty()) {
-        const basalt::core::OnDevice on(rs.peer_device);
+        const xolotl::core::OnDevice on(rs.peer_device);
         if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
-            return {basalt::model::Status::Error, e};
+            return {xolotl::model::Status::Error, e};
     }
-    size_t skip = rs.head.size() + rs.regions_bytes() + basalt::core::RunningState::sum(rs.peer_regions);
+    size_t skip = rs.head.size() + rs.regions_bytes() + xolotl::core::RunningState::sum(rs.peer_regions);
     int fi = 0;
-    for (const basalt::core::RunningState::LaterCard& later : rs.further) {
+    for (const xolotl::core::RunningState::LaterCard& later : rs.further) {
         if (later.regions.empty()) continue;
-        if (fi >= kFurtherCkpt) return {basalt::model::Status::Error, "a layer split runs on at most 8 cards"};
-        const basalt::core::OnDevice on(later.device);
-        const std::vector<basalt::core::RestoreSegment> later_seg{{from.data() + skip, later.regions}};
+        if (fi >= kFurtherCkpt) return {xolotl::model::Status::Error, "a layer split runs on at most 8 cards"};
+        const xolotl::core::OnDevice on(later.device);
+        const std::vector<xolotl::core::RestoreSegment> later_seg{{from.data() + skip, later.regions}};
         if (!ckd_further[fi].restore(later_seg, (cudaStream_t) later.stream, e))
-            return {basalt::model::Status::Error, e};
-        skip += basalt::core::RunningState::sum(later.regions);
+            return {xolotl::model::Status::Error, e};
+        skip += xolotl::core::RunningState::sum(later.regions);
         ++fi;
     }
     return session().running_restored(pos, from.data());
@@ -40,11 +40,11 @@ bool SessionRuntime::reserve_checkpoints() {
     const size_t bytes = session().running_bytes();
     check_bytes = bytes;
     if (bytes == 0) return true;
-    const size_t asked = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
+    const size_t asked = xolotl::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
                                                                        o.prompt_cache, o.batch);
     check_pool = asked;
     if (asked == 0) {
-        basalt::log::error("basalt serve", "--checkpoint-pool-mib %lld fits fewer than two checkpoints of this model "
+        xolotl::log::error("xolotl serve", "--checkpoint-pool-mib %lld fits fewer than two checkpoints of this model "
                            "(%zu MiB each): raise it, or turn checkpoints off with --prompt-cache 0",
                            (long long) o.checkpoint_pool_mib, (bytes + (1u << 20) - 1) >> 20);
         return false;
@@ -52,12 +52,12 @@ bool SessionRuntime::reserve_checkpoints() {
     // The blocks a model's load reserved before its RAM tiers read the free memory (the solo chain's, so a RAM copy
     // plans beside them) are the pool's first; the rest take what the load left: the host RAM that exists, less what
     // a request and a deferred save still need after it.
-    const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
+    const size_t held = xolotl::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
     bool known = false;
-    const uint64_t budget = basalt::platform::ram_budget(&known);
-    const uint64_t reserve_ram = basalt::platform::ram_reserve();
+    const uint64_t budget = xolotl::platform::ram_budget(&known);
+    const uint64_t reserve_ram = xolotl::platform::ram_reserve();
     const uint64_t free_ram = known ? budget + reserve_ram : 0;
-    const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
+    const uint64_t headroom = xolotl::platform::kRamHardFloor + xolotl::core::CheckpointDeferral::kBounceBytes;
     size_t pool = asked;
     if (known) {
         const uint64_t allowed = budget > headroom ? budget - headroom : 0;
@@ -66,7 +66,7 @@ bool SessionRuntime::reserve_checkpoints() {
     }
     size_t pinned = 0;
     if (pool == 0) {
-        basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
+        xolotl::log::warn("xolotl serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
                            "fewer than two with the load's headroom",
                            (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
@@ -74,36 +74,36 @@ bool SessionRuntime::reserve_checkpoints() {
         check_pool = 0;
         check_bytes = 0;
     } else if (pool + 1 > held &&
-               !basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1 - held, &basalt::core::kCheckpointPin)) {
-        basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
+               !xolotl::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1 - held, &xolotl::core::kCheckpointPin)) {
+        xolotl::log::warn("xolotl serve", "checkpoint blocks not reserved: out of host memory");
     } else {
         check_pool = pool;
         pinned = bytes * (pool + 1);
-        basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
+        xolotl::log::info("xolotl serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
                           check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
     }
-    if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
-    basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
+    if (std::string e; !ckd.reserve(bytes, e)) xolotl::log::warn("xolotl serve", "deferred checkpoint copy off: %s", e.c_str());
+    xolotl::core::RunningState rs;   // a split model's second card keeps a spare of its own part
     if (session().running_state(0, false, rs).ok() && !rs.peer_regions.empty()) {
-        const basalt::core::OnDevice on(rs.peer_device);
+        const xolotl::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
-        if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e))
-            basalt::log::warn("basalt serve", "deferred checkpoint copy off on the second card: %s", e.c_str());
+        if (std::string e; !ckd_peer.reserve(xolotl::core::RunningState::sum(rs.peer_regions), e))
+            xolotl::log::warn("xolotl serve", "deferred checkpoint copy off on the second card: %s", e.c_str());
     }
     int fi = 0;
-    for (const basalt::core::RunningState::LaterCard& later : rs.further) {
+    for (const xolotl::core::RunningState::LaterCard& later : rs.further) {
         if (later.regions.empty()) continue;
         if (fi >= kFurtherCkpt) break;
-        const basalt::core::OnDevice on(later.device);
+        const xolotl::core::OnDevice on(later.device);
         ckd_further_dev[fi] = later.device;
-        if (std::string e; !ckd_further[fi].reserve(basalt::core::RunningState::sum(later.regions), e))
-            basalt::log::warn("basalt serve", "deferred checkpoint copy off on CUDA%d: %s", later.device, e.c_str());
+        if (std::string e; !ckd_further[fi].reserve(xolotl::core::RunningState::sum(later.regions), e))
+            xolotl::log::warn("xolotl serve", "deferred checkpoint copy off on CUDA%d: %s", later.device, e.c_str());
         ++fi;
     }
     ckd_further_n = fi;
     // A reserve failure above is handled by its own path; this stops the load only for a fault still pending on the device.
     if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
-        basalt::log::error("basalt serve", "startup: the GPU reported %s after the checkpoint pool "
+        xolotl::log::error("xolotl serve", "startup: the GPU reported %s after the checkpoint pool "
                            "(%llu MiB page-locked, %llu MiB of host RAM free)",
                            cudaGetErrorString(e), (unsigned long long) (pinned >> 20),
                            (unsigned long long) (free_ram >> 20));
@@ -152,7 +152,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const size_t est = session().running_bytes() + session().cells_bytes(tokens) + ids.size() * sizeof(int32_t) +
                        imgs.size() * sizeof(ImgKey);
     const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
-                                     basalt::platform::ram_reserve()});
+                                     xolotl::platform::ram_reserve()});
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
     if (!keep) ++park_figures.not_stored;   // below the token minimum: never stored, and until now silent
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
@@ -165,7 +165,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     }
     size_t bytes = 0;
     if (to_ram) {
-        basalt::core::SavedConversation image;
+        xolotl::core::SavedConversation image;
         std::string e;
         if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
             image.checkpoints = std::move(cks);
@@ -174,13 +174,13 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                     solo_checks(), image.checkpoints, ids, imgs,
                     [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
                     [](const int32_t* a, size_t n_ids, const int32_t* d) {
-                        return basalt::core::conversation_ids_equal(a, n_ids, d);
+                        return xolotl::core::conversation_ids_equal(a, n_ids, d);
                     });
             }
             bytes = image.bytes();
             const auto lock = conversations->put_slot(std::move(image), bs.size());
             if (lock.skipped)
-                basalt::log::warn("basalt serve", "KV pool: %s's parked conversation page-locked %llu MiB of the %llu MiB asked; %llu MiB skipped (the lock cap or the OS refused it)",
+                xolotl::log::warn("xolotl serve", "KV pool: %s's parked conversation page-locked %llu MiB of the %llu MiB asked; %llu MiB skipped (the lock cap or the OS refused it)",
                                   who.c_str(), (unsigned long long) (lock.locked >> 20),
                                   (unsigned long long) ((lock.locked + lock.skipped) >> 20),
                                   (unsigned long long) (lock.skipped >> 20));
@@ -188,14 +188,14 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
             release_park_heap();
         } else {
-            if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
+            if (!e.empty()) xolotl::log::warn("xolotl serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
             to_ram = false;
         }
     }
     // RAM short and not on disk yet: written straight to the disk tier. A session that streams its cells writes it from
     // the session; any other captures its image, held only until the writer has it. Either needs only the RAM guard's
     // floor, not the RAM tier's.
-    const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
+    const uint64_t guard = std::max<uint64_t>(guard_floor, xolotl::platform::ram_reserve());
     bool to_disk = false, written = false, beside_failed = false;
     const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
     if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
@@ -203,14 +203,14 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
             std::string se;
             written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true, in_window_ ? nullptr : &beside_failed);
         } else if (disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
-            basalt::core::SavedConversation image;
+            xolotl::core::SavedConversation image;
             std::string e;
             if (capture(image, ids, imgs, {}, cvec, e)) {
                 image.checkpoints = cks;
                 bytes = image.bytes();
                 to_disk = disk.put(std::move(image), disk_queue_cap());
             } else {
-                basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
+                xolotl::log::warn("xolotl serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
             }
         }
     }
@@ -221,7 +221,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
         if (noted != since)
-            basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: neither RAM (%zu MiB "
+            xolotl::log::info("xolotl serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: neither RAM (%zu MiB "
                               "above the %llu MiB floor) nor the disk tier keeps it; %s", who.c_str(), (long long) tokens,
                               est >> 20, (unsigned long long) (floor >> 20), sessions_[0]->kv_pool_line().c_str());
         noted = since;
@@ -242,7 +242,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
     else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
     else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
-    basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
+    xolotl::log::info("xolotl serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                       (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                       sessions_[0]->kv_pool_line().c_str());
     if (to_ram || written || to_disk) report_conversations();
@@ -252,27 +252,27 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
 /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
 /// idle conversations (other than b's, the solo one only with `solo`) leave VRAM. Refused when none is left to go; an
 /// error when a window beside one's write failed (pool_park).
-basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo) {
-    basalt::model::ModelSession& s = *sessions_[(size_t) b];
+xolotl::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo) {
+    xolotl::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
     const bool yielded = pool_yield(b, positions, solo, failed);
-    if (failed) return {basalt::model::Status::Error, kBesideFailed};
-    basalt::model::Result r = s.kv_back(positions);
+    if (failed) return {xolotl::model::Status::Error, kBesideFailed};
+    xolotl::model::Result r = s.kv_back(positions);
     if (r.ok() && yielded) s.kv_room_take();
-    if (r.status != basalt::model::Status::Refused) return r;
+    if (r.status != xolotl::model::Status::Refused) return r;
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
         if (!noted) {
-            basalt::log::info("basalt serve", "KV pool short: slot %d needs %lld positions; idle conversations leave VRAM (%s)", b,
+            xolotl::log::info("xolotl serve", "KV pool short: slot %d needs %lld positions; idle conversations leave VRAM (%s)", b,
                               (long long) positions, s.kv_pool_line().c_str());
             ++park_figures.yield_short;
         }
         noted = true;
         bool beside_failed = false;
         pool_park(idle.second, false, &beside_failed);
-        if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
+        if (beside_failed) return {xolotl::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        if (r.status != xolotl::model::Status::Refused) return r;
     }
     return r;
 }
@@ -293,7 +293,7 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
     for (const auto& it : pool_idle(b, solo))
         if (now - it.first >= kParkAfterBusy || idle_expired(it.second)) idle.push_back(it);
     if (idle.empty()) return false;
-    basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    xolotl::model::ModelSession& s = *sessions_[(size_t) b];
     int parked = 0;
     for (const auto& it : idle) {
         if (s.kv_room_wanted(positions) == 0) break;
@@ -304,7 +304,7 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
         if (failed) break;
     }
     if (parked > 0)
-        basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for the experts (%s)", parked,
+        xolotl::log::info("xolotl serve", "KV pool: %d idle conversations left VRAM for the experts (%s)", parked,
                           s.kv_pool_line().c_str());
     return parked > 0;
 }
@@ -315,7 +315,7 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
 /// nor the disk tier keeps stays (pool_park's yield): its next turn would read it all again. False when a window beside
 /// one's write failed (pool_park), and no other conversation leaves.
 bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
-    basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    xolotl::model::ModelSession& s = *sessions_[(size_t) b];
     if (s.prompt_room_wanted(tokens) == 0) return true;
     int parked = 0;
     bool ok = true;
@@ -331,7 +331,7 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
         if (!ok || (left && s.prompt_room_wanted(tokens) == 0)) break;
     }
     if (parked > 0)
-        basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)", parked,
+        xolotl::log::info("xolotl serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)", parked,
                           (long long) tokens, s.kv_pool_line().c_str());
     return ok;
 }
@@ -345,7 +345,7 @@ bool SessionRuntime::expire_idle_conversations() {
     for (const auto& it : pool_idle(-1, true)) {
         const int b = it.second;
         if (!idle_expired(b)) continue;
-        basalt::log::info("basalt serve", "KV pool: %s's idle conversation had no turn for %.0f s",
+        xolotl::log::info("xolotl serve", "KV pool: %s's idle conversation had no turn for %.0f s",
                           b >= 0 ? ("slot " + std::to_string(b)).c_str() : "the solo session", idle_wall_s(b));
         bool failed = false;
         if (pool_park(b, false, &failed)) ++left;
@@ -371,7 +371,7 @@ bool SessionRuntime::batch_running() const {
 
 /// --draft-log FILE, opened once.
 FILE* SessionRuntime::draft_log() {
-    static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
+    static FILE* const f = xolotl::platform::open_file_utf8(xolotl::core::diagnostics().draft_log, "a");
     return f;
 }
 
@@ -386,7 +386,7 @@ bool SessionRuntime::model_reply(long long reserve, int64_t slots, std::string* 
 
 bool SessionRuntime::memory_reply(long long reserve, int64_t slots, std::string* reply) {
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    xolotl::core::gpu_mem_info(&free_b, &total_b);
     char line[160];
     char held[48] = "";   // a session with no cache names no slots
     if (slots >= 0) std::snprintf(held, sizeof held, " expert_slots=%lld", (long long) slots);
@@ -397,4 +397,4 @@ bool SessionRuntime::memory_reply(long long reserve, int64_t slots, std::string*
     return true;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

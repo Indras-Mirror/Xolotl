@@ -5,15 +5,15 @@ vllm/models/mistral/mistral_large5 and vllm/model_executor/models/pixtral.py), w
 residual streams, gated DeltaProduct mixers, sparse MQA with its FP8 indexer and FP8 KV rows, the shortcut latent MoE, the MTP
 block and the Pixtral encoder. The streams and every activation stay float32.
 
-Weights come from a .basalt pack (`--pack`: the engine's own weights, MXFP8 dequantized) or from the release itself
+Weights come from a .xolotl pack (`--pack`: the engine's own weights, MXFP8 dequantized) or from the release itself
 (`--checkpoint`: BF16 dense weights, the projections with block scales rounded to MXFP8 under them as the reference
 implementation does on load). The routed experts are the release's MXFP4 in both.
 
-    python tools/mistral5_reference.py --pack M.basalt --tokens 1,2,3 --generate 32           # greedy tokens
-    python tools/mistral5_reference.py --pack M.basalt --cases cases.json --out ref.json       # prompts -> greedy ids
-    python tools/mistral5_reference.py --pack M.basalt --tokens ... --logits-out L.npy         # every row's logits
-    python tools/mistral5_reference.py --pack M.basalt --tokens ... --dump DIR                 # per-sublayer streams
-    python tools/mistral5_reference.py --pack M.basalt --image IMG.npy --embeds-out E.npy      # vision rows
+    python tools/mistral5_reference.py --pack M.xolotl --tokens 1,2,3 --generate 32           # greedy tokens
+    python tools/mistral5_reference.py --pack M.xolotl --cases cases.json --out ref.json       # prompts -> greedy ids
+    python tools/mistral5_reference.py --pack M.xolotl --tokens ... --logits-out L.npy         # every row's logits
+    python tools/mistral5_reference.py --pack M.xolotl --tokens ... --dump DIR                 # per-sublayer streams
+    python tools/mistral5_reference.py --pack M.xolotl --image IMG.npy --embeds-out E.npy      # vision rows
 
 Needs torch and numpy.
 """
@@ -101,7 +101,7 @@ def relu2(x: torch.Tensor, cap: float) -> torch.Tensor:
 
 
 class PackWeights:
-    """Tensors of a .basalt pack by Basalt name, as float32 (MXFP8 and BF16 widened)."""
+    """Tensors of a .xolotl pack by Xolotl name, as float32 (MXFP8 and BF16 widened)."""
 
     def __init__(self, path: str):
         from model_file import ModelFile

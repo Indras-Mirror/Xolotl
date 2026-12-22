@@ -1,5 +1,5 @@
-// src/program/host_rates.cpp - see include/basalt/program/host_rates.hpp.
-#include "basalt/program/host_rates.hpp"
+// src/program/host_rates.cpp - see include/xolotl/program/host_rates.hpp.
+#include "xolotl/program/host_rates.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,10 +13,10 @@
 #include <sstream>
 #include <thread>
 
-#include "basalt/platform/cpu.hpp"
-#include "basalt/platform/memory.hpp"
+#include "xolotl/platform/cpu.hpp"
+#include "xolotl/platform/memory.hpp"
 
-namespace basalt::program {
+namespace xolotl::program {
 
 namespace {
 constexpr size_t kBytes = 2ull << 30;
@@ -118,4 +118,4 @@ std::vector<std::string> parse_integrated_devices(const std::string& text) {
     return out;
 }
 
-}  // namespace basalt::program
+}  // namespace xolotl::program

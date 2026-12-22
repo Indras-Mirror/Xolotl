@@ -1,17 +1,17 @@
-// src/models/mistral5/pack.hpp - the Mistral 5 .basalt pack as the loader sees it: geometry from the meta's gguf_kv, the
+// src/models/mistral5/pack.hpp - the Mistral 5 .xolotl pack as the loader sees it: geometry from the meta's gguf_kv, the
 // tensor table and the experts layout (tools/convert/checkpoint_mistral5.py writes it).
 #pragma once
 
-#include "basalt/core/model_file.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/models/mistral5/kernels.hpp"
+#include "xolotl/core/model_file.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
 
 #include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 /// A sublayer's mixer, by the pattern's letter: M a DeltaProduct, * a sparse attention, - a dense MLP.
 enum class Kind : int { Gdp, Sdsa, Mlp };
@@ -103,4 +103,4 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
 /// does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

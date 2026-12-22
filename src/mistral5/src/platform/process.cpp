@@ -1,9 +1,9 @@
-// src/platform/process.cpp - see include/basalt/platform/process.hpp.
-#include "basalt/platform/process.hpp"
+// src/platform/process.cpp - see include/xolotl/platform/process.hpp.
+#include "xolotl/platform/process.hpp"
 
-#include "basalt/core/progress.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/system.hpp"
+#include "xolotl/core/progress.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/system.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -18,7 +18,7 @@
 #include <vector>
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "xolotl/platform/win.hpp"
 #include <fcntl.h>   // _O_BINARY, _O_WRONLY, _O_RDONLY
 #include <io.h>      // _open_osfhandle, _read, _write, _close
 #else
@@ -31,7 +31,7 @@
 #include <unistd.h>
 #endif
 
-namespace basalt::platform {
+namespace xolotl::platform {
 
 std::string quote_arg(const std::string& s) {
     // An argument list is one string here, so an argument that holds a space or a quote has to be quoted and its
@@ -484,7 +484,7 @@ struct CrashBuf {
 // `with_memory` is false in a POSIX signal handler: the Linux reading opens and parses /proc files, which is not
 // async-signal-safe.
 void append_crash_stage(CrashBuf& b, bool with_memory) noexcept {
-    const auto& p = basalt::core::progress();
+    const auto& p = xolotl::core::progress();
     const char* where = p.where.load(std::memory_order_relaxed);
     const int64_t detail = p.detail.load(std::memory_order_relaxed);
     const int64_t chunk = p.chunk.load(std::memory_order_relaxed);
@@ -529,7 +529,7 @@ void write_crash_backtrace() noexcept {
     const USHORT n = CaptureStackBackTrace(0, 24, frames, nullptr);
     if (n > 0) {
         CrashBuf b;
-        b.puts("basalt crash: error: backtrace:");
+        b.puts("xolotl crash: error: backtrace:");
         for (USHORT i = 0; i < n; ++i) {
             b.putc(' ');
             b.put_hex((uintptr_t) frames[i]);
@@ -546,7 +546,7 @@ void write_crash_backtrace() noexcept {
 void on_terminate() noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
         CrashBuf b;
-        b.puts("basalt crash: error: unhandled exception (");
+        b.puts("xolotl crash: error: unhandled exception (");
         try {
             if (const std::exception_ptr ep = std::current_exception()) std::rethrow_exception(ep);
             b.puts("unknown exception");
@@ -583,7 +583,7 @@ LONG WINAPI on_win_exception(EXCEPTION_POINTERS* ep) noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed) && ep != nullptr && ep->ExceptionRecord != nullptr) {
         const EXCEPTION_RECORD* r = ep->ExceptionRecord;
         CrashBuf b;
-        b.puts("basalt crash: error: ");
+        b.puts("xolotl crash: error: ");
         b.puts(win_exception_name(r->ExceptionCode));
         b.puts(" (");
         b.put_hex((uint32_t) r->ExceptionCode, 8);
@@ -607,7 +607,7 @@ LONG WINAPI on_win_exception(EXCEPTION_POINTERS* ep) noexcept {
 void on_win_abort(int) noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
         CrashBuf b;
-        b.puts("basalt crash: error: SIGABRT");
+        b.puts("xolotl crash: error: SIGABRT");
         append_crash_stage(b, true);
         b.putc('\n');
         write_crash_line(b);
@@ -629,7 +629,7 @@ const char* posix_signal_name(int sig) noexcept {
 void on_crash_signal(int sig, siginfo_t* info, void*) noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
         CrashBuf b;
-        b.puts("basalt crash: error: ");
+        b.puts("xolotl crash: error: ");
         b.puts(posix_signal_name(sig));
         if (info != nullptr && info->si_code > 0 && info->si_addr != nullptr) {   // a fault, not a sent signal
             b.puts(" at ");
@@ -723,4 +723,4 @@ int exec_replacing(const std::vector<std::string>& argv) {
 #endif
 }
 
-}  // namespace basalt::platform
+}  // namespace xolotl::platform

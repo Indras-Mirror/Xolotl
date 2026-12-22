@@ -7,10 +7,10 @@
 #include "gqa_prompt_common.cuh"
 #include "gqa_prompt_f16.cuh"
 
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/kv_cells.cuh"
-#include "basalt/kernels/kv_fp4.cuh"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/kv_cells.cuh"
+#include "xolotl/kernels/kv_fp4.cuh"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -23,12 +23,12 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---------------------------------------------------------------- prompt, int8 cache
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.  The structure follows
-// Infernix's fast int8 prompt kernel (src/ops/softmax_attention/dense/causal_cache/int8/fast_tiled_mma.cuh); Basalt's
+// Infernix's fast int8 prompt kernel (src/ops/softmax_attention/dense/causal_cache/int8/fast_tiled_mma.cuh); Xolotl's
 // cache is unrotated and unpaged, so the queries are rounded to int8 per 64 dims directly and a key tile is gathered
 // cell by cell.
 //
@@ -547,7 +547,7 @@ int opt_in_device() {
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) {
-        basalt::log::error("basalt", "gqa_prompt_attn: device %d out of range", dev);
+        xolotl::log::error("xolotl", "gqa_prompt_attn: device %d out of range", dev);
         std::exit(1);
     }
     return dev;
@@ -561,7 +561,7 @@ void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* ou
     if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(prompt_i8_kernel<W, Split, IO>, cudaFuncAttributeMaxDynamicSharedMemorySize, i8_smem<W>()) !=
             cudaSuccess) {
-            basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+            xolotl::log::error("xolotl", "gqa_prompt_attn: shared-memory opt-in failed");
             std::exit(1);
         }
         raised[dev].store(true, std::memory_order_release);
@@ -583,7 +583,7 @@ void launch_prompt_k8v5(const IO* q, KvInt8 q8, int n_head, int n_kv, int64_t po
     if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(prompt_k8v5_kernel<IO>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int) sizeof(PromptSmem16)) != cudaSuccess) {
-            basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+            xolotl::log::error("xolotl", "gqa_prompt_attn: shared-memory opt-in failed");
             std::exit(1);
         }
         raised[dev].store(true, std::memory_order_release);
@@ -713,4 +713,4 @@ __global__ void __launch_bounds__(256) kv4_to_int8_kernel(KvInt8 f4, KvInt8 o, i
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -1,5 +1,5 @@
-window.BASALT_LOCALES = window.BASALT_LOCALES || {};
-window.BASALT_LOCALES.ko = {
+window.XOLOTL_LOCALES = window.XOLOTL_LOCALES || {};
+window.XOLOTL_LOCALES.ko = {
   name: "한국어",
   strings: {
   "totals.pricingAndTotals": "가격 및 누계",
@@ -210,8 +210,8 @@ window.BASALT_LOCALES.ko = {
   "static.main.logLevel": "로그 수준",
   "static.main.openLogsTitle": "로그 열기 (L)",
   "static.main.pricingAndTotals": "가격 및 누계",
-  "static.main.supportBasalt": "Basalt 후원",
-  "static.monitor.basaltRequests": "Basalt-Ada 요청",
+  "static.main.supportXolotl": "Xolotl 후원",
+  "static.monitor.xolotlRequests": "Xolotl-Ada 요청",
   "static.monitor.requests": "요청",
   "static.monitor.clearAll": "모두 지우기",
   "topbar.chat": "채팅",
@@ -456,9 +456,9 @@ window.BASALT_LOCALES.ko = {
   "support.altBefore": "후원금을 내지 않고도 도울 수 있습니다:",
   "support.altLinkText": "커뮤니티 벤치마크를",
   "support.close": "닫기",
-  "support.ledeFree": "Basalt는 무료이며 MIT 라이선스입니다.",
+  "support.ledeFree": "Xolotl는 무료이며 MIT 라이선스입니다.",
   "support.ledeSponsorship": "후원금은 개발에 쓰인 토큰 비용과 테스트용 하드웨어 확보에 사용됩니다.",
-  "support.title": "Basalt 후원",
+  "support.title": "Xolotl 후원",
   "tabs.activeOf": "{active} / {total}",
   "tabs.gpuOne": "GPU {n}개",
   "tabs.gpus": "GPU {n}개",

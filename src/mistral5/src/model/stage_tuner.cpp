@@ -1,10 +1,10 @@
-// src/model/stage_tuner.cpp - see include/basalt/model/stage_tuner.hpp.
-#include "basalt/model/stage_tuner.hpp"
+// src/model/stage_tuner.cpp - see include/xolotl/model/stage_tuner.hpp.
+#include "xolotl/model/stage_tuner.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace basalt::model {
+namespace xolotl::model {
 
 namespace {
 constexpr int kMinChunks = 4;        // fewer chunks are mostly fill and drain
@@ -116,4 +116,4 @@ std::vector<int> link_stage_cuts(const std::vector<int>& bw_first, const std::ve
     return first;
 }
 
-}  // namespace basalt::model
+}  // namespace xolotl::model

@@ -1,24 +1,24 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/core/window_clock.hpp"
-#include "basalt/kernels/cpu/cpu_quota.hpp"
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
-#include "basalt/kernels/cpu/pool_balance.hpp"
-#include "basalt/kernels/cpu/swiglu.hpp"
+#include "xolotl/kernels/cpu/pool.hpp"
+#include "xolotl/core/progress.hpp"
+#include "xolotl/core/window_clock.hpp"
+#include "xolotl/kernels/cpu/cpu_quota.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
+#include "xolotl/kernels/cpu/pool_balance.hpp"
+#include "xolotl/kernels/cpu/swiglu.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <chrono>
-#include "basalt/platform/compiler.hpp"
-#include "basalt/platform/cpu.hpp"
+#include "xolotl/platform/compiler.hpp"
+#include "xolotl/platform/cpu.hpp"
 
 #include <cstdio>
 #include <cstdlib>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 
 struct ExpertPool::Exl3PoolBuf {
     Exl3Act g_act[MAXT];
@@ -137,7 +137,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
-    basalt::core::diag_pool_fn().store(&diag_active_pool);
+    xolotl::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
@@ -147,18 +147,18 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     if (!topo_.is_hybrid && n_ > 1) {
         std::vector<int> allowed = topo_.worker_cores;
         if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
-        const int hcpu = basalt::platform::current_cpu();
+        const int hcpu = xolotl::platform::current_cpu();
         const auto plan = plan_l3_worker_groups(n_, hcpu >= 0 ? hcpu : topo_.host_core,
-                                                basalt::platform::cpu_l3_groups(), allowed);
+                                                xolotl::platform::cpu_l3_groups(), allowed);
         for (size_t i = 0; i < plan.size(); ++i)
-            (void) basalt::platform::pin_thread_to_cpus(threads_[i], plan[i]);
+            (void) xolotl::platform::pin_thread_to_cpus(threads_[i], plan[i]);
     }
 }
 
 ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, affinity) {
     if (n.low >= 1 && n.low < n_) {
         tune_low_ = n.low;
-        basalt::log::info("basalt", "expert pool: comparing %d and %d workers over %d warm-up and %d measured "
+        xolotl::log::info("xolotl", "expert pool: comparing %d and %d workers over %d warm-up and %d measured "
                           "CPU decode batches", tune_low_, n_, kTuneRuns, kTuneRuns * kTuneBlocks);
     }
 }
@@ -175,7 +175,7 @@ ExpertPool::~ExpertPool() {
     publish();
     for (auto& t : threads_) t.join();
     if (tune_low_ > 0)
-        basalt::log::info("basalt", "expert pool: comparison unfinished at shutdown (%d of %d CPU decode batches)",
+        xolotl::log::info("xolotl", "expert pool: comparison unfinished at shutdown (%d of %d CPU decode batches)",
                           tune_run_, kTuneRuns * (1 + kTuneBlocks));
 }
 
@@ -214,7 +214,7 @@ void ExpertPool::worker(int id) {
         uint32_t spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-            basalt::platform::cpu_relax();
+            xolotl::platform::cpu_relax();
             if ((++spins & 63u) != 0) continue;
             const auto now = std::chrono::steady_clock::now();
             if (now - parked_at < spin_before_sleep_) {
@@ -272,7 +272,7 @@ int ExpertPool::claim(uint32_t epoch) {
 
 uint32_t ExpertPool::begin_batch(int n) {
     if (n < 0 || n > 0xffff) {
-        basalt::log::error("basalt", "expert pool batch of %d jobs is out of range", n);
+        xolotl::log::error("xolotl", "expert pool batch of %d jobs is out of range", n);
         std::abort();
     }
     // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
@@ -287,7 +287,7 @@ uint32_t ExpertPool::begin_batch(int n) {
 void ExpertPool::stalled() {
     // releases the GPU's wait on this layer's flag, then leaves: a fault report would hold the process and its device
     // memory while it is written
-    basalt::core::end_engine(basalt::core::kStallExit);
+    xolotl::core::end_engine(xolotl::core::kStallExit);
 }
 
 void ExpertPool::wait_parked(const char* what) {
@@ -298,7 +298,7 @@ void ExpertPool::wait_parked(const char* what) {
     while (parked_.load(std::memory_order_acquire) != (uint32_t) n_) {
         spin();
         if (clock.expired(parked_.load(std::memory_order_relaxed))) {
-            basalt::log::error("basalt", "the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
+            xolotl::log::error("xolotl", "the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
                                  "so the server can start it again",
                          what, parked_.load(), n_);
             stalled();
@@ -316,7 +316,7 @@ void ExpertPool::wait_done(int n) {
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
         spin();
         if (clock.expired(d)) {                                       // progress restarts the clock
-            basalt::log::error("basalt", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
+            xolotl::log::error("xolotl", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again",
                          d, n, parked_.load(), n_);
             stalled();
@@ -330,7 +330,7 @@ void ExpertPool::wait_ready(int e) {
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
         spin();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
-            basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the batch did not finish "
+            xolotl::log::error("xolotl", "the CPU expert pool stalled: the gate/up rows of expert %d of the batch did not finish "
                                  "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
                                  "start it again",
                          e, done_.load(), njobs_, parked_.load(), n_);
@@ -365,8 +365,8 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
     std::vector<int> wg((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         wg[(size_t) i] = i % G;
-        if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], groups[(size_t) (i % G)])) {
-            basalt::log::warn("basalt", "expert pool: cannot pin worker %d to its L3 group", i);
+        if (!xolotl::platform::pin_thread_to_cpus(threads_[(size_t) i], groups[(size_t) (i % G)])) {
+            xolotl::log::warn("xolotl", "expert pool: cannot pin worker %d to its L3 group", i);
             return false;
         }
     }
@@ -377,7 +377,7 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
 }
 
 int ExpertPool::group_here() const {
-    const int c = basalt::platform::current_cpu();
+    const int c = xolotl::platform::current_cpu();
     return c >= 0 && c < (int) cpu_group_.size() && cpu_group_[(size_t) c] >= 0 ? cpu_group_[(size_t) c] : 0;
 }
 
@@ -500,7 +500,7 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
         }
         spin();
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
-            basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the grouped batch did "
+            xolotl::log::error("xolotl", "the CPU expert pool stalled: the gate/up rows of expert %d of the grouped batch did "
                                  "not finish (%u of %d tasks done) - stopping the engine so the server can start it again",
                          e, done_.load(), njobs_);
             stalled();
@@ -770,7 +770,7 @@ void ExpertPool::tune_step(double ms, double bytes) {
     if (next == 0) {
         const double t_low = tune_ms_[0] / tune_bytes_[0], t_high = tune_ms_[1] / tune_bytes_[1];
         const int pick = tune_pick(tune_low_, n_, t_low, t_high);
-        basalt::log::info("basalt", "expert pool: %d active workers (measured %d: %.3f ms/GB, %d: %.3f ms/GB)", pick,
+        xolotl::log::info("xolotl", "expert pool: %d active workers (measured %d: %.3f ms/GB, %d: %.3f ms/GB)", pick,
                           tune_low_, t_low * 1e9, n_, t_high * 1e9);
         tune_low_ = 0;
         if (pick != k) set_active_locked(pick);
@@ -987,4 +987,4 @@ void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMult
     mode_ = 0;
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

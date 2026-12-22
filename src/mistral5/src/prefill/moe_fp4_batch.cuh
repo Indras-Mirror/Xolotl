@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::prefill::fp4 {
+namespace xolotl::prefill::fp4 {
 namespace {
 // ----------------------------------------------------------------- host-sync-free flat NVFP4 batch
 
@@ -253,4 +253,4 @@ template <bool GATHER, bool SWIGLU> void launch_batch(const BatchGemmArgs& a, di
 
 
 }  // namespace
-}  // namespace basalt::prefill::fp4
+}  // namespace xolotl::prefill::fp4

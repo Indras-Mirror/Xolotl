@@ -2,7 +2,7 @@
 // IEEE-expf fused SwiGLU + block_q8_1_mmq quantization (compiled without -use_fast_math so expf and division match
 // standalone IEEE SwiGLU bit-for-bit, while using __fdividef for the q8_1 scale to match quantize_mmq_q8_1 bit-for-bit).
 #include "quantize.cuh"
-#include "basalt/kernels/q8_1_finite.hpp"
+#include "xolotl/kernels/q8_1_finite.hpp"
 #include <cstdint>
 #include <type_traits>
 
@@ -85,8 +85,8 @@ static __global__ void swiglu_clamped_quantize_exact_mmq_q8_1(
         float d_inv = __fdividef(127.0f, amax);
         d = __fdividef(1.0f, d_inv);
         if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-            if (d > basalt::kernels::kHalfMax) {
-                d = basalt::kernels::kHalfMax;
+            if (d > xolotl::kernels::kHalfMax) {
+                d = xolotl::kernels::kHalfMax;
                 d_inv = __fdividef(1.0f, d);
             }
         }
@@ -116,14 +116,14 @@ static __global__ void swiglu_clamped_quantize_exact_mmq_q8_1(
 
     if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         if (iqs % 16 == 0 && iqs < 96) {
-            y[ib].d2s6[2 + iqs / 16] = __float2half(basalt::kernels::q8_1_finite(sum));
+            y[ib].d2s6[2 + iqs / 16] = __float2half(xolotl::kernels::q8_1_finite(sum));
             if (iqs % 64 == 0) {
-                y[ib].d2s6[iqs / 64] = __float2half(basalt::kernels::q8_1_finite(d));
+                y[ib].d2s6[iqs / 64] = __float2half(xolotl::kernels::q8_1_finite(d));
             }
         }
     } else if (iqs % 32 == 0) {
         if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs / 32] = basalt::kernels::q8_1_ds(d, sum);
+            y[ib].ds4[iqs / 32] = xolotl::kernels::q8_1_ds(d, sum);
         } else {
             y[ib].d4[iqs / 32]  = d;
         }

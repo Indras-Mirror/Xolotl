@@ -4,7 +4,7 @@
 #include <memory>
 #include <type_traits>
 
-namespace basalt::vision {
+namespace xolotl::vision {
 
 /// Runs `thunk(ctx, lo, hi)` over disjoint `[lo, hi)` shards partitioning `[0, units)` with up to `threads` threads.
 /// Shard 0 executes inline on the calling thread; additional shards run on persistent pool workers.
@@ -24,4 +24,4 @@ inline void vision_parallel_for(int units, int threads, Fn&& fn) {
     vision_parallel_for_raw(units, n, thunk, const_cast<void*>(static_cast<const void*>(std::addressof(fn))));
 }
 
-}  // namespace basalt::vision
+}  // namespace xolotl::vision

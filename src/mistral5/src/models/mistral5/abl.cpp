@@ -7,7 +7,7 @@
 #include <cstring>
 #include <fstream>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, std::string& err) {
     std::string path = spec;
@@ -63,4 +63,4 @@ bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, s
     return true;
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

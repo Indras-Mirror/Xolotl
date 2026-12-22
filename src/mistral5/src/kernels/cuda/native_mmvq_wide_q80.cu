@@ -11,7 +11,7 @@
 #include <atomic>
 #include <mutex>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 using detail::WideQ80Block;
@@ -218,4 +218,4 @@ bool native_mmvq_wide(int ggml_type, const void* weights, const void* x_q8_1, fl
     return false;
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

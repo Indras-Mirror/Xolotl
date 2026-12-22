@@ -2,7 +2,7 @@
 // and make_session.
 #include "session_internal.hpp"
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 // One session's device state on the card of model `m` (its layers' cells and recurrent state; on the card that holds layer 0
 // also the logits, the picks and the drafter's state), on the current device.
@@ -210,7 +210,7 @@ void free_state(SessionState& st) {
 }
 
 Session::~Session() {
-    if (shape_windows_) basalt::log::info("basalt dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
+    if (shape_windows_) xolotl::log::info("xolotl dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
     st_.peer.reset();
     free_state(st_);
     if (done_) cudaEventDestroy(done_);
@@ -250,4 +250,4 @@ std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err) {
     return s;
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

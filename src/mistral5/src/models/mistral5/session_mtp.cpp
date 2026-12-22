@@ -2,13 +2,13 @@
 // reads the next token's embedding and the model's final state there) and its chain of drafts after an anchor.
 #include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/window_sync.hpp"
-#include "basalt/kernels/mx_screen.hpp"
-#include "basalt/kernels/logprobs.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/row_norm.hpp"
-#include "basalt/kernels/sampler.hpp"
+#include "xolotl/core/window_sync.hpp"
+#include "xolotl/kernels/mx_screen.hpp"
+#include "xolotl/kernels/logprobs.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/kernels/row_norm.hpp"
+#include "xolotl/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -17,8 +17,8 @@
 #include <utility>
 #include <stdexcept>
 
-namespace basalt::models::mistral5 {
-namespace bk = basalt::kernels;
+namespace xolotl::models::mistral5 {
+namespace bk = xolotl::kernels;
 
 // The MTP caches of positions pos0 .. pos0 + rows: row i reads the embedding of next[i] and the final state h[i].
 bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err) {
@@ -255,4 +255,4 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     return {};
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

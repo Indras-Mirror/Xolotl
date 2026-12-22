@@ -1,8 +1,8 @@
-// src/core/card_link.cpp - see include/basalt/core/card_link.hpp.
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/card_link.hpp"
+// src/core/card_link.cpp - see include/xolotl/core/card_link.hpp.
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/core/card_link.hpp"
 
-#include "basalt/core/on_device.hpp"
+#include "xolotl/core/on_device.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -10,7 +10,7 @@
 #include <cstring>
 #include <cuda_runtime.h>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 int enable_peer_access(int n, int& tried) {
     int pairs = 0, prev = 0;
@@ -113,11 +113,11 @@ double probe_h2d_gbps(std::string* samples) {
 uint64_t card_free_bytes(int device) {
     const OnDevice on(device);
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+    if (xolotl::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         (void) cudaGetLastError();
         return 0;
     }
     return free_b;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

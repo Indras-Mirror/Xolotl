@@ -4,9 +4,9 @@
 
 #include "iq_kernels_formats.cuh"
 
-#include "basalt/kernels/mxfp4_scale.hpp"
-#include "basalt/kernels/packed_byte.hpp"
-#include "basalt/kernels/q8_1_finite.hpp"
+#include "xolotl/kernels/mxfp4_scale.hpp"
+#include "xolotl/kernels/packed_byte.hpp"
+#include "xolotl/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -14,11 +14,11 @@
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---------------------------------------------------------------- q8_1 (quantize.cu)
@@ -465,4 +465,4 @@ __global__ void dequant_gu_kernel(int ty, int ty_u, const void* __restrict__ gat
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -1,14 +1,14 @@
-// src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
+// src/kernels/cuda/fp8_gemm.cu - see include/xolotl/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
 // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).
-#include "basalt/log.hpp"
-#include "basalt/kernels/fp8_gemm.hpp"
-#include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
+#include "xolotl/log.hpp"
+#include "xolotl/kernels/fp8_gemm.hpp"
+#include "xolotl/kernels/fp8_tma/fp8_gemm.cuh"
 
 #include <cuda.h>
 
 #include <type_traits>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace fp8_tma {
 
 namespace {
@@ -42,7 +42,7 @@ TmaMap fp8_tma_map(const std::uint8_t* pointer, int rows, int k, int block_rows,
     if (f == nullptr || f(&result, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<std::uint8_t*>(pointer), dimensions,
                           strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_NONE,
                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
-        basalt::log::error("basalt", "fp8 gemm: FP8 TMA descriptor for [%d x %d] (box %d x %d) failed", rows, k, block_rows,
+        xolotl::log::error("xolotl", "fp8 gemm: FP8 TMA descriptor for [%d x %d] (box %d x %d) failed", rows, k, block_rows,
                      block_k);
         std::abort();
     }
@@ -122,12 +122,12 @@ using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFa
 void check(const Fp8A8Gemm& g) {
     if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
         g.k % 128 != 0 || g.rows % 64 != 0) {
-        basalt::log::error("basalt", "fp8 gemm: invalid operands (rows %d, k %d, tokens %d)", g.rows, g.k, g.tokens);
+        xolotl::log::error("xolotl", "fp8 gemm: invalid operands (rows %d, k %d, tokens %d)", g.rows, g.k, g.tokens);
         std::abort();
     }
 }
 
-#if BASALT_CUDA_CC >= 120
+#if XOLOTL_CUDA_CC >= 120
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
@@ -334,7 +334,7 @@ void launch_ada_gemm(const Fp8A8Gemm& g, void* y, cudaStream_t s, const float* b
     fp8_a8_gemm_ada_kernel<Mode><<<tok_tiles * row_tiles, kAdaNt, 0, s>>>(args);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
-#endif  // BASALT_CUDA_CC >= 120
+#endif  // XOLOTL_CUDA_CC >= 120
 }  // namespace
 
 void fp8_a8_quantize_bf16(const std::uint16_t* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
@@ -350,7 +350,7 @@ void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes,
 
 void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
     check(g);
-#if BASALT_CUDA_CC >= 120
+#if XOLOTL_CUDA_CC >= 120
     gemm(g, LinearBf16Output{reinterpret_cast<__nv_bfloat16*>(y), g.rows}, (cudaStream_t) stream);
 #else
     launch_ada_gemm<AdaFp8Mode::BF16>(g, y, (cudaStream_t) stream);
@@ -359,7 +359,7 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
     check(g);
-#if BASALT_CUDA_CC >= 120
+#if XOLOTL_CUDA_CC >= 120
     gemm(g, LinearF32Output{y, g.rows}, (cudaStream_t) stream);
 #else
     launch_ada_gemm<AdaFp8Mode::F32>(g, y, (cudaStream_t) stream);
@@ -368,7 +368,7 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
 
 void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
     check(g);
-#if BASALT_CUDA_CC >= 120
+#if XOLOTL_CUDA_CC >= 120
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const LinearBf16Output out{reinterpret_cast<__nv_bfloat16*>(y), g.rows / 2};
@@ -396,7 +396,7 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
 
 void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream_) {
     check(g);
-#if BASALT_CUDA_CC >= 120
+#if XOLOTL_CUDA_CC >= 120
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const SharedF32Output out{y, beta, routed, g.rows};
@@ -415,4 +415,4 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
 #endif
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

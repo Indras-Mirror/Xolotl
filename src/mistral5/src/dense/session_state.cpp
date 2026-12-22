@@ -2,7 +2,7 @@
 // save and restore, and the KV pool's growth and trim.
 #include "session_internal.hpp"
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     if (save) {
@@ -140,7 +140,7 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
         return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
             const size_t a = at < split ? std::min(n, split - at) : 0;
             return (a == 0 || core::cells_copy(p, (uint8_t*) dev, at, a, row, cs_now, true)) &&
-                   (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
+                   (a == n || xolotl::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
         });
     };
     for (size_t i = 0; i < kv_layers() + (drafter_ ? 1 : 0); ++i) {
@@ -190,7 +190,7 @@ Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64
         return from.size() >= bytes && from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
             const size_t a = at < split ? std::min(n, split - at) : 0;
             return (a == 0 || core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, a, row, cs_now, false)) &&
-                   (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
+                   (a == n || xolotl::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
         });
     };
     for (size_t i = 0; i < kv.size(); ++i) {
@@ -234,4 +234,4 @@ Result Session::set_logit_bias(const float* bias) {
     return {};
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

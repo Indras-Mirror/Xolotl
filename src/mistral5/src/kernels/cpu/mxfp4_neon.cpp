@@ -4,17 +4,17 @@
 // arithmetic matches ggml_vec_dot_mxfp4_q8_0 in ggml_mxfp4_neon.inc bit-for-bit: same sdot int32 sums per block,
 // same vpaddq_s32 fold, same d_y * e8m0_half scale, same vfmaq_f32 accumulator and vaddvq_f32 reduction, and the
 // same scalar-block tail when nb % 4 != 0.
-#include "basalt/kernels/cpu/mxfp4_neon.hpp"
-#include "basalt/platform/compiler.hpp"
+#include "xolotl/kernels/cpu/mxfp4_neon.hpp"
+#include "xolotl/platform/compiler.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 
 #include <bit>
 #include <cstring>
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 namespace {
 
 struct E8M0HalfLut {
@@ -219,4 +219,4 @@ void mxfp4_neon_down_rows(const uint8_t* w, size_t row_bytes, int n, const void*
     }
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

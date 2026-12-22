@@ -1,13 +1,13 @@
 // src/kernels/cpu/kq_avx2.cpp - AVX-2 multi-token dot products for K-quant (Q2_K..Q6_K), Q5_0, Q5_1, and Q8_0 expert
 // rows (kq_avx2_rows.inc), runtime dispatch to the AVX-VNNI build when cpu_avxvnni_ok(), and the router's BF16 dot.
-#include "basalt/kernels/cpu/kq_avx2.hpp"
-#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "xolotl/kernels/cpu/kq_avx2.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
 
-#include "basalt/ggml/ggml.h"
+#include "xolotl/ggml/ggml.h"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 
 #include <immintrin.h>
 
@@ -15,11 +15,11 @@
 #include <cstring>
 #include <vector>
 
-#define BASALT_KQ_AVX2_VNNI 0
-#define BASALT_KQ_EXPORT(name) name##_base
+#define XOLOTL_KQ_AVX2_VNNI 0
+#define XOLOTL_KQ_EXPORT(name) name##_base
 #include "kq_avx2_rows.inc"
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 
 bool kq256_supported(int type) noexcept {
     return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
@@ -70,4 +70,4 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     else kq256_rows_base(type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

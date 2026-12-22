@@ -2,7 +2,7 @@
 // forward, staged and launched as a graph.
 #include "forward_ops.hpp"
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 namespace {
 
@@ -185,4 +185,4 @@ bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens,
     return launch_batch(m, segs, S, tokens, pos3, err);
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

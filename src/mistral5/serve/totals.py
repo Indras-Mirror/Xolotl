@@ -1,4 +1,4 @@
-"""Persistent token counts and pricing for the basalt server.
+"""Persistent token counts and pricing for the xolotl server.
 
 The counts the /metrics endpoint returns (requests, prompt tokens, output tokens, etc.) live only in
 the process, so a restart loses them. This module keeps them in a small JSON file next to the config,

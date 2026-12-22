@@ -1,4 +1,4 @@
-// src/kernels/cuda/window_gemm.cu - see include/basalt/kernels/window_gemm.hpp: the activation packs, the plan and the
+// src/kernels/cuda/window_gemm.cu - see include/xolotl/kernels/window_gemm.hpp: the activation packs, the plan and the
 // dispatch to the kernel instantiations (window_gemm_f8.cu, window_gemm_nvfp4.cu).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
@@ -17,9 +17,9 @@
 #include <tuple>
 #include <utility>
 
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
-namespace basalt::kernels::wgemm {
+namespace xolotl::kernels::wgemm {
 namespace {
 
 using detail::Args;
@@ -29,12 +29,12 @@ using detail::TmArgs;
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "%s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
 [[noreturn]] void refuse(const char* what, const Call& c) {
-    basalt::log::error("basalt", "window gemm: %s (%lld x %lld)", what, (long long) c.m[0].rows, (long long) c.K);
+    xolotl::log::error("xolotl", "window gemm: %s (%lld x %lld)", what, (long long) c.m[0].rows, (long long) c.K);
     std::exit(1);
 }
 
@@ -527,4 +527,4 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     check("window gemm");
 }
 
-}  // namespace basalt::kernels::wgemm
+}  // namespace xolotl::kernels::wgemm

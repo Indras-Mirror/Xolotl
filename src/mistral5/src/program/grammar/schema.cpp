@@ -1,6 +1,6 @@
 // src/program/grammar/schema.cpp - see schema.hpp. The JSON-schema conversion is a port of llama.cpp's
 // json-schema-to-grammar (schema_convert.cpp, json_schema.cpp); this file adds the tool-call and request grammars.
-#include "basalt/program/grammar/schema.hpp"
+#include "xolotl/program/grammar/schema.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -10,7 +10,7 @@
 
 #include "schema_internal.hpp"
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 namespace {
 
@@ -978,4 +978,4 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
     return out;
 }
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

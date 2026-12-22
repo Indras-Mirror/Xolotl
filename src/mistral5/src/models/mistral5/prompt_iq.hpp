@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace basalt::models::mistral5::iq {
+namespace xolotl::models::mistral5::iq {
 
 constexpr int kGroup = 32, kEntries = 1024;
 
@@ -72,4 +72,4 @@ Plan group_routes(const std::vector<int32_t>& choices, int experts, int k, int s
     return plan;
 }
 
-}  // namespace basalt::models::mistral5::iq
+}  // namespace xolotl::models::mistral5::iq

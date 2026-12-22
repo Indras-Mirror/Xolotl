@@ -6,24 +6,24 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
 - [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
-- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
+- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [checking a config file](config-check.md), [doctor's JSON report](doctor-json.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `xolotl-bench`, `xolotl-plan`, environment variables)
 
 ## How settings are given
 
 ```sh
-bin/basalt serve --config basalt_config.json [options]
-bin/basalt serve MODEL.basalt [--python PY] [options]
+bin/xolotl serve --config xolotl_config.json [options]
+bin/xolotl serve MODEL.xolotl [--python PY] [options]
 ```
 
 - **Server options** (the Python server): model, address, port, slots, vision, logging. `--name value` on the command line.
-- **Engine flags** (`bin/basalt --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
+- **Engine flags** (`bin/xolotl --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
   on in order and asks the engine which it accepts.
 
 A config file is one JSON object. Outside a quoted string, `//` starts a comment that runs to the end of the line.
 `models` lists the models; `engine` applies to every model that takes it; `server` is shared:
 
 ```json
-{ "version": 2, "models": [{ "model": "model.basalt", "kv": "int8" }],
+{ "version": 2, "models": [{ "model": "model.xolotl", "kv": "int8" }],
   "engine": { "resident-experts": true }, "server": { "port": 8080 } }
 ```
 
@@ -34,7 +34,7 @@ A config file is one JSON object. Outside a quoted string, `//` starts a comment
   `image-dir`) takes a list. `model` paths are relative to the file.
 - Numbers are strict. An integer flag or config value takes a whole number only: `8k`, `1e9`, `0x10` and `32768.0` are refused
   with `--X needs an integer within range`. A real-valued flag refuses `nan` and `inf`.
-- [`basalt_config.schema.json`](basalt_config.schema.json) is the file's JSON Schema: the keys of each block and the type of each
+- [`xolotl_config.schema.json`](xolotl_config.schema.json) is the file's JSON Schema: the keys of each block and the type of each
   value, for an editor's completion and checks. The server's own checks of a value stay the server's.
 - A row that names its models (Flash-Next only, DeepSeek only, ...) stops the start in a model entry or on the command line of another model; in the top-level `engine` it is left out for that model, with a start line ([checks at start](models.md#checks-at-start)).
 - Precedence: command line, then config file, then defaults; `--model` and `--alias` do not go with `--config` (its entries name the models).
@@ -60,7 +60,7 @@ two; a result within 2% keeps the smaller count. A given `pool-workers` skips th
 measurement compares only those two counts and does not try a count between them. On some hybrid CPUs a count between
 the two is faster than both, so the automatic pick need not land on the fastest count for a given CPU, model and
 quantization;
-there it can pay to try a few values of `--pool-workers` with `basalt-bench`.
+there it can pay to try a few values of `--pool-workers` with `xolotl-bench`.
 
 ## Server
 
@@ -69,7 +69,7 @@ Command line `--name`; the Where column says which config block takes it.
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `model` | entry only | path | required | The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling. |
+| `model` | entry only | path | required | The `.xolotl` file: weights, tokenizer, chat template, drafter, vision projector and default sampling. |
 | `alias` | entry only | string | name in the file | The model name the API reports. |
 | `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
 | `port` | server | integer | `8080` | TCP port. |
@@ -129,9 +129,9 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `gpu` | entry or engine | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md) |
-| `gpu-mode` | entry or engine | `"peer"`, `"split"`, `"pool"` (server only); `"tensor"` parses but every model refuses it | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes) |
-| `gpu-share` | entry or engine | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares) |
+| `gpu` | entry or engine | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `xolotl` and `xolotl-bench` take it too. [GPUs](gpus.md) |
+| `gpu-mode` | entry or engine | `"peer"`, `"split"`, `"pool"` (server only); `"tensor"` parses but every model refuses it | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. `xolotl` and `xolotl-bench` take it too. [GPUs](gpus.md#modes) |
+| `gpu-share` | entry or engine | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. `xolotl` and `xolotl-bench` take it too. [GPUs](gpus.md#shares) |
 | `peer-reserve-mib` | entry or engine | MiB, or a list | 600 | VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
 
 ## Context and KV cache
@@ -259,9 +259,9 @@ When `conversation-cache-mib` is enabled, every parked conversation counts towar
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `vision` | entry or engine | `off`, `dynamic`, `cpu`, GPU number | `off` | Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |
-| `vision-exe` | entry or engine | path | none | The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary. |
+| `vision-exe` | entry or engine | path | none | The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `xolotl-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary. |
 | `media-cache` | entry or engine | switch | off | With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it. |
-| `vision-cache-mib` | entry or engine | integer (MiB) | `1024` | Disk cache retention budget in MiB for encoded vision embeddings (`SVE1` files under the temp `basalt-vision-*` folder) for both `dynamic` and sidecar encoders. Raising it avoids re-encoding earlier images in long multi-image histories; with `media-cache` on, retained embeddings also stay in RAM. |
+| `vision-cache-mib` | entry or engine | integer (MiB) | `1024` | Disk cache retention budget in MiB for encoded vision embeddings (`SVE1` files under the temp `xolotl-vision-*` folder) for both `dynamic` and sidecar encoders. Raising it avoids re-encoding earlier images in long multi-image histories; with `media-cache` on, retained embeddings also stay in RAM. |
 | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
 | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
 | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |
@@ -293,15 +293,15 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `auto`, `concise`, `detailed` | the item's `summary` (one `summary_text` part); no `content` | `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` / `.done`, `response.reasoning_summary_part.done` |
 | omitted, `null`, `none` | the item's `content` (one `reasoning_text` part); `summary` is `[]` | `response.reasoning_text.delta` / `.done` |
 
-The summary channel carries the raw thinking at every level: Basalt does not summarize it. Codex asks for `auto` and
+The summary channel carries the raw thinking at every level: Xolotl does not summarize it. Codex asks for `auto` and
 shows the thinking as its reasoning summary. Clients that read `reasoning_text`, as open-weight servers send it, omit
 `reasoning.summary`. Any other value is refused (400). A reasoning item sent back in `input` reaches the prompt once,
-from its `content`, else Basalt's own `encrypted_content`, else its `summary`.
+from its `content`, else Xolotl's own `encrypted_content`, else its `summary`.
 
 ## Imported Responses history
 
 `/v1/responses` replays explicit `input_text` from an `agent_message` item as assistant history.
-Basalt marks encrypted parts as unavailable without decoding them. An agent message with no readable
+Xolotl marks encrypted parts as unavailable without decoding them. An agent message with no readable
 text is skipped. If no readable conversation remains, send the retained history or a new user message.
 
 ## Refusal-direction bank

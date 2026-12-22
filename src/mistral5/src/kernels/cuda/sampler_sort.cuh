@@ -4,7 +4,7 @@
 
 #include "sampler_split.cuh"
 
-#include "basalt/kernels/sampler.hpp"
+#include "xolotl/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,7 +13,7 @@
 #include <mutex>
 #include <vector>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---- THE SORTED SPLIT (top_k <= 32).  The same first k of the selection order, found with bitonic networks instead of
@@ -460,4 +460,4 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

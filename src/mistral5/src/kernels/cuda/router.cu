@@ -20,9 +20,9 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-#include "basalt/kernels/router.hpp"
+#include "xolotl/kernels/router.hpp"
 
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -30,7 +30,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int kMaxTok = 8;          // tokens per logits launch
@@ -544,4 +544,4 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

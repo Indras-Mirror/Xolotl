@@ -2,7 +2,7 @@
 
 The document is written to the routes the server answers; serve/tests/test_openapi.py holds the set of paths and
 operations it must cover, so a route added without a word here fails a test. A request's schema says what a client
-may send; the fields Basalt adds beyond OpenAI's own (the reasoning effort tiers, the thinking switches, the
+may send; the fields Xolotl adds beyond OpenAI's own (the reasoning effort tiers, the thinking switches, the
 penalties) are described in each request's text and kept by `additionalProperties`, where the model takes them.
 The pages load Swagger UI and ReDoc from a CDN and ask them for `openapi.json` by a relative URL, so a server
 behind a proxy prefix serves all three; the spec itself is answered by this process, and an offline server still
@@ -107,8 +107,8 @@ def _schemas() -> dict:
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
             "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
             "presence_penalty": {"type": "number"}, "frequency_penalty": {"type": "number"},
-            "repetition_penalty": {"type": "number", "description": "Basalt's own: the multiplier on the last `penalty_last_n` tokens' picks"},
-            "penalty_last_n": {"type": "integer", "description": "Basalt's own: the window `repetition_penalty` reads"},
+            "repetition_penalty": {"type": "number", "description": "Xolotl's own: the multiplier on the last `penalty_last_n` tokens' picks"},
+            "penalty_last_n": {"type": "integer", "description": "Xolotl's own: the window `repetition_penalty` reads"},
             "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
             "tools": {"type": "array", "items": _ref("ChatTool")},
             "tool_choice": {"description": "\"auto\", \"none\", \"required\", one tool, or `{\"type\": \"allowed_tools\", \"mode\": ..., \"tools\": [...]}`"},
@@ -119,9 +119,9 @@ def _schemas() -> dict:
                 "description": "`json_object` and `json_schema` are held to their schema by the engine's grammar"},
             "reasoning_effort": {"type": "string", "description": "the model's effort tiers, highest first in `/v1/models`' `reasoning.supported_efforts`; `none` or `minimal` leaves thinking off"},
             "reasoning_budget_tokens": {"type": "integer", "description": "Thinking token limit. Omit to use the server settings. An explicit value of zero or less removes the thinking limit and opts out of the answer reserve."},
-            "thinking": {"type": "boolean", "description": "Basalt's own: the thinking switch a request names"},
-            "thinking_temperature": {"type": "number", "description": "Basalt's own: the thinking block's sampling"},
-            "session_id": {"type": "string", "description": "Basalt's own: the conversation the request continues"},
+            "thinking": {"type": "boolean", "description": "Xolotl's own: the thinking switch a request names"},
+            "thinking_temperature": {"type": "number", "description": "Xolotl's own: the thinking block's sampling"},
+            "session_id": {"type": "string", "description": "Xolotl's own: the conversation the request continues"},
             "enable_thinking": {"type": "boolean", "description": "llama.cpp's name for `thinking`"}},
             "required": ["messages"], "additionalProperties": True},
         "ChatCompletion": {"type": "object", "properties": {
@@ -356,7 +356,7 @@ def spec(version: str | None = None) -> dict:
     """The document. `version` is the engine's build when the server knows one, else None."""
     return {
         "openapi": OPENAPI,
-        "info": {"title": "Basalt", "version": version or "0",
+        "info": {"title": "Xolotl", "version": version or "0",
                  "summary": "a local inference engine for NVIDIA Blackwell: one OpenAI-shaped server, three APIs",
                  "license": {"name": "MIT"}},
         "servers": [{"url": "./"}],   # the document's own place: a proxy prefix keeps every API call under it
@@ -375,7 +375,7 @@ _DOCS = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Basalt API — {title}</title>
+<title>Xolotl API — {title}</title>
 {head}
 </head>
 <body>

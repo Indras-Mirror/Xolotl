@@ -802,7 +802,7 @@ def build(a, Job, fingerprint, die) -> None:
             mx = [l for l, kind, _, _, _ in experts.layers if kind == "mxfp8"]
             src_files = [p for p in ck.files if not (dflash2 and p.name == "mtp.safetensors")] + (dflash2.files if dflash2 else [])
             meta = {
-                "format": "basalt", "version": 2, "name": name, "arch": ARCH,
+                "format": "xolotl", "version": 2, "name": name, "arch": ARCH,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": [source_entry(p) for p in src_files],
                 "gguf_kv": kv,
@@ -848,7 +848,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", required=True, metavar="DIR", help="Thinking Machines' Inkling 2 checkpoint directory")
     ap.add_argument("--dflash2", metavar="DIR", help="DFlash2DraftModel directory embedded as dflash2.* in place of dspark.*")
-    ap.add_argument("--out", required=True, help="the .basalt file to write")
+    ap.add_argument("--out", required=True, help="the .xolotl file to write")
     ap.add_argument("--name")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--force", action="store_true")

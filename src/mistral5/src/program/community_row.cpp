@@ -1,5 +1,5 @@
 // src/program/community_row.cpp - one community run: the row text, the id and folder of its file, and the write of that file.
-#include "basalt/program/community_row.hpp"
+#include "xolotl/program/community_row.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -8,9 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "basalt/platform/file.hpp"
+#include "xolotl/platform/file.hpp"
 
-namespace basalt::program {
+namespace xolotl::program {
 
 std::string json_quote(const std::string& s) {
     std::string o = "\"";
@@ -386,4 +386,4 @@ std::vector<std::string> split_gpu_ids(const std::string& csv) {
     return out;
 }
 
-}  // namespace basalt::program
+}  // namespace xolotl::program

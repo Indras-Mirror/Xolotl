@@ -1,10 +1,10 @@
 // src/core/tier_reports.cpp - a session's reports over its expert tiers.
-#include "basalt/core/tier_reports.hpp"
+#include "xolotl/core/tier_reports.hpp"
 
-#include "basalt/core/expert_map.hpp"
-#include "basalt/program/expert_spill.hpp"
+#include "xolotl/core/expert_map.hpp"
+#include "xolotl/program/expert_spill.hpp"
 
-namespace basalt::core {
+namespace xolotl::core {
 
 model::ModelSession::ExpertCounts tier_counts(Tiers tiers) {
     model::ModelSession::ExpertCounts n;
@@ -64,4 +64,4 @@ std::string tier_info_words(Tiers tiers, const std::string& kv) {
            " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill);
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

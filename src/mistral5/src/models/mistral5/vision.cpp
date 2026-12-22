@@ -3,9 +3,9 @@
 // from page-locked RAM.
 #include "models/mistral5/vision.hpp"
 
-#include "basalt/kernels/dense_ops.hpp"
-#include "basalt/models/mistral5/kernels.hpp"
-#include "basalt/platform/file.hpp"
+#include "xolotl/kernels/dense_ops.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
+#include "xolotl/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
 
 #include <cublas_v2.h>
@@ -15,7 +15,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 namespace {
 
@@ -447,4 +447,4 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     return ok;
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

@@ -3,7 +3,7 @@ the file it is about.
 
     python -m serve.config_check FILE [--engine-bin BINARY] [--json]
 
-The file is read by the server's own reader (serve/config.py), so what this accepts is what `basalt serve --config` accepts,
+The file is read by the server's own reader (serve/config.py), so what this accepts is what `xolotl serve --config` accepts,
 apart from what only a start finds out (the model files, the port, the GPUs). With --engine-bin the engine flags under
 "engine" and in the model entries are checked against the flags that binary lists. Exit code 0 when the file is fine, 1 when
 it has errors, 2 when this module was not asked a question it can answer.

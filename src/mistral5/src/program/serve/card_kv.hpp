@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 /// Each of `devices`' KV bytes: what every session maps there (`mapped`, one list a session, each entry {device, bytes})
 /// and the pages a KV floor holds there that no session maps (`unmapped`, core::KvReservoir::free_bytes). A free page is
@@ -30,4 +30,4 @@ std::vector<int64_t> card_kv_bytes(const std::vector<int>& devices, const std::v
     return out;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

@@ -1,10 +1,10 @@
-// src/platform/memory_internal.hpp - what the files of basalt/platform/memory.hpp share: their system headers, and the
+// src/platform/memory_internal.hpp - what the files of xolotl/platform/memory.hpp share: their system headers, and the
 // huge-page policy a region asks about.
 #pragma once
 
-#include "basalt/platform/memory.hpp"
-#include "basalt/platform/process.hpp"
-#include "basalt/platform/working_set.hpp"
+#include "xolotl/platform/memory.hpp"
+#include "xolotl/platform/process.hpp"
+#include "xolotl/platform/working_set.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -21,7 +21,7 @@
 #include <thread>
 #include <vector>
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "xolotl/platform/win.hpp"
 #include <dxgi1_4.h>
 #include <psapi.h>    // K32EmptyWorkingSet
 #include <malloc.h>   // _aligned_malloc, _aligned_free, _heapmin
@@ -36,10 +36,10 @@
 #endif
 #include <cerrno>
 #include <cstring>
-#include "basalt/log.hpp"
-#include "basalt/platform/system.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/system.hpp"
 
-namespace basalt::platform {
+namespace xolotl::platform {
 
 // The memory files' own helpers: their namespace keeps these names apart from the same names in the platform's other files.
 namespace memory_detail {
@@ -70,4 +70,4 @@ ThpAdviceResult apply_thp_advice(void* p, uint64_t bytes);
 }  // namespace memory_detail
 using namespace memory_detail;
 
-}  // namespace basalt::platform
+}  // namespace xolotl::platform

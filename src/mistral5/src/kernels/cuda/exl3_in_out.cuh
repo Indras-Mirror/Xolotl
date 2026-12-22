@@ -2,13 +2,13 @@
 // middle and output stages with their kernels.
 // The trellis layout, the mul1 codebook and the tile order are ExLlamaV3's (exllamav3_ext/quant, commit
 // bd1f519172406a9560bd5c90e61000691bb69a07; MIT, Copyright (c) 2025 Turboderp, see THIRD_PARTY_LICENSES).  The
-// kernels are Basalt's own.
+// kernels are Xolotl's own.
 #pragma once
 
 #include "exl3_common.cuh"
 
-#include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -16,7 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 __global__ void exl3_copy_kernel(const float* __restrict__ x, float* __restrict__ y, long long n) {
@@ -240,4 +240,4 @@ __global__ void __launch_bounds__(kHad) exl3_out_v8_dev_kernel(const unsigned lo
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

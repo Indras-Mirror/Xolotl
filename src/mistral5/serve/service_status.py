@@ -336,7 +336,7 @@ class ServiceStatus:
         asked = int(info.get("batch_slots_asked") or 0)
         requested = asked if asked > 0 else serving
         return {
-            "service": "basalt", "model": self.model,
+            "service": "xolotl", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
             "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
             "external_sleep": self.external_sleep,

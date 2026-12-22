@@ -1,5 +1,5 @@
 // src/kernels/cpu/mxfp4_avx2_rows.inc - MXFP4 expert rows against Q8_0 activations, several tokens at once, in 256-bit
-// lanes. Included by mxfp4_avx2.cpp (BASALT_MXFP4_VNNI 0) and mxfp4_avx2_vnni.cpp (BASALT_MXFP4_VNNI 1: vpdpbusd).
+// lanes. Included by mxfp4_avx2.cpp (XOLOTL_MXFP4_VNNI 0) and mxfp4_avx2_vnni.cpp (XOLOTL_MXFP4_VNNI 1: vpdpbusd).
 //
 // Each pair of block_mxfp4 (64 values = 2 Q8_0 blocks) is decoded once for all NT tokens using unsigned weights
 // shifted by +12 (kvalues_mxfp4 + 12 in [0..24]) paired with a precomputed -12 * sum(y) four-wise seed per token block,
@@ -8,7 +8,7 @@
 // ggml_vec_dot_mxfp4_q8_0: same int32 sums per block, same d_y * e8m0_half scale, same (accum1, accum2) chains, and
 // same final hsum8(accum1 + accum2).
 
-namespace basalt::kernels::cpu {
+namespace xolotl::kernels::cpu {
 namespace {
 
 struct E8M0HalfLut {
@@ -35,7 +35,7 @@ alignas(32) constexpr int32_t kNibbleShift[8] = {0, 0, 0, 0, 4, 4, 4, 4};
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
 constexpr int kMaxHalfBlks = kMaxT * kMaxN / (2 * QK_MXFP4);
-constexpr int kMaxFused2RowT = BASALT_MXFP4_VNNI ? 3 : 2;
+constexpr int kMaxFused2RowT = XOLOTL_MXFP4_VNNI ? 3 : 2;
 
 // Pre-unpacked Q8_0 block (32 values) per token: quantized bytes and -12 * four-wise byte sums.
 struct alignas(32) TokBlk {
@@ -74,7 +74,7 @@ inline __m256i decode_blk(const block_mxfp4* x, const __m256i values, const __m2
 template <int NT>
 inline void prep_tokens(const block_q8_0* const* y, int npairs, TokBuf* tb) {
     const __m256i bias = _mm256_set1_epi8(12);
-#if BASALT_MXFP4_VNNI
+#if XOLOTL_MXFP4_VNNI
     const __m256i zero = _mm256_setzero_si256();
 #else
     const __m256i neg_ones = _mm256_set1_epi16(-1);
@@ -89,7 +89,7 @@ inline void prep_tokens(const block_q8_0* const* y, int npairs, TokBuf* tb) {
             const __m256i q1 = _mm256_loadu_si256((const __m256i*) y[t][2 * ip + 1].qs);
             de[t].y = q0;
             dod[t].y = q1;
-#if BASALT_MXFP4_VNNI
+#if XOLOTL_MXFP4_VNNI
             de[t].seed = _mm256_sub_epi32(zero, _mm256_dpbusd_avx_epi32(zero, bias, q0));
             dod[t].seed = _mm256_sub_epi32(zero, _mm256_dpbusd_avx_epi32(zero, bias, q1));
 #else
@@ -108,7 +108,7 @@ inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf*
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
-#if !BASALT_MXFP4_VNNI
+#if !XOLOTL_MXFP4_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
     const block_mxfp4* wp[R];
@@ -129,7 +129,7 @@ inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf*
         for (int k = 0; k < R; ++k) {
             const __m256i wu = decode_blk(wp[k], values, m4b, nibble);
             const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[wp[k]->e]);
-#if BASALT_MXFP4_VNNI
+#if XOLOTL_MXFP4_VNNI
             const __m256i p = _mm256_dpbusd_avx_epi32(seed0, wu, y0);
 #else
             const __m256i p = _mm256_add_epi32(seed0, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, y0), ones));
@@ -142,7 +142,7 @@ inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf*
         for (int k = 0; k < R; ++k) {
             const __m256i wu = decode_blk(wp[k] + 1, values, m4b, nibble);
             const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[wp[k][1].e]);
-#if BASALT_MXFP4_VNNI
+#if XOLOTL_MXFP4_VNNI
             const __m256i p = _mm256_dpbusd_avx_epi32(seed1, wu, y1);
 #else
             const __m256i p = _mm256_add_epi32(seed1, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, y1), ones));
@@ -159,7 +159,7 @@ inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, c
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
-#if !BASALT_MXFP4_VNNI
+#if !XOLOTL_MXFP4_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
     __m256 a0[NT];
@@ -170,7 +170,7 @@ inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, c
         const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
         for (int t = 0; t < NT; ++t) {
             const __m256 dv = _mm256_broadcast_ss(td + t);
-#if BASALT_MXFP4_VNNI
+#if XOLOTL_MXFP4_VNNI
             const __m256i p = _mm256_dpbusd_avx_epi32(tk[t].seed, wu, tk[t].y);
 #else
             const __m256i p =
@@ -191,7 +191,7 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
-#if !BASALT_MXFP4_VNNI
+#if !XOLOTL_MXFP4_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
     __m256 a0[NT], a1[NT];
@@ -206,7 +206,7 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
             const __m256i y = tk[t].y;
             const __m256i seed = tk[t].seed;
             const __m256 dv = _mm256_broadcast_ss(td + t);
-#if BASALT_MXFP4_VNNI
+#if XOLOTL_MXFP4_VNNI
             const __m256i q0 = _mm256_dpbusd_avx_epi32(seed, wu0, y);
             const __m256i q1 = _mm256_dpbusd_avx_epi32(seed, wu1, y);
 #else
@@ -309,7 +309,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
 
 }  // namespace
 
-void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+void XOLOTL_MXFP4_EXPORT(mxfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                                             const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
@@ -329,7 +329,7 @@ void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, 
     }
 }
 
-void BASALT_MXFP4_EXPORT(mxfp4_256_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+void XOLOTL_MXFP4_EXPORT(mxfp4_256_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                                               float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
@@ -349,4 +349,4 @@ void BASALT_MXFP4_EXPORT(mxfp4_256_down_rows)(const uint8_t* w, size_t row_bytes
     }
 }
 
-}  // namespace basalt::kernels::cpu
+}  // namespace xolotl::kernels::cpu

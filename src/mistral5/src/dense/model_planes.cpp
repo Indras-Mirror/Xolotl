@@ -2,9 +2,9 @@
 // routed-expert model's dense matrices as planes on the window gemm.
 #include "internal.hpp"
 
-#include "basalt/core/device_copy.hpp"
-#include "basalt/kernels/moe_ffn.hpp"
-#include "basalt/kernels/nvfp4_planes.hpp"
+#include "xolotl/core/device_copy.hpp"
+#include "xolotl/kernels/moe_ffn.hpp"
+#include "xolotl/kernels/nvfp4_planes.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::dense {
+namespace xolotl::dense {
 
 // The block drafter as decode windows run it, on the window gemm: q, o, gate, up and down rounded to NVFP4 planes in place
 // and the convolutions repacked to Q8 planes in place (prompt chunks never read them); k and v (NVFP4) and the feature
@@ -35,7 +35,7 @@ bool decode_drafter(Model& m, std::string& err) {
         void* w = const_cast<void*>(l.w);
         const int rows = l.rows, cols = l.cols;
         steps.push_back([=](void* tmp) {
-            if (basalt::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+            if (xolotl::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
             kernels::wgemm::q8_planes(tmp, rows, cols, w, nullptr);
             return cudaDeviceSynchronize() == cudaSuccess;
         });
@@ -69,7 +69,7 @@ bool decode_drafter(Model& m, std::string& err) {
         void* w = const_cast<void*>(l.w);
         const int rows = l.rows, cols = l.cols;
         steps.push_back([=](void* tmp) {
-            if (basalt::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+            if (xolotl::core::device_copy(tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
             kernels::nvfp4p::from_q8(tmp, rows, cols, w, (float*) sc, nullptr);
             return cudaDeviceSynchronize() == cudaSuccess;
         });
@@ -295,4 +295,4 @@ bool decode_planes(Model& m, std::string& err) {
     return ok;
 }
 
-}  // namespace basalt::dense
+}  // namespace xolotl::dense

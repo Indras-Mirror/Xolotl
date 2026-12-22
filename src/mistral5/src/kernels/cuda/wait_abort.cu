@@ -1,6 +1,6 @@
-// src/kernels/cuda/wait_abort.cu - see include/basalt/kernels/wait_abort.hpp.
-#include "basalt/kernels/wait_abort.hpp"
-#include "basalt/log.hpp"
+// src/kernels/cuda/wait_abort.cu - see include/xolotl/kernels/wait_abort.hpp.
+#include "xolotl/kernels/wait_abort.hpp"
+#include "xolotl/log.hpp"
 
 #include <cuda_runtime.h>
 
@@ -9,7 +9,7 @@
 #include <mutex>
 #include <string>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 namespace {
 constexpr int kAbortDevs = 16;
@@ -23,11 +23,11 @@ bool wait_abort_try_init() {
     int dev = 0;
     if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) {
         (void) cudaGetLastError();
-        basalt::log::error("basalt", "wait abort word: %s", cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "wait abort word: %s", cudaGetErrorString(e));
         return false;
     }
     if (dev < 0 || dev >= kAbortDevs) {
-        basalt::log::error("basalt", "wait abort word: device %d out of range", dev);
+        xolotl::log::error("xolotl", "wait abort word: device %d out of range", dev);
         return false;
     }
     if (g_abort_dev[dev].load(std::memory_order_acquire) != nullptr) return true;
@@ -66,11 +66,11 @@ bool wait_abort_try_init() {
             }
             (void) cudaGetLastError();
             (void) cudaFreeHost(p);
-            basalt::log::warn("basalt", "wait abort word: portable device alias failed on device %d (%s); falling back to per-device mapped memory",
+            xolotl::log::warn("xolotl", "wait abort word: portable device alias failed on device %d (%s); falling back to per-device mapped memory",
                               dev, cudaGetErrorString(de));
         } else {
             (void) cudaGetLastError();
-            basalt::log::warn("basalt", "wait abort word: portable allocation failed on device %d (%s); falling back to per-device mapped memory",
+            xolotl::log::warn("xolotl", "wait abort word: portable allocation failed on device %d (%s); falling back to per-device mapped memory",
                               dev, cudaGetErrorString(pe));
         }
     }
@@ -78,7 +78,7 @@ bool wait_abort_try_init() {
     void* p = nullptr;
     if (const cudaError_t e = cudaHostAlloc(&p, 64, cudaHostAllocMapped); e != cudaSuccess) {
         (void) cudaGetLastError();
-        basalt::log::error("basalt", "wait abort word: mapped allocation failed on device %d: %s", dev, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "wait abort word: mapped allocation failed on device %d: %s", dev, cudaGetErrorString(e));
         return false;
     }
     *(volatile unsigned long long*) p = 0;
@@ -86,7 +86,7 @@ bool wait_abort_try_init() {
     if (const cudaError_t e = cudaHostGetDevicePointer(&d, p, 0); e != cudaSuccess) {
         (void) cudaGetLastError();
         (void) cudaFreeHost(p);
-        basalt::log::error("basalt", "wait abort word: device alias failed on device %d: %s", dev, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "wait abort word: device alias failed on device %d: %s", dev, cudaGetErrorString(e));
         return false;
     }
     g_abort_host[dev].store((unsigned long long*) p, std::memory_order_release);
@@ -142,4 +142,4 @@ void wait_abort_clear() {
     }
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -3,9 +3,9 @@
 
 #include <cstddef>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 constexpr size_t kMaxPending = 128;              // copies claimed a window
 constexpr size_t kEvents = 2 * kMaxPending;      // a window's and the last one's copies
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

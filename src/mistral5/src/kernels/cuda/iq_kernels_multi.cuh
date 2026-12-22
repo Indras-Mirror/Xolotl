@@ -4,19 +4,19 @@
 
 #include "iq_kernels_formats.cuh"
 
-#include "basalt/core/diag.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/core/diag.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // Down formats whose row is K = 40 calls (n_ff 640): IQ4_NL, Q5_1 and Q5_0 (32-value blocks, two calls) and NVFP4
@@ -339,7 +339,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
 
 // --exp gu_rows2=1: two rows a warp for the small windows (native_gu_rows2_kernel)
 static bool gu_rows2_on() {
-    static const bool on = basalt::core::exp_flag("gu_rows2", 0) != 0;
+    static const bool on = xolotl::core::exp_flag("gu_rows2", 0) != 0;
     return on;
 }
 
@@ -473,4 +473,4 @@ __global__ void __launch_bounds__(256) native_gu_multi_sx_kernel(const unsigned 
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

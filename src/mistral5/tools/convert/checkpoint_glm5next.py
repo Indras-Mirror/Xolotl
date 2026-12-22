@@ -1,11 +1,11 @@
 """A GLM-5.3-Flash NVFP4 pack from NVIDIA Model Optimizer's checkpoint (nvidia/GLM-5.3-Flash-NVFP4),
-for `tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt`.
+for `tools/convert/convert.py --sections-from BASE.xolotl --checkpoint DIR --out MODEL.xolotl`.
 
   experts / experts.layout  each routed expert's calibrated NVFP4 gate_proj | up_proj | down_proj rows
-                            moved bit for bit into Basalt's GGML_TYPE_NVFP4 (type 40) blocks with the
+                            moved bit for bit into Xolotl's GGML_TYPE_NVFP4 (type 40) blocks with the
                             FP32 tail {s_gate, s_up, s_down, 0} from weight_scale_2 (`checkpoint._expert_job`).
   everything else           tokenizer/*, dense, dense.index, gguf, mtp/*, and vision/* (if present) are
-                            copied byte for byte from BASE.basalt.
+                            copied byte for byte from BASE.xolotl.
 """
 from __future__ import annotations
 
@@ -90,7 +90,7 @@ def _layer_entries(
 
 
 def build(a, Job, source_record) -> None:
-    """--sections-from BASE.basalt --checkpoint DIR, for a glm5next BASE.
+    """--sections-from BASE.xolotl --checkpoint DIR, for a glm5next BASE.
 
     `source_record` is convert.py's own record maker (a file's name, size and fingerprint): every routed expert comes
     from the checkpoint, so its shards join BASE's records in `meta["sources"]`.

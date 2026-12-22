@@ -4,10 +4,10 @@
 
 #include "dense_ops_attn_prep.cuh"
 
-#include "basalt/kernels/dense_ops.hpp"
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/dense_ops.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/log.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 namespace {
 // Each pair's inverse frequency and the magnitude correction, once on the host in double.  Unscaled: theta^(-2i/rot).
@@ -50,7 +50,7 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
     if (T <= 0) return;
     if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
-        basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
+        xolotl::log::error("xolotl", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
@@ -71,7 +71,7 @@ void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* 
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
                               float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream) {
     if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
-        basalt::log::error("basalt", "attn_qk_prepare_segs_dev: invalid arguments");
+        xolotl::log::error("xolotl", "attn_qk_prepare_segs_dev: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) rows, (unsigned) (n_head + n_kv));
@@ -88,7 +88,7 @@ void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, c
                           const PrepSegs& segs, void* stream, int hd, bool gated, int64_t cap) {
     if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 ||
         (hd != 128 && hd != 256)) {
-        basalt::log::error("basalt", "attn_qk_prepare_segs: invalid arguments");
+        xolotl::log::error("xolotl", "attn_qk_prepare_segs: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) segs.row0[segs.n], (unsigned) (n_head + n_kv));
@@ -110,7 +110,7 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
                           int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
     if (T <= 0) return;
     if (rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
-        basalt::log::error("basalt", "attn_qk_prepare_bf16: a rotary width of %d", rope.rot);
+        xolotl::log::error("xolotl", "attn_qk_prepare_bf16: a rotary width of %d", rope.rot);
         std::exit(1);
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
@@ -148,4 +148,4 @@ void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const floa
     check("dyn_conv2_bf16");
 }
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

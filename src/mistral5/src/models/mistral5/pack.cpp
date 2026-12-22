@@ -1,17 +1,17 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
 
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/model/pack_json.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
+#include "xolotl/model/pack_json.hpp"
 
 #include <sstream>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
 using core::Json;
-using namespace basalt::model::pack_json;
+using namespace xolotl::model::pack_json;
 
 bool expert_type(int t) {
     switch (t) {
@@ -234,4 +234,4 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     return true;
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

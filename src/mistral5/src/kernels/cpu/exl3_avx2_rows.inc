@@ -1,7 +1,7 @@
-// src/kernels/cpu/exl3_avx2_rows.inc - the EXL3 mul1 rows on AVX2 (and AVX-VNNI when BASALT_EXL3_VNNI is 1).
+// src/kernels/cpu/exl3_avx2_rows.inc - the EXL3 mul1 rows on AVX2 (and AVX-VNNI when XOLOTL_EXL3_VNNI is 1).
 //
-// Included by exl3_avx2.cpp (BASALT_EXL3_VNNI 0 -> rows_avx2_base) and exl3_avx2_vnni.cpp
-// (BASALT_EXL3_VNNI 1 -> rows_avx2_vnni), which name the exported function through BASALT_EXL3_EXPORT.
+// Included by exl3_avx2.cpp (XOLOTL_EXL3_VNNI 0 -> rows_avx2_base) and exl3_avx2_vnni.cpp
+// (XOLOTL_EXL3_VNNI 1 -> rows_avx2_vnni), which name the exported function through XOLOTL_EXL3_EXPORT.
 //
 // Both builds compute the exact same integers and float chain as the scalar kernel:
 // - weights8: bytesum(state * mul1) is in [0, 1020], so AVX-VNNI vpdpbusd(0, x, ones8) never saturates and is
@@ -10,7 +10,7 @@
 //   int16 activations in [-32767, 32767], so max |acc| = 32 * 1020 * 32767 = 1,069,514,880 < INT32_MAX / 2;
 //   AVX-VNNI vpdpwssd therefore never saturates and is bit-exact with vpmaddwd + vpaddd.
 
-namespace basalt::kernels::cpu::exl3_detail {
+namespace xolotl::kernels::cpu::exl3_detail {
 namespace {
 
 #include "exl3_avx2_tables.hpp"
@@ -18,7 +18,7 @@ namespace {
 // bytesum(state * mul1) of 8 states, as int32 (the - 510 of the weight is taken from the block's sums once)
 inline __m256i weights8(__m256i st, __m256i mul1, __m256i ones8) {
     const __m256i x = _mm256_mullo_epi32(st, mul1);
-#if BASALT_EXL3_VNNI
+#if XOLOTL_EXL3_VNNI
     return _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), x, ones8);
 #else
     const __m256i s16 = _mm256_maddubs_epi16(x, ones8);
@@ -28,7 +28,7 @@ inline __m256i weights8(__m256i st, __m256i mul1, __m256i ones8) {
 
 // Signed int16 dot-accumulate into int32 lanes: strictly below INT32_MAX / 2 across 8 tiles, so never saturates.
 inline __m256i exl3_dpwssd(__m256i acc, __m256i w, __m256i q) {
-#if BASALT_EXL3_VNNI
+#if XOLOTL_EXL3_VNNI
     return _mm256_dpwssd_avx_epi32(acc, w, q);
 #else
     return _mm256_add_epi32(acc, _mm256_madd_epi16(w, q));
@@ -169,7 +169,7 @@ void rows_nt(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, float*
     }
 }
 
-#if BASALT_EXL3_VNNI
+#if XOLOTL_EXL3_VNNI
 // One token on AVX-VNNI: vpdpbusd computes each state's bytesum in one op, vpackssdw packs 32 weights into two
 // registers on the shuffle port, and two independent vpdpwssd accumulators (acc0, acc1) dot directly against a->qp
 // without building a doubled-word qd buffer, keeping weight reads contiguous and cutting multiply-add pressure.
@@ -385,7 +385,7 @@ void rows_sh(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt
 
 }  // namespace
 
-void BASALT_EXL3_EXPORT(rows_avx2)(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
+void XOLOTL_EXL3_EXPORT(rows_avx2)(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
                                    int r0, int r1) {
     const int sh = tables(k2).share;
     if (sh == 4) rows_sh<4>(k2, w, n_in, a, nt, out, r0, r1);
@@ -393,4 +393,4 @@ void BASALT_EXL3_EXPORT(rows_avx2)(int k2, const uint8_t* w, int n_in, const Exl
     else rows_sh<1>(k2, w, n_in, a, nt, out, r0, r1);
 }
 
-}  // namespace basalt::kernels::cpu::exl3_detail
+}  // namespace xolotl::kernels::cpu::exl3_detail

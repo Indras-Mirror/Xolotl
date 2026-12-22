@@ -19,9 +19,9 @@
 // (j = 0..7) is values (16 c + j, 16 c + j + 8): the two nibbles of NVFP4 code byte j, and the activation row's word j
 // of the group (xh_pos). k16 product m takes pairs 2 m and 2 m + 1 of every thread.
 
-#include "basalt/kernels/expert_rows.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/expert_rows.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/pdl.hpp"
 #include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 / e4m3x4_f16x2, shared with the v3 prompt attention
 
 #include <cuda_bf16.h>
@@ -32,7 +32,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace basalt::kernels::xt {
+namespace xolotl::kernels::xt {
 
 constexpr int kNvfp4 = 40, kMxfp8 = 46;
 constexpr int kChunk = 128;          ///< k a pipeline stage carries
@@ -88,7 +88,7 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// e2m1x8_f16x2 and e4m3x4_f16x2 live in kernels/cuda/fp4_cvt.cuh (namespace basalt::kernels, visible from xt)
+// e2m1x8_f16x2 and e4m3x4_f16x2 live in kernels/cuda/fp4_cvt.cuh (namespace xolotl::kernels, visible from xt)
 // NVFP4's UE4M3 sub-block scale, whole, in both halves of an f16 pair (bit 7 ignored, 0x7F as 0): the value the other
 // NVFP4 kernels use (ggml halves it and doubles the codes)
 // Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
@@ -512,4 +512,4 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
 /// Tiles a call of `pairs` entries over at most `groups` groups can have.
 constexpr int max_tiles(int pairs, int groups, int tt) { return (pairs + tt - 1) / tt + (pairs < groups ? pairs : groups); }
 
-}  // namespace basalt::kernels::xt
+}  // namespace xolotl::kernels::xt

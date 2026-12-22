@@ -1,15 +1,15 @@
 // src/core/peer_experts_internal.hpp - helpers and plan block shared by the peer experts translation units.
 #pragma once
 
-#include "basalt/core/peer_experts.hpp"
+#include "xolotl/core/peer_experts.hpp"
 
-#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 // The peer experts' own helpers, plan block and state: their namespace keeps these names apart from the same names in
 // core's other files.
@@ -59,4 +59,4 @@ inline bool ck(cudaError_t e, const char* what, std::string& err) {
 }  // namespace peer_experts_detail
 using namespace peer_experts_detail;
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

@@ -3,14 +3,14 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 // ---- where this request starts reading: the live session, or a checkpoint, whose tokens and pictures are
 // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
 bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) {
     const int64_t L = (int64_t) pre.size();
     if (L < 1 || L > n - 1) return false;
-    if (!basalt::core::conversation_ids_equal(pre.data(), pre.size(), ids32.data())) return false;
+    if (!xolotl::core::conversation_ids_equal(pre.data(), pre.size(), ids32.data())) return false;
     return runtime_.imgs_below(runtime_.req_imgs, L) == pre_imgs;
 }
 
@@ -78,7 +78,7 @@ void Request::respell_prompt() {
             }
         });
     if (left.held > meet.held)
-        basalt::log::info("basalt serve",
+        xolotl::log::info("xolotl serve",
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
                           "past the %lld the admission backed",
                           left_from.c_str(), (long long) respell_grown(left, n), (long long) runtime_.admit_backed);
@@ -89,7 +89,7 @@ void Request::respell_prompt() {
     splice_held(best->data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     runtime_.cur = ids;
-    basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
+    xolotl::log::info("xolotl serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
                       "(%+lld tokens)", from.c_str(), (long long) at, (long long) (grown - n));
     n = grown;
 }
@@ -171,7 +171,7 @@ Flow Request::restore() {
         runtime_.cvec_cached = s0.cvec;
         merge_slot_checkpoints(s0.checks, runtime_.checks,
                                [](const int32_t* a, size_t n_ids, const int32_t* b) {
-                                   return basalt::core::conversation_ids_equal(a, n_ids, b);
+                                   return xolotl::core::conversation_ids_equal(a, n_ids, b);
                                });
         s0.cached = false;
         s0.partial = false;
@@ -227,7 +227,7 @@ Flow Request::restore() {
     // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
     // RAM guard's wait below (the read takes RAM)
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
-                       : basalt::core::ConversationStore::Match{};
+                       : xolotl::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     incoming_lent = false;
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
@@ -242,32 +242,32 @@ Flow Request::restore() {
     // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
     // at once, until the guard reads RAM back above its floor.
     mark_first_phase(FirstTokenTiming::Match);
-    const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
-    if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
-    if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
+    const xolotl::platform::RamLevel ram_at_start = xolotl::platform::ram_guard_level();
+    if (ram_at_start == xolotl::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
+    if (!runtime_.batch_on() && ram_at_start != xolotl::platform::RamLevel::Ok) {
         runtime_.shed_if_low();
         if (runtime_.ram_low_steady) {
             uint64_t avail = 0, floor = 0;
-            (void) basalt::platform::ram_guard_level(&avail, &floor);
-            basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
+            (void) xolotl::platform::ram_guard_level(&avail, &floor);
+            xolotl::log::info("xolotl serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
                               "the request starts without waiting", (unsigned long long) (avail >> 20),
                               (unsigned long long) (floor >> 20));
-        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
+        } else if (!xolotl::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
                                                           n - resume)) {
             uint64_t avail = 0, floor = 0;
-            (void) basalt::platform::ram_guard_level(&avail, &floor);
-            basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard): the request waits up "
+            (void) xolotl::platform::ram_guard_level(&avail, &floor);
+            xolotl::log::info("xolotl serve", "RAM low (%llu MiB free < %llu MiB guard): the request waits up "
                               "to %llu s", (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20),
-                              (unsigned long long) (basalt::platform::kRamAdmitWaitMs / 1000));
-            basalt::core::progress_at("RAM wait");
+                              (unsigned long long) (xolotl::platform::kRamAdmitWaitMs / 1000));
+            xolotl::core::progress_at("RAM wait");
             const auto w0 = Clock::now();
             auto waited = [&] {
                 return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - w0).count();
             };
             while (!runtime_.stop_req.load() && !runtime_.stdin_lost.load() &&
-                   basalt::platform::ram_admit_waits(basalt::platform::ram_guard_level(), waited())) {
+                   xolotl::platform::ram_admit_waits(xolotl::platform::ram_guard_level(), waited())) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                basalt::core::progress_beat();
+                xolotl::core::progress_beat();
             }
             // a STOP during the wait ends the request here, before anything moves for it: the conversation it
             // would continue goes back to the cache, the live one stays as it is (a batch slot's request ends
@@ -276,9 +276,9 @@ Flow Request::restore() {
                 if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
                 runtime_.release_park_heap();
-                basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
+                xolotl::log::info("xolotl serve", "RAM wait: the request was stopped after %.1f s",
                                   waited() / 1000.0);
-                basalt::log::info("basalt serve", "prompt %lld tokens = 0 reused + 0 of %lld read in 0 ms "
+                xolotl::log::info("xolotl serve", "prompt %lld tokens = 0 reused + 0 of %lld read in 0 ms "
                                   "(0.0 tok/s), net read in 0 ms (0.0 tok/s), 0 generated in 0 ms (0.0 tok/s), "
                                   "drafts accepted 0 of 0, %zu checkpoints (cancelled)",
                                   (long long) n, (long long) n, runtime_.checks.size());
@@ -286,17 +286,17 @@ Flow Request::restore() {
                 std::fflush(stdout);
                 return Flow::next;
             }
-            const basalt::platform::RamLevel level = basalt::platform::ram_guard_level(&avail, &floor);
-            if (level == basalt::platform::RamLevel::Ok)
-                basalt::log::info("basalt serve", "RAM back after %.1f s (%llu MiB free): the request starts",
+            const xolotl::platform::RamLevel level = xolotl::platform::ram_guard_level(&avail, &floor);
+            if (level == xolotl::platform::RamLevel::Ok)
+                xolotl::log::info("xolotl serve", "RAM back after %.1f s (%llu MiB free): the request starts",
                                   waited() / 1000.0, (unsigned long long) (avail >> 20));
             else if (!runtime_.stop_req.load() && !runtime_.stdin_lost.load()) {
                 runtime_.ram_low_steady = true;
-                basalt::log::warn("basalt serve", "RAM still low after %.1f s (%llu MiB free < %llu MiB guard): "
+                xolotl::log::warn("xolotl serve", "RAM still low after %.1f s (%llu MiB free < %llu MiB guard): "
                                   "the request starts, and the next ones start without waiting while it stays low",
                                   waited() / 1000.0, (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20));
             }
-            basalt::core::progress_at("request");
+            xolotl::core::progress_at("request");
         }
     }
     mark_first_phase(FirstTokenTiming::Ram);
@@ -307,22 +307,22 @@ Flow Request::restore() {
         uint64_t need = runtime_.disk.load_bytes(on_disk);
         // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk. The same
         // floor admits the read that leaves the K/V in its files, which holds less still.
-        const uint64_t floor = std::max<uint64_t>(runtime_.guard_floor, basalt::platform::ram_reserve());
+        const uint64_t floor = std::max<uint64_t>(runtime_.guard_floor, xolotl::platform::ram_reserve());
         const auto t0 = Clock::now();
-        basalt::core::SavedConversation image;
+        xolotl::core::SavedConversation image;
         std::string de;
         // Short of RAM for the image: give the mapped experts view back and read the RAM again before the request is
         // sent back to a re-read. Windows keeps a mapped view's read pages in the process and does not count them as
         // available, although the OS can reclaim them, and the RAM guard gives that view back only within 1 GiB of its
         // floor, far below what a long conversation's image needs.
-        basalt::core::Admission why;
+        xolotl::core::Admission why;
         bool admitted = runtime_.capture_admit(need, floor, &why);
         if (!admitted) {
-            basalt::platform::ram_guard_reclaim_now();
-            basalt::platform::release_free_heap();
+            xolotl::platform::ram_guard_reclaim_now();
+            xolotl::platform::release_free_heap();
             admitted = runtime_.capture_admit(need, floor, &why);
             if (admitted)
-                basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
+                xolotl::log::info("xolotl serve", "conversation cache: RAM short for a %lld-token image; the mapped "
                                   "experts view given back, and it fits", (long long) on_disk.tokens);
         }
         const bool in_files = disk_kv_in_files(admitted);
@@ -336,12 +336,12 @@ Flow Request::restore() {
             admitted = admitted && on_disk.tokens == wanted;
         }
         if (!admitted) {
-            basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
+            xolotl::log::warn("xolotl serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
                               why ? "the match left the disk tier while RAM was made for it"
-                                  : basalt::core::conversation_refusal(why).c_str());
+                                  : xolotl::core::conversation_refusal(why).c_str());
         } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
             incoming_kv.reset();
-            basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
+            xolotl::log::warn("xolotl serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
         } else {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -349,12 +349,12 @@ Flow Request::restore() {
                 uint64_t kv_bytes = 0;
                 for (size_t i = 0; i < incoming_kv->layers(); ++i)
                     for (int b = 0; b < 5; ++b) kv_bytes += incoming_kv->bytes(i, b);
-                basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
+                xolotl::log::info("xolotl serve", "conversation cache: read %lld tokens from disk in %.1f ms "
                                   "(%.2f GB of running state; %.2f GB of K/V go from the files into the session at "
                                   "the restore)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9,
                                   (double) kv_bytes / 1e9);
             } else {
-                basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
+                xolotl::log::info("xolotl serve", "conversation cache: read %lld tokens from disk in %.1f ms "
                                   "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
             }
             incoming.emplace(std::move(image));
@@ -389,7 +389,7 @@ Flow Request::restore() {
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
-        basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
+        xolotl::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
@@ -413,7 +413,7 @@ Flow Request::restore() {
                       idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(), eligible);
         if (!held || !runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err)) {
             // the main session may be half written: read this prompt from the start
-            basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt",
+            xolotl::log::warn("xolotl batch", "restoring slot %d failed (%s); reading the prompt",
                          slot_source, runtime_.err.c_str());
             runtime_.err.clear();
             runtime_.slot_held = SlotHeld{};
@@ -443,7 +443,7 @@ Flow Request::restore() {
                     slot_ck != nullptr ? slot_ck->imgs : src.imgs,
                     [this](const std::vector<ImgKey>& m, int64_t l) { return runtime_.imgs_below(m, l); },
                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
-                        return basalt::core::conversation_ids_equal(a, n_ids, b);
+                        return xolotl::core::conversation_ids_equal(a, n_ids, b);
                     });
                 if (root < chain.size()) {
                     runtime_.checks.push_back(chain[root]);
@@ -464,7 +464,7 @@ Flow Request::restore() {
             runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
             resume = slot_tokens;
             from_live = true;
-            basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "
+            xolotl::log::info("xolotl batch", "slot %d gave back %lld tokens of this conversation (%s) in "
                          "%.1f ms", slot_source, (long long) slot_tokens,
                          slot_ck != nullptr && !copied_tail ? "its turn checkpoint" : "all it holds",
                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -510,7 +510,7 @@ Flow Request::restore() {
     if (incoming) {
         drop_incoming();   // its running state and checkpoints are in the session now
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
-        basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
+        xolotl::log::info("xolotl serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
                      (long long) resume, from_live ? "live" : "checkpoint", restore_ms,
                      runtime_.conversations->size(), runtime_.conversations->bytes());
         runtime_.report_conversations((long long) resume, restore_ms);
@@ -540,7 +540,7 @@ Flow Request::restore() {
             // reads its prompt from the start: a cache miss costs a re-read, and treating it as an engine error took
             // the process down with every other conversation on the box.  request_finish.cpp drops a prefix the same
             // way when a stopped prompt's checkpoint will not mount.
-            basalt::log::warn("basalt serve", "conversation cache: no running state to mount at %lld tokens (%s); "
+            xolotl::log::warn("xolotl serve", "conversation cache: no running state to mount at %lld tokens (%s); "
                               "reading the prompt from the start", (long long) resume,
                               c == nullptr ? "no checkpoint at that extent" : runtime_.err.c_str());
             runtime_.err.clear();
@@ -578,10 +578,10 @@ Flow Request::restore() {
     const long long eff_cap = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new;
     read_t0 = Clock::now();   // the net prompt read runs from here: the RESUME says the read starts
     std::printf("RESUME %lld %lld %lld\n", (long long) resume, (long long) n, eff_cap);   // reused, effective prompt, effective cap
-    basalt::core::progress_at("reading the prompt, from token", read_from);
+    xolotl::core::progress_at("reading the prompt, from token", read_from);
     std::fflush(stdout);
 
     return Flow::proceed;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

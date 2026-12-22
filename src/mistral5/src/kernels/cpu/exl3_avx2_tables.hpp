@@ -1,6 +1,6 @@
 // src/kernels/cpu/exl3_avx2_tables.hpp - the AVX2 state tables shared by the EXL3 mul1 rows (exl3_avx2.cpp) and the
 // STQ-Trellis PAIR1 rows (stq_pair_avx2.cpp).  Internal: not installed, and compiled only into AVX2 translation units.
-// Included inside the anonymous namespace of `basalt::kernels::cpu::exl3_detail`.
+// Included inside the anonymous namespace of `xolotl::kernels::cpu::exl3_detail`.
 //
 // Per block of 128 inputs (8 tiles) and group of 32 steps, a tile's 16 inputs against outputs g and g + 8.  Eight
 // states come from a 16-byte read of the tile in place, broadcast to both lanes, with a vpshufb, a variable shift and
@@ -85,14 +85,14 @@ inline Tables make_tables(int bytes, int rate, int den) {
         for (int u = 0; u < 32; u += t.share) ok = ok && place(u, t.share, false);
         if (ok) break;
         if (t.share == 1) {   // 8 steps of at most 8 bits and a 16-byte window always fit
-            basalt::log::error("basalt", "exl3 tables: no window fits rate %d / %d", rate, den);
+            xolotl::log::error("xolotl", "exl3 tables: no window fits rate %d / %d", rate, den);
             std::abort();
         }
     }
     for (int u = 0; u < 32; u += t.share) place(u, t.share, true);
     // Group 0's first window (u < share) always wraps (step 0 ends at <= 8 bits, so s0 < 0); later windows never wrap.
     if (t.c[0].boff[0] >= 0) {
-        basalt::log::error("basalt", "exl3 tables: expected wrap in first window for rate %d / %d", rate, den);
+        xolotl::log::error("xolotl", "exl3 tables: expected wrap in first window for rate %d / %d", rate, den);
         std::abort();
     }
     return t;

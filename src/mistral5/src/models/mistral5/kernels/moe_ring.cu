@@ -1,8 +1,8 @@
 // src/models/mistral5/kernels/moe_ring.cu - the experts off the card: the ring that hands a window's rows to the host and the merge
-// that takes the host's rows back (basalt/models/mistral5/kernels.hpp).
-#include "basalt/models/mistral5/kernels.hpp"
+// that takes the host's rows back (xolotl/models/mistral5/kernels.hpp).
+#include "xolotl/models/mistral5/kernels.hpp"
 
-#include "basalt/kernels/doorbell.cuh"
+#include "xolotl/kernels/doorbell.cuh"
 
 #include "peer_flags.cuh"
 
@@ -12,10 +12,10 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
-namespace bk = basalt::kernels;
+namespace bk = xolotl::kernels;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -30,7 +30,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode,
                                                                 const uint8_t* __restrict__ has) {
-    namespace bk = basalt::kernels;
+    namespace bk = xolotl::kernels;
     __shared__ uint32_t off_rows[kBatchCap / 32], any, stopped;
     const int n = rows * k;
     if (threadIdx.x < kBatchCap / 32) off_rows[threadIdx.x] = 0;
@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
                                                                  const float* host_rows, float* __restrict__ out, int width,
                                                                  MoeBell* bell, const uint32_t* seq, int n,
                                                                  const char* warm, size_t warm_bytes, PeerLink link) {
-    namespace bk = basalt::kernels;
+    namespace bk = xolotl::kernels;
     const int p = blockIdx.x;
     if (p >= n) {   // a warming block: the next weights into L2 while a pair waits on the host
         int off = 0;
@@ -122,4 +122,4 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
     check("moe_merge");
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

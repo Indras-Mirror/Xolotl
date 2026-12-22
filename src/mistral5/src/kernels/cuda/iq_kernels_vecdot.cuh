@@ -2,10 +2,10 @@
 // iq_kernels.cu, the UD-Q4_K_XL expert dots, the NVFP4 and MXFP8 scales and Q6_K.
 #pragma once
 
-#include "basalt/kernels/dp4a.hpp"
-#include "basalt/kernels/mxfp4_scale.hpp"
-#include "basalt/kernels/packed_byte.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/dp4a.hpp"
+#include "xolotl/kernels/mxfp4_scale.hpp"
+#include "xolotl/kernels/packed_byte.hpp"
+#include "xolotl/log.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -13,18 +13,18 @@
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
-#include "basalt/ggml/ggml_common.h"
+#include "xolotl/ggml/ggml_common.h"
 
 #include <cstdint>
 #include <cstdlib>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
@@ -687,4 +687,4 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq,
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

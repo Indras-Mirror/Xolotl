@@ -31,7 +31,7 @@
 #include "native_mmvq_iq4xs_mma.cuh"
 #include "native_mmvq_staged.cuh"
 
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -42,7 +42,7 @@
 #include <string>
 #include <type_traits>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---------------------------------------------------------------- Q8_0 columns on int8 tensor cores
@@ -303,4 +303,4 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
 
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -29,7 +29,7 @@
 
 #include "native_mmvq_multi.cuh"
 
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -40,7 +40,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---------------------------------------------------------------- Q6_K columns on short rows (exact layout)
@@ -230,4 +230,4 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

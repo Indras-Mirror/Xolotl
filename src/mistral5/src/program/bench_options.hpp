@@ -1,4 +1,4 @@
-// src/program/bench_options.hpp - the basalt-bench command line: its options and their parser.
+// src/program/bench_options.hpp - the xolotl-bench command line: its options and their parser.
 #pragma once
 
 #include "bench_common.hpp"
@@ -24,7 +24,7 @@ struct Options {
     int kld_chunks = 20, kld_t = 3;
     std::string quality_ref;
     int quality_top = 256;
-    basalt::program::quality::RoleFilter quality_role = basalt::program::quality::RoleFilter::Assistant;
+    xolotl::program::quality::RoleFilter quality_role = xolotl::program::quality::RoleFilter::Assistant;
     int quality_max_context = 5120;
     bool quality_max_context_set = false;
     int quality_boot = 2000;

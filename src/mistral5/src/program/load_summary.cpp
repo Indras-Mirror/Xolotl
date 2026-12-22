@@ -1,13 +1,13 @@
 // src/program/load_summary.cpp - see load_summary.hpp.
-#include "basalt/program/load_summary.hpp"
+#include "xolotl/program/load_summary.hpp"
 
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
 
-namespace basalt::program {
+namespace xolotl::program {
 
 namespace {
 const char* const kClear = "\r\x1b[2K";
@@ -45,13 +45,13 @@ std::string LoadSummary::redraw(double now) {
 }
 
 std::string LoadSummary::feed(const std::string& raw, double now) {
-    static const std::string tag = "basalt load: ";
-    basalt::log::Parsed p;
-    if (basalt::log::parse(raw, p) && p.level != basalt::log::Level::info) {   // shown at once; a warning keeps its marker
+    static const std::string tag = "xolotl load: ";
+    xolotl::log::Parsed p;
+    if (xolotl::log::parse(raw, p) && p.level != xolotl::log::Level::info) {   // shown at once; a warning keeps its marker
         const std::string pre = drawn_ ? kClear : "";
         drawn_ = false;
         last_out_ = now;
-        return pre + line(std::string(p.level == basalt::log::Level::warning ? "engine: warning: " : "engine: ") + p.text);
+        return pre + line(std::string(p.level == xolotl::log::Level::warning ? "engine: warning: " : "engine: ") + p.text);
     }
     if (raw.rfind(tag, 0) != 0) return "";
     std::istringstream is(raw.substr(tag.size()));
@@ -109,4 +109,4 @@ std::string LoadSummary::finish(double now, bool ready) {
     return out;
 }
 
-}  // namespace basalt::program
+}  // namespace xolotl::program

@@ -1,11 +1,11 @@
-// src/prefill/i8_gemm.cu - see include/basalt/prefill/i8_gemm.hpp.
+// src/prefill/i8_gemm.cu - see include/xolotl/prefill/i8_gemm.hpp.
 // Adapted from NInfer (Apache-2.0), src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh and
 // fp8_schedule.cuh (the row-scaled A8 TMA schedule): one producer warp streams 128-byte-swizzled TMA tiles of the
 // activations and the weights through an mbarrier ring, the consumer warps ping-pong their ldmatrix fragments over the
 // k32 steps of a stage and accumulate the whole K in registers; the token and row scales are applied once at the end.
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
-#include "basalt/prefill/i8_gemm.hpp"
-#include "basalt/prefill/i8_rows.cuh"
+#include "xolotl/prefill/i8_gemm.hpp"
+#include "xolotl/prefill/i8_rows.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -18,10 +18,10 @@
 #include <cstring>
 #include <string>
 
-#include "basalt/kernels/i8p.cuh"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/i8p.cuh"
+#include "xolotl/log.hpp"
 
-namespace basalt::prefill::i8 {
+namespace xolotl::prefill::i8 {
 namespace {
 
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
@@ -29,7 +29,7 @@ constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "i8 gemm: %s: %s", what, cudaGetErrorString(e));
+        xolotl::log::error("xolotl", "i8 gemm: %s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -120,7 +120,7 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, un
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
@@ -159,12 +159,12 @@ __device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
     static_assert((C::BR * 4) % (C::NT - 32) == 0, "every lane runs the same rounds");
     for (int it = tid; it < C::BR * 4; it += C::NT - 32) {
         const int row = it >> 2, j = it & 3;
-        basalt::kernels::i8p::Block b;
+        xolotl::kernels::i8p::Block b;
         b.nib = *reinterpret_cast<const uint4*>(ws + sw(row, 16 * j));
         b.top = *reinterpret_cast<const uint2*>(ws + sw(row, 64 + 8 * j));
         b.low = *reinterpret_cast<const uint2*>(ws + sw(row, 96 + 8 * j));
         uint32_t q[8];
-        basalt::kernels::i8p::codes(b, q);
+        xolotl::kernels::i8p::codes(b, q);
         __syncwarp();
         *reinterpret_cast<uint4*>(ws + sw(row, 32 * j)) = make_uint4(q[0], q[1], q[2], q[3]);
         *reinterpret_cast<uint4*>(ws + sw(row, 32 * j + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ par
     const float2 swv = *reinterpret_cast<const float2*>(w_scale + r);
     i8_store2(dst, ld, tk, r, make_float2(i8_value(s.x, sa, swv.x), i8_value(s.y, sa, swv.y)), epi);
 }
-#endif  // BASALT_CUDA_CC >= 90
+#endif  // XOLOTL_CUDA_CC >= 90
 
 // The few-token form (decode and verify windows): one warp per weight row, the row read once for every token, the
 // exact int32 dot product and then the GEMM's own epilogue arithmetic, so the bits are the GEMM's.
@@ -519,7 +519,7 @@ size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) 
 
 void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t& rows) {
     if (nseg > kMaxSegments || w_cols % BK != 0) {
-        basalt::log::error("basalt", "i8 gemm: %d segments of %lld columns", nseg, (long long) w_cols);
+        xolotl::log::error("xolotl", "i8 gemm: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
     rows = 0;
@@ -527,7 +527,7 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
         const Segment& s = seg[i];
         if (s.rows <= 0 || s.rows % 128 != 0 || ((uintptr_t) s.w & 15) != 0 || ((uintptr_t) s.dst & 7) != 0 ||
             s.ld_dst % 2 != 0 || s.ld_dst < s.rows) {
-            basalt::log::error("basalt", "i8 gemm: segment %d: [%lld x %lld] matrix, ld %lld, %lld tokens", i,
+            xolotl::log::error("xolotl", "i8 gemm: segment %d: [%lld x %lld] matrix, ld %lld, %lld tokens", i,
                                (long long) s.rows, (long long) w_cols, (long long) s.ld_dst, (long long) tokens);
             std::exit(1);
         }
@@ -535,7 +535,7 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
     }
 }
 
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -560,7 +560,7 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     if (f == nullptr || f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
                           CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
-        basalt::log::error("basalt", "i8 gemm: tensor map for a [%lld x %lld] matrix", (long long) rows, (long long) cols);
+        xolotl::log::error("xolotl", "i8 gemm: tensor map for a [%lld x %lld] matrix", (long long) rows, (long long) cols);
         std::exit(1);
     }
     std::memcpy(out, &m, sizeof m);
@@ -579,7 +579,7 @@ int sm_count() {
     return v;
 }
 
-// The raster's group (token tiles): BASALT_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
+// The raster's group (token tiles): XOLOTL_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
 // the card's L2: tokens fastest below 64 MB (the weights would not stay in L2 across a group), 4 token tiles above.
 int raster_group(int tok_tiles) {
     static std::atomic<int> cached[64];
@@ -589,13 +589,13 @@ int raster_group(int tok_tiles) {
     if (g == 0) {
         int l2 = 0;
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-        const char* e = std::getenv("BASALT_I8_RASTER");
+        const char* e = std::getenv("XOLOTL_I8_RASTER");
         const bool set = e != nullptr && *e != '\0';   // set but empty: unset
         g = set ? std::atoi(e) : l2 >= (64 << 20) ? 4 : -1;
         if (g <= 0) g = -1;   // tokens fastest
-        basalt::log::info("basalt", "i8 gemm: CUDA%d (L2 %d MB) raster %s%s", dev, l2 >> 20,
+        xolotl::log::info("xolotl", "i8 gemm: CUDA%d (L2 %d MB) raster %s%s", dev, l2 >> 20,
                           g < 0 ? "tokens fastest" : (std::to_string(g) + " token tiles a group").c_str(),
-                          set ? " (BASALT_I8_RASTER)" : "");
+                          set ? " (XOLOTL_I8_RASTER)" : "");
         if (dev >= 0 && dev < 64) cached[dev].store(g, std::memory_order_relaxed);
     }
     return g < 0 || g > tok_tiles ? tok_tiles : g;
@@ -623,10 +623,10 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "i8 gemm: device %d out of range", dev); std::exit(1); }
+    if (dev < 0 || dev >= 64) { xolotl::log::error("xolotl", "i8 gemm: device %d out of range", dev); std::exit(1); }
     if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(gemm_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
-            basalt::log::error("basalt", "i8 gemm: shared-memory opt-in failed");
+            xolotl::log::error("xolotl", "i8 gemm: shared-memory opt-in failed");
             std::exit(1);
         }
         raised[dev].store(true, std::memory_order_release);
@@ -788,10 +788,10 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 }
 #else
 }  // namespace
-}  // namespace basalt::prefill::i8
+}  // namespace xolotl::prefill::i8
 #include "i8_gemm_ada.cuh"
-namespace basalt::prefill::i8 {
-#endif  // BASALT_CUDA_CC >= 90
+namespace xolotl::prefill::i8 {
+#endif  // XOLOTL_CUDA_CC >= 90
 
 size_t plane_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * sizeof(float); }
 float* plane_scales(void* plane, int64_t rows, int64_t cols) {
@@ -801,7 +801,7 @@ float* plane_scales(void* plane, int64_t rows, int64_t cols) {
 void quantize_into(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, int8_t* codes, float* sc, void* stream) {
     if (rows <= 0) return;
     if (cols % 4 != 0 || ld % 4 != 0) {
-        basalt::log::error("basalt", "i8 gemm: rows of %lld values (ld %lld)", (long long) cols, (long long) ld);
+        xolotl::log::error("xolotl", "i8 gemm: rows of %lld values (ld %lld)", (long long) cols, (long long) ld);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -822,7 +822,7 @@ void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {
     if (tokens <= 0 || nseg < 1) return;
     if (nseg > kMaxSegments || w_cols % 16 != 0 || tokens > kGemvMaxT) {
-        basalt::log::error("basalt", "i8 gemv: %d segments of %lld columns, %lld tokens", nseg, (long long) w_cols,
+        xolotl::log::error("xolotl", "i8 gemv: %d segments of %lld columns, %lld tokens", nseg, (long long) w_cols,
                            (long long) tokens);
         std::exit(1);
     }
@@ -832,7 +832,7 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         const Segment& s = seg[i];
         p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;   // the row pointers ride in the unused descriptors
         if (s.planes) {
-            basalt::log::error("basalt", "i8 gemv: bit planes take the head's own kernels (i8p_head)");
+            xolotl::log::error("xolotl", "i8 gemv: bit planes take the head's own kernels (i8p_head)");
             std::exit(1);
         }
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0};
@@ -859,4 +859,4 @@ void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_
     gemm_segmented(&s, 1, w_cols, act, tokens, epi, stream, nullptr, 0);
 }
 
-}  // namespace basalt::prefill::i8
+}  // namespace xolotl::prefill::i8

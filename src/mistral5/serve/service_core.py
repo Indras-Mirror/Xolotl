@@ -206,7 +206,7 @@ class ServiceCore:
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
         n_ctx = (self.engine.max_context or getattr(self.engine, "known_ctx", 0)
                  or getattr(self.engine, "configured_ctx", 0))
-        row = {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
+        row = {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "xolotl",
                "source": "preset",
                "status": {"value": value},
                "asleep": getattr(self.engine, "asleep", False) is True,
@@ -218,7 +218,7 @@ class ServiceCore:
         if self.kv_formats:
             row["kv"] = dict(self.kv_formats)
         if self.card:
-            row["basalt"] = dict(self.card)
+            row["xolotl"] = dict(self.card)
         if n_ctx:
             row["context_length"] = n_ctx       # the top-level field OpenAI-shaped clients read; an unknown context is left out
         return row
@@ -309,7 +309,7 @@ class ServiceCore:
             names.append(path.replace("\\", "/").rsplit("/", 1)[-1])
         return names
 
-    def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "basalt",
+    def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "xolotl",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,

@@ -29,7 +29,7 @@
 
 #include "native_mmvq_multi.cuh"
 
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -38,7 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---------------------------------------------------------------- IQ4_XS columns on int8 tensor cores (MMVQ_MMA)
@@ -319,4 +319,4 @@ void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

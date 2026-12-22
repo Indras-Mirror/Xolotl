@@ -1,7 +1,7 @@
 """OpenAI chat completion chunks, and their non-streaming collection.
 
 `stream_options.include_usage` ends a stream with OpenAI's usage-only chunk (empty `choices`); a stream without it
-also gets `usage` on its finish chunk, which Basalt's monitor and page read, where OpenAI sends none at all.
+also gets `usage` on its finish chunk, which Xolotl's monitor and page read, where OpenAI sends none at all.
 """
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     model = svc.model
 
     want_lp = req.get(LOGPROBS_KEY) is not None
-    # tokens' logprobs not yet sent with a chunk: the answer's (OpenAI's `content`), and Basalt's own
+    # tokens' logprobs not yet sent with a chunk: the answer's (OpenAI's `content`), and Xolotl's own
     # `reasoning_content` and `tool_calls` (per call index), each riding the next chunk
     lps: list[dict] = []
     lps_reasoning: list[dict] = []

@@ -1,12 +1,12 @@
-// src/core/ram_table.cpp - see include/basalt/core/ram_table.hpp.
-#include "basalt/core/ram_table.hpp"
+// src/core/ram_table.cpp - see include/xolotl/core/ram_table.hpp.
+#include "xolotl/core/ram_table.hpp"
 
-#include "basalt/core/loader.hpp"
-#include "basalt/core/ram_load.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
-#include "basalt/platform/shared_memory.hpp"
+#include "xolotl/core/loader.hpp"
+#include "xolotl/core/ram_load.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/memory.hpp"
+#include "xolotl/platform/shared_memory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -18,7 +18,7 @@
 #include <thread>
 #include <vector>
 
-namespace basalt::core {
+namespace xolotl::core {
 namespace {
 
 constexpr uint64_t kSharedMagic = 0x425352545441424Cull;  // "BSRTTABL"
@@ -86,12 +86,12 @@ std::string shared_key(const std::string& group, const std::string& path, uint64
     mix(&offset, sizeof(offset));
     mix(&bytes, sizeof(bytes));
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "basalt_rt_%016llx", (unsigned long long) h);
+    std::snprintf(buf, sizeof(buf), "xolotl_rt_%016llx", (unsigned long long) h);
     return buf;
 }
 
 std::string env_share_group() {
-    const char* v = std::getenv("BASALT_RAM_TABLE_SHARE");
+    const char* v = std::getenv("XOLOTL_RAM_TABLE_SHARE");
     return (v && *v) ? std::string(v) : std::string();
 }
 
@@ -104,12 +104,12 @@ bool wait_for_ready(SharedHeader* hdr, const char* part) {
         if (s == kStateFailed) return false;
         if (++checks % 10 == 0) {
             if (!platform::SharedMemoryRegion::pid_alive(hdr->owner_pid)) {
-                basalt::log::warn("basalt", "%s shared RAM owner (pid %llu) exited before load completed",
+                xolotl::log::warn("xolotl", "%s shared RAM owner (pid %llu) exited before load completed",
                                   part, (unsigned long long) hdr->owner_pid);
                 return false;
             }
             if (seconds_since(t0) > 600.0) {
-                basalt::log::warn("basalt", "%s timed out waiting for shared RAM owner", part);
+                xolotl::log::warn("xolotl", "%s timed out waiting for shared RAM owner", part);
                 return false;
             }
         }
@@ -191,7 +191,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
             held_ = hold_ram(data_, bytes, held_how);
             if (held_) hold_bytes_ = bytes;
             else
-                basalt::log::warn("basalt", "%s not held in RAM (%s); its pages stay resident but can be paged out",
+                xolotl::log::warn("xolotl", "%s not held in RAM (%s); its pages stay resident but can be paged out",
                                   part, held_how.c_str());
 
             SharedHeader* hdr = sh->hdr;
@@ -209,7 +209,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
                 hdr->state.store(kStateReady, std::memory_order_release);
                 return true;
             });
-            basalt::log::info("basalt", "%s %.2f GiB: shared RAM created in %.1f s (%s), read in the start's pass",
+            xolotl::log::info("xolotl", "%s %.2f GiB: shared RAM created in %.1f s (%s), read in the start's pass",
                               part, gib, seconds_since(t0), held_ ? held_how.c_str() : "not held");
             return true;
         }
@@ -225,11 +225,11 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
                 if (held_) hold_bytes_ = bytes;
                 shared_ = std::move(sh);
                 attached_ = true;
-                basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM in %.1f s (%s), skipping duplicate read",
+                xolotl::log::info("xolotl", "%s %.2f GiB: attached to shared RAM in %.1f s (%s), skipping duplicate read",
                                   part, gib, seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
                 return true;
             }
-            basalt::log::warn("basalt", "%s shared RAM attach failed; falling back to private RAM", part);
+            xolotl::log::warn("xolotl", "%s shared RAM attach failed; falling back to private RAM", part);
             sh->cleanup();
         }
     }
@@ -256,7 +256,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
         if (platform::hugepage_hint_withheld()) {
             const auto c0 = std::chrono::steady_clock::now();
             const platform::Collapse c = platform::collapse_hugepages(data_, span);
-            basalt::log::info("basalt", "%s %s (%.1f s)", part,
+            xolotl::log::info("xolotl", "%s %s (%.1f s)", part,
                               c == platform::Collapse::Done       ? "collapsed into transparent huge pages"
                               : c == platform::Collapse::Deferred ? "left to khugepaged for huge pages"
                                                                   : "stays on base pages (the kernel refused)",
@@ -265,7 +265,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
         held_ = hold_ram(data_, span, held_how);
         if (held_) hold_bytes_ = span;
         else
-            basalt::log::warn("basalt", "%s not held in RAM (%s); its pages stay resident but can be paged out", part,
+            xolotl::log::warn("xolotl", "%s not held in RAM (%s); its pages stay resident but can be paged out", part,
                               held_how.c_str());
     }
     LoadItem it;
@@ -275,7 +275,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
     it.host = data_;
     it.part = part;
     plan.add(it);
-    basalt::log::info("basalt", "%s %.2f GiB: its RAM taken in %.1f s (%s; %s), read in the start's pass", part, gib,
+    xolotl::log::info("xolotl", "%s %.2f GiB: its RAM taken in %.1f s (%s; %s), read in the start's pass", part, gib,
                       seconds_since(t0), note.c_str(), held_ ? held_how.c_str() : "not held");
     return true;
 }
@@ -295,4 +295,4 @@ void RamTable::close() {
 
 const uint8_t* RamTable::device() const { return hold_bytes_ > 0 ? held_ram_device(data_) : nullptr; }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

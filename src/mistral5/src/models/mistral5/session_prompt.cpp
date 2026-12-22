@@ -1,16 +1,16 @@
 // src/models/mistral5/session_prompt.cpp - a Mistral 5 session's prompt: its chunks, a picture's encoding and its rows.
 #include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/device_copy.hpp"
-#include "basalt/core/expert_tier.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
+#include "xolotl/core/device_copy.hpp"
+#include "xolotl/core/expert_tier.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
 #include <cstring>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 namespace {
 constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
@@ -259,4 +259,4 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     return {};
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

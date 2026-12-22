@@ -1,5 +1,5 @@
 // src/platform/shared_memory.cpp - cross-process kernel-backed shared memory region.
-#include "basalt/platform/shared_memory.hpp"
+#include "xolotl/platform/shared_memory.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -8,7 +8,7 @@
 #include <thread>
 
 #if defined(_WIN32)
-#include "basalt/platform/win.hpp"
+#include "xolotl/platform/win.hpp"
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -21,7 +21,7 @@
 #include <unistd.h>
 #endif
 
-namespace basalt::platform {
+namespace xolotl::platform {
 namespace {
 
 #if !defined(_WIN32)
@@ -188,7 +188,7 @@ std::unique_ptr<SharedMemoryRegion> SharedMemoryRegion::open_or_attach(const std
     sockaddr_un addr{};
     const socklen_t alen = make_abstract_addr(key, addr);
     if (bind(sock, reinterpret_cast<sockaddr*>(&addr), alen) == 0) {
-        int mfd = create_memfd("basalt-ram-table");
+        int mfd = create_memfd("xolotl-ram-table");
         if (mfd >= 0 && ftruncate(mfd, (off_t) total_bytes) == 0) {
             void* base = mmap(nullptr, (size_t) total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
             if (base != MAP_FAILED && listen(sock, 16) == 0 && pipe(reg->impl_->wake_pipe) == 0) {
@@ -259,4 +259,4 @@ std::unique_ptr<SharedMemoryRegion> SharedMemoryRegion::open_or_attach(const std
 #endif
 }
 
-}  // namespace basalt::platform
+}  // namespace xolotl::platform

@@ -7,7 +7,7 @@
 #include <array>
 #include <iterator>
 
-namespace basalt::program::tokenizer {
+namespace xolotl::program::tokenizer {
 
 namespace {
 
@@ -652,4 +652,4 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
     }
 }
 
-}  // namespace basalt::program::tokenizer
+}  // namespace xolotl::program::tokenizer

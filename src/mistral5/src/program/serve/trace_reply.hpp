@@ -4,7 +4,7 @@
 
 #include <string>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 /// The reply to a TRACE: `state` is the Runtime's outstanding-dump code (0 none, 1 dump requested, 2 refused
 /// (busy), 3 recorder off), `have_result` says the recorder's result is taken (its `path` or `err`), `timed_out`
@@ -21,4 +21,4 @@ inline std::string trace_reply_line(int state, bool have_result, const std::stri
     return timed_out ? "TRACE ERR the dump did not finish" : std::string();
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

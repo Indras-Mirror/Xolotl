@@ -1,14 +1,14 @@
 // src/core/expert_tier_plan.cpp - the routed-expert tiers' sizing: the base and extra slots, what a prompt borrows and
 // gives back, the regrowth, and the report.
-#include "basalt/core/expert_tier.hpp"
+#include "xolotl/core/expert_tier.hpp"
 
-#include "basalt/core/device.hpp"
-#include "basalt/core/device_copy.hpp"
-#include "basalt/core/exact_slots.hpp"
-#include "basalt/core/route_report.hpp"
-#include "basalt/core/vmm.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/core/device.hpp"
+#include "xolotl/core/device_copy.hpp"
+#include "xolotl/core/exact_slots.hpp"
+#include "xolotl/core/route_report.hpp"
+#include "xolotl/core/vmm.hpp"
+#include "xolotl/kernels/cpu/pool.hpp"
+#include "xolotl/log.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
@@ -49,7 +49,7 @@ bool ExpertTier::bulk_place(int layer, int e) {
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     if (const cudaError_t ce = cudaMemcpyAsync(dst, blob_of(layer, e), bytes, cudaMemcpyHostToDevice, copy_stream_);
         ce != cudaSuccess) {
-        basalt::log::error(s_.area.c_str(), "tier bulk copy: %s", cudaGetErrorString(ce));
+        xolotl::log::error(s_.area.c_str(), "tier bulk copy: %s", cudaGetErrorString(ce));
         bulk_submit_failed_ = true;
         return false;
     }
@@ -59,7 +59,7 @@ bool ExpertTier::bulk_place(int layer, int e) {
 bool ExpertTier::base_ready() {
     if (base_zero_pending_) {
         if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess) {
-            basalt::log::error(s_.area.c_str(), "tier base zero sync: %s", cudaGetErrorString(ce));
+            xolotl::log::error(s_.area.c_str(), "tier base zero sync: %s", cudaGetErrorString(ce));
             tier_failed_ = true;
         }
         base_zero_pending_ = false;
@@ -72,7 +72,7 @@ bool ExpertTier::finish_bulk() {
     if (bulk_pending_.empty() && !ext_zero_pending_) return base_ok;
     const cudaError_t ce = cudaStreamSynchronize(copy_stream_);
     if (ce != cudaSuccess)
-        basalt::log::error(s_.area.c_str(), "tier restore sync: %s", cudaGetErrorString(ce));
+        xolotl::log::error(s_.area.c_str(), "tier restore sync: %s", cudaGetErrorString(ce));
     const bool ok = base_ok && !bulk_submit_failed_ && ce == cudaSuccess;
     if (ok) {
         for (const BulkPending& b : bulk_pending_) {
@@ -90,13 +90,13 @@ bool ExpertTier::finish_bulk() {
             if (!ext_zero_pending_ || b.slot < nb) {
                 if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(b.slot)), 0,
                         (size_t) slot_cap(b.layer, b.slot), copy_stream_); zero != cudaSuccess) {
-                    basalt::log::error(s_.area.c_str(), "tier restore rollback zero: %s", cudaGetErrorString(zero));
+                    xolotl::log::error(s_.area.c_str(), "tier restore rollback zero: %s", cudaGetErrorString(zero));
                     tier_failed_ = true;
                 }
             }
         }
         if (const cudaError_t drain = cudaStreamSynchronize(copy_stream_); drain != cudaSuccess) {
-            basalt::log::error(s_.area.c_str(), "tier restore rollback sync: %s", cudaGetErrorString(drain));
+            xolotl::log::error(s_.area.c_str(), "tier restore rollback sync: %s", cudaGetErrorString(drain));
             tier_failed_ = true;
         }
         if (ext_zero_pending_) {   // its zeroing was part of the failed batch; a later grow opens it again
@@ -459,7 +459,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
         for (int64_t s = nb + (int64_t) l * ext_per_layer_; ext_per_layer_ && s < nb + (int64_t) (l + 1) * ext_per_layer_; ++s) drop(s);
     }
     if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
-        basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
+        xolotl::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
 }
 
 bool ExpertTier::lend(uint64_t bytes) {
@@ -493,11 +493,11 @@ bool ExpertTier::lend(uint64_t bytes) {
         const bool ok = cache_.shrink(keep_b, e);
         count_live();
         if (!ok) {
-            basalt::log::warn(s_.area.c_str(), "VRAM expert tier could not lend its slots: %s", e.c_str());
+            xolotl::log::warn(s_.area.c_str(), "VRAM expert tier could not lend its slots: %s", e.c_str());
             return false;
         }
     }
-    basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
+    xolotl::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
                       (double) (beside + (uint64_t) (mapped - cache_.mapped_bytes())) / 1073741824.0, (long long) slots(), (long long) had);
     return true;
 }
@@ -530,7 +530,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
         count_live();
         if (!ok || !all)
-            basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
+            xolotl::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
                               (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                               ok ? "" : ": ", e.c_str());
         if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
@@ -573,7 +573,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     open_fetch_scratch(/*after_reclaim=*/true);
     if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
     if (n < want)
-        basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
+        xolotl::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
                           (long long) want, (long long) (free_b >> 20));
     return true;
 }
@@ -671,7 +671,7 @@ void ExpertTier::grow_start() {
     }
     std::string err;
     if (!ext_.open_sized(slot_bytes, n_layers_, n_expert_, err, copy_stream_)) {
-        basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces: %s",
+        xolotl::log::warn(s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces: %s",
                           (long long) n, err.c_str());
         return;
     }
@@ -680,7 +680,7 @@ void ExpertTier::grow_start() {
     ext_cap_ = any_tiered ? std::move(caps) : std::vector<uint64_t>{};
     owner_.resize((size_t) slot_total(), -1);
     busy_.resize((size_t) slot_total(), 0);
-    basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
+    xolotl::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
                  (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
     if (recalled()) {   // what a shrink or lend took off the card goes back first
         restore_enqueue(true);
@@ -747,25 +747,25 @@ void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_flo
 void ExpertTier::report(const char* tag) const {
     const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_;
     if (n == 0) return;
-    basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%", tag,
+    xolotl::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%", tag,
                  (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
                  100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
                  100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
                  100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
     if (const kernels::cpu::ExpertPool* pl = pool(); pl && pl->multi_bytes > 0) {
         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
-        basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
+        xolotl::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
     }
     if (reads_.is_open())
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
+        xolotl::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
     unsigned long long c[8] = {};
-    if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
+    if (route_counts_ != nullptr && xolotl::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
-            basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
+            xolotl::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
     else
         cudaGetLastError();
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

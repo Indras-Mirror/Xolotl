@@ -1,4 +1,4 @@
-"""The flag table, data/flags.toml: every flag and config key of `basalt`, `basalt-bench` and the server, declared once.
+"""The flag table, data/flags.toml: every flag and config key of `xolotl`, `xolotl-bench` and the server, declared once.
 
 The engine's parser rows and help, the server's argument parser and config checks, the config file's JSON schema and the
 reference tables of the docs are written from it (tools/flags/gen.py) or read from it here at run time.

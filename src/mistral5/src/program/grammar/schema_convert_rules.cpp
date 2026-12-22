@@ -1,7 +1,7 @@
 // src/program/grammar/schema_convert_rules.cpp - GBNF rule builders: repetition, integer ranges, builtin rules, literals.
 #include "schema_convert_internal.hpp"
 
-namespace basalt::program::grammar {
+namespace xolotl::program::grammar {
 
 namespace schema_convert_detail {
 
@@ -408,4 +408,4 @@ std::string gbnf_format_literal(const std::string& literal) {
     return "\"" + escaped + "\"";
 }
 
-}  // namespace basalt::program::grammar
+}  // namespace xolotl::program::grammar

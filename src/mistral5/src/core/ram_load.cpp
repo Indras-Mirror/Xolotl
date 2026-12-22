@@ -1,11 +1,11 @@
 // src/core/ram_load.cpp - the RAM tier's memory: allocation, pinning and registration.
-#include "basalt/core/ram_load.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/core/vmm.hpp"
-#include "basalt/log.hpp"
-#include "basalt/platform/file.hpp"
-#include "basalt/platform/memory.hpp"
+#include "xolotl/core/ram_load.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/core/vmm.hpp"
+#include "xolotl/log.hpp"
+#include "xolotl/platform/file.hpp"
+#include "xolotl/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda.h>
@@ -19,7 +19,7 @@
 #include <thread>
 #include <utility>
 
-namespace basalt::core {
+namespace xolotl::core {
 
 namespace {
 
@@ -179,7 +179,7 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
         if (e == cudaSuccess) return true;
         p.refused = cudaGetErrorString(e);
         if (off != 0 || n != bytes)
-            basalt::log::warn("RAM registration", "%s at %llu MiB for %llu MiB: %d (%s)", operation,
+            xolotl::log::warn("RAM registration", "%s at %llu MiB for %llu MiB: %d (%s)", operation,
                 (unsigned long long) (off >> 20), (unsigned long long) (n >> 20), (int) e, p.refused.c_str());
         (void) cudaGetLastError();
         return false;
@@ -556,14 +556,14 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                             if (min_mapped_vram(rb_nvml, rb_cuda, rb_has_nvml)) {
                                 const uint64_t rb_cap = vram_cap_from(rb_nvml, rb_cuda, rb_has_nvml);
                                 track.initial_budget = std::min<uint64_t>(track.pinned, rb_cap);
-                                basalt::log::warn(
+                                xolotl::log::warn(
                                     "RAM allocation",
                                     "host VMM rollback on %s at %.2f GiB (re-derived limit %.2f GiB); keeping remaining spans pageable",
                                     track_name().c_str(), (double) track.pinned / 1073741824.0,
                                     (double) rb_cap / 1073741824.0);
                             } else {
                                 track.initial_budget = track.pinned;
-                                basalt::log::warn(
+                                xolotl::log::warn(
                                     "RAM allocation",
                                     "host VMM rollback on %s at %.2f GiB: device memory query still failing; keeping remaining spans pageable",
                                     track_name().c_str(), (double) track.pinned / 1073741824.0);
@@ -582,7 +582,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     vmm_capped_ = true;
                     if (!track.warned) {
                         track.warned = true;
-                        basalt::log::warn(
+                        xolotl::log::warn(
                             "RAM allocation",
                             "host VMM allocation refused on %s at %.2f GiB (%.2f GiB requested); keeping remaining spans pageable",
                             track_name().c_str(), (double) track.pinned / 1073741824.0, (double) bytes / 1073741824.0);
@@ -610,7 +610,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                             detail += ", vram_cap query-failed";
                         }
                     }
-                    basalt::log::warn(
+                    xolotl::log::warn(
                         "RAM allocation",
                         "host VMM cap reached on %s (%.2f GiB pinned, %.2f GiB limit; %s); keeping remaining spans pageable",
                         track_name().c_str(), (double) track.pinned / 1073741824.0,
@@ -748,4 +748,4 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
     return pins;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

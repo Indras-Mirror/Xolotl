@@ -5,10 +5,10 @@
 #include "gqa_decode.cuh"
 #include "gqa_mma.cuh"
 
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/kv_cells.cuh"
-#include "basalt/kernels/kv_fp4.cuh"
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/kv_cells.cuh"
+#include "xolotl/kernels/kv_fp4.cuh"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 // ---------------------------------------------------------------- decode on the tensor cores
@@ -646,4 +646,4 @@ void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -1,8 +1,8 @@
-// src/kernels/cuda/gqa_attn.cu - see include/basalt/kernels/gqa_attn.hpp.
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/kernels/kv_cells.cuh"
-#include "basalt/kernels/kv_fp4.cuh"
-#include "basalt/kernels/pdl.hpp"
+// src/kernels/cuda/gqa_attn.cu - see include/xolotl/kernels/gqa_attn.hpp.
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/kernels/kv_cells.cuh"
+#include "xolotl/kernels/kv_fp4.cuh"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -13,7 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <type_traits>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -29,7 +29,7 @@
 #include "gqa_prompt_f16.cuh"
 #include "gqa_prompt_i8.cuh"
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 
 void kv4_to_int8(const KvInt8& f4, const KvInt8& out, int64_t cells, int n_kv, void* stream) {
     const int64_t groups = cells * n_kv * (HD / 16);
@@ -48,7 +48,7 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
                      const uint32_t* tree_mask) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells) {
-        basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
+        xolotl::log::error("xolotl", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
     Range r;
@@ -64,7 +64,7 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
                           int64_t max_cells, float* out, void* stream, const float* gate_q, uint16_t* gated16) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX) {
-        basalt::log::error("basalt", "gqa_decode_attn_segs: invalid arguments");
+        xolotl::log::error("xolotl", "gqa_decode_attn_segs: invalid arguments");
         std::exit(1);
     }
     DecSegs d;
@@ -72,7 +72,7 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     for (int k = 0; k < n_seg; ++k) {
         const GqaSeg& g = segs[k];
         if (g.T < 1 || g.pos0 + g.T > max_cells || d.row0[k] + g.T > kGqaMaxWindow) {
-            basalt::log::error("basalt", "gqa_decode_attn_segs: invalid segment");
+            xolotl::log::error("xolotl", "gqa_decode_attn_segs: invalid segment");
             std::exit(1);
         }
         d.row0[k + 1] = d.row0[k] + g.T;
@@ -109,7 +109,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
                               float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl) {
     if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
         n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2)) {
-        basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
+        xolotl::log::error("xolotl", "gqa_decode_attn_segs_dev: invalid arguments");
         std::exit(1);
     }
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
@@ -124,7 +124,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
                         : i8       ? ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2)
                                    : ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
         if (!ok) {
-            basalt::log::error("basalt", "gqa_decode_attn_segs_dev: NTL=2 dynamic shared-memory opt-in failed");
+            xolotl::log::error("xolotl", "gqa_decode_attn_segs_dev: NTL=2 dynamic shared-memory opt-in failed");
             std::exit(1);
         }
     }
@@ -153,7 +153,7 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || window <= 0 ||
         (head_dim != 128 && head_dim != 256) || pos0 < 0 || cap <= 0 || hi < pos0 + T || min_pos < 0 || min_pos > pos0 ||
         q8.fp4) {
-        basalt::log::error("basalt", "gqa_window_attn: invalid arguments");
+        xolotl::log::error("xolotl", "gqa_window_attn: invalid arguments");
         std::exit(1);
     }
     Range r;
@@ -169,7 +169,7 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     const int used = (int) ((hi + CHUNK - 1) / CHUNK) - r.base;
     const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
     if (used > n_chunks) {
-        basalt::log::error("basalt", "gqa_window_attn: the window passes its scratch");
+        xolotl::log::error("xolotl", "gqa_window_attn: the window passes its scratch");
         std::exit(1);
     }
     if (head_dim == 128) launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8);
@@ -180,7 +180,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
                           float* scratch, int64_t scratch_cells, float* out, void* stream, bool wide, uint16_t* out16) {
     if (n_seg < 1 || n_seg > kMaxSegs || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
         (head_dim != 128 && head_dim != 256)) {
-        basalt::log::error("basalt", "gqa_window_attn_segs: invalid arguments");
+        xolotl::log::error("xolotl", "gqa_window_attn_segs: invalid arguments");
         std::exit(1);
     }
     const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
@@ -190,7 +190,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         const GqaWindowSeg& g = segs[k];
         if (g.T < 1 || g.window <= 0 || g.pos0 < 0 || g.cap <= 0 || g.hi < g.pos0 + g.T || g.min_pos < 0 ||
             g.min_pos > g.pos0 || g.q8.fp4 || (g.q8.k != nullptr) != (segs[0].q8.k != nullptr)) {
-            basalt::log::error("basalt", "gqa_window_attn_segs: invalid segment");
+            xolotl::log::error("xolotl", "gqa_window_attn_segs: invalid segment");
             std::exit(1);
         }
         d.row0[k + 1] = d.row0[k] + g.T;
@@ -211,7 +211,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         r.base = (int) (lo / CHUNK);
         const int used = g.pos_dev ? n_chunks : (int) ((g.hi + CHUNK - 1) / CHUNK) - r.base;
         if (used > n_chunks) {
-            basalt::log::error("basalt", "gqa_window_attn_segs: the window passes its scratch");
+            xolotl::log::error("xolotl", "gqa_window_attn_segs: the window passes its scratch");
             std::exit(1);
         }
     }
@@ -240,7 +240,7 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
                           KvInt8 q8, float* split_scratch, size_t split_floats, KvFar far_kv) {
     if (T <= 0) return;
     if (!q8.k || q8.fp4 || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX) {
-        basalt::log::error("basalt", "gqa_prompt_attn_bf16: an int8 cache and a supported head layout");
+        xolotl::log::error("xolotl", "gqa_prompt_attn_bf16: an int8 cache and a supported head layout");
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
@@ -262,7 +262,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      KvFar far_kv) {
     if (T <= 0) return;
     if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4) {
-        basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
+        xolotl::log::error("xolotl", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
         std::exit(1);
     }
     const cudaStream_t st = (cudaStream_t) stream;
@@ -279,7 +279,7 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         if (!raised[dev].load(std::memory_order_acquire)) {
             if (cudaFuncSetAttribute(prompt_f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmem16)) !=
                 cudaSuccess) {
-                basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+                xolotl::log::error("xolotl", "gqa_prompt_attn: shared-memory opt-in failed");
                 std::exit(1);
             }
             raised[dev].store(true, std::memory_order_release);
@@ -300,4 +300,4 @@ void kv8_rotate_rows(uint16_t* x, int64_t rows, void* stream) {
 }
 
 
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

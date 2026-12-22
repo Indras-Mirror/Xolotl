@@ -3,14 +3,14 @@
 
 #include "state.hpp"
 
-#include "basalt/core/window_clock.hpp"
-#include "basalt/model/batch_driver.hpp"
+#include "xolotl/core/window_clock.hpp"
+#include "xolotl/model/batch_driver.hpp"
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 // A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
 struct SlotWin {
@@ -20,9 +20,9 @@ struct SlotWin {
     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
     int match = 0;
     std::vector<int32_t> win, out, history;
-    float chance[basalt::spec::DraftPolicy::kMaxT] = {};
+    float chance[xolotl::spec::DraftPolicy::kMaxT] = {};
     Clock::time_point round0, tw0, tw1;
-    basalt::model::DecodeRequest d;
+    xolotl::model::DecodeRequest d;
     // set by slot_window_accept: the accepted drafts, the rows the slot keeps, the tokens' line, the finish reason, the
     // drafts to start next
     int a = 0;
@@ -41,7 +41,7 @@ struct SlotWin {
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
     bool have_parts = false;
-    basalt::core::WindowParts parts{};
+    xolotl::core::WindowParts parts{};
 };
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

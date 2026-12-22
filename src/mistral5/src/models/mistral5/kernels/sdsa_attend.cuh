@@ -2,8 +2,8 @@
 // prompt) and parallel (head, row) merge stage (fp32 and bit-exact fused Q8_1) for Mistral 5 sparse MQA.
 #pragma once
 
-#include "basalt/kernels/q8_1_fm.cuh"
-#include "basalt/models/mistral5/kernels.hpp"
+#include "xolotl/kernels/q8_1_fm.cuh"
+#include "xolotl/models/mistral5/kernels.hpp"
 #include "kernels/cuda/fp4_cvt.cuh"
 
 #include <cuda_bf16.h>
@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
 constexpr int kAttnThreads = 256;
@@ -50,7 +50,7 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
 
 __device__ __forceinline__ uint2 e4m3x4_to_bf16x4(uint32_t c4) {
     uint32_t h0, h1;
-    ::basalt::kernels::e4m3x4_f16x2(c4, h0, h1);
+    ::xolotl::kernels::e4m3x4_f16x2(c4, h0, h1);
     const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
     const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
     return make_uint2(pack_bf16(f0.x, f0.y), pack_bf16(f1.x, f1.y));
@@ -330,7 +330,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
 template <bool Q8>
 __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_k, int chunks,
                             const Part* __restrict__ parts, const float* __restrict__ outs, float* __restrict__ out,
-                            ::basalt::kernels::Q81Fm* __restrict__ out_q8, int r0) {
+                            ::xolotl::kernels::Q81Fm* __restrict__ out_q8, int r0) {
     const int h = (int) blockIdx.x, rs = (int) blockIdx.y, r = r0 + rs;
     const int d = (int) threadIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
@@ -368,11 +368,11 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
     const float val = O / L;
     if constexpr (Q8) {
         const size_t blk_idx = ((size_t) r * heads + h) * (kSdsaHeadDim / 32) + (size_t) (d >> 5);
-        ::basalt::kernels::q8_1_store_fm(val, out_q8, blk_idx, d & 31);
+        ::xolotl::kernels::q8_1_store_fm(val, out_q8, blk_idx, d & 31);
     } else {
         out[((size_t) r * heads + h) * kSdsaHeadDim + d] = val;
     }
 }
 
 }  // namespace
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

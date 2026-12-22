@@ -2,24 +2,24 @@
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/window_sync.hpp"
-#include "basalt/kernels/bf16_gemv.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/router.hpp"
-#include "basalt/kernels/row_norm.hpp"
-#include "basalt/kernels/sampler.hpp"
+#include "xolotl/core/window_sync.hpp"
+#include "xolotl/kernels/bf16_gemv.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
+#include "xolotl/kernels/expert_plan.hpp"
+#include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/native_mmvq.hpp"
+#include "xolotl/kernels/pdl.hpp"
+#include "xolotl/kernels/router.hpp"
+#include "xolotl/kernels/row_norm.hpp"
+#include "xolotl/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
 #include <utility>
 
-namespace basalt::models::mistral5 {
-namespace bk = basalt::kernels;
+namespace xolotl::models::mistral5 {
+namespace bk = xolotl::kernels;
 
 // A call's tokens and positions (pos0..) to the card.
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
@@ -150,7 +150,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     } else {
         gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
         gdp_gram(w.conv, ab, lab, rows, s, stream_);
 #endif
         gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
@@ -455,4 +455,4 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
     return pick_h_;
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

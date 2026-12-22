@@ -1,6 +1,6 @@
 # Mistral 5 Nano pack
 
-The pack (`Mistral-5-Nano-Preview-MXFP4.basalt`) is built from Mistral's consolidated release alone
+The pack (`Mistral-5-Nano-Preview-MXFP4.xolotl`) is built from Mistral's consolidated release alone
 ([mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), revision
 `9cd610c3f4de49ebdaed5ca745acee74757713d6`, Mistral 5 Ecosystem Open-Weight License): `consolidated-*.safetensors`,
 `params.json` and `tekken.json`. The MTP drafter's block is in the release. [checkpoint_mistral5.py](../../tools/convert/checkpoint_mistral5.py)
@@ -10,7 +10,7 @@ do not apply.
 The built pack is on Hugging Face:
 
 ```sh
-hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+hf download jesdga/Mistral-5-Nano-Xolotl Mistral-5-Nano-Preview-MXFP4.xolotl --local-dir models
 ```
 
 To convert it yourself:
@@ -19,7 +19,7 @@ To convert it yourself:
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 9cd610c3f4de49ebdaed5ca745acee74757713d6 \
   --local-dir Mistral-5-Nano-Preview
 python3 tools/convert/convert.py --checkpoint Mistral-5-Nano-Preview \
-  --out Mistral-5-Nano-Preview-MXFP4.basalt --workers 16
+  --out Mistral-5-Nano-Preview-MXFP4.xolotl --workers 16
 ```
 
 `--no-vision` leaves the image encoder out; `--name` sets the name the API reports. The conversion reads the release once,
@@ -46,7 +46,7 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
   (ggml type 39, 17 bytes per 32 values) blob per expert in `[up | down]` order (there is no gate matrix), packed bit for bit
   from the release's E2M1 nibbles and UE8M0 block scales. `experts.layout` has one `layer gu_type d_type offset blob_bytes`
   line per layer after a header line.
-- `gguf`: every other tensor under Basalt's `mistral5` names, each in one form (`meta.tensors` gives type, shape, size and how
+- `gguf`: every other tensor under Xolotl's `mistral5` names, each in one form (`meta.tensors` gives type, shape, size and how
   it was made):
   - MXFP8 (type 46, four UE8M0 scales then 128 E4M3 codes per 128 values), rounded once from BF16: under the release's
     own block-32 scales for the sparse attention's projections, the indexer's queries, the shared experts, the dense MLPs and
@@ -66,7 +66,7 @@ How each tensor rounds and what it costs in quality: [precision](../precision/mi
 ## Verify
 
 ```sh
-python3 tools/convert/convert.py --verify Mistral-5-Nano-Preview-MXFP4.basalt --checkpoint Mistral-5-Nano-Preview --workers 16
+python3 tools/convert/convert.py --verify Mistral-5-Nano-Preview-MXFP4.xolotl --checkpoint Mistral-5-Nano-Preview --workers 16
 ```
 
 reads the pack back against the release it was built from and writes nothing: every section's SHA-256, the sources and the

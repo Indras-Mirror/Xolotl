@@ -1,4 +1,4 @@
-// src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
+// src/platform/memory.cpp - see include/xolotl/platform/memory.hpp.
 // This file: locking memory resident and the host regions.
 #include "memory_internal.hpp"
 #include <new>
@@ -6,7 +6,7 @@
 #include <psapi.h>
 #endif
 
-namespace basalt::platform {
+namespace xolotl::platform {
 
 #if defined(_WIN32)
 namespace {
@@ -364,7 +364,7 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
 
 namespace {
 constexpr uint64_t kSharedArenaHeaderBytes = 4096;
-constexpr char kSharedArenaMagic[16] = "BASALT-ARENA-V1";
+constexpr char kSharedArenaMagic[16] = "XOLOTL-ARENA-V1";
 
 struct SharedArenaHeader {
     char magic[16];
@@ -631,4 +631,4 @@ void free_reclaimable(void* p, size_t bytes) noexcept {
     ::operator delete(p);
 }
 
-}  // namespace basalt::platform
+}  // namespace xolotl::platform

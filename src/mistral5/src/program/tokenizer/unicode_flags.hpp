@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace basalt::program::tokenizer {
+namespace xolotl::program::tokenizer {
 
 enum CptFlag : uint16_t {
     kNumber = 0x0002,       // \p{N}
@@ -137,4 +137,4 @@ enum class CjkWordMode {
 
 void pretok_cjk_words(const char* text, size_t size, std::vector<size_t>& ends, CjkWordMode mode);
 
-}  // namespace basalt::program::tokenizer
+}  // namespace xolotl::program::tokenizer

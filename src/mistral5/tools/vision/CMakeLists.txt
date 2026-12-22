@@ -1,14 +1,14 @@
-# tools/vision - basalt-vision, the image encoder for the multimodal path, on Basalt's own kernels (no ggml or
+# tools/vision - xolotl-vision, the image encoder for the multimodal path, on Xolotl's own kernels (no ggml or
 # llama.cpp).  Built with the root project, or on its own:
 #
 #   cmake -S tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release
-#   cmake --build build-vision --target basalt-vision
+#   cmake --build build-vision --target xolotl-vision
 cmake_minimum_required(VERSION 3.24)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(_basalt_cuda_arch_default ON)
+    set(_xolotl_cuda_arch_default ON)
   endif()
-  project(basalt_vision CXX CUDA)
+  project(xolotl_vision CXX CUDA)
   include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/target_arch.cmake)
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CUDA_STANDARD 20)
@@ -52,12 +52,12 @@ add_library(vision_core STATIC
   ${VISION_ROOT}/src/vision/gemm_cpu.cpp
   ${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp)
 target_include_directories(vision_core PUBLIC ${VISION_ROOT}/include PRIVATE ${VISION_ROOT}/src/vision)
-if(BASALT_ARM64)
+if(XOLOTL_ARM64)
   # the NEON matrix product in place of the AVX2 and AVX-512 BF16 ones; preprocess uses its scalar path on Arm64
-  basalt_drop_sources(vision_core "(gemm_cpu(_avx512)?|preprocess_avx2)\\.cpp$")
+  xolotl_drop_sources(vision_core "(gemm_cpu(_avx512)?|preprocess_avx2)\\.cpp$")
   target_sources(vision_core PRIVATE ${VISION_ROOT}/src/vision/gemm_cpu_neon.cpp)
 endif()
-if(NOT BASALT_ARM64)
+if(NOT XOLOTL_ARM64)
   if(MSVC)
     # /arch: selects the baseline; the intrinsics used below are available to a function that uses them either way.
     set_source_files_properties(${VISION_ROOT}/src/vision/gemm_cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
@@ -91,15 +91,15 @@ if(PEER_ADA)
   target_compile_options(vision_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--generate-code=arch=compute_89,code=sm_89>)
 endif()
 
-add_executable(basalt-vision vision.cpp)
-target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)
-target_link_libraries(basalt-vision PRIVATE vision_cuda)
-basalt_ship_to_bin(basalt-vision)
+add_executable(xolotl-vision vision.cpp)
+target_compile_definitions(xolotl-vision PRIVATE XOLOTL_VISION_CUDA)
+target_link_libraries(xolotl-vision PRIVATE vision_cuda)
+xolotl_ship_to_bin(xolotl-vision)
 # The image and projector paths arrive on the command line, so this program needs the same manifest as the engine:
 # UTF-8 as the process code page and long paths. Built here directly rather than through the root project's helper,
 # because this project also configures on its own.
 if(MSVC)
-  target_sources(basalt-vision PRIVATE ${VISION_ROOT}/src/platform/basalt.exe.manifest)
+  target_sources(xolotl-vision PRIVATE ${VISION_ROOT}/src/platform/xolotl.exe.manifest)
 endif()
 
 if(BUILD_TESTING)

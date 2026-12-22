@@ -4,16 +4,16 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/conversation_cache.hpp"
-#include "basalt/core/device_copy.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/core/conversation_cache.hpp"
+#include "xolotl/core/device_copy.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
+#include "xolotl/log.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
@@ -73,7 +73,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             lent = true;
         } else {
             std::string r;
-            if (lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
+            if (lent && !tier->reclaim(r)) xolotl::log::warn("xolotl mistral5", "the expert tier: %s", r.c_str());
             tier->lend_all();
             lent = true;
             attempt = 2;
@@ -90,7 +90,7 @@ bool Session::take_back(std::string& err) {
     core::ExpertTier* const tier = m_.tier();
     std::string r;
     if (!tier->reclaim(r, true))
-        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
+        xolotl::log::warn("xolotl mistral5", "the caches kept part of the expert copies: %s", r.c_str());
     return m_.experts()->prompt_begin(stream_, err) && cudaStreamSynchronize(stream_) == cudaSuccess;
 }
 
@@ -187,4 +187,4 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     return {};
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

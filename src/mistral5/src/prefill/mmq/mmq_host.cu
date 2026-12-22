@@ -1,9 +1,9 @@
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
 // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
-#include "basalt/core/device.hpp"
-#include "basalt/core/on_device.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
+#include "xolotl/core/device.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/prefill/moe_mmq.hpp"
 
 #include <cuda.h>
 
@@ -11,10 +11,10 @@
 #include <cstdlib>
 #include <mutex>
 #include <vector>
-#include "basalt/log.hpp"
+#include "xolotl/log.hpp"
 
 [[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg) {
-    basalt::log::error("basalt", "mmq: %s: %s\n  in %s at %s:%d", msg, stmt, func, file, line);
+    xolotl::log::error("xolotl", "mmq: %s: %s\n  in %s at %s:%d", msg, stmt, func, file, line);
     std::abort();
 }
 
@@ -58,7 +58,7 @@ const ggml_cuda_device_info & ggml_cuda_info() {
             };
             auto & d = in.devices[id];
             d.smpbo = (size_t) attr(cudaDevAttrMaxSharedMemoryPerBlockOptin);
-            d.nsm = basalt::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
+            d.nsm = xolotl::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
             d.warp_size = attr(cudaDevAttrWarpSize);
         }
         return in;
@@ -83,7 +83,7 @@ struct CachingPool : ggml_cuda_pool {
                 *out = b.p;
                 return cudaSuccess;
             }
-        const basalt::core::OnDevice od(device);
+        const xolotl::core::OnDevice od(device);
         const cudaError_t status = cudaMalloc(out, size);
         if (status != cudaSuccess) return status;
         bufs.push_back({*out, size, true});
@@ -111,7 +111,7 @@ struct CachingPool : ggml_cuda_pool {
             if (b.p == ptr) { b.used = false; return; }
     }
     ~CachingPool() override {
-        const basalt::core::OnDevice od(device);
+        const xolotl::core::OnDevice od(device);
         for (auto & b : bufs) cudaFree(b.p);
     }
 };
@@ -123,7 +123,7 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(i
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {}
 
-namespace basalt::prefill::mmq {
+namespace xolotl::prefill::mmq {
 
 size_t Context::fixup_bytes(int device) {
     const auto& info = ggml_cuda_info();
@@ -137,4 +137,4 @@ bool Context::reserve_fixup() {
     return bytes != 0 && ctx.pool().reserve(bytes);
 }
 
-}  // namespace basalt::prefill::mmq
+}  // namespace xolotl::prefill::mmq

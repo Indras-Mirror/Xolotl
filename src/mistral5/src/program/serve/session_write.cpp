@@ -6,17 +6,17 @@
 #include <cstdint>
 #include <vector>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
     std::vector<CardFacts> out;
     std::vector<int> devices;
-    for (const basalt::model::ModelSession::CardExperts& c : sessions_[0]->experts_by_card()) {
+    for (const xolotl::model::ModelSession::CardExperts& c : sessions_[0]->experts_by_card()) {
         out.push_back({c.device, c.slots, 0.0, c.bytes, 0});
         devices.push_back(c.device);
     }
     // every KV byte a card holds: its sessions' pages and a KV floor's that none maps
-    std::vector<std::vector<basalt::model::ModelSession::CardKv>> mapped;
+    std::vector<std::vector<xolotl::model::ModelSession::CardKv>> mapped;
     for (const auto& s : sessions_) mapped.push_back(s->kv_by_card());
     const std::vector<int64_t> kv = card_kv_bytes(devices, mapped, sessions_[0]->kv_unmapped_by_card());
     for (size_t i = 0; i < out.size(); ++i) out[i].kv_bytes = kv[i];
@@ -24,9 +24,9 @@ std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
 }
 
 /// The session's conversation as an image: its running state and its positional state by layer.
-bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+bool SessionRuntime::capture(xolotl::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
              const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-             basalt::core::ConversationSegmentPool* pool, bool reuse_restored) {
+             xolotl::core::ConversationSegmentPool* pool, bool reuse_restored) {
     const int64_t positions = (int64_t) ids.size();
     const bool retained = reuse_restored && conversations->peek_reuse(&session()) != nullptr;
     // A retained capture admits its growth peak; warm credit only funds fresh captures.
@@ -36,14 +36,14 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
         pool = &conversations->segment_pool();
     }
     struct ClearWarm {
-        basalt::core::ConversationSegmentPool* pool;
+        xolotl::core::ConversationSegmentPool* pool;
         ~ClearWarm() { if (pool) pool->clear(false); }
     } clear_warm{warm ? pool : nullptr};
     const size_t warm_before = warm ? pool->bytes() : 0;
     image.live.ids = ids;
     image.live.imgs = imgs;
     state_refused = false;
-    basalt::model::Result r = save_running_now(image.live.state_a, positions);
+    xolotl::model::Result r = save_running_now(image.live.state_a, positions);
     if (!r.ok()) state_refused = true;   // a model that keeps no running state, or none at this position
     if (r.ok()) {
         // Only callers admitting the retained buffers' allocation peak may reuse them.
@@ -57,15 +57,15 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
             size_t payload = 0;
             for (const auto& layer : image.kv)
                 payload += layer.k.size() + layer.v.size() + layer.k_scale.size() + layer.v_scale.size() + layer.pooled.size();
-            basalt::log::info("basalt serve", "park KV: retained_bytes=%zu copied_bytes=%zu unchanged_tokens=%lld",
+            xolotl::log::info("xolotl serve", "park KV: retained_bytes=%zu copied_bytes=%zu unchanged_tokens=%lld",
                               reused, payload - reused, (long long) reuse.unchanged_tokens);
         }
     }
-    if (!r.ok() && r.status == basalt::model::Status::NotImplemented) state_refused = true;
+    if (!r.ok() && r.status == xolotl::model::Status::NotImplemented) state_refused = true;
     if (!r.ok()) { e = r.message; return false; }
     if (warm) {
         const size_t reused = warm_before - pool->bytes();
-        basalt::log::info("basalt serve", "park KV: reused %zu KiB warm allocations", reused >> 10);
+        xolotl::log::info("xolotl serve", "park KV: reused %zu KiB warm allocations", reused >> 10);
     }
     image.checkpoints = cks;
     image.cvec = cvec;
@@ -98,24 +98,24 @@ bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& c
 bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed) {
     const int64_t positions = (int64_t) ids.size();
-    basalt::core::SavedConversation head;   // the running state: the tokens and checkpoints are read where they are
+    xolotl::core::SavedConversation head;   // the running state: the tokens and checkpoints are read where they are
     head.cvec = cvec;
     try {
-        if (const basalt::model::Result r = save_running_now(head.live.state_a, positions); !r.ok()) {
+        if (const xolotl::model::Result r = save_running_now(head.live.state_a, positions); !r.ok()) {
             e = r.message;
             return false;
         }
-        basalt::core::ConversationSource src = basalt::core::conversation_image_source(head);
+        xolotl::core::ConversationSource src = xolotl::core::conversation_image_source(head);
         src.ids = &ids;
         src.imgs = &imgs;
         for (const ConvCheckpoint& c : cks) src.checkpoints.push_back(&c);
-        if (const basalt::model::Result r = session().cells_source(src.kv, positions); !r.ok()) {
+        if (const xolotl::model::Result r = session().cells_source(src.kv, positions); !r.ok()) {
             e = r.message;
             return false;
         }
         if (failed != nullptr && writes_beside(src)) return write_beside(src, e, *failed);
         // no window runs in this write, so nothing trims the checkpoints `src` points at: checks_read is write_beside's
-        return disk.write(src, e, [] { basalt::core::progress_beat(); });
+        return disk.write(src, e, [] { xolotl::core::progress_beat(); });
     } catch (const std::bad_alloc&) {
         e = "allocation failed";
         return false;
@@ -124,11 +124,11 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
 
 /// Whether the batch slots can decode beside a write of the active session's `src`: some run, none of them is that
 /// session, and no layer of it reads a buffer their windows write.
-bool SessionRuntime::writes_beside(const basalt::core::ConversationSource& src) const {
+bool SessionRuntime::writes_beside(const xolotl::core::ConversationSource& src) const {
     if (!batch_running() || ((size_t) active_ < bs.size() && bs[(size_t) active_].active)) return false;
-    for (const basalt::core::ConversationKvSource& k : src.kv)
+    for (const xolotl::core::ConversationKvSource& k : src.kv)
         if (k.shared) {
-            basalt::log::info("basalt serve", "conversation cache: the slots wait for a write from the session "
+            xolotl::log::info("xolotl serve", "conversation cache: the slots wait for a write from the session "
                               "(a layer of it is read where their windows write)");
             return false;
         }
@@ -140,13 +140,13 @@ bool SessionRuntime::writes_beside(const basalt::core::ConversationSource& src) 
 /// as the store calls back: a write of gigabytes holds them back a piece at a time instead of for its whole length.
 /// The windows run the other sessions and leave this one's buffers alone; no idle conversation leaves VRAM in them
 /// (pool_idle), whose park would wait for this write.  `failed`: a window failed, which ends the write.
-bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed) {
+bool SessionRuntime::write_beside(xolotl::core::ConversationSource& src, std::string& e, bool& failed) {
     failed = false;
     auto seg = Clock::now();
     int64_t windows = 0;
     double window_ms = 0;
     const auto tick = [&] {
-        basalt::core::progress_beat();
+        xolotl::core::progress_beat();
         if (failed || Clock::now() - seg < kBesideWriteGap) return;
         const auto t0 = Clock::now();
         try {   // (the store takes an allocation failure for its own write's: one in a window ends the request)
@@ -160,7 +160,7 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
         window_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         seg = Clock::now();
     };
-    const auto stop = [&failed](basalt::core::ConversationBytes& b) {   // a window that failed ends the write
+    const auto stop = [&failed](xolotl::core::ConversationBytes& b) {   // a window that failed ends the write
         if (b.read)
             b.read = [r = std::move(b.read), &failed](uint64_t o, uint8_t* d, uint64_t n) { return !failed && r(o, d, n); };
         if (b.view)
@@ -177,7 +177,7 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
     checks_read = false;
     trim_check_pool();   // `src` is not read past this
     if (windows > 0)
-        basalt::log::info("basalt batch", "%lld windows (%.0f ms) beside a disk-tier write of %.2f GB", (long long) windows,
+        xolotl::log::info("xolotl batch", "%lld windows (%.0f ms) beside a disk-tier write of %.2f GB", (long long) windows,
                           window_ms, (double) bytes / 1e9);
     if (failed) e = kBesideFailed;
     return ok && !failed;
@@ -198,20 +198,20 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
     const size_t least = least_written((int64_t) ids.size());
     if (!disk.may_take(least)) {
         if (say)
-            basalt::log::info("basalt serve", "conversation cache: %zu tokens not written to disk (%zu MiB do not fit "
+            xolotl::log::info("xolotl serve", "conversation cache: %zu tokens not written to disk (%zu MiB do not fit "
                               "the disk tier)", ids.size(), least >> 20);
         return false;
     }
     // the write's buffers and the running state, which is copied out first
-    const uint64_t need = basalt::core::ConversationStore::write_bytes(ids.size()) + session().running_bytes();
-    basalt::core::Admission why;
+    const uint64_t need = xolotl::core::ConversationStore::write_bytes(ids.size()) + session().running_bytes();
+    xolotl::core::Admission why;
     if (!admit_streamed(need, floor, &why)) {
         if (say) refuse_parking(why, what, ids.size(), need);
         return false;
     }
     parking_admitted();
     if (!write_from_session(ids, imgs, cks, cvec, e, failed)) {
-        if (say && !(failed && *failed)) basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", e.c_str());
+        if (say && !(failed && *failed)) xolotl::log::warn("xolotl serve", "conversation cache: not written to disk (%s)", e.c_str());
         return false;
     }
     return true;
@@ -223,7 +223,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     if (!live_ok || live.empty()) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
-    if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
+    if (xolotl::core::conversation_keeps_latest_turn(checks, kept)) return true;
     const bool ram_on = conversations->enabled();
     if (!ram_on && !disk.enabled()) return park_untiered();
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
@@ -233,7 +233,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
             ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached)
             : conversations->drop_superseded(live, live_imgs, checks, cvec_cached);
         if (dropped)
-            basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
+            xolotl::log::info("xolotl serve", "conversation cache: dropped %zu superseded cop%s of this "
                               "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
         release_park_heap();
         if (cover) {
@@ -269,7 +269,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
     // what the disk tier needs held in RAM is only until the writer has it, so it asks the RAM guard's floor, not the
     // RAM tier's
-    const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
+    const uint64_t guard = std::max<uint64_t>(guard_floor, xolotl::platform::ram_reserve());
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
     if (disk_wants && session().streams_cells() && !capture_admit(estimate, floor)) {
@@ -281,7 +281,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
             err = se;
             return false;
         }
-        basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
+        xolotl::log::info("xolotl serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
                           "evictions=%zu (to disk, written from the session)", stored ? "parked" : "skipped",
                           live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                           conversations->size(), conversations->bytes(), conversations->evictions());
@@ -302,7 +302,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     if (to_disk && !disk.fits(disk_estimate, disk_queue_cap())) return true;   // no copy off the card that the writer drops
     if (to_disk && !disk.takes(disk_estimate, disk_queue_cap())) {
-        basalt::log::warn("basalt serve", "conversation cache: the outgoing conversation of %zu tokens (%llu MiB) is "
+        xolotl::log::warn("xolotl serve", "conversation cache: the outgoing conversation of %zu tokens (%llu MiB) is "
                           "not written to disk: %llu MiB still wait for the writer, whose queue holds %lld MiB "
                           "(--conversation-cache-disk-queue-mib)", live.size(), (unsigned long long) (estimate >> 20),
                           (unsigned long long) (disk.queued_bytes() >> 20),
@@ -328,7 +328,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // space, and the request re-reads its whole prompt on the next turn (#1129, whose shed the shared park path
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
-    basalt::core::SavedConversation image;
+    xolotl::core::SavedConversation image;
     if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
         if (!state_refused) return false;
         // not a failure of the request: the conversation is read again if it comes back
@@ -341,7 +341,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     } else {
         const size_t bytes = image.bytes();
         if (conversations->put(std::move(image), held))
-            basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
+            xolotl::log::info("xolotl serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                               live.size(), (double) bytes / 1048576.0,
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     }
@@ -365,7 +365,7 @@ bool SessionRuntime::park_untiered() {
     est += park_prefault_inflight_bytes();   // cancellation can leave a segment in flight
     const uint64_t floor = untiered_park_floor();
     auto& pool = conversations->segment_pool();
-    constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
+    constexpr size_t segment = xolotl::core::ConversationBuffer::segment_bytes;
     const size_t target = std::min(full_segments, est / segment);
     pool.trim(target, /*reclaim_heap=*/false);
     const size_t before_pool = pool.bytes();
@@ -374,16 +374,16 @@ bool SessionRuntime::park_untiered() {
     const size_t recycled = pool.bytes() - std::min(pool.bytes(), before_pool);
     if (dropped && (!pool.bytes() || before_slot - std::min(before_slot, recycled) >= segment)) {
         (void) conversations->take_freed();
-        basalt::platform::release_free_heap();
+        xolotl::platform::release_free_heap();
     }
     if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) {
-        basalt::platform::release_free_heap();
+        xolotl::platform::release_free_heap();
         if (dropped) report_conversations();
         else report_park_pool();
         return true;
     }
     const size_t warm_bytes = pool.bytes();
-    basalt::core::SavedConversation image;
+    xolotl::core::SavedConversation image;
     bool captured = false;
     try {
         captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
@@ -394,7 +394,7 @@ bool SessionRuntime::park_untiered() {
     pool.clear(/*reclaim_heap=*/false);
     if (!captured) {
         image = {};
-        basalt::platform::release_free_heap();
+        xolotl::platform::release_free_heap();
         note_state_refused("parking an untiered conversation", err);
         err.clear();
         if (dropped) report_conversations();
@@ -404,9 +404,9 @@ bool SessionRuntime::park_untiered() {
     image.recycle_segments = full_segments != 0;
     const size_t bytes = image.bytes();
     conversations->put_slot(std::move(image), bs.size());
-    basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
+    xolotl::log::info("xolotl serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                       live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-    if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);
+    if (reused) xolotl::log::info("xolotl serve", "park KV: reused %zu MiB", reused >> 20);
     report_conversations();
     return true;
 }
@@ -424,7 +424,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
         return true;
     }
     const int64_t pos = (int64_t) at->ids.size();
-    basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
+    xolotl::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
     if (r.ok()) r = restore_running_from(at->state_a, pos);
     if (!r.ok()) { e = r.message; return false; }
     return true;
@@ -458,21 +458,21 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
 }
 
 /// The running state as it is now, into `to`: when this returns it has landed.
-basalt::model::Result SessionRuntime::save_running_now(basalt::core::CheckpointBytes& to, int64_t pos) {
-    basalt::core::RunningState rs;
-    if (const basalt::model::Result r = session().running_state(pos, true, rs); !r.ok()) return r;
+xolotl::model::Result SessionRuntime::save_running_now(xolotl::core::CheckpointBytes& to, int64_t pos) {
+    xolotl::core::RunningState rs;
+    if (const xolotl::model::Result r = session().running_state(pos, true, rs); !r.ok()) return r;
     to.resize(rs.bytes());
     std::memcpy(to.data(), rs.head.data(), rs.head.size());
     std::string e;
-    if (!basalt::core::running_copy_out(rs, to.data(), e)) return {basalt::model::Status::Error, e};
+    if (!xolotl::core::running_copy_out(rs, to.data(), e)) return {xolotl::model::Status::Error, e};
     return {};
 }
 
 /// The bytes a running state saved at `pos` holds (0: the model keeps none there): a ring's cells up to the position,
 /// so less than running_bytes(), the most any position holds, until the rings wrap.
 size_t SessionRuntime::running_bytes_at(int64_t pos) {
-    basalt::core::RunningState rs;
+    xolotl::core::RunningState rs;
     return session().running_state(pos, false, rs).ok() ? rs.bytes() : 0;
 }
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

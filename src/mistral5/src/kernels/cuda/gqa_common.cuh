@@ -2,14 +2,14 @@
 // error check and the warp sum.
 #pragma once
 
-#include "basalt/kernels/gqa_attn.hpp"
-#include "basalt/log.hpp"
+#include "xolotl/kernels/gqa_attn.hpp"
+#include "xolotl/log.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdlib>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 constexpr int GMAX = kGqaMaxGroup;    // query heads per KV head
@@ -21,7 +21,7 @@ constexpr float kNeg = -1e30f;
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { xolotl::log::error("xolotl", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -31,4 +31,4 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

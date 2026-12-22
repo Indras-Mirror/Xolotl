@@ -4,7 +4,7 @@
 
 #include "dense_ops_common.cuh"
 
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
@@ -12,7 +12,7 @@
 
 #include <cstdint>
 
-namespace basalt::kernels {
+namespace xolotl::kernels {
 namespace {
 
 __global__ void rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out,
@@ -361,7 +361,7 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_TT = 64;
-#if BASALT_CUDA_CC >= 90
+#if XOLOTL_CUDA_CC >= 90
 constexpr int GP_S = 8;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
 template <class In, int GP_HV>
@@ -568,7 +568,7 @@ __global__ void __launch_bounds__(128)
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
 }
-#endif  // BASALT_CUDA_CC >= 90
+#endif  // XOLOTL_CUDA_CC >= 90
 
 }  // namespace
-}  // namespace basalt::kernels
+}  // namespace xolotl::kernels

@@ -2,7 +2,7 @@
 // for wide (ncols > 8) exact masked-MMA MMVQ kernels.
 #pragma once
 
-#include "basalt/kernels/pdl.hpp"
+#include "xolotl/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -13,7 +13,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::kernels::detail {
+namespace xolotl::kernels::detail {
 
 constexpr int kWideQK = 256;
 constexpr int kWideQ8K = 32;
@@ -125,4 +125,4 @@ inline void wide_launch_check() {
     }
 }
 
-}  // namespace basalt::kernels::detail
+}  // namespace xolotl::kernels::detail

@@ -4,8 +4,8 @@
 // rows and its own flag into the main card's memory.
 #pragma once
 
-#include "basalt/core/expert_tier.hpp"
-#include "basalt/models/mistral5/kernels.hpp"
+#include "xolotl/core/expert_tier.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -13,7 +13,7 @@
 #include <memory>
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 
 class PeerDirect {
 public:
@@ -42,4 +42,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

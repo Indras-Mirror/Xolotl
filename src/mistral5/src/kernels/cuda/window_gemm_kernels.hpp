@@ -4,7 +4,7 @@
 
 #include "window_gemm.cuh"
 
-namespace basalt::kernels::wgemm::detail {
+namespace xolotl::kernels::wgemm::detail {
 
 /// The kernel for windows of up to 8 (nt 1), 16 (nt 2), 32 (nt 4) or 64 (nt 8: bf16/q8 split across four warps per row tile, two tiles each) rows.  Every nt of a kind has the same block shape;
 /// F8 with kw warps on K slices (window_gemm_sliced.cuh).
@@ -31,4 +31,4 @@ template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, boo
     return k;
 }
 
-}  // namespace basalt::kernels::wgemm::detail
+}  // namespace xolotl::kernels::wgemm::detail

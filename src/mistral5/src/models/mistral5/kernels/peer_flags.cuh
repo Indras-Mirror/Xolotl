@@ -2,13 +2,13 @@
 // words in device memory that a kernel on the other card stores into, read through volatile loads.
 #pragma once
 
-#include "basalt/models/mistral5/kernels.hpp"
+#include "xolotl/models/mistral5/kernels.hpp"
 
-#include "basalt/kernels/dp4a.hpp"
+#include "xolotl/kernels/dp4a.hpp"
 
 #include <cstdint>
 
-namespace basalt::models::mistral5 {
+namespace xolotl::models::mistral5 {
 namespace {
 
 __device__ __forceinline__ unsigned long long timer_ns() {
@@ -49,4 +49,4 @@ __device__ bool wait_flag(const unsigned long long* flag, unsigned long long wan
 }
 
 }  // namespace
-}  // namespace basalt::models::mistral5
+}  // namespace xolotl::models::mistral5

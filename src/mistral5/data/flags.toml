@@ -1,7 +1,7 @@
-# Every flag and config key of basalt, basalt-bench and the server, declared once.
+# Every flag and config key of xolotl, xolotl-bench and the server, declared once.
 #
-# The engine's parser rows, defaults and --help, the option lines of basalt-bench --help, the server's argument
-# parser and config checks, the JSON schema of basalt_config.json and the flag rows of docs/configuration are
+# The engine's parser rows, defaults and --help, the option lines of xolotl-bench --help, the server's argument
+# parser and config checks, the JSON schema of xolotl_config.json and the flag rows of docs/configuration are
 # written from this file or read from it:
 # after an edit run `python3 tools/flags/gen.py` and commit what it writes (tools/flags/gen.py --check fails in CI
 # when a written file differs from this table).
@@ -14,7 +14,7 @@
 #            type     how the value is read. engine and bench: string, int, i64, f64, count (digits only, `limit` i32
 #                     or mib), choice (one of `choices`, else `error`), custom (the program's own code reads it); the
 #                     engine reads int and i64 as decimal digits with an optional '-' and f64 as a finite number, the
-#                     whole word ("12x" is refused), basalt-bench reads its numbers as C does. server: its converter.
+#                     whole word ("12x" is refused), xolotl-bench reads its numbers as C does. server: its converter.
 #            form     "optional": the value may be left out; "two": two values (`parts`). eq: `--flag=VALUE` is read too.
 #            default  what the program uses when the flag is not given; min: a smaller value is raised to it
 #                     (min_models: on these models only)
@@ -23,7 +23,7 @@
 #            scope    server: where the config file takes the key: server (default), entry, model-entry, command-line
 #            forward  the value goes on to the engine flag (or server option) of the same name
 #            label    the name the server's start line shows the engine flag under
-#            command  read by `basalt` before any model is opened
+#            command  read by `xolotl` before any model is opened
 #            short    a second, one-letter spelling; section: bench: the part of the usage text the flag stands in
 #            action   server: switch, append (default_none: the list starts as none), on-off (--name and --no-name),
 #                     optional (the value may be left out: `const` is the option alone)
@@ -39,7 +39,7 @@
 [engine]
 help.flag = {short = "-h"}
 model.flag = {value = "FILE", type = "string"}
-model.help = "the .basalt model file (required): the dense weights, experts, source tensors\n(embedding, PLE table, native projections, head), draft layer and 8-bit\nhyper-connection copies all come from it; the expert profile from\n--expert-profile, else data/profiles"
+model.help = "the .xolotl model file (required): the dense weights, experts, source tensors\n(embedding, PLE table, native projections, head), draft layer and 8-bit\nhyper-connection copies all come from it; the expert profile from\n--expert-profile, else data/profiles"
 expert-profile.flag = {value = "P", type = "string"}
 expert-profile.help = "the expert profile to place at start (the format of data/profiles)\ninstead of the engine's own for the model"
 expert-profile.doc = {type = "file", default = "`data/profiles/<arch>-<layers>x<experts>.prof`", text = "Which experts start in VRAM."}
@@ -156,8 +156,8 @@ no-capture.flag = {models = ["qwen4exp"]}
 no-capture.help = "run the layers directly instead of replaying graphs"
 no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Needs `--no-pool`."}
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
-vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
-vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
+vision-external.help = "--serve takes images whose embeddings come from xolotl-vision --model FILE\n(GENI requests)"
+vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `xolotl-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
@@ -316,13 +316,13 @@ gap-warnings.flag = {value = "[N|all]", form = "optional", eq = true, type = "cu
 gap-warnings.help = [
   {usage = "--gap-warnings [N|all]", text = "a warning line per decode gap over N ms (50), with its cause;\nall: no per-slot limit; at most 1000 lines an hour (serve path)", pad = 1},
 ]
-gap-warnings.doc = {binary = "serve", text = "A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on."}
+gap-warnings.doc = {binary = "serve", text = "A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `xolotl serve --debug` turns it on."}
 trace-ring.flag = {value = "SECONDS", form = "optional", eq = true, type = "custom"}
 trace-ring.help = "flight recorder: the last SECONDS (at most 60) of trace events,\ndumped to a file on request (serve path)"
-trace-ring.doc = {binary = "serve", text = "Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on."}
+trace-ring.doc = {binary = "serve", text = "Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `xolotl serve --debug` turns it on."}
 trace-dir.flag = {value = "DIR", type = "string"}
-trace-dir.help = "where the trace dumps go (default: basalt-traces, serve path)"
-trace-dir.doc = {binary = "serve", text = "Where the trace dumps go (default `basalt-traces`)."}
+trace-dir.help = "where the trace dumps go (default: xolotl-traces, serve path)"
+trace-dir.doc = {binary = "serve", text = "Where the trace dumps go (default `xolotl-traces`)."}
 trace-gap-ms.flag = {value = "MS", eq = true, type = "custom"}
 trace-gap-ms.help = "a decode gap of MS ms or more dumps the flight recorder too, at\nmost once a minute (serve path)"
 trace-gap-ms.doc = {binary = "serve", text = "A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute."}
@@ -388,7 +388,7 @@ peer-adapt-swaps.help = [
 peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the peer card."}
 pool-workers.flag = {value = "N", type = "int", default = 0, label = "pool"}
 pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
-pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "basalt generate"}
+pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "xolotl generate"}
 pool-affinity.help = "Which cores size the worker pool (workers are not pinned): all (one\nworker per physical core), auto (hybrid CPUs: the P-cores minus the\nhost's, plus the E-cores) or p-cores (the P-cores minus the host's).\nAuto when not set."
 mmap-experts.flag = {models = ["qwen4exp"]}
 mmap-experts.help = "opt OUT of the default resident RAM copy, back to a file mapping.\nThe A/B arm: the mmap's rate depends on the OS page cache holding\nthe experts, so cold and warm runs differ."
@@ -462,8 +462,8 @@ mock-engine.flag = {action = "switch"}
 mock-engine.help = "run a scripted engine instead of the model, for clients and tests (no --model needed)"
 mock-engine.doc = {type = "switch", default = "off", text = "Run a scripted engine instead of a model, for clients and tests; `model` is not needed."}
 model.flag = {scope = "model-entry", path = true}
-model.help = "the .basalt model file: the engine, tokenizer, sampling and vision come from it"
-model.doc = {type = "path", default = "required", text = "The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling."}
+model.help = "the .xolotl model file: the engine, tokenizer, sampling and vision come from it"
+model.doc = {type = "path", default = "required", text = "The `.xolotl` file: weights, tokenizer, chat template, drafter, vision projector and default sampling."}
 engine-bin.flag = {scope = "command-line", hidden = true}
 alias.flag = {scope = "model-entry"}
 alias.help = "the model name the API reports (default: the name stored in the model file)"
@@ -484,14 +484,14 @@ vision.flag = {value = "MODE|GPU", type = "vision", action = "optional", const =
 vision.help = "image input: off (default), dynamic (inside the engine: it borrows expert-cache slots on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card"
 vision.doc = {type = "`off`, `dynamic`, `cpu`, GPU number", default = "`off`", text = "Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision)"}
 vision-exe.flag = {value = "PATH", scope = "entry"}
-vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
-vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
+vision-exe.help = "custom path to the xolotl-vision executable for a sidecar --vision (cpu or a GPU number); default: xolotl-vision beside the engine binary"
+vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `xolotl-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
 media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
 vision-cache-mib.flag = {value = "N", type = "int", default = 1024, scope = "entry"}
 vision-cache-mib.help = "disk cache budget in MiB for encoded vision embeddings (default 1024)"
-vision-cache-mib.doc = {type = "integer (MiB)", default = "`1024`", text = "Disk cache retention budget in MiB for encoded vision embeddings (`SVE1` files under the temp `basalt-vision-*` folder) for both `dynamic` and sidecar encoders. Raising it avoids re-encoding earlier images in long multi-image histories; with `media-cache` on, retained embeddings also stay in RAM."}
+vision-cache-mib.doc = {type = "integer (MiB)", default = "`1024`", text = "Disk cache retention budget in MiB for encoded vision embeddings (`SVE1` files under the temp `xolotl-vision-*` folder) for both `dynamic` and sidecar encoders. Raising it avoids re-encoding earlier images in long multi-image histories; with `media-cache` on, retained embeddings also stay in RAM."}
 image-url-host.flag = {value = "HOST[:PORT]", type = "image-url-host", action = "append"}
 image-url-host.help = "let requests from other machines name http(s) image URLs on exactly this host (repeatable; without a port, 80 and 443). A name must resolve to public addresses; an IP address is taken as written. Requests from this machine need no flag"
 image-url-host.doc = {type = "`HOST` or `HOST:PORT`, repeatable", default = "none", text = "Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md)"}
@@ -518,13 +518,13 @@ web-port.help = "give the page a port of its own: the page, its data, /status an
 web-port.doc = {type = "integer, not `port`", default = "none (one port)", text = "The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port)"}
 gpu.flag = {scope = "entry"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main card (0,1), or all (default: GPU 0 alone)"
-gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}
+gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `xolotl` and `xolotl-bench` take it too. [GPUs](gpus.md)"}
 gpu-mode.flag = {scope = "entry"}
 gpu-mode.help = "what the GPUs do together, required with two or more: peer (the main card runs every layer, the others help), split (the layers are divided), tensor or pool (one replica per GPU)"
-gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"pool\"` (server only); `\"tensor\"` parses but every model refuses it", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"}
+gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"pool\"` (server only); `\"tensor\"` parses but every model refuses it", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `xolotl` and `xolotl-bench` take it too. [GPUs](gpus.md#modes)"}
 gpu-share.flag = {scope = "entry"}
 gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu (3,1); default: by the mode"
-gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"}
+gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative shares, one positive number per card in the order of `gpu`. `xolotl` and `xolotl-bench` take it too. [GPUs](gpus.md#shares)"}
 tokenizer.flag = {default = "{root}/pack/full/tokenizer", path = true}
 tokenizer.help = "tokenizer directory for the mock engine (a byte tokenizer if absent)"
 tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "The mock engine's tokenizer (a byte tokenizer if absent)."}
@@ -750,19 +750,19 @@ hardware.flag = {section = "hardware"}
 hardware.help = "measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\nhost-to-device copy speed (the figures --community records), then exit; no model, no engine"
 hardware.doc = {default = "", text = "Measure CPU, RAM and each GPU's link, then exit."}
 model.flag = {value = "FILE", type = "string", section = "engine"}
-model.help = "a .basalt model file"
+model.help = "a .xolotl model file"
 config.flag = {value = "FILE", eq = true, type = "string", section = "engine"}
 config.help = "read the model, GPUs and engine flags from a single-model serve config (needs Python).\nCommand-line flags win. Cannot be used with --model, --community or --hardware"
 config.doc = {default = "", text = "Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`."}
 gpu.flag = {value = "A,B,..|all", type = "string", forward = true, section = "engine"}
-gpu.help = "the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n--gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\nother --flag is an engine flag, passed on as given (same names as `basalt`; the engine\nrejects a bad one at startup); --print-command shows the command and exits"
+gpu.help = "the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n--gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\nother --flag is an engine flag, passed on as given (same names as `xolotl`; the engine\nrejects a bad one at startup); --print-command shows the command and exits"
 gpu-mode.flag = {value = "MODE", type = "string", forward = true, section = "engine"}
 gpu-share.flag = {value = "A,B,..", type = "string", forward = true, section = "engine"}
 print-command.flag = {section = "engine"}
 print-command.doc_in = "logs"
 engine.flag = {value = "BIN", type = "string", section = "engine"}
-engine.help = "engine binary (default: basalt beside this program, else the build's)"
-engine.doc = {default = "`basalt` beside the bench, `data/bench`", text = "Binary and fixtures."}
+engine.help = "engine binary (default: xolotl beside this program, else the build's)"
+engine.doc = {default = "`xolotl` beside the bench, `data/bench`", text = "Binary and fixtures."}
 set.flag = {value = "\"F V ...\"", type = "custom", section = "engine"}
 set.help = "FLAG VALUE pairs that replace or add engine arguments (repeatable)"
 set.doc = {default = "", text = "Replace or add engine arguments (repeatable)."}

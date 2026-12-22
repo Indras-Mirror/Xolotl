@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::program::cli {
+namespace xolotl::program::cli {
 
 struct ServerArgs;
 
@@ -29,7 +29,7 @@ struct DoctorCard {
 };
 Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_cc);
 
-/// What the machine has, for the JSON report (`basalt doctor --json`). Memory is in MiB; 0 is unknown.
+/// What the machine has, for the JSON report (`xolotl doctor --json`). Memory is in MiB; 0 is unknown.
 struct MachineReport {
     bool queried = true;                ///< false when the checks skip the machine (the mock engine)
     int driver_cuda = 0;                ///< as check_driver reads it
@@ -59,19 +59,19 @@ MachineReport machine_report();
 /// What the machine-side checks find: the driver, the GPUs, cuBLAS. Device queries only; no context is made.
 std::vector<Finding> machine_findings();
 
-/// The checks of `basalt doctor`, as `basalt serve` also runs them: the machine's (unless the server runs its mock
+/// The checks of `xolotl doctor`, as `xolotl serve` also runs them: the machine's (unless the server runs its mock
 /// engine), the paths `sa` could not resolve, then the Python half (serve/doctor.py) run by `sa.python` in `root`. Each
 /// problem is one error line under `tag`; with `quiet` false each passing check says what it found. True when there
 /// is no problem.
 bool run_checks(const char* tag, const std::string& exe, const std::string& root, const ServerArgs& sa, bool quiet);
 
-/// `basalt doctor [--config FILE | MODEL.basalt] [--python PY] [--json] [--models-dir DIR] [server args...]`: the checks,
+/// `xolotl doctor [--config FILE | MODEL.xolotl] [--python PY] [--json] [--models-dir DIR] [server args...]`: the checks,
 /// every line printed; 1 when there is a problem, else 0. With --json nothing is logged and one JSON object is written to
 /// standard output instead (docs/configuration/doctor-json.md); the exit code is the same.
 int doctor_subcommand(int argc, char** argv);
 
-/// `basalt config check FILE [--json] [--python PY]`: reads the --config file as the server does and names every setting it
+/// `xolotl config check FILE [--json] [--python PY]`: reads the --config file as the server does and names every setting it
 /// would refuse (serve/config_check.py); 0 when the file is fine, 1 when it has errors, 2 when it could not be checked.
 int config_subcommand(int argc, char** argv);
 
-}  // namespace basalt::program::cli
+}  // namespace xolotl::program::cli

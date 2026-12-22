@@ -1,8 +1,8 @@
 // src/core/kv_reservoir.cpp - the driver as a reservoir's page source (kv_reservoir.hpp).
-#include "basalt/core/kv_reservoir.hpp"
-#include "basalt/core/vmm.hpp"
+#include "xolotl/core/kv_reservoir.hpp"
+#include "xolotl/core/vmm.hpp"
 
-namespace basalt::core {
+namespace xolotl::core {
 
 PageSource vmm_page_source() {
     PageSource s;
@@ -11,4 +11,4 @@ PageSource vmm_page_source() {
     return s;
 }
 
-}  // namespace basalt::core
+}  // namespace xolotl::core

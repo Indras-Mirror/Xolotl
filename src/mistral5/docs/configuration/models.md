@@ -10,9 +10,9 @@ Several models share one server. A request's `model` field picks one, and one is
   "engine": { "conversation-cache-disk-mib": 32768, "conversation-cache-disk-queue-mib": 16384,
               "idle-sleep": 300, "vram-reserve-mib": 500 },
   "models": [
-    { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144, "max-running": 4,
+    { "alias": "Flash-Next", "model": "flash-next.xolotl", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144, "max-running": 4,
       "vision": "dynamic" },
-    { "alias": "DeepSeek", "model": "deepseek.basalt", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576, "vision": "dynamic",
+    { "alias": "DeepSeek", "model": "deepseek.xolotl", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576, "vision": "dynamic",
       "conversation-cache-disk-queue-mib": 4096 }
   ],
   "server": { "host": "127.0.0.1", "port": 8080 }
@@ -89,9 +89,9 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 {
   "version": 2,
   "models": [
-    { "alias": "Qwen4", "model": "qwen4-35b-a3b.basalt", "gpu": "0" },
-    { "alias": "Gemma", "model": "gemma-4-31b.basalt", "gpu": "1" },
-    { "alias": "Qwen3.6", "model": "qwen3.6-35b-a3b.basalt", "gpu": "0" }
+    { "alias": "Qwen4", "model": "qwen4-35b-a3b.xolotl", "gpu": "0" },
+    { "alias": "Gemma", "model": "gemma-4-31b.xolotl", "gpu": "1" },
+    { "alias": "Qwen3.6", "model": "qwen3.6-35b-a3b.xolotl", "gpu": "0" }
   ],
   "server": { "max-loaded-models": 2 }
 }
@@ -132,7 +132,7 @@ Requests that wait for their model's turn (a swap, or a model that must finish f
 - The error is OpenAI's shape (`"code": "rate_limit_exceeded"` or `"queue_timeout"`), and Anthropic's on `/v1/messages`
   (`rate_limit_error` or `overloaded_error`). The console prints `[server] queue    full: ...` or `[server] queue    timeout: ...`.
 - `/v1/status` and `/metrics` show `queue_limits` (the limits, the requests waiting, and the requests each limit answered), and the
-  Prometheus output `basalt_queue_refused_total{reason="full"|"timeout"}`.
+  Prometheus output `xolotl_queue_refused_total{reason="full"|"timeout"}`.
 
 ## What a swap keeps
 

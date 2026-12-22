@@ -1,4 +1,4 @@
-"""--drafter DIR --into PACK.basalt: a DFlash 2 block drafter joins a qwen4exp pack as the `dflash2` section.
+"""--drafter DIR --into PACK.xolotl: a DFlash 2 block drafter joins a qwen4exp pack as the `dflash2` section.
 
 DIR holds the drafter's model.safetensors (a DFlash2DraftModel's BF16 tensors: fc, hidden_norm, norm, five layers with
 their two grouped convolutions, the candidate selector) and its config.json.  The section holds the tensors the engine

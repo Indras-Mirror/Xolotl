@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <string>
 
-namespace basalt::program::serve {
+namespace xolotl::program::serve {
 
 /// Each mark charges the time since the previous mark to one phase, so the phases sum to the total. The clock starts
 /// when the engine takes the request and stops at the first token it writes, from the request's own loop or a slot's.
@@ -69,4 +69,4 @@ struct FirstTokenTiming {
     bool emitted{};
 };
 
-}  // namespace basalt::program::serve
+}  // namespace xolotl::program::serve

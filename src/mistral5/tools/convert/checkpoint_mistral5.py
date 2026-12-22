@@ -5,7 +5,7 @@ an MTP block and a Pixtral vision tower) straight from Mistral's consolidated re
   experts             per MoE layer (and the MTP block's, last), n_expert blobs of [w1 (up) | w2 (down)] packed
                       bit-exact as ggml MXFP4 (type 39) from the release's E2M1 nibbles and UE8M0 scales
   experts.layout      one `layer 39 39 offset blob_bytes` line per expert layer (the MTP block's is layer n_moe)
-  gguf                every other tensor under Basalt's mistral5 names:
+  gguf                every other tensor under Xolotl's mistral5 names:
                         - projections the release stores with block-32 power-of-two scales (SDSA, shared experts,
                           dense MLP, indexer q, MTP input projection): MXFP8 (type 46) with those scales, one rounding
                           from BF16
@@ -659,7 +659,7 @@ def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
                 tens[name_] = {"type": type_name, "type_id": TYPE_ID[type_name], "shape": list(reversed(shape)),
                                "bytes": Plan.type_bytes(type_name, shape), "offset": off, "how": how}
             meta = {
-                "format": "basalt",
+                "format": "xolotl",
                 "version": 2,
                 "name": name,
                 "arch": ARCH,
