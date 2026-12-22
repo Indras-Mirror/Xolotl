@@ -1,0 +1,33 @@
+import os,tempfile; HERE=os.path.join(os.path.dirname(os.path.abspath(__file__)),'..')
+import importlib.machinery,importlib.util,os,json,subprocess
+l=importlib.machinery.SourceFileLoader('h',os.path.join(os.path.dirname(os.path.abspath(__file__)),'../xol-lease-hook')); m=importlib.util.module_from_spec(importlib.util.spec_from_loader('h',l)); l.exec_module(m)
+os.chdir(tempfile.mkdtemp()); os.makedirs('tmp',exist_ok=True); open('tmp/gen.py','w').write('import torch\nprint(1)\n'); open('tmp/plain.py','w').write('print(1)\n'); open('tmp/r.sh','w').write('comfy run --workflow x.json --wait\n')
+T=[('ls -la','pass'),('cd /x/ComfyUI/user && python3 -c "import json; print(json.load(open(\'comfy.json\')))"','pass'),('python3 -c "import json,torch; print(1)"','lease'),('python3 /x/ComfyUI/tools/list.py','pass'),('/opt/lora/bin/train --steps 5','lease'),('jq . /x/ComfyUI/a.json','pass'),('python3 train.py --config c.yaml','lease'),('cd tmp && python3 gen.py','lease'),('python3 tmp/plain.py','pass'),('git commit -m "train the lora on cuda"','pass'),('grep -rn torch src | head','pass'),
+('echo start; python3 tmp/gen.py','lease'),('comfy jobs','pass'),('comfy --host 127.0.0.1 run --workflow a.json --wait','lease'),('python main.py --port 8188 &','start'),('python main.py --port 8188 & sleep 9; comfy run --workflow a.json --wait','lease'),
+('pip install torch','pass'),('bash tmp/r.sh','lease'),('nohup python3 tmp/gen.py > log 2>&1 &','lease'),('CUDA_VISIBLE_DEVICES="" python3 tmp/gen.py','pass'),('CUDA_VISIBLE_DEVICES=0 python3 tmp/gen.py','lease'),
+('python3 - <<EOF\nimport torch\nprint(torch.cuda.is_available())\nEOF','lease'),('cat > a.py <<EOF\nimport torch\nEOF','pass'),('curl -s http://127.0.0.1:8188/queue','pass'),('curl -X POST http://127.0.0.1:8188/prompt -d @wf.json','lease'),
+('xol-lease -- python3 x.py','own'),('ffmpeg -i a.mp4 -c:v libx264 b.mp4','pass'),('ffmpeg -i a.mp4 -c:v h264_nvenc b.mp4','lease'),('timeout 60 python3 tmp/gen.py','lease'),('nvidia-smi -q','pass'),('bash -c "python3 tmp/gen.py"','lease'),('python3 tmp/gen.py --help','pass'),
+('for i in 1 2; do python3 tmp/gen.py $i; done','lease'),('cat notes.md  # train cuda','pass'),('python3 -m http.server 8000','pass'),('xolotl-ada serve x.xolotl --port 8300','lease'),('python -m serve.server --config x.json','lease'),('pkill -f xolotl-ada','stop'),('systemctl --user stop xolotl','stop'),
+('ninja -C build -j6','lease'),('make clean','pass'),('cmake -S . -B build','pass')]
+m.ram=lambda:5
+bad=0
+for c,w in T:
+    g=m.judge(c,os.getcwd()); 
+    if g[0]!=w: bad+=1; print('FAIL',repr(c),'want',w,'got',g)
+print(len(T)-bad,'of',len(T),'right')
+# the whole hook, against a fake engine
+import sys,time
+srv=subprocess.Popen([sys.executable,os.path.join(os.path.dirname(os.path.abspath(__file__)),'fake.py'),'8973','ada']); time.sleep(.6)
+def hook(inp,mode='default',env=None):
+    e=dict(os.environ,XOL_RELEASE='1',ANTHROPIC_BASE_URL='http://127.0.0.1:8973'); e.update(env or {})
+    o=subprocess.run([os.path.join(HERE,'xol-lease-hook')],input=json.dumps(dict(tool_name='Bash',tool_input=inp,cwd=os.getcwd(),permission_mode=mode)),capture_output=True,text=True,env=e); assert not o.stderr,o.stderr
+    return json.loads(o.stdout)['hookSpecificOutput'] if o.stdout.strip() else None
+def ok(n,c,x=''): print(('PASS ' if c else 'FAIL ')+n,'' if c else x)
+try:
+    cmd="cd tmp && python3 gen.py --text 'it'\"'\"'s $HOME' | tee log"; h=hook(dict(command=cmd,description='d',run_in_background=True)); u=h['updatedInput']
+    ok('framed: foreground, long limit, description kept',u.get('run_in_background') is None and u['timeout']>TTL_MS if (TTL_MS:=14400000) else 0,u)
+    import shlex; ok('framed: the command arrives unchanged',shlex.split(u['command'])[-1]==cmd and 'permissionDecision' not in h,u)
+    ok('ls: untouched',hook(dict(command='ls'))is None); ok('ComfyUI alone: refused with the way to do it',hook(dict(command='python main.py --port 8188'))['permissionDecision']=='deny')
+    ok('own engine: not stopped',hook(dict(command='pkill -f xolotl-ada'),env=dict(ANTHROPIC_BASE_URL='http://127.0.0.1:8973'))['permissionDecision']=='deny')
+    ok('API session: untouched',hook(dict(command='python3 train.py'),env=dict(XOL_RELEASE='0'))is None); ok('no engine: untouched',hook(dict(command='python3 train.py'),env=dict(ANTHROPIC_BASE_URL='http://127.0.0.1:8999'))is None)
+finally: srv.kill()

@@ -62,8 +62,8 @@ cmake --build build-ada              # src/ada/bin/xolotl-ada, and src/ada/.venv
 ```
 
 Optional, Linux only: `-DXOLOTL_DIRECT=ON -DXOLOTL_DIRECT_NVSRC=<open-gpu-kernel-modules of your driver version>` lets the NVMe drive write experts straight into
-VRAM. Needs the kernel modules in `kernel/xolotl-direct`; steps, numbers and safety: [docs/XOLOTL_DIRECT.md](../../docs/XOLOTL_DIRECT.md). Card to card needs the
-modules only, not this build option.
+VRAM and two cards reach each other's memory. Needs the kernel modules in `kernel/xolotl-direct`; steps, numbers and safety:
+[docs/XOLOTL_DIRECT.md](../../docs/XOLOTL_DIRECT.md).
 
 or `cmake --build build --target xolotl-ada` in a Xolotl build folder, which runs the same two steps. Leave `-DPEER_AMPERE=ON` out without
 an RTX 30 card.

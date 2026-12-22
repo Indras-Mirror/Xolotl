@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""xol-lease-hook - PreToolUse hook (Bash) for an agent (Claude Code or one with the same hooks) that runs on a local Xolotl engine.
+
+A command that needs the cards is rewritten to run under xol-lease: the model steps off the cards, the job runs, the model comes
+back, and only then does the tool call end. Other commands pass untouched. Nothing happens unless XOL_RELEASE=1
+is set for the session and its endpoint ($ANTHROPIC_BASE_URL) answers as a Xolotl engine.
+
+XOL_RELEASE_TTL (s, default 14400) stops a stuck job; XOL_RELEASE_DEBUG=1 says on stderr why a command was left alone."""
+import json, os, re, shlex, subprocess, sys, tempfile, urllib.request
+
+TTL = int(os.environ.get('XOL_RELEASE_TTL') or 14400)
+SLACK_S = 1800 + 600 + 600              # another lease's queue, the unload and the reload: never the tool's own timeout
+LEASED = {'xol-lease'}
+# first words that never put work on a card
+QUIET = set('''grep egrep fgrep rg ag ugrep cat bat ls find fd head tail wc echo printf which type stat file sed awk gawk jq yq diff cmp less more cd pwd export
+set unset source . true false test [ [[ sleep date touch mkdir rmdir cp mv rm ln chmod chown tar zip unzip gzip zstd xz du df ps pgrep pkill kill killall top htop free
+uptime id whoami env-print tee sort uniq cut tr xargs-print basename dirname realpath readlink sha256sum md5sum xxd od strings nl column git gh hub glab pip pip3 uv pipx
+conda mamba npm npx pnpm yarn apt apt-get apt-cache dpkg snap brew cargo rustc go gcc g++ clang make cmake ninja man help history systemctl journalctl dmesg nvidia-smi nvtop
+lsof ss netstat ip ping dig wget ssh scp rsync hf huggingface-cli vi vim nano code read local
+return exit if then else elif fi for do done while case esac function trap wait eval-print sqlite3 psql docker-ps crontab at notify-send xdg-open tmux screen'''.split())
+WRAP = {'sudo', 'nice', 'ionice', 'nohup', 'time', 'env', 'command', 'exec', 'setsid', 'stdbuf', 'timeout', 'taskset', 'numactl', 'unbuffer', 'then', 'do', 'else', '(', '{', '!'}
+COMFY_QUIET = re.compile(r'^(comfy\s+(--?\S+\s+(?!run\b)\S+\s+)*(system-stats|jobs|logs|nodes|validate|workflow|templates|download|which|env)\b)')
+COMFY_START = re.compile(r'^comfy\s+(.*\s)?launch\b|\bmain\.py\b.*--(port|listen)\b')
+SIGNAL = re.compile(r'(^|[^A-Za-z0-9_-])(train|training|finetune|fine-tune|q?lora|sft|dpo|distill|comfy[a-z0-9_-]*|diffusers|stable[._-]?diffusion|torch|torchrun|cuda|cudnn|tensorrt|'
+                    r'deepspeed|accelerate\s+launch|vllm|sglang|ninfer|llama-(server|cli|bench|perplexity)|ollama\s+(run|serve)|xolotl-[a-z]+|ds41_generate|whisper|demucs|tensorflow|xformers|'
+                    r'nvenc|h264_nvenc|hevc_nvenc|av1_nvenc|nvdec|-?-hwaccel\s+cuda|blender|nvcc-run|--gpus?|--device[= ]cuda)([^A-Za-z0-9_-]|$)', re.I)
+SOURCE = re.compile(r'(?:^|[;\n])\s*(?:import|from)\s+(?:[\w.]+\s*,\s*)*(torch|diffusers|transformers|vllm|cupy|tensorflow|jax|onnxruntime|faster_whisper|bitsandbytes|unsloth|cv2\.cuda|bpy)\b|cuda:\d|\.cuda\(\)|\.to\(.cuda|'
+                    r'(127\.0\.0\.1|localhost):8188|\bcomfy\s+run|--gpus?\b|CUDA_VISIBLE_DEVICES=\d', re.M)
+NO_LOAD = re.compile(r'\s(--help|-h|--version|-V)(\s|$)|py_compile|CUDA_VISIBLE_DEVICES=(""|\'\'|-1)?(\s|$)')
+
+
+ENGINES = re.compile(r'^(xolotl-ada|ds41_generate)$|serve\.server')
+STOPS = re.compile(r'^(systemctl\b.*\b(stop|kill|restart)\b.*\bxolotl|(pkill|killall)\b.*(xol|serve\.server))')
+BUILD = re.compile(r'^(ninja|make|gmake|nvcc|cargo\s+(build|test|run)|cmake\s+--build|bazel\s+(build|test))\b(?!.*\s(-n|--dry-run|clean|help|-t\s))')
+BUILD_RAM_GIB = float(os.environ.get('XOL_BUILD_RAM_GIB') or 14)    # a parallel C++ / CUDA build may need this much
+
+
+def ram():
+    try:
+        with open('/proc/meminfo') as f:
+            return int(re.search(r'MemAvailable:\s+(\d+)', f.read()).group(1)) / 1048576
+    except (OSError, AttributeError):
+        return 999
+
+
+def dbg(*a):
+    if os.environ.get('XOL_RELEASE_DEBUG') == '1':
+        print('[xol-hook]', *a, file=sys.stderr)
+
+
+def segments(cmd):
+    """The simple commands of a shell line. Here-document bodies go with the command that reads them."""
+    docs = []
+
+    def cut(m):
+        docs.append(m.group(4))
+        return m.group(1) + m.group(3) + ' __DOC%d__' % (len(docs) - 1)
+    cmd = re.sub(r"(<<-?\s*)(['\"]?)(?:\w+)\2([^\n]*)\n(.*?)\n\s*\w+(?=\n|$)", lambda m: '__DOC%d__%s' % (docs.append(m.group(4)) or len(docs) - 1, m.group(3)), cmd, flags=re.S)
+    out, cur, q, i = [], '', None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q:
+            cur += c
+            if c == '\\' and q == '"' and i + 1 < len(cmd):
+                i += 1
+                cur += cmd[i]
+            elif c == q:
+                q = None
+        elif c == '\\' and i + 1 < len(cmd):
+            cur += ' ' if cmd[i + 1] == '\n' else c + cmd[i + 1]
+            i += 1
+        elif c in '\'"':
+            q = c
+            cur += c
+        elif c == '#' and (not cur or cur[-1].isspace()):
+            while i < len(cmd) and cmd[i] != '\n':
+                i += 1
+            continue
+        elif c in ';\n|&' and not (c == '&' and (cur.endswith('>') or cmd[i + 1:i + 2] == '>')):
+            out.append(cur)
+            cur = ''
+        else:
+            cur += c
+        i += 1
+    out.append(cur)
+    r = []
+    for s in out:
+        body = ''.join(docs[int(n)] for n in re.findall(r'__DOC(\d+)__', s))
+        s = re.sub(r'__DOC\d+__', '', s).strip()
+        if s:
+            r.append((s, body))
+    return r
+
+
+def words(s):
+    try:
+        w = shlex.split(s)
+    except ValueError:
+        w = s.split()
+    env = []
+    while w:
+        if re.match(r'^[A-Za-z_]\w*=', w[0]):
+            env.append(w.pop(0))
+        elif w[0] in WRAP:
+            tool = w.pop(0)
+            while w and (w[0].startswith('-') or (tool in ('timeout', 'nice', 'ionice', 'taskset') and re.match(r'^[\d.,-]+[smhd]?$', w[0]))):
+                w.pop(0)
+        else:
+            break
+    return env, w
+
+
+def read(path, cwd):
+    p = os.path.expanduser(path)
+    p = p if os.path.isabs(p) else os.path.join(cwd, p)
+    try:
+        if os.path.isfile(p) and os.path.getsize(p) < 2_000_000:
+            with open(p, errors='replace') as f:
+                return f.read()
+    except OSError:
+        pass
+    return ''
+
+
+def judge(cmd, cwd):
+    """('pass'|'lease'|'start'|'own', why)"""
+    start = why = stop = None
+    for s, body in segments(cmd):
+        env, w = words(s)
+        if not w:
+            continue
+        first, text = os.path.basename(w[0]), ' '.join(env + w)
+        if first == 'cd' and len(w) > 1:
+            d = os.path.expanduser(w[1])
+            cwd = d if os.path.isabs(d) else os.path.join(cwd, d)
+            continue
+        if first in LEASED:
+            return 'own', first
+        plain = ' '.join([first] + w[1:])
+        if STOPS.match(plain):
+            stop = plain
+            continue
+        if (ENGINES.match(first) or ' serve.server' in text) and not NO_LOAD.search(' ' + text + ' '):
+            why = why or 'it starts a local engine (%s)' % first
+            continue
+        if BUILD.match(plain) and ram() < BUILD_RAM_GIB:
+            why = why or 'a build, with %.0f GB of RAM free' % ram()
+            continue
+        if first in QUIET or NO_LOAD.search(' ' + text + ' '):
+            continue
+        if COMFY_QUIET.match(' '.join([first] + w[1:])):
+            continue
+        if COMFY_START.search(' '.join([first] + w[1:])):
+            start = text
+            continue
+        if first == 'curl' or first == 'http':
+            if re.search(r':8188/(api/)?prompt', text):
+                why = 'a ComfyUI prompt'
+            continue
+        if first in ('bash', 'sh', 'zsh') and '-c' in w[1:]:
+            k, x = judge(w[w.index('-c') + 1] if w.index('-c') + 1 < len(w) else '', cwd)
+            if k in ('lease', 'own', 'stop'):
+                return k, x
+            start = start or (x if k == 'start' else None)
+            continue
+        code = body
+        if re.match(r'^(python[\d.]*|bash|sh|zsh|uvrun|node|bun|torchrun|ipython)$', first) or first.endswith(('.py', '.sh')):
+            f = next((a for a in ([w[0]] + w[1:]) if a.endswith(('.py', '.sh'))), None)
+            code += '\n' + read(f, cwd) if f else ''
+            if '-c' in w[1:-1]:
+                k = w.index('-c')
+                code += '\n' + w[k + 1]
+                w = w[:k] + w[k + 2:]
+        # folder names say nothing about the work (reading a file under ComfyUI/ needs no card): only the last part of a path counts
+        if SIGNAL.search(' '.join(env + [os.path.basename(x.rstrip('/')) if '/' in x else x for x in w])):
+            why = why or 'the command (%s)' % first
+        elif SOURCE.search(code):
+            why = why or 'the script it runs'
+    if stop and not why:
+        return 'stop', stop
+    if why:
+        return 'lease', why
+    return ('start', start) if start else ('pass', 'no GPU work in it')
+
+
+def is_engine(url):
+    try:
+        with urllib.request.urlopen(url + '/health', timeout=4) as r:
+            return json.load(r).get('service') in ('xolotl', 'strata')
+    except (OSError, ValueError):
+        return False
+
+
+def main():
+    if os.environ.get('XOL_RELEASE') != '1':
+        return dbg('not a local-engine session')
+    try:
+        d = json.load(sys.stdin)
+    except ValueError:
+        return
+    if d.get('tool_name') != 'Bash':
+        return
+    inp = d.get('tool_input') or {}
+    cmd, cwd = inp.get('command') or '', d.get('cwd') or os.getcwd()
+    kind, why = judge(cmd, cwd)
+    if kind == 'pass':
+        return dbg('left alone:', why)
+    url = re.sub(r'/v1/?$', '', (os.environ.get('XOL_URL') or os.environ.get('ANTHROPIC_BASE_URL') or '').rstrip('/'))
+    if not url or not is_engine(url):
+        return dbg('the endpoint is no Xolotl engine:', url)
+    h = {'hookEventName': 'PreToolUse'}
+    if kind == 'stop':
+        h.update(permissionDecision='deny', permissionDecisionReason=(
+            'Not done: that would stop the engine you run on, and you with it. To have the cards for something, run it in a frame: '
+            'xol-lease --goal "..." -- COMMAND (skill xol-lease). You step off and come back by yourself.'))
+        print(json.dumps({'hookSpecificOutput': h}))
+        return
+    if kind == 'start':
+        h.update(permissionDecision='deny', permissionDecisionReason=(
+            'Not started: this session\'s own model fills both cards and most of the RAM, so ComfyUI must not be started by itself. '
+            'Run the whole job as ONE command, ComfyUI included; you step off the cards, it renders, ComfyUI is stopped, you come back: '
+            'xol-lease --goal "..." --expect OUTPUT.png -- bash -c "python main.py --port 8188 & until curl -sf localhost:8188/queue; do sleep 1; done; '
+            'comfy run --workflow WORKFLOW.json --wait"'))
+        print(json.dumps({'hookSpecificOutput': h}))
+        return
+    new = dict(inp)
+    new.pop('run_in_background', None)          # the model cannot work beside this job: it waits for it
+    new['timeout'] = (TTL + SLACK_S) * 1000
+    if kind == 'lease':
+        # the command stays readable in the line, so a permission prompt shows what will run
+        new['command'] = 'xol-lease --url %s --ttl %d -- bash -c %s' % (shlex.quote(url), TTL, shlex.quote(cmd))
+        if len(new['command']) > 100_000:           # one argument may not be longer than 128 KB
+            fd, f = tempfile.mkstemp(prefix='xol-job-', suffix='.sh', dir=os.environ.get('XDG_RUNTIME_DIR') or '/tmp')
+            with os.fdopen(fd, 'w') as o:
+                o.write(cmd + '\n')
+            new['command'] = 'xol-lease --url %s --ttl %d --cleanup %s -- bash %s' % (shlex.quote(url), TTL, shlex.quote('rm -f ' + f), f)
+        dbg('leased for', why)
+    h['updatedInput'] = new
+    print(json.dumps({'hookSpecificOutput': h}))
+
+
+if __name__ == '__main__':
+    main()

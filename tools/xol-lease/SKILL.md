@@ -1,0 +1,84 @@
+---
+name: xol-lease
+description: "Step off the graphics cards for a job and come back: for an agent that runs on a local Xolotl model and needs the GPU or the RAM for something else (ComfyUI, training, a build, an engine test, another local model as a worker). Use whenever a task needs the cards your own model fills, or when the user says 'release', 'free VRAM' or 'step off'."
+---
+
+# xol-lease: you are not limited by your own VRAM
+
+You run on this PC's own cards and fill them, and most of the RAM. Anything else that needs them runs in a **frame**: you are unloaded, the job
+has the machine, you come back, and only then does the tool call return. You notice nothing but the result.
+
+```bash
+xol-lease --goal "4 product shots; next: pick the best and crop it" \
+  --expect "output/shoes_*.png" --fail-on "OutOfMemory|Traceback" --ttl 1800 -- python render.py
+```
+
+Frames nest: you -> another model -> its ComfyUI job. When a frame closes, for whatever reason, the model one level up comes back.
+
+## When is a swap worth it?
+
+A swap costs the unload and the reload of your model (a few seconds for a small one, about 40 s for a 150 GB one).
+
+- Something only the cards can do (images, video, training, speech): yes. Do not tell the user you cannot.
+- Long, bulky work a faster local model can do: yes, if it saves more than the swap.
+- A few lines, one file, a quick question: no, do it yourself.
+- Several GPU jobs: put them in ONE command. Every separate command is a swap of its own.
+
+You cannot think while a frame is open. Write the whole job into the command, with the checks you would have made in between.
+
+## The frame's conditions
+
+Always on: a stall ends it (15 min without output, GPU, CPU or disk work), a time limit (`--ttl`, 4 h), and what the job leaves on the cards is
+waited for while it works and stopped once idle. The rest is yours to set, any that fit:
+
+| Option | Closes the frame when |
+|---|---|
+| `--expect PATH` | the job ends without having written this file (a glob is fine; an old file does not count) |
+| `--done-when CMD` | your own test succeeds: the goal is reached, even if the program hangs or never exits |
+| `--while CMD` | your own test stops succeeding |
+| `--fail-on REGEX` | the output contains it |
+| `--stall S`, `--ttl S`, `--every S` | other times: stall, limit, how often your tests run |
+| `--goal TEXT` | (closes nothing) your note to yourself: what this is for and what comes next. You get it back |
+
+`CMD` is any shell test: `--done-when '[ $(ls out/*.png | wc -l) -ge 8 ]'`, `--while 'pgrep -f train.py'`.
+Whatever runs inside can change the frame: `xol-lease tell done`, `tell fail "no input image"`, `tell extend 1800`, `tell note "epoch 3 best"`.
+
+## When you are back
+
+The end of the tool result says how it closed: `done`, `STALLED`, `CONDITION BROKEN`, `FAILED` or `TIME LIMIT`, with the reason, the files written,
+the job's last lines and your goal. `done`: check the files and go on. Anything else: read the reason, fix the cause, run it again once. Do not
+repeat the same command unchanged, and tell the user what happened.
+
+Exit codes: the job's own; 75 stalled, 76 a condition broke, 77 expected file missing, 124 time limit, 3 no local engine, 4 the model did not come
+back, 5 the cards were not released (a turn or another frame kept them).
+
+## Recipes
+
+**ComfyUI.** Start it inside the frame; its queue is waited for, then it is stopped. One the user already has open stays, without its models.
+
+```bash
+xol-lease --goal "check the picture" --expect "ComfyUI/output/fox_*.png" -- bash -c '
+  (cd ComfyUI && python main.py --port 8188) & until curl -sf localhost:8188/queue >/dev/null; do sleep 1; done
+  comfy run --workflow fox.json --wait'
+```
+
+**Another local model as your worker.** Any server and any headless agent. It does not see your conversation: write paths, goal, limits and what
+to report into the task, give it no more rights than you have, and check its work yourself afterwards.
+
+```bash
+xol-lease --goal "review what the worker wrote" --expect report.md --ttl 3600 -- bash -c '
+  xolotl-ada serve OTHER.xolotl --port 8160 & until curl -s localhost:8160/health | grep -q "\"loaded\": true"; do sleep 1; done
+  ANTHROPIC_BASE_URL=http://127.0.0.1:8160 your-agent -p "$(cat task.md)" > report.md'
+```
+
+**Working on the engine you run on.** Build, start and measure in one frame, on another port. Your own server stays up, paused, and starts the
+engine file it was started with: before you rebuild that file, make sure the session runs from a copy of it, or a broken build keeps you out.
+Compare in pairs (old, new, old, new). Never load or unload kernel modules in a frame.
+
+## Rules
+
+1. Never stop your own engine (systemctl, pkill): use a frame.
+2. Never put GPU work in the background (`&` outside a frame): two jobs on a full machine is what freezes it.
+3. RAM counts too: a big build or dataset goes in a frame as well.
+4. Quote what the tool printed, not what you expect. `xol-lease --status` shows the engine, the memory and the open frames.
+5. Something stuck: `xol-lease holder`, then `xol-lease release`.

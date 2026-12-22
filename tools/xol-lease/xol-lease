@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""xol-lease - lend both cards and the RAM of a resident Xolotl model to a job, then bring the model back.
+
+  xol-lease [options] -- CMD [ARGS...]   run CMD with the model released, restore it afterwards
+  xol-lease acquire [options]            release now and hold (the caller's process owns the lease)
+  xol-lease release                      give a held lease back
+  xol-lease tell done|fail|extend|note [TEXT|SECONDS]   from inside: close the frame now, give it more time, or leave word for the model
+  xol-lease holder | --status            who holds a lease | what the engine and the cards are doing
+
+  --url URL            the engine (default: $XOL_URL, $ANTHROPIC_BASE_URL, else the loaded local one)
+  --also URL           another local Xolotl engine to release with it ($XOL_LEASE_ALSO, comma separated)
+  --auto|--sleep|--unload   how (default auto: Xolotl-Ada unloads; the older server sleeps when it can and RAM allows)
+  --need-ram GIB       the job needs this much RAM (forces an unload when a sleep would not leave it)
+  --wait S             how long a running turn may take to finish first (default 120)
+  --queue S            how long to wait for another lease (default 1800)
+  --ttl S              stop the job after this long (default 14400)
+
+  Conditions of the frame (the job and everything it starts). When one breaks, the frame is closed: the job is stopped, the model comes
+  back and is told why, with the job's last lines.
+  --goal TEXT          in your own words: what this is for and what you do next; you get it back when the frame closes
+  --expect PATH        a file (or glob) the job must have written when it ends; missing or old = failed (repeatable)
+  --while CMD          must stay true (exit 0), checked every --every seconds (default 15) (repeatable)
+  --done-when CMD      the goal: once true the frame closes as done, also when the program itself hangs or keeps running
+  --fail-on REGEX      the job's output must not contain this (repeatable)
+  --stall S            nothing moved for this long: no output, no GPU, no CPU, no disk (default 900, 0 = off)
+  --cleanup CMD        run before the model comes back, also when this process was killed (repeatable)
+  --restore-timeout S  default 600        --no-restore   leave the model released
+  --dry-run            show the plan
+
+What it guarantees: requests cannot reload the model while the job runs (Xolotl-Ada is paused);
+everything the job leaves on the cards is waited for or stopped; the ComfyUI queue is drained; the memory is free before the
+model loads; a guard outside the session restores it when this process is killed.
+
+exit: the job's own status; 3 = no Xolotl engine; 4 = restore failed; 5 = not released (a turn kept running, or another lease);
+75 = stalled; 76 = a condition broke; 77 = an expected file is missing; 124 = time limit."""
+import collections, fcntl, glob, json, os, re, shlex, signal, subprocess, sys, threading, time, urllib.error, urllib.request
+
+RUN = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'xol-lease')
+COMFY = ['http://127.0.0.1:' + p for p in dict.fromkeys([os.environ.get('COMFYUI_PORT', '8188')] + os.environ.get('XOL_COMFY_PORTS', '8188').split(',')) if p]
+MARGIN_GIB = 8                      # RAM the job's scope must leave to the desktop
+IDLE_S = float(os.environ.get('XOL_LEASE_IDLE_S', 60))     # a leftover GPU process idle this long is stopped
+SELF = os.path.realpath(__file__)
+
+
+def say(*a):
+    try:
+        print('[xol-lease %s]' % time.strftime('%T'), *a, file=sys.stderr, flush=True)
+    except OSError:
+        pass                        # the session that started us is gone
+
+
+def die(msg, code=1):
+    say('ERROR:', msg)
+    sys.exit(code)
+
+
+def out(*cmd, timeout=15):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def http(url, body=None, timeout=5):
+    """(status, object); status 0 = no answer."""
+    req = urllib.request.Request(url, None if body is None else json.dumps(body).encode(), {'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            code, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, raw = e.code, e.read()
+    except (OSError, ValueError):
+        return 0, {}
+    try:
+        o = json.loads(raw or b'{}')
+    except ValueError:
+        o = {}
+    return code, o if isinstance(o, dict) else {}
+
+
+# ------------------------------------------------------------------------------------------------------------ machine
+def vram():
+    return sum(int(x) for x in re.findall(r'\d+', out('nvidia-smi', '--query-gpu=memory.used', '--format=csv,noheader,nounits')))
+
+
+def gpu_util():
+    return max([int(x) for x in re.findall(r'\d+', out('nvidia-smi', '--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'))] or [0])
+
+
+def gpu_pids():
+    return {int(x) for x in re.findall(r'\d+', out('nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader'))}
+
+
+def ram():
+    with open('/proc/meminfo') as f:
+        return int(re.search(r'MemAvailable:\s+(\d+)', f.read()).group(1)) / 1048576
+
+
+def name_of(pid):
+    try:
+        with open('/proc/%d/cmdline' % pid, 'rb') as f:
+            return f.read().replace(b'\0', b' ').decode(errors='replace').strip()[:90]
+    except OSError:
+        return '?'
+
+
+def born(pid):
+    """A process's start time: a pid alone can be used again."""
+    try:
+        with open('/proc/%d/stat' % pid) as f:
+            s = f.read().rsplit(')', 1)[1].split()
+        return None if s[0] in 'ZX' else s[19]
+    except (OSError, IndexError):
+        return None
+
+
+# ------------------------------------------------------------------------------------------------------------- engine
+def base(url):
+    return re.sub(r'/v1/?$', '', url.strip().rstrip('/')).replace('//localhost', '//127.0.0.1')
+
+
+def engine(url):
+    """'ada' (Xolotl-Ada), 'strata' (the older server), or None; and its /health."""
+    code, h = http(url + '/health', timeout=5)
+    return {'xolotl': 'ada', 'strata': 'strata'}.get(h.get('service')), h
+
+
+def find_engine():
+    ports = sorted({int(p) for p in re.findall(r'127\.0\.0\.1:(8\d{3})\s', out('ss', '-Hltn') + ' ')})
+    seen = []
+    for p in ports:
+        u = 'http://127.0.0.1:%d' % p
+        kind, h = engine(u)
+        if kind:
+            seen.append((not h.get('loaded'), u))
+    return min(seen)[1] if seen else None
+
+
+def let_go(e, wait_s, need_ram):
+    """Release one engine; sets e['mode'] to how it is brought back. False: it kept working."""
+    url, end = e['url'], time.time() + wait_s
+    _, h = engine(url)
+    e['was_loaded'] = bool(h.get('loaded')) or bool(h.get('asleep'))
+    if e['kind'] == 'ada':
+        e['mode'] = 'pause'
+        while True:                 # unload first, then pause: a pause cannot be lifted while a turn runs
+            code, r = http(url + '/unload', {}, timeout=180)
+            if code == 200:
+                code, r = http(url + '/pause', {'unload': True}, timeout=180)
+                if code == 200 and r.get('unload') != 'busy':
+                    return True     # requests are refused from here until /wake
+                while http(url + '/wake', {}, timeout=60)[0] == 409:
+                    time.sleep(1)   # one slipped in between: let it finish
+            if code == 0 or time.time() > end:
+                return False
+            time.sleep(1)
+    if not e['was_loaded']:
+        e['mode'] = 'none'
+        return True
+    left = max(int(end - time.time()), 1)
+    if e['how'] == 'sleep' or (e['how'] == 'auto' and ram() - vram() / 1024 >= max(need_ram, 24)):
+        code, r = http(url + '/sleep?wait=%d' % left, {}, timeout=left + 90)
+        if code == 200 and r.get('status') in ('asleep', 'sleeping', 'ok'):
+            e['mode'] = 'sleep'
+            return True
+        if code == 409:
+            return False
+    e['mode'] = 'unload'
+    while True:
+        left = max(int(end - time.time()), 1)
+        code, r = http(url + '/unload?wait=%d' % left, {}, timeout=left + 90)
+        if code == 200:
+            return True
+        if code == 0 or time.time() > end:
+            return False
+        time.sleep(1)
+
+
+def bring_back(e, timeout):
+    """True: resident again (or nothing to do). None: the server itself is gone."""
+    url, end = e['url'], time.time() + timeout
+    if e.get('mode') in (None, 'none'):
+        return True
+    gone = 0
+    while time.time() < end:
+        kind, h = engine(url)
+        if kind is None:            # its own window closed, or the engine was stopped by hand
+            gone += 1
+            if gone >= 8:
+                return None
+            time.sleep(1)
+            continue
+        gone = 0
+        if e['kind'] == 'ada':
+            code, r = http(url + '/wake', {}, timeout=60)       # ends the pause; an unloaded engine stays unloaded
+            if code == 409:
+                time.sleep(1)
+                continue
+        if not e.get('was_loaded'):
+            return True
+        if h.get('loaded') and not h.get('asleep') and not h.get('loading'):
+            return True
+        code, r = http(url + ('/wake' if e['mode'] == 'sleep' else '/load'), {}, timeout=max(end - time.time(), 5))
+        if code == 503:             # the cards are still taken, or a load is running
+            say('not back yet:', str((r.get('error') or {}).get('message', r))[:160])
+            time.sleep(3)
+        elif code not in (200, 0):
+            time.sleep(2)
+        else:
+            _, h = engine(url)
+            if h.get('loaded') and not h.get('asleep'):
+                return True
+            time.sleep(1)
+    return False
+
+
+# ------------------------------------------------------------------------------------------------------------- leases
+def path(i):
+    return os.path.join(RUN, 'lease-%s.json' % i)
+
+
+def save(L):
+    os.makedirs(RUN, exist_ok=True)
+    tmp = path(L['id']) + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(L, f)
+    os.replace(tmp, path(L['id']))
+
+
+def load(i):
+    try:
+        with open(path(i)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def drop(L):
+    for p in (path(L['id']), path(L['id'])[:-5] + '.say'):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def tell(args):
+    """To the frame this process runs in."""
+    verb, text = (args or [''])[0], ' '.join(args[1:]).replace('\n', ' ').strip()
+    if verb not in ('done', 'fail', 'extend', 'note') or (verb == 'extend' and not re.fullmatch(r'\d+', text)) or (verb == 'note' and not text):
+        die('xol-lease tell done|fail [why] | extend SECONDS | note TEXT', 2)
+    mine = [i for i in ancestors() if load(i)]
+    if not mine:
+        die('not inside a frame', 2)
+    with open(path(mine[-1])[:-5] + '.say', 'a') as f:
+        f.write('%s %s\n' % (verb, text))
+    return 0
+
+
+def alive(L):
+    return any(p and born(p[0]) is not None and born(p[0]) == p[1] for p in (L.get('owner'), L.get('guard')))
+
+
+def leases():
+    r = []
+    try:
+        names = os.listdir(RUN)
+    except OSError:
+        return r
+    for n in names:
+        m = re.fullmatch(r'lease-(.+)\.json', n)
+        L = load(m.group(1)) if m else None
+        if L:
+            r.append(L)
+    return sorted(r, key=lambda L: L['since'])
+
+
+def ancestors():
+    return [x for x in os.environ.get('XOL_LEASE_ID', '').split(':') if x]
+
+
+class Lock:
+    def __enter__(self):
+        os.makedirs(RUN, exist_ok=True)
+        self.f = open(os.path.join(RUN, 'lock'), 'w')
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+def claim(L, queue_s):
+    """Write L once no other lease is live. Leases this job runs inside of do not count: theirs is a different engine."""
+    end, told = time.time() + queue_s, False
+    while True:
+        with Lock():
+            mine, busy = ancestors(), None
+            for o in leases():
+                if o['id'] in mine:
+                    continue
+                if alive(o):
+                    busy = o
+                else:               # its owner and its guard are both gone: this lease takes over what it still owes
+                    say('taking over an abandoned lease', o['id'])
+                    L['cleanup'] = o.get('cleanup', []) + L['cleanup']
+                    for e in o['engines']:
+                        m = next((x for x in L['engines'] if x['url'] == e['url']), None)
+                        if m:
+                            m['owed'] = bool(e.get('was_loaded'))
+                    stop_scope(o)
+                    drop(o)
+            if not busy:
+                save(L)
+                return True
+        if time.time() > end:
+            say('another lease holds the cards:', busy['what'])
+            return False
+        if not told:
+            say('waiting for another lease to end:', busy['what'])
+            told = True
+        time.sleep(2)
+
+
+def start_guard(L):
+    """A process outside the session's tree: agents kill a stopped command with SIGKILL, so no trap would run."""
+    u = 'xol-lease-guard-' + L['id']
+    r = subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--unit', u, '--setenv=PATH=' + os.environ.get('PATH', ''),
+                        '--setenv=XOL_LEASE_IDLE_S=%g' % IDLE_S, '--setenv=XOL_COMFY_PORTS=' + ','.join(u.rsplit(':', 1)[1] for u in COMFY),
+                        sys.executable, SELF, '__guard', L['id']], capture_output=True, text=True)
+    if r.returncode:
+        say('no guard (%s): if this process is killed, run: xol-lease release' % r.stderr.strip()[:120])
+        return
+    for _ in range(50):
+        if (load(L['id']) or {}).get('guard'):
+            break
+        time.sleep(0.1)
+    L['guard'] = (load(L['id']) or {}).get('guard')
+
+
+def release_all(L, wait_s, need_ram):
+    v0, r0, t0 = vram(), ram(), time.time()
+    done = []
+    for e in L['engines']:
+        ok = let_go(e, wait_s, need_ram)
+        e['was_loaded'] = e.get('was_loaded') or e.pop('owed', False)
+        if not ok:
+            say('%s kept working for %d s: not released' % (e['model'], wait_s))
+            for d in done:
+                bring_back(d, 600)
+            return False
+        done.append(e)
+        save(L)
+    if any(e['was_loaded'] for e in L['engines']):
+        low = v0
+        for _ in range(int(os.environ.get('XOL_LEASE_FREE_POLLS', 60))):
+            v = vram()
+            if v < v0 - 2048 and v >= low - 64:     # it fell, and has stopped falling
+                break
+            low = v
+            time.sleep(0.5)
+    L['free_vram_mib'], L['free_ram_gib'] = vram(), round(ram(), 1)
+    say('released in %.0f s: VRAM in use %.1f -> %.1f GiB, RAM free %.0f -> %.0f GiB' % (time.time() - t0, v0 / 1024, L['free_vram_mib'] / 1024, r0, L['free_ram_gib']))
+    return True
+
+
+# --------------------------------------------------------------------------------------------- what the job leaves behind
+def scope_pids(L):
+    if not L.get('scope'):
+        return set()
+    g = out('systemctl', '--user', 'show', L['scope'], '-p', 'ControlGroup', '--value').strip()
+    r = set()
+    if g:
+        for root, _, files in os.walk('/sys/fs/cgroup' + g):
+            if 'cgroup.procs' in files:
+                try:
+                    with open(os.path.join(root, 'cgroup.procs')) as f:
+                        r |= {int(x) for x in f.read().split()}
+                except OSError:
+                    pass
+    return r
+
+
+def stop_scope(L):
+    if L.get('scope') and scope_pids(L):
+        subprocess.run(['systemctl', '--user', 'stop', L['scope']], capture_output=True)
+
+
+def comfy_queue():
+    """Prompts the ComfyUI servers are running or hold; None when none is up."""
+    n = None
+    for u in COMFY:
+        code, q = http(u + '/queue', timeout=5)
+        if code == 200:
+            n = (n or 0) + len(q.get('queue_running', [])) + len(q.get('queue_pending', []))
+    return n
+
+
+def end_pid(pid):
+    for sig, n in ((signal.SIGTERM, 40), (signal.SIGKILL, 20)):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            return
+        for _ in range(n):
+            if born(pid) is None:
+                return
+            time.sleep(0.25)
+
+
+def settle(L, until):
+    """Wait for work the job left running (a submitted render, a training in the background), then clear the cards."""
+    told, idle = False, None
+    while time.time() < until:
+        q, left = comfy_queue(), gpu_pids() & scope_pids(L)
+        if q:
+            idle = None
+            if not told:
+                say('ComfyUI still has %d prompt(s): waiting for them' % q)
+                told = True
+        elif not left:
+            break
+        elif all('main.py' in name_of(p) for p in left) and q is not None:
+            break                   # ComfyUI with an empty queue
+        elif gpu_util() > 5:
+            idle = None
+            if not told:
+                say('the job left work running on the cards, waiting for it:', '; '.join(name_of(p) for p in left))
+                told = True
+        else:
+            idle = idle or time.time()
+            if time.time() - idle > IDLE_S:
+                break
+        time.sleep(2)
+    for u in re.findall(r'^\s*(\S+-f%s\S*\.service)' % re.escape(L['id']), out('systemctl', '--user', 'list-units', '--plain', '--no-legend', '*-f%s*' % L['id']), re.M):
+        say('stopping an engine the job started:', u)
+        subprocess.run(['systemctl', '--user', 'stop', u], capture_output=True)
+    for p in gpu_pids() & scope_pids(L):
+        say('stopping what the job left on the cards:', name_of(p))
+        end_pid(p)
+    for u in COMFY:                 # one that was up before the lease: it stays, without its models
+        if http(u + '/free', {'unload_models': True, 'free_memory': True}, timeout=20)[0] == 200:
+            say('ComfyUI on %s was up before: its models are unloaded' % u.rsplit(':', 1)[1])
+    for c in L.get('cleanup', []):
+        try:
+            subprocess.run(['bash', '-c', c], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except subprocess.SubprocessError:
+            say('cleanup did not finish:', c)
+    end = time.time() + 45          # the driver gives memory back a moment after a process ends
+    while time.time() < end and L.get('free_vram_mib') is not None:
+        if vram() <= L['free_vram_mib'] + 1536 and ram() >= L['free_ram_gib'] - 12:
+            return
+        time.sleep(1)
+    if L.get('free_vram_mib') is not None:
+        say('memory is still held by other programs (VRAM %.1f GiB, RAM free %.0f GiB): the model gets what is left. On the cards: %s'
+            % (vram() / 1024, ram(), '; '.join(name_of(p) for p in gpu_pids()) or 'nothing'))
+
+
+def give_back(L, timeout, until):
+    if L.get('no_restore'):
+        settle(L, until)
+        for e in L['engines']:      # unpaused: its next request loads it again
+            if e.get('mode') == 'pause':
+                http(e['url'] + '/wake', {}, timeout=60)
+        drop(L)
+        say('left released: the next request loads the model')
+        return True
+    settle(L, until)
+    t0, ok = time.time(), True
+    for e in reversed(L['engines']):
+        r = bring_back(e, timeout)
+        if r is None:
+            say('%s: its server is gone, nothing to bring back' % e['model'])
+        elif not r:
+            ok = False
+            say('%s did not come back within %d s; its next request tries again' % (e['model'], timeout))
+    drop(L)
+    if ok:
+        say('model back in %.0f s: VRAM in use %.1f GiB, RAM free %.0f GiB' % (time.time() - t0, vram() / 1024, ram()))
+    return ok
+
+
+# ------------------------------------------------------------------------------------------------- the frame's conditions
+class Frame:
+    """Runs the job in its scope, passes its output through, and watches the conditions the caller set."""
+
+    def __init__(self, L, o, cmd, env):
+        self.L, self.o, self.t0 = L, o, time.time()
+        self.last, self.moved, self.why, self.code = collections.deque(maxlen=25), time.time(), None, None
+        self.bad = [re.compile(x) for x in o['fail-on']]
+        self.child = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.readers = [threading.Thread(target=self.pump, args=(a, b), daemon=True) for a, b in ((self.child.stdout, sys.stdout.buffer), (self.child.stderr, sys.stderr.buffer))]
+        for t in self.readers:
+            t.start()
+        self.told, self.notes = 0, []
+        self.use, self.next_look, self.next_check = None, 0, time.time() + o['every']
+
+    def pump(self, src, dst):
+        tail = b''
+        while True:
+            b = src.read1(65536)
+            if not b:
+                break
+            self.moved = time.time()
+            try:
+                dst.write(b)
+                dst.flush()
+            except (OSError, ValueError):
+                pass                                        # nobody reads any more: the job goes on
+            lines = re.split(rb'[\r\n]', tail + b)
+            tail = lines.pop()[-4000:]
+            for l in lines + [tail]:
+                t = l.decode(errors='replace')
+                for x in self.bad:
+                    if not self.why and x.search(t):
+                        self.close(76, 'its output matched --fail-on %s: %s' % (x.pattern, t.strip()[:200]))
+            self.last.extend(l.decode(errors='replace')[:300] for l in lines if l.strip())
+        if tail.strip():
+            self.last.append(tail.decode(errors='replace')[:300])
+
+    def close(self, code, why):
+        if self.why is None:
+            self.code, self.why = code, why
+
+    def usage(self):
+        """CPU microseconds and disk bytes the scope has used so far."""
+        g = '/sys/fs/cgroup' + out('systemctl', '--user', 'show', self.L['scope'], '-p', 'ControlGroup', '--value').strip()
+        cpu = disk = 0
+        try:
+            with open(g + '/cpu.stat') as f:
+                cpu = int(re.search(r'usage_usec (\d+)', f.read()).group(1))
+        except (OSError, AttributeError):
+            pass
+        try:
+            with open(g + '/io.stat') as f:
+                disk = sum(int(x) for x in re.findall(r'[rw]bytes=(\d+)', f.read()))
+        except OSError:
+            pass
+        return cpu, disk, time.time()
+
+    def true(self, cmd):
+        try:
+            return subprocess.run(['bash', '-c', cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+        except subprocess.SubprocessError:
+            return False
+
+    def hear(self):
+        """What the job, or an agent working in it, says about the frame (xol-lease tell)."""
+        try:
+            with open(path(self.L['id'])[:-5] + '.say') as f:
+                said = f.read().split('\n')[:-1]
+        except OSError:
+            return
+        for l in said[self.told:]:
+            self.told += 1
+            verb, _, text = l.partition(' ')
+            if verb == 'extend':
+                self.o['ttl'] = time.time() - self.t0 + float(text)
+                self.moved = max(self.moved, time.time() + (float(text) if self.o['stall'] else 0) - self.o['stall'])
+            elif verb == 'note':
+                self.notes.append(text)
+            else:
+                self.close(0 if verb == 'done' else 76, ('the job says it is done' if verb == 'done' else 'the job gave up') + (': ' + text if text else ''))
+
+    def look(self):
+        now, o = time.time(), self.o
+        self.hear()
+        if o['ttl'] and now - self.t0 > o['ttl']:
+            return self.close(124, 'it reached its limit of %d s' % o['ttl'])
+        if now >= self.next_look:
+            self.next_look = now + 5
+            u = self.usage()
+            if self.use:
+                dt = max(u[2] - self.use[2], 0.1)
+                if (u[0] - self.use[0]) / 1e6 / dt > 0.05 or u[1] - self.use[1] > 1 << 20 or gpu_util() > 5:
+                    self.moved = now
+            self.use = u
+            if o['stall'] and now - self.moved > o['stall']:
+                return self.close(75, 'it stalled: no output, no GPU, CPU or disk work for %d s' % (now - self.moved))
+        if now >= self.next_check and (o['while'] or o['done-when']):
+            for c in o['done-when']:
+                if self.true(c):
+                    return self.close(0, 'its goal is reached: ' + c)
+            for c in o['while']:
+                if not self.true(c):
+                    return self.close(76, 'a condition is no longer true: ' + c)
+            self.next_check = time.time() + o['every']
+
+    def run(self):
+        while self.child.poll() is None and self.why is None:
+            self.look()
+            time.sleep(0.25)
+        if self.why is not None:
+            stop_scope(self.L)
+        rc = self.child.wait()
+        self.hear()
+        for t in self.readers:
+            t.join(2)                                       # a server left behind keeps the pipe open: do not wait for it
+        rc = 128 - rc if rc < 0 else rc
+        if self.code is not None:
+            rc = self.code
+        self.rc = rc
+        return rc
+
+    def report(self):
+        """What the model reads when it is back. Expected files count once the work the job left behind has ended too."""
+        o, miss, have = self.o, [], []
+        for x in o['expect']:
+            f = [p for p in glob.glob(os.path.expanduser(x), recursive=True) if os.path.getmtime(p) >= self.t0 - 2 and os.path.getsize(p) > 0]
+            (have.extend(f) if f else miss.append(x))
+        if miss and self.rc == 0:
+            self.rc = 77
+        state = {0: 'done', 75: 'STALLED', 76: 'CONDITION BROKEN', 77: 'FAILED', 124: 'TIME LIMIT'}.get(self.rc if (self.why or self.rc in (0, 77)) else -1, 'FAILED (exit %d)' % self.rc)
+        say('frame closed: %s after %.0f s%s' % (state, time.time() - self.t0, ' - ' + self.why if self.why else ''))
+        for x in self.notes[-20:]:
+            say('  note from the job: ' + x)
+        for f in have[:20]:
+            say('  written: %s (%.1f MB)' % (f, os.path.getsize(f) / 1e6))
+        for x in miss:
+            say('  MISSING: %s' % x)
+        if self.rc and self.last:
+            say('  its last lines:\n    ' + '\n    '.join(list(self.last)[-12:]))
+        if o['goal']:
+            say('  your goal was: ' + o['goal'])
+        return self.rc
+
+
+def guard(i):
+    """Watch the owner; when it is gone and the lease still stands, finish its work."""
+    L = load(i)
+    if not L:
+        return
+    me = os.getpid()
+    with Lock():
+        L = load(i)
+        if not L:
+            return
+        L['guard'] = [me, born(me)]
+        save(L)
+    while True:
+        time.sleep(1)
+        L = load(i)
+        if not L:
+            return
+        o = L['owner']
+        late = L.get('hold') and L['ttl'] and time.time() > L['since'] + L['ttl']
+        if born(o[0]) == o[1] and not late:
+            continue
+        say('the lease ran out' if late else 'the owner is gone', '- restoring', i)
+        if L.get('scope') and not late:
+            for p in scope_pids(L):     # the session stopped the job: what is left of it goes too
+                try:
+                    os.kill(p, signal.SIGTERM)
+                except OSError:
+                    pass
+            time.sleep(2)
+            stop_scope(L)
+        give_back(L, L['restore_timeout'], time.time() + 120)
+        return
+
+
+# --------------------------------------------------------------------------------------------------------------- main
+def parse(argv):
+    o = dict(sub='run', url=None, also=[], how='auto', need=0.0, wait=120, queue=1800, ttl=14400, restore=600, cleanup=[], goal='', every=15, stall=float(os.environ.get('XOL_LEASE_STALL_S') or 900), expect=[], no_restore=False, status=False, dry=False, job=[])
+    if argv and argv[0] in ('acquire', 'release', 'holder'):
+        o['sub'], argv = argv[0], argv[1:]
+    o.update({'while': [], 'done-when': [], 'fail-on': []})
+    many = ('--also', '--cleanup', '--expect', '--while', '--done-when', '--fail-on')
+    val = {'--goal': 'goal', '--every': 'every', '--stall': 'stall', '--url': 'url', '--need-ram': 'need', '--wait': 'wait', '--queue': 'queue', '--ttl': 'ttl', '--restore-timeout': 'restore', '--mode': 'how'}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == '--':
+            o['job'] = argv[i + 1:]
+            break
+        if a in ('-h', '--help'):
+            print(__doc__)
+            sys.exit(0)
+        if a in val or a in many:
+            if i + 1 >= len(argv):
+                die('%s needs a value' % a, 2)
+            v, i = argv[i + 1], i + 1
+            if a in many:
+                o[a[2:]].append(v)
+            else:
+                k = val[a]
+                try:
+                    o[k] = v if k in ('url', 'how', 'goal') else float(v)
+                except ValueError:
+                    die('%s: not a number: %s' % (a, v), 2)
+        elif a in ('--auto', '--sleep', '--unload'):
+            o['how'] = a[2:]
+        elif a == '--no-restore':
+            o['no_restore'] = True
+        elif a == '--status':
+            o['status'] = True
+        elif a == '--dry-run':
+            o['dry'] = True
+        else:
+            die('unknown option: %s (put -- before the command)' % a, 2)
+        i += 1
+    if o['how'] not in ('auto', 'sleep', 'unload'):
+        die('bad --mode %s' % o['how'], 2)
+    return o
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == '__guard':
+        return guard(sys.argv[2])
+    if sys.argv[1:2] == ['tell']:
+        return tell(sys.argv[2:])
+    o = parse(sys.argv[1:])
+    if o['sub'] == 'holder':
+        live = [L for L in leases()]
+        print('\n'.join('%s%s' % (json.dumps(L), '' if alive(L) else '   (abandoned: xol-lease release)') for L in live) or 'no lease held')
+        return 0
+    if o['sub'] == 'release':
+        mine = [L for L in leases() if L.get('hold') and L['owner'][0] in (os.getppid(), os.getpid())] or [L for L in leases() if L.get('hold') or not alive(L)]
+        if not mine:
+            say('no lease held, nothing to restore')
+            return 0
+        ok = True
+        for L in mine:
+            L['owner'] = [os.getpid(), born(os.getpid())]
+            save(L)
+            ok = give_back(L, o['restore'], time.time() + 600) and ok
+        return 0 if ok else 4
+
+    url = o['url'] or os.environ.get('XOL_URL') or os.environ.get('ANTHROPIC_BASE_URL')
+    url = base(url) if url else find_engine()
+    kind, h = engine(url) if url else (None, {})
+    if not kind and not o['url'] and not os.environ.get('XOL_URL'):
+        found = find_engine() if o['status'] else None      # an API session may ask for the status, never take the card by accident
+        if found:
+            url, (kind, h) = found, engine(found)
+    if not kind:
+        die('no Xolotl engine at %s: nothing to release' % (url or '127.0.0.1'), 3)
+
+    if o['status']:
+        print('engine   : %s (%s)\nmodel    : %s\nloaded   : %s%s\nvram_used: %.1f GiB   gpu busy %d %%\nram_free : %.0f GiB\ncomfyui  : %s'
+              % (url, kind, h.get('model'), h.get('loaded'), ' (asleep)' if h.get('asleep') else '', vram() / 1024, gpu_util(), ram(),
+                 {None: 'down', 0: 'up, idle'}.get(comfy_queue(), 'working')))
+        for L in leases():
+            print('frame    : %s%s, open %.0f s, %s' % ('  ' * L.get('depth', 0), L['what'], time.time() - L['since'], 'live' if alive(L) else 'ABANDONED (xol-lease release)'))
+        return 0
+    if o['sub'] == 'run' and not o['job']:
+        die('nothing to run (options -- CMD)', 2)
+
+    for a in ancestors():                                   # already inside a lease of this very engine
+        L = load(a)
+        if L and o['sub'] == 'run' and any(e['url'] == url for e in L['engines']):
+            os.execvp(o['job'][0], o['job'])
+
+    engines = [dict(url=url, kind=kind, model=h.get('model') or url, how=o['how'])]
+    for u in o['also'] + [x for x in os.environ.get('XOL_LEASE_ALSO', '').split(',') if x.strip()]:
+        k, hh = engine(base(u))
+        if k and base(u) != url:
+            engines.append(dict(url=base(u), kind=k, model=hh.get('model') or u, how=o['how']))
+    i = '%d-%d' % (os.getpid(), int(time.time()) % 100000)
+    what = os.environ.pop('XOL_FRAME_NAME', '') or ' '.join(o['job'])[:120] if o['job'] else 'held by %s' % name_of(os.getppid())
+    own = os.getppid() if o['sub'] == 'acquire' else os.getpid()
+    L = dict(id=i, what=what, since=time.time(), ttl=o['ttl'], owner=[own, born(own)], guard=None, engines=engines, scope=None, cleanup=o['cleanup'],
+             depth=len(ancestors()), hold=o['sub'] == 'acquire', no_restore=o['no_restore'], restore_timeout=o['restore'])
+    if o['dry']:
+        print(json.dumps(dict(engines=engines, vram_gib=round(vram() / 1024, 1), ram_free_gib=round(ram()), ttl=o['ttl'], job=o['job']), indent=1))
+        return 0
+
+    if L['hold']:                                           # acquire: this process is the owner until the cards are free
+        L['owner'] = [os.getpid(), born(os.getpid())]
+    if not claim(L, o['queue']):
+        return 5
+    state = {'back': False}
+
+    def back(code=None):
+        if state['back']:
+            return True
+        state['back'] = True
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)                # a second Ctrl+C must not stop the restore
+        return give_back(L, o['restore'], time.time() + max(o['ttl'] - (time.time() - L['since']), 60))
+
+    class Stop(Exception):
+        pass
+
+    def on_signal(n, f):
+        raise Stop(n)
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, on_signal)
+    child, rc, frame = None, 1, None
+    try:
+        start_guard(L)
+        if not release_all(L, o['wait'], o['need']):
+            state['back'] = True
+            drop(L)
+            return 5
+        if L['hold']:
+            L['owner'] = [own, born(own)]
+            save(L)
+            say('held for', name_of(own), '(xol-lease release gives it back)')
+            return 0
+        env = dict(os.environ, XOL_LEASE_ID=':'.join(ancestors() + [i]), XOL_FRAME=i)
+        L['scope'] = 'xol-job-%s.scope' % i
+        save(L)
+        cap = max(int(ram() - MARGIN_GIB), 4)
+        cmd = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', L['scope'], '-p', 'MemoryMax=%dG' % cap, '-p', 'MemorySwapMax=2G', '--'] + o['job']
+        frame = Frame(L, o, cmd, env)
+        child = frame.child
+        rc = frame.run()
+    except Stop as e:
+        say('interrupted')
+        if child and child.poll() is None:
+            stop_scope(L)
+        rc = 128 + e.args[0]
+    finally:
+        if not L['hold'] and not state['back']:
+            ok = back()
+            if frame and hasattr(frame, 'rc'):
+                rc = frame.report()
+    return rc if ok else 4
+
+
+if __name__ == '__main__':
+    sys.exit(main())

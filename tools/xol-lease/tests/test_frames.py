@@ -1,0 +1,43 @@
+import subprocess,os,time,json,signal,urllib.request,sys
+X=os.path.join(os.path.dirname(os.path.abspath(__file__)),'../xol-lease'); A='http://127.0.0.1:8971'; B='http://127.0.0.1:8972'
+os.environ.update(XOL_LEASE_FREE_POLLS='1',XOL_LEASE_IDLE_S='2',COMFYUI_PORT='8979',XDG_RUNTIME_DIR=os.environ['XDG_RUNTIME_DIR']); [os.environ.pop(k,None) for k in('ANTHROPIC_BASE_URL','XOL_URL')]
+srv=[subprocess.Popen([sys.executable,os.path.join(os.path.dirname(os.path.abspath(__file__)),'fake.py'),p,k]) for p,k in(('8971','ada'),('8972','strata'))]; time.sleep(.7)
+g=lambda u:json.load(urllib.request.urlopen(u,timeout=5)); st=lambda u:(lambda r:(r['loaded'],r['paused'],r['log'][-4:]))(g(u+'/log'))
+def run(*a,**k): t=time.time(); r=subprocess.run([X,*a],capture_output=True,text=True,**k); return r.returncode,r.stdout.strip(),r.stderr,round(time.time()-t,1)
+def ok(n,c,x=''): print(('PASS ' if c else 'FAIL ')+n,x if not c else '')
+nolease=lambda: run('holder')[1]=='no lease held'
+try:
+    r=run('--url',A,'--','bash','-c','echo hi; exit 7'); ok('ada: exit code, output, restored',r[0]==7 and r[1]=='hi' and st(A)[:2]==(True,False) and nolease(),(r,st(A)))
+    r=run('--url',A+'/v1/','--','bash','-c','curl -s -o /dev/null -w "%{http_code}" -X POST -d "{}" '+A+'/v1/messages; curl -s '+A+'/health | grep -o "loaded.: false"'); ok('ada: requests refused while the job runs',r[1].startswith('503') and 'false' in r[1],r)
+    r=run('--url',B,'--','true'); ok('strata: sleep refused -> unload, load',r[0]==0 and st(B)[0] and st(B)[2][-2:]==['/unload','/load'],(r,st(B)))
+    g(A+'/busy/3'); r=run('--url',A,'--','echo','x'); ok('busy turn: waits, then runs',r[0]==0 and r[3]>3 and st(A)[:2]==(True,False),r)
+    g(A+'/busy/6'); r=run('--url',A,'--wait','1','--','echo','x'); time.sleep(5); s=st(A); ok('busy too long: exit 5, job not run',r[0]==5 and r[1]=='' and nolease(),(r,s)); print('   state after refusal',s)
+    # SIGKILL the lease as agents do (whole tree)
+    urllib.request.urlopen(urllib.request.Request(A+'/wake',b'{}'))
+    p=subprocess.Popen([X,'--url',A,'--cleanup','touch /run/user/%d/xl-clean'%os.getuid(),'--','bash','-c','sleep 971 & sleep 972'],stderr=subprocess.PIPE,start_new_session=True); time.sleep(2.5); mid=st(A)[:2]
+    os.killpg(p.pid,signal.SIGKILL); c='/run/user/%d/xl-clean'%os.getuid()
+    for _ in range(60):
+        if st(A)[:2]==(True,False) and nolease(): break
+        time.sleep(.25)
+    left=subprocess.run(['pgrep','-f','^sleep 97[12]$'],capture_output=True,text=True).stdout.split(); ok('SIGKILL: guard restores, cleanup ran, nothing left',mid==(False,True) and st(A)[:2]==(True,False) and os.path.exists(c) and not left and nolease(),(mid,st(A),left)); os.path.exists(c) and os.unlink(c)
+    p=subprocess.Popen([X,'--url',A,'--','sleep','62'],stderr=subprocess.PIPE,start_new_session=True); time.sleep(2); os.killpg(p.pid,signal.SIGINT); p.wait(20); ok('Ctrl+C: restored',st(A)[:2]==(True,False) and nolease(),st(A))
+    r=run('--url',A,'--ttl','2','--','sleep','63'); ok('ttl: stopped with 124',r[0]==124 and st(A)[:2]==(True,False),r)
+    p=subprocess.Popen([X,'--url',A,'--','sleep','3'],stderr=subprocess.DEVNULL); time.sleep(1.5); r=run('--url',A,'--','echo','second'); ok('two at once: the second waits',r[1]=='second' and r[0]==0 and p.wait()==0,r)
+    r=run('--url',A,'--',X,'--url',A,'--','echo','inner'); ok('nested on the same engine: just runs',r[1]=='inner' and r[0]==0 and r[2].count('released in')==1,r)
+    r=run('--url',A,'--',X,'--url',B,'--','echo','stacked'); ok('nested on another engine: both released and restored',r[1]=='stacked' and r[0]==0 and st(A)[:2]==(True,False) and st(B)[0] and nolease(),r)
+    r=run('--url',A,'--also',B,'--','echo','both'); ok('--also: both',r[0]==0 and st(B)[2][-1]=='/load',(r,st(B)))
+    r=run('acquire','--url',A); a=st(A)[:2]; h=nolease(); q=run('release'); ok('acquire / release',r[0]==0 and a==(False,True) and not h and q[0]==0 and st(A)[:2]==(True,False) and nolease(),(r,a,h,q))
+    r=run('--url',A,'--no-restore','--','true'); ok('--no-restore: unloaded, not paused',st(A)[:2]==(False,False),st(A)); urllib.request.urlopen(urllib.request.Request(A+'/load',b'{}'))
+    T='/run/user/%d/xl-out'%os.getuid()
+    r=run('--url',A,'--expect',T,'--','bash','-c','echo data > '+T); ok('expect: written',r[0]==0 and 'written: '+T in r[2],r)
+    r=run('--url',A,'--expect',T,'--','true'); os.path.exists(T) and time.sleep(2.2); r=run('--url',A,'--expect',T,'--','true'); ok('expect: an old file does not count, 77',r[0]==77 and 'MISSING' in r[2],r); os.unlink(T)
+    r=run('--url',A,'--stall','6','--','bash','-c','echo starting; sleep 973'); ok('stall: 75, told why, last lines',r[0]==75 and 'stalled' in r[2] and 'starting' in r[2] and st(A)[:2]==(True,False),r)
+    r=run('--url',A,'--stall','6','--','bash','-c','for i in $(seq 1 11); do echo $i; sleep 1; done'); ok('stall: slow but alive is left alone',r[0]==0,r)
+    r=run('--url',A,'--fail-on','OutOfMemory|Traceback','--','bash','-c','echo ok; echo "CUDA OutOfMemoryError"; sleep 974'); ok('fail-on: 76 at once',r[0]==76 and r[3]<12 and 'OutOfMemoryError' in r[2],r)
+    r=run('--url',A,'--every','1','--while','test ! -e '+T,'--','bash','-c','sleep 2; touch '+T+'; sleep 975'); ok('while: 76 when no longer true',r[0]==76 and 'no longer true' in r[2],r)
+    r=run('--url',A,'--every','1','--done-when','test -e '+T,'--','sleep','976'); os.unlink(T); ok('done-when: closes as done',r[0]==0 and 'goal is reached' in r[2],r)
+    r=run('--url',A,'--goal','then crop it','--','bash','-c',X+' tell note "two of three worked"; '+X+' tell done "good enough"; sleep 977'); ok('tell: note, done, goal comes back',r[0]==0 and 'two of three' in r[2] and 'good enough' in r[2] and 'then crop it' in r[2] and r[3]<12,r)
+    r=run('--url',A,'--','bash','-c',X+' tell fail "no input image"; sleep 978'); ok('tell fail: 76 with the reason',r[0]==76 and 'no input image' in r[2],r)
+    r=run('--url',A,'--ttl','3','--','bash','-c',X+' tell extend 20; sleep 5; echo made it'); ok('tell extend: past the first limit',r[0]==0 and 'made it' in r[1],r)
+    r=run('--url',A,'--','bash','-c','kill %d'%srv[0].pid); ok('server gone: says so, no hang',r[0]==0 and 'gone' in r[2] and nolease(),r)
+finally: [s.kill() for s in srv]

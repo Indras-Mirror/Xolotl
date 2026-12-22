@@ -17,6 +17,8 @@
 > - **Xolotl Direct, now for both cards** (opt-in, Linux): the NVMe drive writes experts straight into the 4090, and the 4090 and 3060 read and write each
 >   other's memory, on the stock NVIDIA driver. With the other fixes of the day, ten turns of a 1214 chat went from 100 s to 54 s; the direct paths are about
 >   6 s of that. [How to set it up](docs/XOLOTL_DIRECT.md).
+> - **[xol-lease](tools/xol-lease/README.md)**: an agent on a local model can now use the GPU it is running on. The model steps off the cards, the job runs
+>   (ComfyUI, training, a build, another model as its worker), the model comes back with its conversation still warm. With a skill for agents.
 > - **Mistral 5 Nano (NemoChonk 95B-A7B) at 130-150 tok/s on a 4090 + 3060**, with 512K context, vision and prompts read at
 >   4,400-6,200 tok/s: a new engine, `xolotl-ada`, and our XQ-EXL3 3.0 bpw pack (44.6 GB). RTX 40 series as the main card.
 >   [src/ada](src/ada/README.md) ·
@@ -222,6 +224,7 @@ pruning; the Qwen models get MTP speculative decoding, and Qwen4-35B-A3B streams
 | [Looped adapters](docs/LOOPED_ADAPTERS.md)         | recurrent-depth adapters for DeepSeek-V4.1 and Qwen3.8-Flash-Next: port, gates, results |
 | [Changelog](docs/xolotl/CHANGELOG.md)              | everything that landed, newest first, with the PR numbers and who did it          |
 | [DeepSeek-V4.1-Flash engine](docs/DEEPSEEK_V41.md) | GSQ quantisation, DSpark, the fp4 KV cache, Engram                                |
+| [xol-lease](tools/xol-lease/README.md)             | lend the cards of a loaded model to a job and get the model back: frames with conditions, a hook and a skill for agents |
 | [DeepSeek-V4.1 fast mode](docs/XOLOTL_FAST.md)     | the 2-bit expert sidecar: build, serve, switches, what it costs and what we tried |
 | [DeepSeek-V4.1 on Windows](docs/WINDOWS.md)        | native MSVC + CUDA build, configs, RTX 50 notes                                   |
 | [GLM-5.3-Flash engine](docs/glm)                   | KDA + MLA attention, the LoRA on routed experts, soft pruning                     |

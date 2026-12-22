@@ -179,13 +179,14 @@ std::unique_ptr<CardLink> CardLink::open(size_t bytes, CUcontext owner, CUcontex
     if (fd < 0) { fail(why, std::string("/dev/xolcard: ") + strerror(errno) + " (xolcard module not loaded, or no access)"); return nullptr; }
     l->fd_ = fd;
     // BAR1 blocks the NVMe windows used stay registered until the reboot, and the driver picks the place: a window that
-    // lands in one is kept aside with a filler up to the block's end until one lands past it
+    // lands in one is kept aside with a filler up to the block's end until one lands past it.  Every start of an engine
+    // may leave such a window (two blocks when it crosses one), so a PC that swaps models all day has many of them.
     constexpr size_t kBlock = 512ull << 20;
     std::vector<std::unique_ptr<Window>> aside;
     CUcontext was = nullptr;
     cuCtxPushCurrent(owner);
     bool ok = false;
-    for (int tries = 0; tries < 6 && !ok; ++tries) {
+    for (int tries = 0; tries < 32 && !ok; ++tries) {
         l->w_ = Window::pin(bytes, why);
         if (!l->w_) break;
         CardReq r; memset(&r, 0, sizeof r); r.bus = l->w_->bus_; r.len = l->w_->size_; r.gate_fd = l->w_->fd_gate_;

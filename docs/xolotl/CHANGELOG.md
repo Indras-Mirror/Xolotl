@@ -2,6 +2,15 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 22 Dec 2026: xol-lease, the model steps off the cards and comes back
+
+- **[tools/xol-lease](../../tools/xol-lease/README.md)**: runs a job with the resident model unloaded and brings it back afterwards, also when the job is killed. The caller
+  sets what the job should look like (expected files, tests, forbidden output, stall and time limits); as soon as that no longer holds the model returns
+  with the reason. A `PreToolUse` hook and a `SKILL.md` for agents, tests against a fake engine.
+- Xolotl-Ada with `--conversation-cache-disk-mib`: DeepSeek-V4.1-Flash-1214 with a 73K-token chat, unloaded completely and loaded again: next turn 2.6 s instead of 47 s.
+- Xolotl Direct: the card-to-card link looks further for a free address range. Every engine start leaves one behind until the reboot, so after many
+  starts the link was given up (`xolcard map ... File exists`).
+
 ## 22 Dec 2026: Xolotl Direct in Xolotl-Ada, drive and both cards
 
 Opt-in, Linux only, measured on one box. Setup, numbers and safety: [docs/XOLOTL_DIRECT.md](../XOLOTL_DIRECT.md).

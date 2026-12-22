@@ -12,7 +12,7 @@ nor peer access. Xolotl Direct is a set of shortcuts, each on its own switch:
 |---|---|---|---|
 | **NVMe direct**, prompts | the drive writes a file's experts straight into the main card's VRAM while a prompt is read | `p2pgate` + `xolp2p` | `XOLOTL_NVME_DIRECT=<MiB>` (off when unset; 512 is our setting) |
 | **NVMe direct**, writing | the same while tokens are written | the same | `XOLOTL_NVME_DECODE=<MiB>` on top of it (off when unset; 96 is our setting) |
-| **Card to card** | the second card reads and writes a piece of the main card's VRAM over PCIe | `p2pgate` + `xolcard` | on when the modules are loaded; `XOLOTL_CARD_LINK=0` = off, `=<MiB>` = size |
+| **Card to card** | the second card reads and writes a piece of the main card's VRAM over PCIe | `p2pgate` + `xolcard` | on when built in and the modules are loaded; `XOLOTL_CARD_LINK=0` = off, `=<MiB>` = size |
 
 No driver patch, no replaced `libcuda`, no datacenter card. If you would rather patch the whole NVIDIA driver, community forks of the open
 kernel modules turn on peer access for every program (for example [aikitoria's](https://github.com/aikitoria/open-gpu-kernel-modules));
