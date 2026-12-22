@@ -2,7 +2,7 @@
 """DeepSeek V4.1 with XQ-EXL3 experts: Xolotl's GGUF (dense tensors, native experts) + EXL3 sidecar -> a .xolotl pack.
 
     python3 tools/convert/deepseek41_exl3.py --gguf V41-XQ-EXL3.gguf --exl3 DIR --release DIR --engram L1.gguf --engram L14.gguf \
-        --out V41-XQ-EXL3.xolotl [--copy-engram] [--layers N] [--check 24] [--plan]
+        --out V41-XQ-EXL3.xolotl [--copy-engram] [--check N] [--plan]
 
 --gguf      the experts of a layer stacked by type (blk.N.ffn_{gate,up,down}_exps.<type>.weight) with the I32 maps
             blk.N.ffn_exps_{gu,down}_type; type 254 = the expert is in the sidecar
@@ -246,6 +246,15 @@ def dense(g: Gguf, arch, lossy: list):
             yield name, ty, shape, raw
 
 
+def check_sample(exl3, ptq, count):
+    """Split checks evenly, giving EXL3 the odd check and either source any shortfall in the other."""
+    reserved = min(count // 2, len(ptq))
+    n_exl3 = min(count - reserved, len(exl3))
+    n_ptq = min(count - n_exl3, len(ptq))
+    rng = np.random.default_rng(0)
+    return [group[int(i)] for group, n in ((exl3, n_exl3), (ptq, n_ptq)) for i in rng.choice(len(group), n, replace=False)]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for f in ("--gguf", "--exl3", "--release"):
@@ -255,9 +264,11 @@ def main() -> None:
     ap.add_argument("--out", type=pathlib.Path)
     ap.add_argument("--name", default="")
     ap.add_argument("--workers", type=int, default=6)
-    ap.add_argument("--check", type=int, default=24, help="experts decoded from both files and compared")
+    ap.add_argument("--check", type=int, default=24, help="total EXL3 and PTQ1_0 experts to check (default: 24, 0 to skip)")
     ap.add_argument("--plan", action="store_true", help="check and print the plan, write nothing")
     a = ap.parse_args()
+    if a.check < 0:
+        ap.error("--check must be non-negative")
     if not a.plan and (a.out is None or a.out.exists()):
         raise SystemExit("--out: a new file")
     g, arch, t0 = Gguf(a.gguf), A.for_architecture("deepseek41"), time.time()
@@ -272,9 +283,9 @@ def main() -> None:
     L, E, n, ff = (int(kv["deepseek41." + k]) for k in ("block_count", "expert_count", "embedding_length", "expert_feed_forward_length"))
     ex = Experts(g, a.exl3, L, E, n, ff)
     print(f"{ex.bytes / 2**30:.2f} GiB of experts:", ", ".join(f"{k[0]}/{k[1]} {v}" for k, v in ex.count.most_common()), flush=True)
-    rng = np.random.default_rng(0)
-    kinds = [[p for p in ex.plan if p[3] is not None], [p for p in ex.plan if p[4] is not None and p[4][0] == PTQ1_0]]
-    picks = [k[int(i)] for k in kinds for i in rng.choice(len(k), min(a.check // 2, len(k)), replace=False)] if a.check else []
+    exl3 = [p for p in ex.plan if p[3] is not None]
+    ptq = [p for p in ex.plan if p[4] is not None and p[4][0] == PTQ1_0]
+    picks = check_sample(exl3, ptq, a.check)
     with ThreadPoolExecutor(a.workers) as pool:
         list(pool.map(ex.check, picks))
     print(f"{len(picks)} blobs decode to their source, {time.time() - t0:.0f} s", flush=True)
@@ -334,7 +345,7 @@ def main() -> None:
         meta = {"format": "xolotl", "version": 2, "name": name, "converter": {"tool": "tools/convert/deepseek41_exl3.py"},
                 "sources": [{"file": p.name, "bytes": p.stat().st_size} for p in (a.gguf, a.exl3 / "experts.exl3", *a.engram)],
                 "gguf_kv": kv, "tensors": entries, "license": arch.license(kv), **extra, "mtp": None, "vision": None, "dspark": None,
-                "experts_exl3": {"experts": len(kinds[0]), "codebook": "mul1"}}
+                "experts_exl3": {"experts": len(exl3), "codebook": "mul1"}}
         w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
     w.close()
     partial.rename(a.out)
