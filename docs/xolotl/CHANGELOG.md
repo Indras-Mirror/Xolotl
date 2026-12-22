@@ -2,6 +2,12 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 22 Dec 2026: Muse Glimmer 1.5 pictures and native video
+
+- The server writes Glimmer's own video layout (`"video_pad": "<|video|>"`, `"video_mode": "native"`): 2 frames a second, two frames a chunk with
+  its time. Tried on the 1.5 model with a picture and a 40 s clip. 1.5 needs its own vision file and a picture reader built with a llama.cpp from
+  18 December or later: [docs/GLIMMER.md](../GLIMMER.md).
+
 ## 22 Dec 2026: Mac setup counts the repack
 
 - The disk warning of the Mac setup includes the separate GGUF it writes for Metal when a model comes in more than two shards (103.9 GB for UD-Q5_K_XL): #230, Pybsama

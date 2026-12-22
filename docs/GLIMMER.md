@@ -76,6 +76,12 @@ first window, 2.7e-3 after it wraps), so the ring is not the cause either.
 - **Pictures**: `xolotl-glimmer-vision` (`tools/vision/strata_vision.cpp` on llama.cpp's libmtmd) turns a picture into
   rows that go between `<|image_start|>` and `<|image_end|>`, as mtmd lays it out. At 512K the encoder runs on the CPU
   (about 13 s for a 640x480 picture): beside the engine its 4.3 GB on the GPU leaves no room for a long prompt.
+- **Glimmer 1.5 pictures and video**: 1.5 numbers its picture positions differently, so it needs its own `mmproj` (projector
+  `muse-glimmer-1.5`) and a picture reader built with llama.cpp from 18 December 2026 or later (#35153); 1.5 converted
+  the 1.0 way gets wrong positions without an error. Build the reader with `cmake -S tools/vision -B build-vision15 -DLLAMA_DIR=<that checkout>
+  -DSTRATA_VISION_CUDA=ON`. For video add `"video_pad": "<|video|>"` to the config and `"video_mode": "native"` to its vision section:
+  2 frames a second, at most 600 (`"video_max_frames": 600`), each pair one chunk written `Time: 1.0s` + its tokens. The chat template
+  in the release's `tokenizer/` folder has the markers.
 - **Park**: `--park-idle S`, or `PARK` / `VRAM <mib>` from the server's `POST /v1/vram`, frees every GPU buffer (weights
   kept in pinned RAM); the next request brings it back.
 

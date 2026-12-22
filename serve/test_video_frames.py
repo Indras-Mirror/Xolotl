@@ -143,6 +143,40 @@ class Mode(unittest.TestCase):
             server.video_mode({"arch": "qwen4exp", "vision": {"video_mode": "chunks"}})
 
 
+class GlimmerVideo(unittest.TestCase):
+    """Muse Glimmer 1.5's layout: one <|video|> marker per 2-frame chunk with its first frame's time, expanded to <|patch|> tokens."""
+    def setUp(self):
+        self.saved = (fe.IMAGE_PARTS, fe.VIDEO_FRAMES, fe.VIDEO_NATIVE, fe.VIDEO_LOAD)
+        fe.IMAGE_PARTS = fe.IMAGE_PARTS + fe.VIDEO_PARTS
+        fe.VIDEO_FRAMES, fe.VIDEO_LOAD = None, server.Vision.load
+        fe.VIDEO_NATIVE = {"layout": "glimmer", "frame_max_pixels": 1024 * 32 * 32}
+        fe._video_cache.clear()
+
+    def tearDown(self):
+        fe.IMAGE_PARTS, fe.VIDEO_FRAMES, fe.VIDEO_NATIVE, fe.VIDEO_LOAD = self.saved
+        fe._video_cache.clear()
+
+    def test_chunks_carry_their_time_and_no_text_items(self):
+        if not (VIDEOS / "test1.mp4").exists():
+            self.skipTest(f"video assets not found in {VIDEOS}")
+        got = convert(video_part(VIDEOS / "test1.mp4"), {"type": "text", "text": "What?"})
+        chunks = [p for p in got if p["type"] == "video"]
+        self.assertEqual([p["time"] for p in chunks], ["0.0", "1.0", "2.0", "3.0", "4.0", "5.0"])
+        self.assertEqual([p["chunk"] for p in chunks], list(range(6)))
+        self.assertTrue(chunks[0]["source"] and not any(p["source"] for p in chunks[1:]))
+        self.assertEqual([p for p in got if p["type"] == "text"], [{"type": "text", "text": "What?"}])
+
+    def test_markers_become_picture_tokens(self):
+        ids = {"<|patch|>": [9], "<|image_start|>": [7], "<|video|>": [8]}
+        svc = server.Service.__new__(server.Service)
+        svc.tok = mock.Mock(encode=lambda t, parse_special=False: ids[t] if parse_special else [1, 2])
+        with mock.patch.multiple(server, IMAGE_PAD="<|patch|>", VISION_START="<|image_start|>", VIDEO_PAD="<|video|>"), \
+                mock.patch.object(server, "sve_record_rows", return_value=[2, 3]):
+            # a picture (4 rows), then a video of two chunks (2 and 3 rows), each after its "Time" text (5)
+            out = svc.expand_image_tokens([7, 9, 5, 8, 5, 8], [("p", 4), ("v", 5)])
+        self.assertEqual(out, [7] + [9] * 4 + [5] + [9] * 2 + [5] + [9] * 3)
+
+
 if __name__ == "__main__":
     unittest.main()
 

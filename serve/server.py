@@ -96,6 +96,7 @@ from serve import loop_guard  # noqa: E402  (ported from Delta 0.95 / Project Ma
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
+VIDEO_PAD = None       # a model with its own marker per video chunk (Muse Glimmer: <|video|>), expanded to IMAGE_PAD tokens
 
 
 def popen(what: str, args: list, role: str = "engine", **kw):
@@ -6547,8 +6548,8 @@ class Service:
         vpad = self.video_pad_id()
         rows, k, pending = {}, 0, []
         for j, t in enumerate(ids):
-            if j == 0 or ids[j - 1] != start or t not in (pad, vpad):
-                continue
+            if t not in (pad, vpad) or (t == pad or not VIDEO_PAD) and (j == 0 or ids[j - 1] != start):
+                continue                             # (Muse Glimmer's video chunks follow their "Time: X.Xs" text)
             if t == vpad and pending:
                 rows[j] = pending.pop(0)
                 continue
@@ -6569,7 +6570,7 @@ class Service:
     def video_pad_id(self):
         """The model's <|video_pad|> id, or None (a vocabulary without it)."""
         if not hasattr(self, "_video_pad"):
-            got = self.tok.encode("<|video_pad|>", parse_special=True)
+            got = self.tok.encode(VIDEO_PAD or "<|video_pad|>", parse_special=True)
             self._video_pad = got[0] if len(got) == 1 else None
         return self._video_pad
 
@@ -6582,7 +6583,7 @@ class Service:
         out = []
         for j, t in enumerate(ids):
             if j in rows:
-                out += [t] * rows[j]
+                out += [pad if VIDEO_PAD else t] * rows[j]
                 if ends is not None:
                     ends.append(len(out))
             elif t == pad:
@@ -11536,8 +11537,9 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
     # the model's image marker: the token its chat template writes after <|vision_start|> for each picture (Qwen's
     # <|image_pad|>; LFM3's <|image|>), expanded to one token per encoder row
-    global IMAGE_PAD, VISION_START
+    global IMAGE_PAD, VISION_START, VIDEO_PAD
     IMAGE_PAD = cfg.get("image_pad") or IMAGE_PAD
+    VIDEO_PAD = cfg.get("video_pad") or VIDEO_PAD
     VISION_START = cfg.get("vision_start") or VISION_START   # local: the token before each picture's marker (Muse Glimmer: <|image_start|>)
     try:
         video = video_mode(cfg)
@@ -11555,6 +11557,7 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
         from serve import frontend as _fe
         _fe.IMAGE_PARTS = _fe.IMAGE_PARTS + _fe.VIDEO_PARTS
         _fe.VIDEO_NATIVE = {k: cfg["vision"][k] for k in ("video_fps", "video_max_frames") if k in cfg["vision"]}
+        _fe.VIDEO_NATIVE["layout"] = "glimmer" if (cfg.get("arch") or "") == "muse-glimmer" else "qwen"
         _fe.VIDEO_NATIVE["frame_max_pixels"] = (Vision.token_limit(cfg["vision"]) or 1024) * 32 * 32
         _fe.VIDEO_FRAMES_FALLBACK = {new: cfg["vision"][old] for old, new in (("video_frames_fps", "video_fps"),
                                      ("video_frames_max", "video_max_frames")) if old in cfg["vision"]}

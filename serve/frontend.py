@@ -235,6 +235,15 @@ def _video_items(source: str) -> list:
             _video_cache[key] = (fps, n, mp4)
             while len(_video_cache) > 8:
                 _video_cache.popitem(last=False)
+    if cfg.get("layout") == "glimmer":
+        # Muse Glimmer 1.5 (its processor and llama.cpp's muse-glimmer-1.5 projector): an even number of frames, spread over
+        # the file; a chunk is stamped with its first frame's time, the template writes <|vid_start|>Time: X.Xs ... itself
+        if n < 2:
+            raise ValueError("the video has too few frames")
+        m = n // 2 * 2
+        return [{"type": "video", "chunk": k, "chunks": m // 2, "time": f"{int(2 * k * (n - 1) / (m - 1) + 1e-6) / fps:.1f}",
+                 "source": "data:video/mp4;base64," + base64.b64encode(mp4).decode() if k == 0 else None}
+                for k in range(m // 2)]
     items = []
     for k in range((n + 1) // 2):
         t = (2 * k / fps + min(2 * k + 1, n - 1) / fps) / 2       # the pair's midpoint (the processor's timestamp_anchor)
