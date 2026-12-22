@@ -23,6 +23,7 @@ constexpr int64_t kStageRows = 16384;              // (token, slot) rows one exp
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
+constexpr int kStqRingPieces = 64;                 // ... of a pack with EXL3 / STQ experts, whose layers read their own (FileAhead)
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk

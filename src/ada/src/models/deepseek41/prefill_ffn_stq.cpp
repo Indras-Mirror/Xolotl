@@ -192,6 +192,20 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             other.insert(other.end(), ram_list.begin(), ram_list.end());
         }
     }
+    // the experts only the file has go last, their reads start now: the card runs the others meanwhile
+    const auto in_file = [](const ActiveExp& a) { return !a.src.dev && !a.src.pinned && !a.src.peer; };
+    const size_t file_at = (size_t) (std::stable_partition(other.begin(), other.end(), [&](const ActiveExp& a) { return !in_file(a); }) - other.begin());
+    std::vector<FileAhead::Blob> file_blobs;
+    size_t file_end = 0;   // file_blobs up to here are in the ring or on their way
+    if (file_at < other.size() && m_.cards() == 1 && m_.prompt_host().ring != nullptr) {
+        const PromptHost& host = m_.prompt_host();
+        if (!file_ahead_.is_open())
+            file_ahead_.open(m_.pack().experts_range.path, m_.experts_fd(), host.ring, (uint64_t) host.ring_pieces * host.slot);
+        for (size_t i = file_at; i < other.size(); ++i)
+            file_blobs.push_back({m_.pack().experts_range.offset + el.blob_offset(other[i].e), other[i].ebytes});
+        cudaStreamSynchronize(copy_);   // the last layer's copies out of the ring
+        file_end = file_ahead_.start(file_blobs, 0);
+    }
     assign_rows(res_small);
     assign_rows(other);
     int64_t peer_rows = 0;
@@ -382,6 +396,17 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
                     return false;
                 }
+            } else if (const size_t fi = i - file_at; i >= file_at && !file_blobs.empty() && (fi < file_end || [&] {
+                           cudaStreamSynchronize(copy_);
+                           file_end = file_ahead_.start(file_blobs, fi);
+                           return fi < file_end;
+                       }())) {
+                const uint8_t* const read = file_ahead_.wait(fi);
+                if (read == nullptr) {
+                    err = "deepseek41: short read of an STQ expert blob";
+                    return false;
+                }
+                cudaMemcpyAsync(B.blobs, read, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
             } else {
                 cudaEventSynchronize(B.copied);
                 const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);

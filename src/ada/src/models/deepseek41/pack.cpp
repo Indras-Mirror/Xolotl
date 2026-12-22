@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <filesystem>
 #include <string_view>
 
 namespace xolotl::models::deepseek41 {
@@ -330,7 +331,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 const Json &f = files->items[(size_t) i], *fp = f.get("path"), *fo = f.get("offset"), *fr = f.get("rows");
                 if (!fp || !fp->is_string() || !fo || fo->type != Json::Type::Int || fo->neg || !fr || fr->type != Json::Type::Int || fr->neg)
                     return false;
-                file = fp->s;
+                std::filesystem::path at_path(fp->s);   // a relative path is from the pack's folder
+                if (at_path.is_relative()) at_path = std::filesystem::path(path).parent_path() / at_path;
+                file = at_path.string();
                 off = fo->u64();
                 rows = fr->u64();
                 return true;

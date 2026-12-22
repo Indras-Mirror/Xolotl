@@ -26,6 +26,7 @@
 #include "xolotl/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
+#include "models/deepseek41/file_ahead.hpp"
 #include "models/deepseek41/mixed_experts.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
@@ -272,6 +273,7 @@ private:
     size_t stq_v8_plan_words_ = 0;
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
+    FileAhead file_ahead_;                   // routed_stq's reads of the experts only the file has (one card's layers)
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

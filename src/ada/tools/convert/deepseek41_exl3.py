@@ -326,6 +326,10 @@ def main() -> None:
                                 "offset": 0, "section": "engram"}
         else:
             extra["engram"].pop("section")
+            here = pathlib.Path(a.out).resolve().parent   # beside or below the pack: a relative path, so the folder can move
+            for t in tables:
+                p = pathlib.Path(t["path"])
+                t["path"] = p.relative_to(here).as_posix() if p.is_relative_to(here) else str(p)
             extra["engram"]["files"] = [{k: t[k] for k in ("path", "offset", "rows")} for t in tables]
         meta = {"format": "xolotl", "version": 2, "name": name, "converter": {"tool": "tools/convert/deepseek41_exl3.py"},
                 "sources": [{"file": p.name, "bytes": p.stat().st_size} for p in (a.gguf, a.exl3 / "experts.exl3", *a.engram)],
