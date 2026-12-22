@@ -3338,17 +3338,17 @@ if(CMAKE_CUDA_COMPILER_LOADED)
   target_include_directories(exl3_gemv_check PRIVATE include)
 endif()
 
-# ---- Mistral 5 Nano (NemoChonk-Nano-95B-A7B): xolotl-mistral, src/mistral5 ----
+# ---- Xolotl-Ada (src/ada): Mistral 5 Nano and DeepSeek V4.1 from .xolotl packs ----
 # A CMake project of its own (its target names meet ours), configured and built by one target here on request:
-#   cmake --build build --target xolotl-mistral      -> src/mistral5/bin/xolotl-mistral
-# RTX 40 series main card (sm_89); XOLOTL_MISTRAL_PEER_AMPERE adds the kernels an RTX 30 card needs to hold experts.
-option(XOLOTL_MISTRAL_PEER_AMPERE "xolotl-mistral: RTX 30 cards (sm_86, sm_80) as second cards" ON)
+#   cmake --build build --target xolotl-ada      -> src/ada/bin/xolotl-ada
+# RTX 40 series main card (sm_89); XOLOTL_ADA_PEER_AMPERE adds the kernels an RTX 30 card needs to hold experts.
+option(XOLOTL_ADA_PEER_AMPERE "xolotl-ada: RTX 30 cards (sm_86, sm_80) as second cards" ON)
 if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
   include(ExternalProject)
-  ExternalProject_Add(xolotl-mistral EXCLUDE_FROM_ALL ON
-    SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/mistral5 BINARY_DIR ${CMAKE_BINARY_DIR}/mistral5 PREFIX ${CMAKE_BINARY_DIR}/mistral5-ep
+  ExternalProject_Add(xolotl-ada EXCLUDE_FROM_ALL ON
+    SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ada BINARY_DIR ${CMAKE_BINARY_DIR}/ada PREFIX ${CMAKE_BINARY_DIR}/ada-ep
     CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
-               -DPEER_AMPERE=${XOLOTL_MISTRAL_PEER_AMPERE}
+               -DPEER_AMPERE=${XOLOTL_ADA_PEER_AMPERE}
     BUILD_ALWAYS ON INSTALL_COMMAND "" USES_TERMINAL_BUILD ON)
 endif()
 

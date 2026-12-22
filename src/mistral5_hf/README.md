@@ -1,6 +1,6 @@
 # xolotl-mistral-hf: Mistral 5 from the original checkpoint
 
-For running Nano, use [`src/mistral5`](../mistral5/README.md): it is about ten times faster at reading prompts and two to three times at decode.
+For running Nano, use [`src/ada`](../ada/README.md): it is about ten times faster at reading prompts and two to three times at decode.
 This engine stays for what that one does not do: Mistral's own safetensors without a conversion, Flash-422B, RTX 30 cards as the main card,
 EXL3 sidecars (`--exl3`, `--trunk-x3`), and the calibration and logits dumps our quants are made with.
 

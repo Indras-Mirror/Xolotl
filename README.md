@@ -12,8 +12,8 @@
 
 > **Notices (22 Dec)**
 > - **Mistral 5 Nano (NemoChonk 95B-A7B) at 130-150 tok/s on a 4090 + 3060**, with 512K context, vision and prompts read at
->   4,400-5,700 tok/s: a new `xolotl-mistral` engine and our XQ-EXL3 3.0 bpw pack (44.6 GB). RTX 40 series as the main card.
->   [src/mistral5](src/mistral5/README.md) ·
+>   4,400-5,700 tok/s: a new engine, `xolotl-ada`, and our XQ-EXL3 3.0 bpw pack (44.6 GB). RTX 40 series as the main card.
+>   [src/ada](src/ada/README.md) ·
 >   [Hugging Face](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored) (uploading today).
 > - **One-line installer**: `curl -fsSL https://indrasmirror.au/xolotl/install.sh | sh` checks your cards, RAM and disk,
 >   lists the models that fit, downloads one, builds its engine and writes an `xol-<model>` launcher that re-tunes
@@ -55,7 +55,7 @@ Short version; full numbers, PR links and credits in the [changelog](docs/xolotl
 
 | | |
 | --- | --- |
-| **22 Dec** | **Mistral 5 Nano: new `xolotl-mistral` engine** - mixed EXL3 + MXFP4 experts on the card, a second card and the CPU, MTP drafts, vision, run-time ablation. 4090 + 3060 at 512K context: 130-151 tok/s decode and 4,437-5,701 tok/s prompt reading (our previous engine: ~50 and ~450-500); KL to the original 0.018 on the text the model writes, top-1 98.0 %. Built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). [Notes](src/mistral5/README.md) |
+| **22 Dec** | **Mistral 5 Nano: new engine, Xolotl-Ada (`xolotl-ada`)** - mixed EXL3 + MXFP4 experts on the card, a second card and the CPU, MTP drafts, vision, run-time ablation. 4090 + 3060 at 512K context: 130-151 tok/s decode and 4,437-5,701 tok/s prompt reading (our previous engine: ~50 and ~450-500); KL to the original 0.018 on the text the model writes, top-1 98.0 %. Built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). [Notes](src/ada/README.md) |
 | **19 Dec** | **[DeepSeek-V4.1-Flash-1214 XQ-EXL3](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) is up** - mixed XQ + EXL3 experts in 126 GiB (12,861 EXL3, 1,512 GPTQ-fitted XQ, 987 native MXFP4), Q8_0 dense served as q6_K. Gates: API NLL 0.7217 / top-1 80.99 %, Gauntlet v3-small **4.50 = the 1214 API** task for task, uncensor LoRA 0/100 refusals chat and think with the Gauntlet still 4.50. Decode ~42-45 tok/s on a 4090 + 3060 with DSpark. The engine side (EXL3 dense projections `STRATA_DENSE_EXL3`, AVX2 / AVX-512 half-rate EXL3 CPU kernels) is merged into main. Kintsugi bands and the dense EXL3 A/B come next. |
 | **18 Dec** | **1214 XQ-EXL3: sensitivity and allocation done, encode running** - a mixed XQ + EXL3 map at 126 GiB (12,861 EXL3 experts, 1,512 GPTQ-fitted XQ experts), ~23 % lower modelled error than EXL3-only at 125 GiB. Realistic upload **Sun 20 Dec** (Mon 21 if a gate sends something back). Also **RTX 20 (sm_75) builds again** with the dense engine and EXL3 on ([#209](https://github.com/Indras-Mirror/Xolotl/issues/209)), and the macOS build is fixed. [HF progress](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) |
 | **17 Dec** | **Our DeepSeek-V4.1-Flash-1214 XQ-EXL3 quant is in the works**: calibration and the EXL3 probe are done, sensitivity is 2 of 4 chains in, encode Fri 18 Dec, target still 19-20 Dec. Also a **2.3-3.4x faster CPU kernel for half-bit EXL3 experts** (most of the CPU lane on 12 GB cards, bit-identical) plus an AVX-512 version. [HF progress](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) |

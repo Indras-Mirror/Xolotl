@@ -4,12 +4,14 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## 22 Dec 2026: Mistral 5 Nano engine, worktrees merged
 
-- **`src/mistral5` is a new engine** (`xolotl-mistral`), built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) `349ca9f799` and
+- **`src/ada` is a new engine, Xolotl-Ada** (`xolotl-ada`), built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) `349ca9f799` and
   [Basalt](https://github.com/jesdga95/basalt) (MIT). Ours on top: packs that mix EXL3 (1.5 to 6 bits) and MXFP4 per expert, one device-planned
   call for eight trellis bitrates, trellis weights decoded straight to MXFP8 for prompts, gateless EXL3 on the CPU pool, `--ablate`, and a RAM
   copy of the second card's experts so prompts do not read them back over its link (a 350-token turn 3.45 -> 1.0 s on a PCIe 3.0 x4 card).
-- Speed and settings: [src/mistral5/README.md](../../src/mistral5/README.md). Quality of the 3.0 bpw pack against the MXFP4 original, 841 positions
+- Speed and settings: [src/ada/README.md](../../src/ada/README.md). Quality of the 3.0 bpw pack against the MXFP4 original, 841 positions
   of model-written text: KL 0.018, top-1 98.0 %.
+- It holds the DeepSeek V4.1 model as well: upstream's packs only for now; our 1214 XQ-EXL3 mix is being ported from `tools/v41`.
+- Names and the pack format are Xolotl's: model files are `.xolotl`; packs written by Basalt's converter still open.
 - **The previous engine moved to `src/mistral5_hf`** (`xolotl-mistral-hf`, off by default, `-DXOLOTL_BUILD_MISTRAL_HF=ON`): Mistral's own safetensors,
   RTX 30 as the main card, calibration and logits dumps. It gained EXL3 expert and trunk sidecars, `--abl-proj`, `--logits-dump` and a
   repeatable CPU lane.
