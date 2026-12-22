@@ -202,6 +202,39 @@ class HandOver(unittest.TestCase):
         self.assertIn("83dcb04777c798bd95f3687acf9ae84b09860272ee6bdfb05be8bcf9447f75b8", sh)
 
 
+class RepackSpace(unittest.TestCase):
+    def disk_warning(self, data, free, *args):
+        with mock.patch.object(M, "mac_configs", return_value=[]), \
+                mock.patch.object(M, "mac_info", return_value=M.mac_info(fake_run(M5))), \
+                mock.patch.object(setup, "data_folder_for", return_value=(data, [])), \
+                mock.patch.object(setup, "free_gb", return_value=free), \
+                mock.patch.object(setup, "say"), mock.patch.object(setup, "warn") as warn, \
+                mock.patch.object(setup, "pip_install", side_effect=StopIteration), self.assertRaises(StopIteration):
+            M.main(["--yes", "--model", "UD-Q5_K_XL", *args])
+        return [call.args[0] for call in warn.call_args_list if "GB free" in call.args[0]]
+
+    def test_repack_is_extra_space_even_with_local_shards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            local = ("--gguf-dir", tmp)
+            # The 158.3 GB download fits in 200 GB, but its 103.9 GB repack does not.
+            self.assertTrue(self.disk_warning(data, 200))
+            self.assertTrue(self.disk_warning(data, 50, *local))
+            self.assertFalse(self.disk_warning(data, 110, *local))
+            self.assertFalse(self.disk_warning(data, 50, *local, "--update"))
+
+    def test_only_a_finished_repack_saves_the_space(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            tag = setup.FAMILIES["unsloth"]["tag"] + "UD-Q5_K_XL"
+            native = data / "metal" / f"{tag.lower()}-metal.gguf"
+            native.parent.mkdir()
+            native.touch()
+            self.assertTrue(self.disk_warning(data, 50, "--gguf-dir", tmp))
+            setup.mark(native)
+            self.assertFalse(self.disk_warning(data, 50, "--gguf-dir", tmp))
+
+
 class RepackGuard(unittest.TestCase):
     """No engine beside a repack: the locks, and the resident rule that matches the engine's arena_budget.h."""
 
