@@ -2,6 +2,10 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 22 Dec 2026: Mac setup counts the repack
+
+- The disk warning of the Mac setup includes the separate GGUF it writes for Metal when a model comes in more than two shards (103.9 GB for UD-Q5_K_XL): #230, Pybsama
+
 ## 22 Dec 2026: xol-lease, the model steps off the cards and comes back
 
 - **[tools/xol-lease](../../tools/xol-lease/README.md)**: runs a job with the resident model unloaded and brings it back afterwards, also when the job is killed. The caller
