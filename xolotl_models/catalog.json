@@ -14,19 +14,19 @@
     {
      "id": "xq-exl3-1214",
      "default": true,
-     "model_file": "V41-XQ-EXL3-1214.gguf",
+     "model_file": "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-XQ-EXL3-1214.gguf",
      "files": [
-      "V41-XQ-EXL3-1214.gguf",
-      "V41-XQ-EXL3-1214.exl3/experts.exl3",
-      "V41-XQ-EXL3-1214.exl3/exl3_experts.txt",
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-XQ-EXL3-1214.gguf",
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-XQ-EXL3-1214.exl3/experts.exl3",
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-XQ-EXL3-1214.exl3/exl3_experts.txt",
       "V41-1214-Engram-IQ4NL/engram-L1-iq4nl.gguf",
       "V41-1214-Engram-IQ4NL/engram-L14-iq4nl.gguf",
-      "V41-1214-Engram-IQ4NL/hot-iq4-2g.bin",
-      "rank-1214.bin",
-      "tokenizer/vocab.json",
-      "tokenizer/merges.txt",
-      "tokenizer/token_type.json",
-      "tokenizer/chat_template.jinja"
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/hot-iq4-2g.bin",
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/rank-1214.bin",
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/tokenizer/vocab.json",
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/tokenizer/merges.txt",
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/tokenizer/token_type.json",
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/tokenizer/chat_template.jinja"
      ],
      "size_gb": 258.1,
      "weights_gb": 38.98,
@@ -61,17 +61,17 @@
      "default": true,
      "about": "V41-MTP-Vision-1214.Q2_K.gguf (5.66 GB) is both the DSpark speculative drafter (STRATA_SERVE_DSPARK) and the vision tower (--vision, sidecar on the CPU)",
      "files": [
-      "V41-MTP-Vision-1214.Q2_K.gguf"
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-MTP-Vision-1214.Q2_K.gguf"
      ],
      "adds": {
       "args": [
        "--vision"
       ],
       "env": {
-       "STRATA_SERVE_DSPARK": "{dir}/V41-MTP-Vision-1214.Q2_K.gguf"
+       "STRATA_SERVE_DSPARK": "{dir}/DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-MTP-Vision-1214.Q2_K.gguf"
       },
       "vision": "sidecar",
-      "vision_mmproj": "V41-MTP-Vision-1214.Q2_K.gguf"
+      "vision_mmproj": "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-MTP-Vision-1214.Q2_K.gguf"
      },
      "needs": {
       "ram_gb": 1.0
@@ -83,12 +83,12 @@
      "default": true,
      "about": "Rank-2 abliteration LoRA (6.3 MB) loaded at run time with --lora (repo card: 0/100 refusals vs 99/100 base, Gauntlet 4.50)",
      "files": [
-      "uncensor/abliteration-lora.gguf"
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/uncensor/abliteration-lora.gguf"
      ],
      "adds": {
       "args": [
        "--lora",
-       "{dir}/uncensor/abliteration-lora.gguf"
+       "{dir}/DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/uncensor/abliteration-lora.gguf"
       ]
      }
     }
@@ -117,7 +117,7 @@
     "ram_overhead_gb": 12.0,
     "arena_gib": 80,
     "min_arena_gib": 36,
-    "rank": "rank-1214.bin",
+    "rank": "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/rank-1214.bin",
     "env": {
      "STRATA_DENSE_REQUANT": "q6_K",
      "STRATA_RB_PROTECT": "2",
@@ -155,9 +155,9 @@
     "engram": {
      "l1": "V41-1214-Engram-IQ4NL/engram-L1-iq4nl.gguf",
      "l14": "V41-1214-Engram-IQ4NL/engram-L14-iq4nl.gguf",
-     "hot": "V41-1214-Engram-IQ4NL/hot-iq4-2g.bin"
+     "hot": "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/hot-iq4-2g.bin"
     },
-    "tokenizer": "tokenizer"
+    "tokenizer": "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/tokenizer"
    }
   },
   {

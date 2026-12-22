@@ -192,8 +192,8 @@ ninja -C build-xolotl      # strata + its xolotl name, xolotl-dense, glm_generat
 Get a model:
 
 - **DeepSeek-V4.1-Flash-1214:** the **[XQ-EXL3 build](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored)** of the December checkpoint. With an RTX 40
-  card take the one-file `.xolotl` pack + the Engram tables and run them on [Xolotl-Ada](src/ada/README.md). With an RTX 30 as the main card take the older GGUF release in
-  `gguf-release/` (same quant, slower) and run it on `ds41_generate`.
+  card (Ada) take the one-file `.xolotl` pack + the Engram tables and run them on [Xolotl-Ada](src/ada/README.md). With any other main card, for example an RTX 30 (Ampere),
+  take the GGUF in `DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/` (same quant, slower) and run it on `ds41_generate`.
 - **Mistral 5 Nano:** the **[XQ-EXL3 3.0 bpw pack](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored)** (44.6 GB, RTX 40 card, a second card
   helps). Build and serve: [src/ada](src/ada/README.md#build).
 - **DeepSeek-V4.1-Flash:** the **[1017 builds](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)**

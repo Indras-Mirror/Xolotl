@@ -197,7 +197,7 @@ class DeepSeekTuneTests(TuneBase):
         self.assertEqual(cfg["gpu_order"], "as_given")
         args = cfg["args"]
         self.assertEqual(cfg["exe"], "/opt/xolotl/bin/ds41_generate")
-        self.assertEqual(_arg(args, "-m"), "/models/deepseek/V41-XQ-EXL3-1214.gguf")
+        self.assertEqual(_arg(args, "-m"), "/models/deepseek/DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-XQ-EXL3-1214.gguf")
         self.assertIn("--kv-fp4", args)
         self.assertEqual(_arg(args, "--ctx"), "524288")
         self.assertEqual(_arg(args, "--arena-gib"), "80")
@@ -208,7 +208,7 @@ class DeepSeekTuneTests(TuneBase):
         self.assertIn("--engram", args)
         self.assertIn("--engram-hot", args)
         self.assertEqual(cfg["env"]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
-        self.assertEqual(cfg["env"]["STRATA_SERVE_DSPARK"], "/models/deepseek/V41-MTP-Vision-1214.Q2_K.gguf")
+        self.assertEqual(cfg["env"]["STRATA_SERVE_DSPARK"], "/models/deepseek/DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-MTP-Vision-1214.Q2_K.gguf")
         self.assertEqual(cfg["env"]["STRATA_REMOTE_HEAD"], "1")
         self.assertFalse(cfg["vision"]["gpu"])
         self.assertIn("context 512K", lines[0])

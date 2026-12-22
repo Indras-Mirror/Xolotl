@@ -93,8 +93,9 @@ class CatalogSchemaTests(unittest.TestCase):
         m = catalog.model_by_id("deepseek", self.cat)
         self.assertEqual(m["engine"], "ds41")
         v = catalog.default_variant(m)
-        self.assertIn("V41-XQ-EXL3-1214.gguf", v["files"])
-        self.assertIn("V41-XQ-EXL3-1214.exl3/experts.exl3", v["files"])
+        d = "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/"
+        self.assertIn(d + "V41-XQ-EXL3-1214.gguf", v["files"])
+        self.assertIn(d + "V41-XQ-EXL3-1214.exl3/experts.exl3", v["files"])
         self.assertGreaterEqual(v["needs"]["ram_gb"], 90)
         self.assertGreaterEqual(v["needs"]["vram_gb"], 20)
         self.assertIn("24+12", v["classes"])
