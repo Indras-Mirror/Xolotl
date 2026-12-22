@@ -111,6 +111,7 @@ struct PeerChain {
     volatile int32_t* lost = nullptr;
     int layer = 0;
     int live = 0;                               ///< 0: no waits and no stores (a warm-up launch loads the kernels)
+    const unsigned* behind = nullptr;           ///< a word of the main card read before the flag goes up: it pushes the rows ahead of it
 };
 /// Main card: stores ids [rows * k] and x [rows][width] into the peer and raises its flag for the layer.
 void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream);
@@ -122,6 +123,11 @@ void peer_take(const PeerChain& c, void* stream);
 /// Peer card: `bytes` of `out` (the grouped kernels' rows by pair) to `rows` on the main card (device `to`) through the copy
 /// engines (a kernel storing across the link is several times slower), then the main card's flag. `from`: this card.
 void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes, int to, int from, void* stream);
+/// Peer card: the rows of `out` a plan computed (moe_plan's start, n_groups and dst) stored into `rows` on the main card, those alone:
+/// over a narrow link (core::SharedVram) the other pairs' rows would take most of the time. `peer_done` then raises the flag.
+void peer_rows(const PeerChain& c, const float* out, const int32_t* start, const int32_t* n_groups, const int32_t* dst, int pairs,
+               float* rows, int width, void* stream);
+void peer_done(const PeerChain& c, void* stream);
 
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.

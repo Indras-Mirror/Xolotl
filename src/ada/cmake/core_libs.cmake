@@ -17,12 +17,33 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp src/core/shared_vram.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
 # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
 target_link_libraries(core PUBLIC model_file artifact platform warnings ${_gpu_runtime_target})
+# Xolotl Direct (Linux, opt-in): the user side of kernel/xolotl-direct; its RM calls are bound to one driver version, whose headers it needs
+if(XOLOTL_DIRECT)
+  if(NOT EXISTS "${XOLOTL_DIRECT_NVSRC}/src/common/sdk/nvidia/inc/nvos.h" OR NOT EXISTS "${XOLOTL_DIRECT_NVSRC}/version.mk")
+    message(FATAL_ERROR "XOLOTL_DIRECT needs -DXOLOTL_DIRECT_NVSRC=<open-gpu-kernel-modules checkout of your driver's version>; see docs/XOLOTL_DIRECT.md")
+  endif()
+  file(STRINGS "${XOLOTL_DIRECT_NVSRC}/version.mk" _xd_ver REGEX "^NVIDIA_VERSION = ")
+  string(REGEX REPLACE "^NVIDIA_VERSION = " "" _xd_ver "${_xd_ver}")
+  set(_xd_dir ${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/xolotl-direct/lib)
+  add_library(xolp2p STATIC ${_xd_dir}/xolp2p.cpp)
+  target_include_directories(xolp2p PUBLIC ${_xd_dir} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} PRIVATE ${XOLOTL_DIRECT_NVSRC}/src/common/sdk/nvidia/inc)
+  target_compile_definitions(xolp2p PRIVATE XOLP2P_NV_VERSION="${_xd_ver}")
+  target_link_libraries(xolp2p PUBLIC CUDA::cuda_driver)
+  target_link_libraries(core PRIVATE xolp2p)
+  target_compile_definitions(core PRIVATE XOLOTL_DIRECT=1)
+  # the self-tests, one step at a time: NVMe to VRAM, and card to card
+  add_executable(xolotl-direct-selftest EXCLUDE_FROM_ALL ${_xd_dir}/selftest_main.cpp)
+  add_executable(xolotl-card-selftest EXCLUDE_FROM_ALL ${_xd_dir}/cardtest_main.cpp)
+  target_link_libraries(xolotl-direct-selftest PRIVATE xolp2p)
+  target_link_libraries(xolotl-card-selftest PRIVATE xolp2p)
+  message(STATUS "Xolotl Direct: ON (driver ${_xd_ver})")
+endif()
 
 add_executable(xolotl-device src/program/device_main.cpp)
 target_link_libraries(xolotl-device PRIVATE core)
@@ -220,7 +241,7 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_plan.cpp
-  src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
+  src/core/expert_tier_ram.cpp src/core/drive_reads.cpp src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(XOLOTL_MODEL_QWEN4EXP)

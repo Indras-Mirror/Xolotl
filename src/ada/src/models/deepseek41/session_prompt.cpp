@@ -204,7 +204,7 @@ void Session::images_done() {
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
-            if (!t->reclaim(e)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            if (!t->reclaim(e, true)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow_start();
         }
     }
@@ -360,7 +360,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
-        if (!t->reclaim(e)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!t->reclaim(e, true)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow_start();
     }
     for (int c = 0; c < nc_; ++c) {
@@ -381,12 +381,14 @@ void Session::open_prompt_path(int n_tokens) {
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t || prefill_) return;
-    short_prompt_ = n_tokens <= prefillp::short_prompt(m_.prompt_dims());   // its workspaces fit beside the copies
+    const bool window = t->tail_in_use();   // the drive writes where experts lie now: they leave first
+    short_prompt_ = !window && n_tokens <= prefillp::short_prompt(m_.prompt_dims());   // its workspaces fit beside the copies
     if (short_prompt_) return;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
     }
+    if (window) lend_tiers(prefill_lend_bytes(n_tokens));
 }
 
 void Session::settle_tier() {
@@ -435,7 +437,7 @@ void Session::close_prompt_path(bool reset_prompt) {
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
         if (!tc) continue;
         tc->release_peer_reduce();
-        if (!tc->reclaim(e)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!tc->reclaim(e, true)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         tc->grow_start();
     }
     for (int c = 0; c < nc_; ++c) {

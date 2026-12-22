@@ -43,6 +43,9 @@ void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_
 /// dst[i] = fp16(x[i]) for i < total (round-to-nearest-even, bitwise identical to gather_f32_to_f16).
 void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream);
 
+/// Reads one word at `src` into `dst`: run by the card that wrote `src` on another card, the read pushes those writes ahead of it.
+void read_word(const void* src, uint32_t* dst, void* stream);
+
 /// dst[r][c] = x_f16[tok[r]][c] for r < rows, c < n (row-major FP16 gather).
 void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 

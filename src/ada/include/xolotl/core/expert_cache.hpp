@@ -152,6 +152,17 @@ public:
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
     /// tail can be lent to the elastic KV pools one granule at a time (`shrink`/`grow`, same rules as above).
     void set_elastic_tail(int64_t tail_bytes) { tail_req_ = tail_bytes > 0 ? tail_bytes : 0; }
+    /// **A TAIL SOMEBODY ELSE OWNS.**  With a `handle` (a physical allocation of `bytes`, vmm::create) set before
+    /// `open_sized` of a segmented arena, that allocation backs the arena's last segment: its owner has the memory to itself
+    /// while the tail is shrunk away, the slots there while it is grown.  Dropped by `close`; an arena it would fill has none.
+    /// `beyond`: bytes of the allocation past `bytes`, mapped with it (the driver maps an allocation whole) and never a slot's.
+    void set_shared_tail(unsigned long long handle, int64_t bytes, int64_t beyond = 0) {
+        tail_handle_ = handle;
+        tail_bytes_ = handle ? bytes : 0;
+        tail_beyond_ = handle ? beyond : 0;
+    }
+    /// Its bytes while the arena maps it (its owner must not touch them), else 0.
+    int64_t shared_tail_mapped() const { return tail_used_ && !segs_.empty() && segs_.back() != 0 ? tail_bytes_ : 0; }
     /// The bytes of the granule-sized tail (0 when there is none).
     int64_t elastic_bytes() const;
     /// The physical segments a segmented arena of `want` bytes is opened with (set_segment_bytes' `seg_bytes`,
@@ -258,6 +269,9 @@ private:
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
+    bool is_shared_tail(size_t seg) const { return tail_used_ && seg + 1 == layout_.off.size(); }
+    bool map_segment(size_t seg);
+    bool unmap_segment(size_t seg);
     uint8_t* base_ = nullptr;
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
     int64_t seg_req_ = 0;   // the segment size asked for (0: one cudaMalloc)
@@ -266,6 +280,9 @@ private:
     std::vector<unsigned long long> segs_;   // each segment's physical handle (0: unmapped)
     Segments layout_;   // the segments: each one's offset and size in the arena (the last may be shorter)
     int64_t tail_req_ = 0;   // the elastic tail asked for (0: none)
+    unsigned long long tail_handle_ = 0;   // the shared tail asked for (0: none)
+    int64_t tail_bytes_ = 0, tail_beyond_ = 0;
+    bool tail_used_ = false;   // the layout's last segment is it
     int64_t head_end_ = 0;   // where the granule-sized tail segments start
     int64_t mapped_segs_ = 0;   // segments [0, mapped_segs_) are backed
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident

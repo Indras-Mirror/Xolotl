@@ -3,7 +3,10 @@
 
 #include "xolotl/core/on_device.hpp"
 #include "xolotl/core/peer_experts.hpp"
+#include "xolotl/core/shared_vram.hpp"
 #include "xolotl/core/tier_policy.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
 #include "xolotl/kernels/expert_plan.hpp"
 #include "xolotl/kernels/iq_kernels.hpp"
 #include "xolotl/kernels/native_mmvq.hpp"
@@ -37,6 +40,9 @@ struct PeerDirect::Impl {
         uint8_t *exq = nullptr, *scr = nullptr;
         unsigned* arrive = nullptr;
         volatile int32_t* lost = nullptr;   // the mapped word, as this card sees it
+        bk::Exl3ExpertDesc* desc = nullptr;   // [n_moe][n_expert] of a pack with EXL3 experts
+        // cards without peer access: what the main card stores (go, ids, lat) lies in a piece of this card it reaches
+        std::unique_ptr<core::SharedVram> in;
         std::vector<void*> bufs;
         std::vector<int> layers;
         struct Exec {
@@ -58,6 +64,9 @@ struct PeerDirect::Impl {
     uint8_t* has = nullptr;
     int32_t* lost_h = nullptr;               // mapped host word
     volatile int32_t* lost = nullptr;        // as the main card sees it
+    std::unique_ptr<core::SharedVram> back;  // ... and what the second card stores here (done, rows) in one of the main card
+    bool mixed = false;                      // MXFP4 and EXL3 experts: a table each, tab [2][n_moe][n_expert]
+    std::vector<uint8_t> x3;                 // [n_moe][n_expert] an EXL3 expert
     std::vector<void*> bufs;
     uint8_t* h_has = nullptr;                // pinned staging of the tables
     unsigned long long* h_ptab = nullptr;
@@ -114,12 +123,18 @@ struct PeerDirect::Impl {
         return true;
     }
 
+    // `p` of a shared piece as the card that does not own it addresses it
+    template <class T>
+    static T* seen(const std::unique_ptr<core::SharedVram>& v, T* p, bool other) {
+        return v && other ? (T*) (v->other + ((uint8_t*) p - v->own)) : p;
+    }
+
     PeerLink link(int l) const {
         const Side& s = sides[(size_t) side_of(l)];
         PeerLink x;
-        x.go = s.go + (size_t) l * kPeerFlagStride;
-        x.ids = s.ids + (size_t) l * kPeerPairs;
-        x.lat = s.lat + (size_t) l * kPeerRows * LT;
+        x.go = seen(s.in, s.go, true) + (size_t) l * kPeerFlagStride;
+        x.ids = seen(s.in, s.ids, true) + (size_t) l * kPeerPairs;
+        x.lat = seen(s.in, s.lat, true) + (size_t) l * kPeerRows * LT;
         x.sent = sent + l;
         x.arrive = arrive;
         x.done = done + (size_t) l * kPeerFlagStride;
@@ -139,7 +154,8 @@ struct PeerDirect::Impl {
         PeerChain c;
         c.go = s.go + (size_t) l * kPeerFlagStride;
         c.last = s.last + l;
-        c.done = done + (size_t) l * kPeerFlagStride;
+        c.done = seen(back, done, true) + (size_t) l * kPeerFlagStride;
+        c.behind = back ? (const unsigned*) seen(back, rows, true) : nullptr;
         c.lost = s.lost;
         c.layer = l;
         c.live = live ? 1 : 0;
@@ -159,10 +175,28 @@ struct PeerDirect::Impl {
                 // the quantizer the host path's peer uses (its division is the IEEE one; native_quantize_q8_1's is fast-math, which
                 // rounds a few values of the row the other way): the rows are then bit for bit the host path's
                 bk::quantize_q8_1_rows(s.lat + (size_t) l * kPeerRows * LT, n, LT, s.exq, s.stream);
+                const Geometry& g = pack->geo;
+                const bk::NativeExpertLayout& L = pack->experts[(size_t) l].layout;
+                const int64_t groups = std::min(pairs, E), side_by_side = std::min<int64_t>(pairs, core::policy::peer_groups(n));
+                if (back) {
+                    float* const to = seen(back, rows, true);
+                    for (const bool exl3 : {false, true}) {
+                        if (exl3 && !mixed) break;
+                        const int32_t* const ids = s.ids + (size_t) l * kPeerPairs;
+                        bk::moe_plan(ids, n, k, E, s.tab + (exl3 ? (size_t) n_moe * E : 0) + (size_t) l * E, s.ptr, s.start, s.ng, s.dst, s.tok, s.stream);
+                        if (exl3)
+                            bk::exl3_gateless_grouped(LT, g.n_ff_exp, g.clamp, s.desc + (size_t) l * E, ids, s.ptr, s.start, s.ng, s.dst, s.tok, groups,
+                                                      pairs, s.lat + (size_t) l * kPeerRows * LT, s.scr, s.out, s.stream);
+                        else
+                            bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, groups, pairs, s.exq, s.scr, s.out, s.stream, side_by_side);
+                        peer_rows(c, s.out, s.start, s.ng, s.dst, pairs, to, LT, s.stream);
+                    }
+                    peer_done(c, s.stream);
+                    continue;
+                }
                 bk::moe_plan(s.ids + (size_t) l * kPeerPairs, n, k, E, s.tab + (size_t) l * E, s.ptr, s.start, s.ng, s.dst, s.tok,
                              s.stream);
-                bk::native_expert_grouped(pack->experts[(size_t) l].layout, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, s.exq, s.scr, s.out,
-                                          s.stream, std::min<int64_t>(pairs, core::policy::peer_groups(n)));
+                bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, groups, pairs, s.exq, s.scr, s.out, s.stream, side_by_side);
                 peer_return(c, s.out, rows, (size_t) pairs * LT * sizeof(float), main_dev, s.dev, s.stream);
             }
         } catch (const std::exception& e) {
@@ -315,7 +349,18 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Pack&
             !a || !b) {
             (void) cudaGetLastError();
             why = "cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev) + " cannot reach each other";
-            return nullptr;
+            if (p.sides.size() > 1) return nullptr;
+            // each card gets a piece of the other it only stores into
+            const size_t n = (size_t) p.n_moe, words = n * kPeerFlagStride * 8 + 4096;
+            std::string e;
+            s.in = core::share_vram(s.dev, p.main_dev, words + n * kPeerPairs * 4 + 4096 + n * kPeerRows * p.LT * 4 + 4096, e);
+            if (s.in) p.back = core::share_vram(p.main_dev, s.dev, words + (size_t) kPeerPairs * p.LT * 4 + 4096, e);
+            if (!s.in || !p.back) {
+                why += " (" + e + ")";
+                return nullptr;
+            }
+            why.clear();
+            continue;
         }
         const int ways[2][2] = {{p.main_dev, s.dev}, {s.dev, p.main_dev}};
         for (const auto& way : ways) {
@@ -330,12 +375,33 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Pack&
         }
     }
     const size_t tab_n = (size_t) p.n_moe * p.E;
+    for (int l = 0; l < p.n_moe; ++l) p.mixed = p.mixed || pack.experts[(size_t) l].mixed();
+    if (p.mixed && !p.back) {
+        why = "the pack has EXL3 experts";
+        return nullptr;
+    }
+    const size_t tabs = p.mixed ? 2 * tab_n : tab_n;
+    std::vector<bk::Exl3ExpertDesc> desc(p.mixed ? tab_n : 0);
+    p.x3.assign(tab_n, 0);
+    for (int l = 0; p.mixed && l < p.n_moe; ++l)
+        for (int e = 0; e < p.E; ++e) {
+            const auto& L = pack.experts[(size_t) l].at(e);
+            if (!bk::cpu::exl3_supported(L.gu_type)) continue;
+            p.x3[(size_t) l * p.E + e] = 1;
+            desc[(size_t) l * p.E + e] = bk::exl3_gateless_desc(L);
+        }
+    // buffers one after the other in a shared piece, each on a page of its own
+    const auto part = [](const std::unique_ptr<core::SharedVram>& v, size_t& at, size_t bytes) {
+        uint8_t* const q = v->own + at;
+        at = (at + bytes + 4095) / 4096 * 4096;
+        return at <= v->bytes ? q : nullptr;
+    };
     const size_t q8 = (size_t) kPeerRows * (size_t) (p.LT / 32) * 36;
     p.pack = &pack;
     // the main card's words and rows
     bool ok = cudaHostAlloc((void**) &p.lost_h, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
               cudaHostAlloc((void**) &p.h_has, tab_n, cudaHostAllocDefault) == cudaSuccess &&
-              cudaHostAlloc((void**) &p.h_ptab, tab_n * 8, cudaHostAllocDefault) == cudaSuccess;
+              cudaHostAlloc((void**) &p.h_ptab, tabs * 8, cudaHostAllocDefault) == cudaSuccess;
     if (!ok) {
         (void) cudaGetLastError();
         why = "no pinned room for the tables";
@@ -343,11 +409,18 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Pack&
     }
     *p.lost_h = 0;
     std::memset(p.h_has, 0, tab_n);
-    std::memset(p.h_ptab, 0, tab_n * 8);
+    std::memset(p.h_ptab, 0, tabs * 8);
     p.cur_has.assign(tab_n, 0);
     p.cur_ptab.assign(tab_n, 0);
-    ok = p.take(p.bufs, p.done, (size_t) p.n_moe * kPeerFlagStride, why) && p.take(p.bufs, p.sent, (size_t) p.n_moe, why) &&
-         p.take(p.bufs, p.arrive, 1, why) && p.take(p.bufs, p.rows, (size_t) kPeerPairs * p.LT, why) && p.take(p.bufs, p.has, tab_n, why);
+    if (p.back) {
+        size_t at = 0;
+        p.done = (unsigned long long*) part(p.back, at, (size_t) p.n_moe * kPeerFlagStride * 8);
+        p.rows = (float*) part(p.back, at, (size_t) kPeerPairs * p.LT * 4);
+        ok = p.done && p.rows;
+    } else {
+        ok = p.take(p.bufs, p.done, (size_t) p.n_moe * kPeerFlagStride, why) && p.take(p.bufs, p.rows, (size_t) kPeerPairs * p.LT, why);
+    }
+    ok = ok && p.take(p.bufs, p.sent, (size_t) p.n_moe, why) && p.take(p.bufs, p.arrive, 1, why) && p.take(p.bufs, p.has, tab_n, why);
     if (!ok) return nullptr;
     if (cudaMemset(p.done, 0, (size_t) p.n_moe * kPeerFlagStride * 8) != cudaSuccess || cudaMemset(p.sent, 0, (size_t) p.n_moe * 8) != cudaSuccess ||
         cudaMemset(p.arrive, 0, 4) != cudaSuccess || cudaMemset(p.rows, 0, (size_t) kPeerPairs * p.LT * 4) != cudaSuccess ||
@@ -360,15 +433,29 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Pack&
     for (Impl::Side& s : p.sides) {
         core::OnDevice on(s.dev);
         const size_t pairs = kPeerPairs;
-        ok = p.take(s.bufs, s.go, (size_t) p.n_moe * kPeerFlagStride, why) && p.take(s.bufs, s.last, (size_t) p.n_moe, why) &&
-             p.take(s.bufs, s.tab, tab_n, why) && p.take(s.bufs, s.ptr, pairs, why) && p.take(s.bufs, s.ids, (size_t) p.n_moe * pairs, why) &&
+        if (s.in) {
+            size_t at = 0;
+            s.go = (unsigned long long*) part(s.in, at, (size_t) p.n_moe * kPeerFlagStride * 8);
+            s.ids = (int32_t*) part(s.in, at, (size_t) p.n_moe * pairs * 4);
+            s.lat = (float*) part(s.in, at, (size_t) p.n_moe * kPeerRows * p.LT * 4);
+            ok = s.go && s.ids && s.lat;
+        } else {
+            ok = p.take(s.bufs, s.go, (size_t) p.n_moe * kPeerFlagStride, why) && p.take(s.bufs, s.ids, (size_t) p.n_moe * pairs, why) &&
+                 p.take(s.bufs, s.lat, (size_t) p.n_moe * kPeerRows * p.LT, why);
+        }
+        if (ok && p.mixed)
+            ok = p.take(s.bufs, s.desc, tab_n, why) && cudaMemcpy(s.desc, desc.data(), tab_n * sizeof(desc[0]), cudaMemcpyHostToDevice) == cudaSuccess;
+        const size_t scr = std::max<size_t>(bk::native_expert_scratch_bytes((int64_t) kPeerRows * p.k, g.n_ff_exp),
+                                            p.mixed ? bk::exl3_gateless_scratch_bytes((int64_t) kPeerRows * p.k, p.LT, g.n_ff_exp) : 0);
+        ok = ok && p.take(s.bufs, s.last, (size_t) p.n_moe, why) &&
+             p.take(s.bufs, s.tab, tabs, why) && p.take(s.bufs, s.ptr, pairs, why) &&
              p.take(s.bufs, s.start, pairs + 2, why) && p.take(s.bufs, s.ng, 4, why) && p.take(s.bufs, s.dst, pairs, why) &&
-             p.take(s.bufs, s.tok, pairs, why) && p.take(s.bufs, s.lat, (size_t) p.n_moe * kPeerRows * p.LT, why) &&
+             p.take(s.bufs, s.tok, pairs, why) &&
              p.take(s.bufs, s.out, pairs * p.LT, why) && p.take(s.bufs, s.exq, q8 + 256, why) &&
-             p.take(s.bufs, s.scr, bk::native_expert_scratch_bytes((int64_t) kPeerRows * p.k, g.n_ff_exp) + 256, why) && p.take(s.bufs, s.arrive, 1, why);
+             p.take(s.bufs, s.scr, scr + 256, why) && p.take(s.bufs, s.arrive, 1, why);
         if (!ok) return nullptr;
         if (cudaMemset(s.go, 0, (size_t) p.n_moe * kPeerFlagStride * 8) != cudaSuccess || cudaMemset(s.last, 0, (size_t) p.n_moe * 8) != cudaSuccess ||
-            cudaMemset(s.tab, 0, tab_n * 8) != cudaSuccess || cudaMemset(s.ids, 0xff, (size_t) p.n_moe * pairs * 4) != cudaSuccess ||
+            cudaMemset(s.tab, 0, tabs * 8) != cudaSuccess || cudaMemset(s.ids, 0xff, (size_t) p.n_moe * pairs * 4) != cudaSuccess ||
             cudaMemset(s.lat, 0, (size_t) p.n_moe * kPeerRows * p.LT * 4) != cudaSuccess || cudaMemset(s.arrive, 0, 4) != cudaSuccess ||
             cudaMemset(s.ng, 0, 4) != cudaSuccess || cudaMemset(s.exq, 0, q8) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &s.lost, p.lost_h, 0) != cudaSuccess ||
@@ -441,11 +528,15 @@ bool PeerDirect::push(cudaStream_t main, bool sync, std::string& err) {
     }
     std::memcpy(p.h_has, p.cur_has.data(), n);
     std::memcpy(p.h_ptab, p.cur_ptab.data(), n * 8);
+    for (size_t i = 0; p.mixed && i < n; ++i) {   // the first table the MXFP4 experts', the second the EXL3 ones'
+        p.h_ptab[n + i] = p.x3[i] ? p.cur_ptab[i] : 0;
+        if (p.x3[i]) p.h_ptab[i] = 0;
+    }
     cudaError_t ce = cudaMemcpyAsync(p.has, p.h_has, n, cudaMemcpyHostToDevice, main);
     for (Impl::Side& s : p.sides) {
         if (ce != cudaSuccess) break;
         core::OnDevice on(s.dev);
-        ce = cudaMemcpyAsync(s.tab, p.h_ptab, n * 8, cudaMemcpyHostToDevice, s.stream);
+        ce = cudaMemcpyAsync(s.tab, p.h_ptab, (p.mixed ? 2 * n : n) * 8, cudaMemcpyHostToDevice, s.stream);
     }
     if (ce == cudaSuccess && sync) {
         ce = cudaStreamSynchronize(main);

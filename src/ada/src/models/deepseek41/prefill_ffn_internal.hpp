@@ -40,6 +40,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <cstdio>
 #include <cstring>
@@ -276,6 +277,8 @@ private:
     FileAhead file_ahead_;                   // routed_stq's reads of the experts only the file has (one card's layers)
     std::deque<std::pair<cudaEvent_t, int64_t>> file_out_;   // copies out of its ring in flight: event, blob
     void file_release(bool wait_oldest);
+    bool file_blob(size_t i, const size_t& asked_to, int64_t id, const std::function<void()>& feed, const uint8_t*& read, std::string& err);
+    bool file_used(int64_t id, cudaStream_t stream, std::string& err);
     struct StqTimes {   // ms the host waited in a chunk's layers, and the file experts' bytes
         double ids = 0, room = 0, read = 0, join = 0, host = 0;
         uint64_t asked = 0, hit = 0, missed = 0;

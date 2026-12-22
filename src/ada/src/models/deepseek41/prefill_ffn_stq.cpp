@@ -214,7 +214,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     const auto in_file = [](const ActiveExp& a) { return !a.src.dev && !a.src.pinned && !a.src.peer; };
     const size_t file_at = (size_t) (std::stable_partition(other.begin(), other.end(), [&](const ActiveExp& a) { return !in_file(a); }) - other.begin());
     PromptHost& host = m_.prompt_host();
-    const bool file_reads = tier_ && m_.cards() == 1 && host.ring != nullptr;
+    // the drive writes the file's experts into the card itself, unless the tier's experts lie there
+    const FileWindow* const fw = tier_ && tier_->tail_in_use() ? nullptr : m_.file_window();
+    const bool file_reads = tier_ && m_.cards() == 1 && (fw || host.ring != nullptr);
     const auto blob_id = [&](int layer, int e) { return (int64_t) layer * NE + e; };
     const auto ask_file = [&](int layer, int e, bool asked) {
         const ExpertLayer& l = m_.pack().experts[(size_t) layer];
@@ -240,8 +242,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     };
     if (file_reads) {
         host.file_use.resize(m_.pack().experts.size() * (size_t) NE);
-        if (!file_ahead_.is_open())
-            file_ahead_.open(m_.pack().experts_range.path, m_.experts_fd(), host.ring, (uint64_t) host.ring_pieces * host.slot);
+        if (!file_ahead_.is_open()) {
+            if (fw) file_ahead_.open(m_.pack().experts_range.path, m_.experts_fd(), fw->dma, fw->bytes, fw->read);
+            else file_ahead_.open(m_.pack().experts_range.path, m_.experts_fd(), host.ring, (uint64_t) host.ring_pieces * host.slot);
+        }
         if (il == tier_lo_) {   // a chunk that failed may have left some behind
             while (!file_out_.empty()) file_release(true);
             file_ahead_.clear();
@@ -452,9 +456,20 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         const core::ExpertTier::Source& src = ae.src;
         const void* blob_dev = nullptr;
         Stage* staged = nullptr;
+        int64_t in_window = -1;   // the blob whose place in the window the kernels below read
+        if (fw && file_reads && !src.dev && !src.pinned && !src.peer) {
+            const uint8_t* read = nullptr;
+            if (!file_blob(i, file_end, blob_id(il, e), feed, read, err)) return false;
+            if (read && fw->flush()) {
+                blob_dev = fw->dev + (read - fw->dma);
+                in_window = blob_id(il, e);
+            } else {
+                file_ahead_.release(blob_id(il, e));   // the read failed: through RAM
+            }
+        }
         if (src.dev) {
             blob_dev = src.dev;
-        } else {
+        } else if (in_window < 0) {
             Stage& B = stage_[stq_stage_seq_++ & 1];
             staged = &B;
             cudaStreamWaitEvent(copy_, B.done, 0);
@@ -469,40 +484,16 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
                     return false;
                 }
-            } else if (file_reads) {
-                double t0 = now_ms();
-                while (i >= file_end) {   // the ring is full of blobs whose copies still run
-                    if (file_out_.empty()) {
-                        err = "deepseek41: an STQ expert blob does not fit the read ring";
-                        return false;
-                    }
-                    file_release(true);
-                    feed();
-                }
-                stq_times_.room += now_ms() - t0;
-                t0 = now_ms();
+            } else if (file_reads && !fw) {
                 const int64_t id = blob_id(il, e);
-                const uint8_t* const read = file_ahead_.wait(id);
-                stq_times_.read += now_ms() - t0;
+                const uint8_t* read = nullptr;
+                if (!file_blob(i, file_end, id, feed, read, err)) return false;
                 if (read == nullptr) {
                     err = "deepseek41: short read of an STQ expert blob";
                     return false;
                 }
                 cudaMemcpyAsync(B.blobs, read, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
-                cudaEvent_t ev = nullptr;
-                if (pf_events_.empty()) {
-                    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-                        err = "deepseek41: cannot create an event for the read ring";
-                        cudaStreamSynchronize(copy_);
-                        return false;
-                    }
-                } else {
-                    ev = pf_events_.back();
-                    pf_events_.pop_back();
-                }
-                cudaEventRecord(ev, copy_);
-                file_out_.push_back({ev, id});
-                file_release(false);
+                if (!file_used(id, copy_, err)) return false;
                 feed();
             } else {
                 cudaEventSynchronize(B.copied);
@@ -531,6 +522,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
                                          stq_fused_scr_, rows_, st, 1, limit);
             if (staged) cudaEventRecord(staged->done, st);
+            if (in_window >= 0) {
+                if (!file_used(in_window, st, err)) return false;
+                feed();
+            }
             continue;
         }
         const int d = (int) (stq_dq_seq_++ & 1);
@@ -540,6 +535,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         expert_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
         cudaEventRecord(dq_done_[d], dq_st_);
         if (staged) cudaEventRecord(staged->done, dq_st_);
+        if (in_window >= 0) {
+            if (!file_used(in_window, dq_st_, err)) return false;
+            feed();
+        }
 
         cudaStreamWaitEvent(st, dq_done_[d], 0);
         const int64_t chunk_rows = std::min<int64_t>(kStqChunkRows, max_rows_);
@@ -587,6 +586,42 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                           t.room, t.read, t.join, t.own, t.pulled, t.given, (double) t.asked / (1 << 30), (double) t.hit / (1 << 30), (double) t.missed / (1 << 30));
         stq_times_ = StqTimes{};
     }
+    return true;
+}
+
+// The bytes of the layer's `i`th expert `id` in the read ring once they are read (null: the read failed), asking for more as room comes.
+bool PrefillFfnImpl::file_blob(size_t i, const size_t& asked_to, int64_t id, const std::function<void()>& feed, const uint8_t*& read,
+                               std::string& err) {
+    double t0 = now_ms();
+    while (i >= asked_to) {   // the ring is full of blobs that are still in use
+        if (file_out_.empty()) {
+            err = "deepseek41: an STQ expert blob does not fit the read ring";
+            return false;
+        }
+        file_release(true);
+        feed();
+    }
+    stq_times_.room += now_ms() - t0;
+    t0 = now_ms();
+    read = file_ahead_.wait(id);
+    stq_times_.read += now_ms() - t0;
+    return true;
+}
+
+// Blob `id` leaves the read ring once what `stream` has queued so far is done.
+bool PrefillFfnImpl::file_used(int64_t id, cudaStream_t stream, std::string& err) {
+    cudaEvent_t ev = nullptr;
+    if (!pf_events_.empty()) {
+        ev = pf_events_.back();
+        pf_events_.pop_back();
+    } else if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        err = "deepseek41: cannot create an event for the read ring";
+        cudaStreamSynchronize(stream);
+        return false;
+    }
+    cudaEventRecord(ev, stream);
+    file_out_.push_back({ev, id});
+    file_release(false);
     return true;
 }
 

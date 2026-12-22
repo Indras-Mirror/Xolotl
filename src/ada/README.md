@@ -23,23 +23,32 @@ x4), 22 Dec 2026, one run each, 300 tokens generated:
 
 ## Speed (DeepSeek V4.1 Flash 1214)
 
-552B parameters, our XQ-EXL3 mix (127 GiB of experts), 512K context, FP8 caches, DSpark drafts, ablation and vision on, `--route-prior 0.5`. The same PC,
-110 GB of usable RAM, pack on a PCIe 4.0 NVMe drive, RTX 4090 + RTX 3060, 22 Dec 2026, one run each, 300 tokens generated:
+552B parameters, our XQ-EXL3 mix (127 GiB of experts), 512K context, FP8 caches, DSpark drafts, ablation and vision on, `--route-prior 0.7` and
+[Xolotl Direct](../../docs/XOLOTL_DIRECT.md) on (`XOLOTL_NVME_DIRECT=512 XOLOTL_NVME_DECODE=96`, card to card). The same PC, 110 GB of usable RAM, pack on a PCIe
+4.0 NVMe drive, RTX 4090 + RTX 3060, 22 Dec 2026, mean of two runs, 300 tokens generated:
 
 | Prompt | Prompt / decode | Next turn (~150 to 220 new tokens) | Xolotl's previous engine |
 | ---: | ---: | ---: | ---: |
-| 7.3K, first request | 586 / 30.8 tok/s | 4.2 s | 248 / 15.2 tok/s, 4.5 s |
-| 19.7K | 925 / 37 tok/s | 3.8 s | 728 / 27.2 tok/s, 4.4 s |
+| 7.3K, first request | 806 / 29.9 tok/s | 2.6 s | 248 / 15.2 tok/s, 4.5 s |
+| 19.7K | 1,226 / 37.4 tok/s | 2.4 s | 728 / 27.2 tok/s, 4.4 s |
 
-`--route-prior` makes the router prefer experts a card already holds. It is faster and changes the output a little. Against DeepSeek's own API on
-15 prompts (teacher-forced continuations); decode speeds in this table are with vision off. Our previous engine ran with the 1.0 setting:
+One reply of 300 tokens moves by several tok/s with what it is about; the two runs of the rows above gave 29.1 to 30.7 and 37.0 to 37.8 tok/s.
 
-| `--route-prior` | Same top token | KL (API top 20) | Decode at 19.7K |
-| ---: | ---: | ---: | ---: |
-| off | 92.6 % | 0.126 | 16 tok/s |
-| 0.3 | 92.3 % | 0.150 | 29 tok/s |
-| **0.5** | 91.1 % | 0.191 | 35 tok/s |
-| 1.0 | 85.4 % | 0.425 | 47 tok/s |
+Without NVMe direct (it needs kernel modules and is off by default) the same engine reads the 19.7K prompt at about 1,110 tok/s and writes about as fast.
+
+`--route-prior` makes the router prefer experts a card already holds. It is faster and moves the output away from the original model as it goes up. Against
+DeepSeek's own API on 15 prompts (teacher-forced continuations, mean of the prompts). Speeds: four 300-token replies after a 9K text, and 60-token replies in a
+ten-turn chat, one run each. Our previous engine ran with the 1.0 setting:
+
+| `--route-prior` | Same top token | KL (API top 20) | Long replies | Short replies in a chat |
+| ---: | ---: | ---: | ---: | ---: |
+| off | 92.6 % | 0.126 | 15 tok/s | |
+| 0.3 | 92.3 % | 0.150 | | |
+| 0.5 | 91.1 % | 0.191 | 26 tok/s | 55 tok/s |
+| **0.7** | 90.1 % | 0.272 | 30 tok/s | 63 tok/s |
+| 1.0 | 85.4 % | 0.425 | 37 tok/s | 90 tok/s |
+
+0.7 is what our own launcher uses. `--route-prior` is off unless you give it.
 
 The experts that fit neither in VRAM nor in RAM are read from the drive while it runs, so keep the pack on NVMe.
 
@@ -52,6 +61,10 @@ cmake -S src/ada -B build-ada -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_A
 cmake --build build-ada              # src/ada/bin/xolotl-ada, and src/ada/.venv for the server
 ```
 
+Optional, Linux only: `-DXOLOTL_DIRECT=ON -DXOLOTL_DIRECT_NVSRC=<open-gpu-kernel-modules of your driver version>` lets the NVMe drive write experts straight into
+VRAM. Needs the kernel modules in `kernel/xolotl-direct`; steps, numbers and safety: [docs/XOLOTL_DIRECT.md](../../docs/XOLOTL_DIRECT.md). Card to card needs the
+modules only, not this build option.
+
 or `cmake --build build --target xolotl-ada` in a Xolotl build folder, which runs the same two steps. Leave `-DPEER_AMPERE=ON` out without
 an RTX 30 card.
 
@@ -63,6 +76,7 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 
 - `--gpu 0,1 --gpu-mode peer`: a second card holds experts. Where RAM has room, prompts read those experts from a RAM copy instead of
   over the second card's link.
+- `--route-prior X` (DeepSeek): see the table above. `XOLOTL_NVME_DIRECT=512 XOLOTL_NVME_DECODE=96` (DeepSeek) and `XOLOTL_CARD_LINK`: [Xolotl Direct](../../docs/XOLOTL_DIRECT.md).
 - `--ablate FILE[:SCALE]`: an ablation sidecar (ABLQ, ABL2 or ABL3), applied while the engine runs.
 - `--spec N`: rows a decode window may hold with the MTP drafter (default 4, 1 for no drafts).
 - APIs: OpenAI chat completions and responses, Anthropic messages. More: [Nano](docs/models/mistral5.md), [DeepSeek](docs/models/deepseek41.md),

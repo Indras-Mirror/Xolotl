@@ -279,6 +279,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     for (int32_t s : order)
         slot_bytes.push_back((int64_t) (any_tiered ? base_cap_[(size_t) s] : s_.layers[(size_t) layer_of[(size_t) s]].blob_bytes));
     cache_.set_segment_bytes(seg ? (int64_t) s_.lend_segment : 0);
+    cache_.set_shared_tail(seg ? s_.lend_tail : 0, (int64_t) s_.lend_tail_bytes, (int64_t) s_.lend_tail_beyond);
     if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) {
         phys_.clear();
         base_cap_.clear();
@@ -467,15 +468,16 @@ bool ExpertTier::lend(uint64_t bytes) {
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
-    if (free_b >= bytes + free_floor_) return true;
-    const uint64_t miss = bytes + free_floor_ - free_b;
+    const int64_t tail = cache_.shared_tail_mapped();   // its owner's while a prompt reads, and no free memory of the card
+    if (free_b >= bytes + free_floor_ && tail == 0) return true;
+    const uint64_t miss = bytes + free_floor_ > free_b ? bytes + free_floor_ - free_b : 0;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
     const int64_t mapped = cache_.mapped_bytes();
-    int64_t keep_b = mapped;
+    int64_t keep_b = mapped - tail;
     if (miss > beside) {   // whole segments of the arena's tail
         const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
-        if (more >= mapped || seg <= 0) return false;
-        keep_b = (mapped - more) / seg * seg;
+        if (more >= keep_b || seg <= 0) return false;
+        keep_b = (keep_b - more) / seg * seg;
     }
     std::vector<int64_t> keep((size_t) n_layers_);
     const int64_t kept_slots = cache_.slots_within(keep_b);
@@ -522,7 +524,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
             err = s_.name + ": cannot query the free device memory: " + why;
             return false;
         }
-        const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
+        const int64_t mapped = cache_.mapped_bytes(), lent = std::max<int64_t>(cache_.full_bytes() - mapped - (int64_t) tail_room(), 0);
         const bool all = free_b >= free_floor_ + (uint64_t) lent;
         const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
         const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
@@ -534,6 +536,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
                               (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                               ok ? "" : ": ", e.c_str());
         if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        open_fetch_scratch(/*after_reclaim=*/true);
         return true;
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
@@ -542,7 +545,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         std::string why;
         if (core::device_memory(-1, free_b, total_b, why)) {
             const uint64_t scratch_b = (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_;
-            const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes() + scratch_b;
+            const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes() + scratch_b + tail_room();
             const int64_t could = tiered_copies
                 ? fit_tiered_slots(avail, reclaim_room, free_floor_, planned_per_layer_)
                 : core::policy::reclaim_slots(avail, reclaim_room, free_floor_, one_each_, planned_per_layer_);
@@ -561,7 +564,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         return false;
     }
     const int64_t n = tiered_copies
-        ? fit_tiered_slots(free_b, reclaim_room, free_floor_, want)
+        ? fit_tiered_slots(free_b + tail_room(), reclaim_room, free_floor_, want)
         : core::policy::reclaim_slots(free_b, reclaim_room, free_floor_, one_each_, want);
     if (n < 1) {
         if (no_room) *no_room = true;
@@ -622,7 +625,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     }
     if (lent_per_layer_ > 0) {
         const int64_t n = (homes_.main == 0 && any_per_expert())
-            ? fit_tiered_slots(free_b, reserve_, free_floor_, lent_per_layer_)
+            ? fit_tiered_slots(free_b + tail_room(), reserve_, free_floor_, lent_per_layer_)
             : core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
         if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
         if (n >= 1) planned_per_layer_ = n;
@@ -700,14 +703,22 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     if (!await_reads(err)) return false;
     const size_t base = (size_t) layer * n_expert_;
     blobs_.clear();
+    drive_n_ = 0;
+    if (!drive_.ok(err)) return false;
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
+        drive_at_[i] = nullptr;
         const int e = ids[i];
         if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) {
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
         const uint64_t need = blob_bytes_at(layer, e);
+        if (drive_.is_open() && !core::policy::repeat_miss(last_miss_[base + e], token_, core::policy::kPromoteWindow) &&
+            (drive_at_[i] = drive_.take(blob_off_at(layer, e), need)) != nullptr) {
+            ++drive_n_;
+            continue;
+        }
         const int v = place_cap_.empty() ? core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k)
                                          : core::policy::pick_victim_sized(&ram_idx_[base], &stamp_[base], &place_cap_[(size_t) layer * (cover_ + 1)], need,
                                                                            n_expert_, ids, k);
@@ -717,6 +728,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         blobs_.push_back({blob_off_at(layer, e), need, ram_place(layer, ram_idx_[base + e])});
         reading[i] = true;
     }
+    if (drive_n_) drive_.start();
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
     reads_.start(blobs_);
@@ -739,6 +751,7 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     }
     if (ext_per_layer_ == 0 && ext_n_ > 0)
         closed += any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
+    closed -= std::min(closed, tail_room());
     if (closed == 0) return 0;
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
 }
@@ -761,6 +774,9 @@ void ExpertTier::report(const char* tag) const {
     if (reads_.is_open())
         xolotl::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (drive_.is_open())
+        xolotl::log::info(s_.area.c_str(), "TIER %s: %lld experts (%.1f GiB) written by the drive into the main card", tag,
+                          (long long) drive_.experts(), drive_.gib());
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && xolotl::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

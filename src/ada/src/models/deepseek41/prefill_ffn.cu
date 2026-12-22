@@ -46,6 +46,8 @@ __global__ void k_wsum_tokens(const float* rows, const int32_t* map, const float
     out[t * n + i] = s;
 }
 
+__global__ void k_read_word(const volatile uint32_t* src, uint32_t* dst) { *dst = *src; }
+
 __global__ void k_gather_f32_to_f16(const float* __restrict__ x, const int32_t* __restrict__ tok,
                                     uint16_t* __restrict__ dst, int64_t total, int n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -127,6 +129,10 @@ void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream)
     } else {
         k_cast_f32_to_f16<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dst, total);
     }
+}
+
+void read_word(const void* src, uint32_t* dst, void* stream) {
+    k_read_word<<<1, 1, 0, (cudaStream_t) stream>>>((const volatile uint32_t*) src, dst);
 }
 
 void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {

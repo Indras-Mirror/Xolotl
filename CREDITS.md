@@ -67,7 +67,9 @@
 - **[Pybsama](https://github.com/Pybsama)**: serving edge cases, each with regression tests: fenced JSON with embedded
   triple backticks in structured output (#167), Hy4-flash tool calls (#168), and the MCP client's SSE end-of-stream,
   `"error": null` replies, tool-name collisions, image-attached markers and config validation (#169); the Responses
-  API's JSON-mode ordering after tool calls, unstreamed tool arguments, reasoning replay and input validation (#196)
+  API's JSON-mode ordering after tool calls, unstreamed tool arguments, reasoning replay and input validation (#196);
+  Xolotl-Ada's explicit reasoning effort (#227) and its DeepSeek converter's check count (#228); the macOS / Metal build,
+  linking again with the shared host (#229)
 - **[ServeurpersoCom](https://github.com/ServeurpersoCom)**: llama.cpp's modern Hy4 flash memory type
   ([#32960](https://github.com/ggml-org/llama.cpp/pull/32960), MERGED) and the short-row `soft_max` / `sum_rows`
   kernels ([#33187](https://github.com/ggml-org/llama.cpp/pull/33187)): one thread per row below 8 columns, which the

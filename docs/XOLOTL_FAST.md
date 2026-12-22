@@ -82,3 +82,22 @@ The same tasks solved and missed in both modes (04 is missed sometimes in each; 
 On Windows both names work too (`set XOLOTL_SHADOW=C:\fast\V4.fast.x41s.g10d42;C:\fast\V4.fast.x41s`); a `.list`
 written by `--build-shadow` uses the platform's separator. A Windows `.list` built before 24 Nov 2026 is `:`-joined:
 replace the `:` between files with `;` (a one-file list works either way).
+
+## 1214 on Xolotl-Ada
+
+The shadow above belongs to the V4 GGUF and its engine. DeepSeek-V4.1-Flash-1214 on [Xolotl-Ada](../src/ada/README.md) has a fast mode without a second copy:
+`--route-prior 1.0`. The router then prefers experts that a card already holds, so fewer of them come from RAM and the drive.
+
+RTX 4090 + RTX 3060, 512K context, 22 Dec 2026, one run each (long: four 300-token replies after a 9K text; short: 60-token replies in a ten-turn chat);
+accuracy against DeepSeek's API on 15 prompts:
+
+| `--route-prior` | Same top token | KL (API top 20) | Long replies | Short replies in a chat |
+| ---: | ---: | ---: | ---: | ---: |
+| off | 92.6 % | 0.126 | 15 tok/s | |
+| 0.3 | 92.3 % | 0.150 | | |
+| 0.5 | 91.1 % | 0.191 | 26 tok/s | 55 tok/s |
+| **0.7** | 90.1 % | 0.272 | 30 tok/s | 63 tok/s |
+| 1.0 | 85.4 % | 0.425 | 37 tok/s | 90 tok/s |
+
+The V4 shadow costs under a point of agreement, this one about five points against 0.7 and seven against the model's own routing: use 1.0 for drafts, chat and long
+agent runs, 0.5 or less when every token counts. The 1214's Gauntlet score of 4.50 (the API's own score) was measured at 1.0 on our previous engine, not yet on Xolotl-Ada.

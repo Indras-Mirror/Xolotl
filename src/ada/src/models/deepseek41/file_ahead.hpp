@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,7 +29,10 @@ public:
     static constexpr int kReaders = 8;
 
     /// `ring` (pinned, `ring_bytes`) stays the caller's; `fd` reads through the file cache when the direct open or a read fails.
-    void open(const std::string& path, int fd, uint8_t* ring, uint64_t ring_bytes) {
+    /// With `direct` the ring is memory the CPU must not touch (FileWindow) and only it fills the ring: a read that fails stays failed.
+    void open(const std::string& path, int fd, uint8_t* ring, uint64_t ring_bytes,
+              std::function<bool(uint64_t off, uint64_t len, uint8_t* page)> direct = nullptr) {
+        reader_ = std::move(direct);
         fd_ = fd;
         const uint64_t lead = (kPage - (uint64_t) (uintptr_t) ring % kPage) % kPage;
         ring_ = ring + lead;
@@ -137,6 +141,7 @@ private:
     }
     bool read(uint64_t off, uint64_t bytes, uint8_t* page) const {
         const uint64_t skip = off % kPage;
+        if (reader_) return reader_(off - skip, (skip + bytes + kPage - 1) / kPage * kPage, page);
 #if defined(__linux__)
         if (direct_ >= 0) {
             const uint64_t len = (skip + bytes + kPage - 1) / kPage * kPage;
@@ -171,6 +176,7 @@ private:
         }
     }
 
+    std::function<bool(uint64_t, uint64_t, uint8_t*)> reader_;
     int fd_ = -1, direct_ = -1;
     uint8_t* ring_ = nullptr;
     uint64_t room_ = 0, head_ = 0;

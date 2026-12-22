@@ -37,6 +37,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <numeric>
+
 namespace xolotl::models::deepseek41 {
 
 namespace {
@@ -316,6 +318,13 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
     s.lend_segment = 128ull << 20;
+    s.least_homes = g.n_used;
+    if (file_window_ && card == 0) {   // experts lie in the drive's window while no prompt reads
+        s.lend_tail = file_window_->handle;
+        s.lend_tail_bytes = file_window_->bytes;
+        s.lend_tail_beyond = file_window_->decode_bytes;
+        if (const FileWindow& w = *file_window_; w.decode_bytes) s.drive = {w.dma + w.bytes, w.dev + w.bytes, w.decode_bytes, w.read, w.flush};
+    }
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);
     // Non-evicting flat byte-packed PCIe fetch scratch (~80 MiB/bank, 2 double-buffered banks allocated in attach()
@@ -347,7 +356,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         max_stq_blob = std::max(max_stq_blob, tl.blob_bytes);
         for (uint64_t b : tl.expert_bytes) max_stq_blob = std::max(max_stq_blob, b);
     }
-    if (has_stq_layer) s.ring_pieces = prefillp::kStqRingPieces;
+    if (has_stq_layer) s.ring_pieces = file_window_ ? 0 : prefillp::kStqRingPieces;
     if (has_stq_layer && s.share_max_tokens > 0) {
         StqPeerPrefill::Dims sp;
         sp.n_embd = g.n_embd;
@@ -805,6 +814,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     if (!req.ablate_file.empty() && !load_ablation(req.ablate_file, err)) return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
+    // before anything is sized from the free memory
+    bool stq = !pack_.experts.empty();
+    for (const ExpertLayer& e : pack_.experts) stq = stq && (kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type));
+    uint64_t unit = 0;   // the kernels read an expert where it lies in the file: on what boundary that is
+    for (const ExpertLayer& e : pack_.experts)
+        for (int i = 0; i < g.n_expert; ++i) unit = std::gcd(unit, pack_.experts_range.offset + e.blob_offset(i));
+    constexpr uint64_t kKernelAlign = 16;   // the widest load of the EXL3 kernels
+    if (stq && unit % kKernelAlign == 0 && cards() == 1) file_window_ = open_file_window(card_device(0), pack_.experts_range.path, pack_.experts_range.offset);
+    if (gpus_.mode == program::GpuMode::Peer && !gpus_.peers().empty()) {
+        if (stq) card_window_ = open_card_window(card_device(0), gpus_.peers().front());
+    }
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
     // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of

@@ -17,6 +17,7 @@
 #include "xolotl/models/deepseek41/attn_index.hpp"
 #include "xolotl/models/deepseek41/vision.hpp"
 #include "xolotl/vision/mmproj.hpp"
+#include "models/deepseek41/card_window.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
@@ -208,6 +209,10 @@ public:
     int tier_layers(int card = 0) const { return tier_n_[(size_t) card]; }
     /// The prompt path's and the images' host buffers, allocated before the RAM tier is sized.
     PromptHost& prompt_host() const { return prompt_host_; }
+    /// The VRAM the NVMe drive writes experts into, or null.
+    const FileWindow* file_window() const { return file_window_.get(); }
+    /// The VRAM the second card reaches directly, or null.
+    const CardWindow* card_window(int peer_device) const { return card_window_ && card_window_->peer_device == peer_device ? card_window_.get() : nullptr; }
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
 
@@ -243,6 +248,8 @@ private:
     std::array<int, 2> tier_lo_ {0, 0};       ///< the first global layer each card's tier covers
     std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds
     model::LoadRequest tiers_;
+    std::unique_ptr<FileWindow> file_window_;
+    std::unique_ptr<CardWindow> card_window_;   // outlives the sessions and the tier
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
     mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
     mutable std::array<SharedTier, 2> shared_tier_;

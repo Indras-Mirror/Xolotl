@@ -1,0 +1,14 @@
+[Unit]
+Description=Xolotl Direct kernel modules (NVMe to VRAM, card to card)
+After=nvidia-persistenced.service systemd-modules-load.service systemd-udevd.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/xolotl-direct-load
+ExecStop=/usr/local/sbin/xolotl-direct-load stop
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

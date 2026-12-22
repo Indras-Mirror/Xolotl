@@ -155,8 +155,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const auto floor_credit = [&](uint64_t beside) {
         return core::policy::kv_floor_credit(s_.kv_floor_bytes, s_.kv_floor_one_conv, reserve.caches, beside, reserve.modules);
     };
-    int copies = copies_in(free_b + floor_credit(reserve.copies));
+    int copies = copies_in(free_b + floor_credit(reserve.copies) + (lends_tail() ? s_.lend_tail_bytes : 0));
     int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
+    if (!unified && main_homes < s_.least_homes && copies >= std::max(s_.top_k, main_homes) && s_.lend_segment > 0 && core::vmm::supported()) main_homes = 0;
     start_floor_ = free_floor_ = vram_floor;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
@@ -590,6 +591,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // user's to choose, and the reads stay cached and concurrent.
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
+        if (s_.drive.read) {
+            uint64_t most = 0;
+            for (int l = 0; l < n_layers_; ++l) most = std::max(most, s_.layers[(size_t) l].blob_bytes);
+            std::string why;
+            if (!drive_.open(s_.drive, device_, most, why)) xolotl::log::warn(s_.area.c_str(), "the drive's experts go through RAM while writing: %s", why.c_str());
+        }
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);

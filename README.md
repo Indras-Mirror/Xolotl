@@ -11,9 +11,12 @@
 > XQ / XQ-EXL3 quantisation, Kintsugi healing, expert tiering, run-time LoRAs and serving behind every model here.
 
 > **Notices (22 Dec)**
-> - **DeepSeek-V4.1-Flash-1214 now runs on Xolotl-Ada too**: 37 tok/s after a 20K prompt on a 4090 + 3060 at 512K context
->   (our previous engine on the same prompts: 27), prompts at 925 tok/s, loads in 40 s, with drafting, vision and run-time ablation.
+> - **DeepSeek-V4.1-Flash-1214 now runs on Xolotl-Ada too**: 37.4 tok/s after a 20K prompt on a 4090 + 3060 at 512K context
+>   (our previous engine on the same prompts: 27), prompts at 1,226 tok/s, next turn in 2.4 s, loads in 40 s, with drafting, vision and run-time ablation.
 >   One `.xolotl` pack, [uploading now](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) beside the GGUF release. RTX 40 series as the main card. [src/ada](src/ada/README.md).
+> - **Xolotl Direct, now for both cards** (opt-in, Linux): the NVMe drive writes experts straight into the 4090, and the 4090 and 3060 read and write each
+>   other's memory, on the stock NVIDIA driver. With the other fixes of the day, ten turns of a 1214 chat went from 100 s to 54 s; the direct paths are about
+>   6 s of that. [How to set it up](docs/XOLOTL_DIRECT.md).
 > - **Mistral 5 Nano (NemoChonk 95B-A7B) at 130-150 tok/s on a 4090 + 3060**, with 512K context, vision and prompts read at
 >   4,400-6,200 tok/s: a new engine, `xolotl-ada`, and our XQ-EXL3 3.0 bpw pack (44.6 GB). RTX 40 series as the main card.
 >   [src/ada](src/ada/README.md) ·
@@ -58,7 +61,7 @@ Short version; full numbers, PR links and credits in the [changelog](docs/xolotl
 
 | | |
 | --- | --- |
-| **22 Dec** | **DeepSeek-V4.1-Flash-1214 XQ-EXL3 on Xolotl-Ada** - our mixed EXL3 + ternary + 2-bit + 3-bit + MXFP4 experts in one pack, on both cards, the CPU and the prompt path. 4090 + 3060, 512K context, 552B parameters: 37 tok/s decode and 925 tok/s prompt reading at 20K with `--route-prior 0.5` (previous engine 27.2 and 728 on the same prompts), next turn 3.8 s, load 40 s. The gain comes from sizing every RAM and VRAM place to its own expert and reading the rest in parallel. [Notes](src/ada/README.md#speed-deepseek-v41-flash-1214) |
+| **22 Dec** | **DeepSeek-V4.1-Flash-1214 XQ-EXL3 on Xolotl-Ada** - our mixed EXL3 + ternary + 2-bit + 3-bit + MXFP4 experts in one pack, on both cards, the CPU and the prompt path. 4090 + 3060, 512K context, 552B parameters: 37.4 tok/s decode and 1,226 tok/s prompt reading at 20K with `--route-prior 0.7` and [Xolotl Direct](docs/XOLOTL_DIRECT.md) (previous engine 27.2 and 728 on the same prompts), next turn 2.4 s, load 40 s. The gain comes from sizing every RAM and VRAM place to its own expert, reading the rest in parallel, keeping experts in VRAM through a prompt, and the drive and the second card reaching the main card without a stop in RAM. [Notes](src/ada/README.md#speed-deepseek-v41-flash-1214) |
 | **22 Dec** | **Mistral 5 Nano: new engine, Xolotl-Ada (`xolotl-ada`)** - mixed EXL3 + MXFP4 experts on the card, a second card and the CPU, MTP drafts, vision, run-time ablation. 4090 + 3060 at 512K context: 130-152 tok/s decode and 4,437-6,165 tok/s prompt reading (our previous engine: ~50 and ~450-500); KL to the original 0.018 on the text the model writes, top-1 98.0 %. Built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). [Notes](src/ada/README.md) |
 | **19 Dec** | **[DeepSeek-V4.1-Flash-1214 XQ-EXL3](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) is up** - mixed XQ + EXL3 experts in 126 GiB (12,861 EXL3, 1,512 GPTQ-fitted XQ, 987 native MXFP4), Q8_0 dense served as q6_K. Gates: API NLL 0.7217 / top-1 80.99 %, Gauntlet v3-small **4.50 = the 1214 API** task for task, uncensor LoRA 0/100 refusals chat and think with the Gauntlet still 4.50. Decode ~42-45 tok/s on a 4090 + 3060 with DSpark. The engine side (EXL3 dense projections `STRATA_DENSE_EXL3`, AVX2 / AVX-512 half-rate EXL3 CPU kernels) is merged into main. Kintsugi bands and the dense EXL3 A/B come next. |
 | **18 Dec** | **1214 XQ-EXL3: sensitivity and allocation done, encode running** - a mixed XQ + EXL3 map at 126 GiB (12,861 EXL3 experts, 1,512 GPTQ-fitted XQ experts), ~23 % lower modelled error than EXL3-only at 125 GiB. Realistic upload **Sun 20 Dec** (Mon 21 if a gate sends something back). Also **RTX 20 (sm_75) builds again** with the dense engine and EXL3 on ([#209](https://github.com/Indras-Mirror/Xolotl/issues/209)), and the macOS build is fixed. [HF progress](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) |
@@ -85,6 +88,7 @@ Nothing here changes a model unless you pass it. Each is measured on our files; 
 | [Looped-Qwen3.8-27B](docs/WSP.md#looped-qwen38-27b) | Qwen3.8-27B | layers 24-39 run 3 times; stacks with Concept (12/12, 3708 tokens) | `xolotl-dense --looped looped-v31-T3.gguf` |
 | [Looped adapters](docs/LOOPED_ADAPTERS.md) | DeepSeek-V4.1, Qwen3.8-Flash-Next | the middle layers run twice with tiny per-pass LoRAs: DS4.1 hard coding 4/9 -> 6/9 (first 9 of 13), fewer tokens, ~2x wall | `--loop-adapter <file> --loop-passes 2` |
 | [Fast mode](docs/XOLOTL_FAST.md) | DeepSeek-V4.1 V4 | a 2-bit copy of the biggest experts: +26 % decode, same Gauntlet score | `XOLOTL_SHADOW=$(cat V4.fast.x41s.list)` |
+| [Fast mode, 1214](docs/XOLOTL_FAST.md#1214-on-xolotl-ada) | DeepSeek-V4.1-Flash-1214 on Xolotl-Ada | the router leans harder on experts already in VRAM, no extra file: +24 % on long replies, +43 % on short ones over our 0.7 setting; same top token as the API 90.1 -> 85.4 % | `--route-prior 1.0` |
 
 ### Fast mode (DeepSeek-V4.1)
 
@@ -103,6 +107,16 @@ XOLOTL_SHADOW=$(cat /nvme/V4.fast.x41s.list)  <your usual serve command>
 
 It changes about one token in a hundred, so it is opt-in. The idea is compress-then-correct from
 [PROMETHEVS](https://github.com/Magnvs7/Promethevs) (Ryan Flavell). Details: [docs/XOLOTL_FAST.md](docs/XOLOTL_FAST.md).
+
+**DeepSeek-V4.1-Flash-1214** gets its fast mode from the router instead, on [Xolotl-Ada](src/ada/README.md), with no second copy to build:
+
+| 1214 XQ-EXL3, RTX 4090 + 3060 | Decode, long replies (tok/s) | Decode, short chat replies (tok/s) | Same top token as DeepSeek's API |
+| ----------------------------- | ---------------------------: | ---------------------------------: | :------------------------------: |
+| `--route-prior 0.7` (our setting) | 29.7 | 62.9 | 90.1 % |
+| **fast: `--route-prior 1.0`** | **36.7 (+24 %)** | **89.8 (+43 %)** | **85.4 %** |
+
+It costs more agreement than the V4 fast mode does. The 4.50 Gauntlet score of the 1214, the same as the API's, was measured at 1.0 on our previous engine; Xolotl-Ada
+has not run the Gauntlet yet.
 
 ## What one PC can do
 

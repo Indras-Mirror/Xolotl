@@ -50,7 +50,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     } else {
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
-            if (!t[c]->reclaim(e)) return {model::Status::Error, e};
+            if (!t[c]->reclaim(e, true)) return {model::Status::Error, e};
         }
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
@@ -208,7 +208,7 @@ void Session::kv_room_take() {
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t || t->closed_wanted(0) == 0) continue;
         cudaDeviceSynchronize();
-        if (!t->reclaim(e)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!t->reclaim(e, true)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow();
     }
 }

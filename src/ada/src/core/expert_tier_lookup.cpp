@@ -160,6 +160,13 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.dev[i] = nullptr;
             lk.host[i] = nullptr;
             ++peer_hits_;
+        } else if (drive_n_ && drive_at_[i]) {   // the drive writes it into the card: fetch counts it, await_fetch waits for it
+            lk.dev[i] = drive_at_[i];
+            lk.host[i] = nullptr;
+            lk.fetched[i] = true;
+            last_miss_[idx] = token_ + 1;
+            ++file_hits_;
+            ++fetched_;
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
@@ -690,7 +697,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     // with the RAM tier caching the file the bus stays with the reads and the promotions
-    if (s_.diag_tier_frozen || reads_.is_open()) return 0;
+    if (s_.diag_tier_frozen || reads_.is_open()) return drive_n_;
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
@@ -831,9 +838,16 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     return started;
 }
 
-void ExpertTier::await_fetch(cudaStream_t main) { cudaStreamWaitEvent(main, fetch_ev_, 0); }
+void ExpertTier::await_fetch(cudaStream_t main) {
+    if (drive_n_) drive_.wait_on(main);
+    else cudaStreamWaitEvent(main, fetch_ev_, 0);
+}
 
 void ExpertTier::release_fetch(cudaStream_t main) {
+    if (drive_n_) {
+        drive_.done_on(main);
+        drive_n_ = 0;
+    }
     if (!fetch_scratch_used_ || fetch_scratch_banks_ <= 0) return;
     const int bank = fetch_scratch_bank_;
     fetch_scratch_used_ = false;

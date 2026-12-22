@@ -13,6 +13,8 @@
 
 namespace xolotl::models::deepseek41 {
 
+struct CardWindow;
+
 class StqPeerPrefill {
 public:
     struct Dims {
@@ -25,6 +27,7 @@ public:
         size_t max_blob_bytes = 0;        // largest expert blob across layers
         uint64_t peer_reserve_bytes = 0;  // keep at least this free on peer after open()
         bool enable_reduce = false;       // allocate [max_tokens][n_embd] peer accumulator when VRAM permits
+        const CardWindow* window = nullptr;   // main VRAM the peer reaches itself; null: the copies go through the driver
         bool allow_fp16_x = false;        // allow FP16-only d_x_ fallback when FP32 d_x_ does not fit on peer
     };
 

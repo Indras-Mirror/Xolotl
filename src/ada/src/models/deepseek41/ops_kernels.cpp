@@ -274,7 +274,7 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         lent_here_ = false;
         std::string e;
         cudaDeviceSynchronize();
-        if (!tier_->reclaim(e)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!tier_->reclaim(e, true)) xolotl::log::warn("xolotl deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         tier_->grow();
     }
     if (!ensure_tier(err)) return false;

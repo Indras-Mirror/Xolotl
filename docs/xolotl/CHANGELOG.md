@@ -2,6 +2,19 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 22 Dec 2026: Xolotl Direct in Xolotl-Ada, drive and both cards
+
+Opt-in, Linux only, measured on one box. Setup, numbers and safety: [docs/XOLOTL_DIRECT.md](../XOLOTL_DIRECT.md).
+
+- **Card to card** (`xolcard`, a new kernel module): the second card reads and writes a piece of the main card's VRAM over PCIe on the stock driver. DeepSeek and Nano
+  use it by themselves when the modules are loaded; `XOLOTL_CARD_LINK=0` turns it off.
+- **NVMe direct for prompts** (`XOLOTL_NVME_DIRECT=512`): the drive writes a prompt's disk experts straight into VRAM. The window holds experts between prompts.
+- **NVMe direct while writing** (`XOLOTL_NVME_DECODE=96`): about +6 % on long replies, close to the noise.
+- **Without any module**: experts stay in VRAM through a prompt, borrowed slots come back filled, and the second card gets a longer queue.
+- 1214, ten chat turns: 99.6 s that morning, 57.1 s with everything but NVMe direct, 53.9 s with it (`--route-prior 0.5`). At 0.7, a 19.7K prompt reads at 1,226 tok/s and
+  300 tokens are written at 37.4 tok/s.
+- `kernel/xolotl-direct/install-boot.sh` loads the modules at every boot; a module that does not fit the running kernel or driver is skipped.
+
 ## 22 Dec 2026: DeepSeek-V4.1-Flash-1214 XQ-EXL3 on Xolotl-Ada
 
 - **Mixed layers**: one layer's experts may be EXL3, Q2_0 (our ternary), Q3_K and MXFP4 at the same time, on the main card, the second card, the CPU pool

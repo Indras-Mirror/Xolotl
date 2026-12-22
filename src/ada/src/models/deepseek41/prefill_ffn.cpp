@@ -21,7 +21,10 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (blas_) cublasDestroy(blas_);
     for (cudaEvent_t e : pf_events_) cudaEventDestroy(e);
     for (const auto& o : pf_out_) cudaEventDestroy(o.first);
-    for (const auto& o : file_out_) cudaEventDestroy(o.first);
+    for (const auto& o : file_out_) {
+        cudaEventSynchronize(o.first);   // the ring may be the model's window, which the next prompt fills again
+        cudaEventDestroy(o.first);
+    }
     for (Stage& b : stage_) {
         if (b.copied) cudaEventDestroy(b.copied);
         if (b.done) cudaEventDestroy(b.done);
@@ -184,6 +187,7 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_tokens = cap_;
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
+            dims.window = m_.card_window(dims.peer_device);
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
             dims.enable_reduce = (tier_->peer_homes() == 0);
             dims.allow_fp16_x = (x_f16_ != nullptr);

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "xolotl/core/drive_reads.hpp"
 #include "xolotl/core/expert_cache.hpp"
 #include "xolotl/core/expert_map.hpp"
 #include "xolotl/core/model_file.hpp"
@@ -127,6 +128,18 @@ struct ExpertTierSpec {
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
+    /// A physical allocation (vmm::create's handle) a prompt path fills while it reads, `lend_tail_bytes` long (0: none): the last
+    /// part of the segmented arena of copies lies in it, so its room holds experts between prompts. The prompt path uses it only
+    /// while ExpertTier::tail_in_use() is false; every lend gives it up first.
+    unsigned long long lend_tail = 0;
+    uint64_t lend_tail_bytes = 0;
+    uint64_t lend_tail_beyond = 0;   ///< more bytes of the allocation behind them, never a slot's
+    /// Where the drive writes experts a decode window routes to that only the file has (no `read`: they go through RAM). Those
+    /// that missed within kPromoteWindow tokens still take a place of the RAM tier, which the next token then finds.
+    DriveReads::Window drive;
+    /// Main card homes per layer below which the card holds copies only (0: no bound): so few homes serve hardly a token's
+    /// picks, while a prompt then drops and refills all the slots beside them; copies keep the most recent experts through it.
+    int least_homes = 0;
     /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
@@ -252,6 +265,8 @@ public:
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
+    /// Whether slots lie in ExpertTierSpec::lend_tail now; false when the arena has no such tail.
+    bool tail_in_use() const { return cache_.shared_tail_mapped() > 0; }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
@@ -448,6 +463,9 @@ public:
 private:
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
+    /// Bytes an arena of copies opened now would find in lend_tail beside the free device memory.
+    uint64_t tail_room() const { return homes_.main > 0 || !lends_tail() || tail_in_use() ? 0 : s_.lend_tail_bytes; }
+    bool lends_tail() const { return s_.lend_tail != 0 && s_.lend_segment > 0; }
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
     struct Pending {
         int layer, expert, slot, event;
@@ -686,6 +704,9 @@ private:
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
+    core::DriveReads drive_;                      ///< open with ExpertTierSpec::drive: the file's experts into the main card
+    const uint8_t* drive_at_[kMaxK] = {};         ///< the lookup's experts on their way there
+    int drive_n_ = 0;
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open

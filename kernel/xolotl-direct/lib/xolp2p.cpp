@@ -38,6 +38,8 @@ struct HoldReq { unsigned long long key, len; int status; unsigned int entries, 
 #define P2PGATE_IOC_HOLD _IOWR('p', 3, struct HoldReq)
 struct MapReq { unsigned long long bus, len; int status; unsigned int pages; unsigned long long bar_start, bar_len; };
 #define XOLP2P_MAP _IOWR('x', 2, struct MapReq)
+struct CardReq { unsigned long long bus, len; int gate_fd, status; unsigned long long bar_start, bar_len; };
+#define XOLCARD_MAP _IOWR('x', 3, struct CardReq)
 
 #define NV_IOCTL_MAGIC  'F'
 #define NV_ESC_RM_ALLOC   0x2B
@@ -83,7 +85,7 @@ std::atomic<uint64_t> g_key{0};
 
 }  // namespace
 
-std::unique_ptr<Window> Window::open(size_t bytes, std::string* why) {
+std::unique_ptr<Window> Window::pin(size_t bytes, std::string* why) {
     if (!driver_matches(why)) return nullptr;
     std::unique_ptr<Window> w(new Window());
     CUdevice dev;
@@ -134,15 +136,23 @@ std::unique_ptr<Window> Window::open(size_t bytes, std::string* why) {
         (st = rm_control(w->fd_ctl_, hClient, hP2P, NV503C_CTRL_CMD_REGISTER_VIDMEM, &rmv, sizeof rmv)) ||
         (st = rm_control(w->fd_ctl_, hClient, hP2P, NV503C_CTRL_CMD_REGISTER_PID, &rp, sizeof rp))) {
         fail(why, "RM P2P registration failed (status " + std::to_string(st) + ")"); return nullptr; }
-    // ---- kernel: pin to BAR1 (p2pgate HOLD), hand to P2PDMA and map (xolp2p) ----
+    // ---- kernel: pin to BAR1 (p2pgate HOLD) ----
     w->fd_gate_ = ::open("/dev/p2pgate", O_RDWR | O_CLOEXEC);
-    w->fd_xp_ = ::open("/dev/xolp2p", O_RDWR | O_CLOEXEC);
-    if (w->fd_gate_ < 0 || w->fd_xp_ < 0) { fail(why, "p2pgate/xolp2p modules not loaded (or no access: udev rule)"); return nullptr; }
+    if (w->fd_gate_ < 0) { fail(why, "p2pgate module not loaded (or no access: udev rule)"); return nullptr; }
     HoldReq h; memset(&h, 0, sizeof h); h.key = key; h.len = w->size_;
     if (ioctl(w->fd_gate_, P2PGATE_IOC_HOLD, &h) < 0 || h.status) { fail(why, "BAR1 pin (HOLD) failed: " + std::to_string(h.status)); return nullptr; }
     if (!h.contiguous) { fail(why, "BAR1 pages not contiguous"); return nullptr; }
     w->bus_ = h.pa0;
-    MapReq m; memset(&m, 0, sizeof m); m.bus = h.pa0; m.len = w->size_;
+    return w;
+}
+
+std::unique_ptr<Window> Window::open(size_t bytes, std::string* why) {
+    std::unique_ptr<Window> w = pin(bytes, why);
+    if (!w) return nullptr;
+    // ---- kernel: hand to P2PDMA and map (xolp2p) ----
+    w->fd_xp_ = ::open("/dev/xolp2p", O_RDWR | O_CLOEXEC);
+    if (w->fd_xp_ < 0) { fail(why, "xolp2p module not loaded (or no access: udev rule)"); return nullptr; }
+    MapReq m; memset(&m, 0, sizeof m); m.bus = w->bus_; m.len = w->size_;
     if (ioctl(w->fd_xp_, XOLP2P_MAP, &m) < 0) { fail(why, std::string("P2PDMA map failed: ") + strerror(errno)); return nullptr; }
     void* p = mmap(nullptr, w->size_, PROT_READ | PROT_WRITE, MAP_SHARED, w->fd_xp_, 0);
     if (p == MAP_FAILED) { fail(why, std::string("window mmap failed: ") + strerror(errno)); return nullptr; }
@@ -160,6 +170,52 @@ Window::~Window() {
     if (fd_export_ >= 0) ::close(fd_export_);
     if (dptr_) { cuMemUnmap(dptr_, size_); cuMemAddressFree(dptr_, size_); }
     if (memh_) cuMemRelease(memh_);
+}
+
+std::unique_ptr<CardLink> CardLink::open(size_t bytes, CUcontext owner, CUcontext user, std::string* why) {
+    std::unique_ptr<CardLink> l(new CardLink());
+    l->owner_ = owner; l->user_ = user;
+    const int fd = ::open("/dev/xolcard", O_RDWR | O_CLOEXEC);
+    if (fd < 0) { fail(why, std::string("/dev/xolcard: ") + strerror(errno) + " (xolcard module not loaded, or no access)"); return nullptr; }
+    l->fd_ = fd;
+    // BAR1 blocks the NVMe windows used stay registered until the reboot, and the driver picks the place: a window that
+    // lands in one is kept aside with a filler up to the block's end until one lands past it
+    constexpr size_t kBlock = 512ull << 20;
+    std::vector<std::unique_ptr<Window>> aside;
+    CUcontext was = nullptr;
+    cuCtxPushCurrent(owner);
+    bool ok = false;
+    for (int tries = 0; tries < 6 && !ok; ++tries) {
+        l->w_ = Window::pin(bytes, why);
+        if (!l->w_) break;
+        CardReq r; memset(&r, 0, sizeof r); r.bus = l->w_->bus_; r.len = l->w_->size_; r.gate_fd = l->w_->fd_gate_;
+        if (ioctl(fd, XOLCARD_MAP, &r) == 0) { ok = true; break; }
+        fail(why, std::string("xolcard map at 0x") + [&] { char b[24]; snprintf(b, sizeof b, "%llx", r.bus); return std::string(b); }() + ": " + strerror(errno));
+        if (errno != EEXIST) break;
+        const uint64_t end = r.bus + r.len, left = (kBlock - end % kBlock) % kBlock;
+        aside.push_back(std::move(l->w_));
+        if (left) { std::string e; if (auto f = Window::pin(left, &e)) aside.push_back(std::move(f)); }
+    }
+    aside.clear();
+    cuCtxPopCurrent(&was);
+    if (!ok) return nullptr;
+    void* p = mmap(nullptr, l->w_->size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { fail(why, std::string("card window mmap: ") + strerror(errno)); return nullptr; }
+    l->map_ = p;
+    cuCtxPushCurrent(user);
+    CUresult e = cuMemHostRegister(p, l->w_->size_, CU_MEMHOSTREGISTER_DEVICEMAP);
+    if (e == CUDA_SUCCESS && (e = cuMemHostGetDevicePointer(&l->peer_, p, 0)) != CUDA_SUCCESS) { cuMemHostUnregister(p); l->peer_ = 0; }
+    cuCtxPopCurrent(&was);
+    if (e != CUDA_SUCCESS) { const char* n = "?"; cuGetErrorName(e, &n); fail(why, std::string("the second card cannot register the window: ") + n); return nullptr; }
+    return l;
+}
+
+CardLink::~CardLink() {
+    CUcontext was = nullptr;
+    if (peer_) { cuCtxPushCurrent(user_); cuCtxSynchronize(); cuMemHostUnregister(map_); cuCtxPopCurrent(&was); }
+    if (map_) munmap(map_, w_->size_);
+    if (fd_ >= 0) ::close(fd_);
+    if (w_) { cuCtxPushCurrent(owner_); w_.reset(); cuCtxPopCurrent(&was); }
 }
 
 std::unique_ptr<RawFile> RawFile::open(const std::string& path, std::string* why) {
@@ -181,7 +237,9 @@ std::unique_ptr<RawFile> RawFile::open(const std::string& path, std::string* why
         if (ioctl(fd, FS_IOC_FIEMAP, fm) < 0) { ::close(fd); fail(why, std::string("FIEMAP unsupported: ") + strerror(errno)); return nullptr; }
         if (!fm->fm_mapped_extents) break;
         for (unsigned i = 0; i < fm->fm_mapped_extents; ++i) {
-            const struct fiemap_extent& e = fm->fm_extents[i];
+            struct fiemap_extent e = fm->fm_extents[i];
+            // ntfs3 ends the last extent at the file's last byte; its cluster is on disk to the end
+            if (e.fe_logical + e.fe_length == r->size_) e.fe_length = (e.fe_length + 4095) & ~4095ull;
             if ((e.fe_flags & bad) || (e.fe_logical | e.fe_physical | e.fe_length) & 4095) {
                 ::close(fd); fail(why, "an extent is not a plain aligned on-disk extent (flags 0x" + std::to_string(e.fe_flags) + ")"); return nullptr; }
             if (e.fe_logical != covered) { ::close(fd); fail(why, "the file has a hole at " + std::to_string(covered)); return nullptr; }

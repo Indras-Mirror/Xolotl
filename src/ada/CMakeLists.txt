@@ -34,6 +34,8 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
+option(XOLOTL_DIRECT "Linux: the cards reach each other's memory without a stop in RAM (kernel/xolotl-direct, docs/XOLOTL_DIRECT.md)" OFF)
+set(XOLOTL_DIRECT_NVSRC "" CACHE PATH "NVIDIA open-gpu-kernel-modules checkout of the installed driver's version (XOLOTL_DIRECT)")
 option(XOLOTL_NVTX "NVTX ranges and marks in domain xolotl (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.

@@ -59,11 +59,40 @@ __global__ void peer_take_kernel(PeerChain c) {
 // The main card's flag, once the rows are in (the copy before it on the stream has completed).
 __global__ void peer_done_kernel(PeerChain c) {
     if (!c.live || *c.lost) return;
+    if (c.behind) {
+        const unsigned v = *reinterpret_cast<const volatile unsigned*>(c.behind);
+        asm volatile("" ::"r"(v));
+        __threadfence_system();
+    }
     store_flag(c.done, load_flag(c.last));
     __threadfence_system();
 }
 
+// Row dst[i] of `out` into the same row of `rows` for every entry i of the plan, a block of threads a piece of a row.
+__global__ void __launch_bounds__(kRingThreads) peer_rows_kernel(const float4* __restrict__ out, const int32_t* __restrict__ start,
+                                                                 const int32_t* __restrict__ n_groups, const int32_t* __restrict__ dst,
+                                                                 float4* __restrict__ rows, int n4) {
+    const int i = blockIdx.y, c = blockIdx.x * kRingThreads + threadIdx.x;
+    if (c >= n4 || i >= start[n_groups[0]]) return;
+    const size_t at = (size_t) dst[i] * n4 + c;
+    rows[at] = out[at];
+}
+
 }  // namespace
+
+void peer_rows(const PeerChain& c, const float* out, const int32_t* start, const int32_t* n_groups, const int32_t* dst, int pairs,
+               float* rows, int width, void* stream) {
+    if (!c.live) return;
+    const int n4 = width / 4;
+    peer_rows_kernel<<<dim3((n4 + kRingThreads - 1) / kRingThreads, pairs), kRingThreads, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(out), start, n_groups, dst, reinterpret_cast<float4*>(rows), n4);
+    check("peer_rows");
+}
+
+void peer_done(const PeerChain& c, void* stream) {
+    peer_done_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(c);
+    check("peer_done");
+}
 
 void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream) {
     if (rows <= 0) return;

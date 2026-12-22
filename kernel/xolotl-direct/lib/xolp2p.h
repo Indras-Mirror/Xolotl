@@ -28,8 +28,12 @@ public:
     uint8_t* dma_target() const { return win_; }     // O_DIRECT destination ONLY (never dereference)
     size_t size() const { return size_; }
     uint64_t bus() const { return bus_; }
+    // the physical allocation, for a second mapping on the same card (cuMemMap); nothing may use that one while the drive writes
+    CUmemGenericAllocationHandle handle() const { return memh_; }
 private:
+    friend class CardLink;
     Window() = default;
+    static std::unique_ptr<Window> pin(size_t bytes, std::string* why);   // open() up to the BAR1 pin
     CUmemGenericAllocationHandle memh_ = 0;
     CUdeviceptr dptr_ = 0;
     size_t size_ = 0;
@@ -37,6 +41,25 @@ private:
     uint8_t* win_ = nullptr;
     int fd_gpu_ = -1, fd_ctl_ = -1, fd_export_ = -1, fd_gate_ = -1, fd_xp_ = -1;
     uint32_t h_client_ = 0;
+};
+
+// A piece of one card's VRAM that a second card reads and writes over PCIe, without a stop in RAM (needs the xolcard module).
+// ONLY the second card may start transfers on it (its copy engines and kernels): two cards reading each other can deadlock PCIe.
+class CardLink {
+public:
+    // `bytes` (rounded up to 2 MiB) on `owner`'s card, reachable from `user`'s.  Null + *why on failure; the current context is kept.
+    static std::unique_ptr<CardLink> open(size_t bytes, CUcontext owner, CUcontext user, std::string* why);
+    ~CardLink();
+    CUdeviceptr dev() const { return w_->dptr_; }    // the window on the card it lives on
+    CUdeviceptr peer() const { return peer_; }       // the same bytes as the second card addresses them
+    size_t size() const { return w_->size_; }
+private:
+    CardLink() = default;
+    std::unique_ptr<Window> w_;
+    CUcontext owner_ = nullptr, user_ = nullptr;
+    void* map_ = nullptr;
+    CUdeviceptr peer_ = 0;
+    int fd_ = -1;
 };
 
 class RawFile {

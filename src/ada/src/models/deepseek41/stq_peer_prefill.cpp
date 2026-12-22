@@ -8,6 +8,7 @@
 // Every buffer is double-buffered with explicit events: the blob staging ring (copy_st_ writes, the consumer reads),
 // the dequant ring (dq_st_ writes, comp_st_ reads), the output ring (comp_st_ writes, out_st_ copies back) and the
 // fused-plan and token-index staging (host writes, streams read) - no in-flight staging is ever overwritten.
+#include "models/deepseek41/card_window.hpp"
 #include "models/deepseek41/mixed_experts.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 
@@ -44,7 +45,9 @@ struct alignas(32) FusedPlan {
     int32_t ng;
 };
 
-constexpr size_t kFusedPlanBytes = 2 * sizeof(FusedPlan);
+// Plans under way: a layer's small experts queue without waiting for the card (two made the worker wait for every expert but two).
+constexpr int kPlanSlots = 64;
+constexpr size_t kFusedPlanBytes = kPlanSlots * sizeof(FusedPlan);
 
 prefillp::StqPeerDims to_plan_dims(const StqPeerPrefill::Dims& d) {
     prefillp::StqPeerDims pd;
@@ -80,14 +83,18 @@ struct StqPeerPrefill::Impl {
     uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
     void* d_fused_scr_ = nullptr;
     FusedPlan* d_fused_plan_ = nullptr;
-    FusedPlan* h_fused_plan_[2] = {nullptr, nullptr};   // pinned
+    FusedPlan* h_fused_plan_ = nullptr;   // pinned [kPlanSlots]
     int32_t* h_tok_[2] = {nullptr, nullptr};           // pinned
     int32_t* h_pair_[2] = {nullptr, nullptr};          // pinned
 
     cudaEvent_t x_ready_ev_ = nullptr, x_free_ev_ = nullptr, x_on_peer_ev_ = nullptr, layer_done_ev_ = nullptr;
     cudaEvent_t acc_free_ev_ = nullptr;
+    cudaStream_t stage_st_ = nullptr;      // main card: the activations into the window
+    cudaEvent_t x_window_ev_ = nullptr;    // main card: they are there
+    uint32_t* d_word_ = nullptr;
+    size_t window_rows_ = 0;               // bytes of the layer's rows that land in the window (0: they go to dst_main)
     cudaEvent_t tok_safe_ev_[2] = {nullptr, nullptr};
-    cudaEvent_t plan_safe_ev_[2] = {nullptr, nullptr};
+    cudaEvent_t plan_safe_ev_[kPlanSlots] = {};
     cudaEvent_t blob_free_ev_[2] = {nullptr, nullptr}, blob_ready_ev_[2] = {nullptr, nullptr};
     cudaEvent_t dq_free_ev_[2] = {nullptr, nullptr}, dq_ready_ev_[2] = {nullptr, nullptr};
     cudaEvent_t out_free_ev_[2] = {nullptr, nullptr}, out_ready_ev_[2] = {nullptr, nullptr};
@@ -99,7 +106,7 @@ struct StqPeerPrefill::Impl {
     bool stop_ = false, in_flight_ = false;
     std::string worker_err_;
     uint64_t tok_seq_ = 0, fused_seq_ = 0, blob_seq_ = 0, dq_seq_ = 0, out_seq_ = 0;
-    bool tok_used_[2] = {false, false}, fused_used_[2] = {false, false};
+    bool tok_used_[2] = {false, false}, fused_used_[kPlanSlots] = {};
 
     struct Job {
         const float* x_main = nullptr;
@@ -108,6 +115,7 @@ struct StqPeerPrefill::Impl {
         int w_len = 0;
         bool use_f16_x = false;
         bool reduce_out = false;
+        size_t window_rows = 0;
         float* dst_main = nullptr;
         void* main_stream = nullptr;
         cudaEvent_t wait_x_ev = nullptr;
@@ -235,11 +243,10 @@ struct StqPeerPrefill::Impl {
                   dv(dq_gu_[0], 2 * (size_t) ff * (size_t) n * 2) && dv(dq_gu_[1], 2 * (size_t) ff * (size_t) n * 2) &&
                   dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) && dv(d_out_[1], (size_t) cr * (size_t) n * 4) &&
-                  pv(h_tok_[0], (size_t) d.max_rows * 4) && pv(h_tok_[1], (size_t) d.max_rows * 4);
+                  pv(h_tok_[0], (size_t) d.max_rows * 4) && pv(h_tok_[1], (size_t) d.max_rows * 4) && dv(d_word_, 4);
         if (ok && !fp16_x_only_) {
             ok = dv(d_fused_scr_, xolotl::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
-                 dv(d_fused_plan_, kFusedPlanBytes) && pv(h_fused_plan_[0], sizeof(FusedPlan)) &&
-                 pv(h_fused_plan_[1], sizeof(FusedPlan));
+                 dv(d_fused_plan_, kFusedPlanBytes) && pv(h_fused_plan_, kFusedPlanBytes);
         }
         if (ok && with_acc) {
             ok = dv(d_acc_, (size_t) d.max_tokens * (size_t) n * 4) &&
@@ -263,15 +270,19 @@ struct StqPeerPrefill::Impl {
         }
         if (ok) {
             cudaEvent_t* evs[] = {&x_free_ev_, &x_on_peer_ev_, &layer_done_ev_, &tok_safe_ev_[0], &tok_safe_ev_[1],
-                                  &plan_safe_ev_[0], &plan_safe_ev_[1], &blob_free_ev_[0], &blob_free_ev_[1],
+                                  &blob_free_ev_[0], &blob_free_ev_[1],
                                   &blob_ready_ev_[0], &blob_ready_ev_[1], &dq_free_ev_[0], &dq_free_ev_[1],
                                   &dq_ready_ev_[0], &dq_ready_ev_[1], &out_free_ev_[0], &out_free_ev_[1],
                                   &out_ready_ev_[0], &out_ready_ev_[1]};
             for (cudaEvent_t* e : evs) ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
+            for (cudaEvent_t& e : plan_safe_ev_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
         }
         if (ok) {
             OnDevice main_od(main_device);
             ok = cudaEventCreateWithFlags(&x_ready_ev_, cudaEventDisableTiming) == cudaSuccess;
+            if (ok && d.window)
+                ok = cudaEventCreateWithFlags(&x_window_ev_, cudaEventDisableTiming) == cudaSuccess &&
+                     cudaStreamCreateWithFlags(&stage_st_, cudaStreamNonBlocking) == cudaSuccess;
         }
         if (ok) ok = cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
         if (!ok) {
@@ -283,7 +294,8 @@ struct StqPeerPrefill::Impl {
         in_flight_ = false;
         worker_err_.clear();
         tok_seq_ = fused_seq_ = blob_seq_ = dq_seq_ = out_seq_ = 0;
-        tok_used_[0] = tok_used_[1] = fused_used_[0] = fused_used_[1] = false;
+        tok_used_[0] = tok_used_[1] = false;
+        for (bool& u : fused_used_) u = false;
         try {
             worker = std::thread([this] { worker_loop(); });
         } catch (...) {
@@ -317,12 +329,18 @@ struct StqPeerPrefill::Impl {
             OnDevice main_od(main_device);
             cudaEventDestroy(x_ready_ev_);
             x_ready_ev_ = nullptr;
+            if (stage_st_) cudaStreamSynchronize(stage_st_), cudaStreamDestroy(stage_st_);
+            if (x_window_ev_) cudaEventDestroy(x_window_ev_);
+            stage_st_ = nullptr;
+            x_window_ev_ = nullptr;
         }
         cudaEvent_t evs[] = {x_free_ev_, x_on_peer_ev_, layer_done_ev_, acc_free_ev_, tok_safe_ev_[0], tok_safe_ev_[1],
-                             plan_safe_ev_[0], plan_safe_ev_[1], blob_free_ev_[0], blob_free_ev_[1], blob_ready_ev_[0],
+                             blob_free_ev_[0], blob_free_ev_[1], blob_ready_ev_[0],
                              blob_ready_ev_[1], dq_free_ev_[0], dq_free_ev_[1], dq_ready_ev_[0], dq_ready_ev_[1],
                              out_free_ev_[0], out_free_ev_[1], out_ready_ev_[0], out_ready_ev_[1]};
         for (cudaEvent_t e : evs)
+            if (e) cudaEventDestroy(e);
+        for (cudaEvent_t e : plan_safe_ev_)
             if (e) cudaEventDestroy(e);
         x_free_ev_ = x_on_peer_ev_ = layer_done_ev_ = acc_free_ev_ = nullptr;
         for (cudaEvent_t& e : tok_safe_ev_) e = nullptr;
@@ -354,13 +372,14 @@ struct StqPeerPrefill::Impl {
         dq_dn_[0] = dq_dn_[1] = nullptr;
         d_fused_scr_ = nullptr;
         d_fused_plan_ = nullptr;
-        h_fused_plan_[0] = h_fused_plan_[1] = nullptr;
+        h_fused_plan_ = nullptr;
         h_tok_[0] = h_tok_[1] = nullptr;
         h_pair_[0] = h_pair_[1] = nullptr;
         job_ = Job();
         stop_ = in_flight_ = false;
         fp16_x_only_ = false;
-        tok_used_[0] = tok_used_[1] = fused_used_[0] = fused_used_[1] = false;
+        tok_used_[0] = tok_used_[1] = false;
+        for (bool& u : fused_used_) u = false;
         worker_err_.clear();
     }
 
@@ -381,6 +400,31 @@ struct StqPeerPrefill::Impl {
             }
             cv.notify_one();
         }
+    }
+
+    // Rows of the layer to the main card, at byte `at` of its row block: straight into the window, else through the driver.
+    cudaError_t rows_out(const Job& job, size_t at, const float* src, size_t bytes) {
+        if (job.window_rows) return cudaMemcpyAsync(d.window->peer + d.window->x_bytes + at, src, bytes, cudaMemcpyDefault, out_st_);
+        return cudaMemcpyPeerAsync((uint8_t*) job.dst_main + at, main_device, src, peer_device, bytes, out_st_);
+    }
+
+    // The activations to this card: the main card puts them in the window and this card fetches them, else through the driver.
+    cudaError_t x_in(const Job& job, const void* src, size_t bytes) {
+        const cudaEvent_t ready = job.wait_x_ev ? job.wait_x_ev : x_ready_ev_;
+        cudaError_t e = cudaSuccess;
+        if (!d.window || bytes > d.window->x_bytes) {
+            e = cudaStreamWaitEvent(copy_st_, ready, 0);
+            return e != cudaSuccess ? e : cudaMemcpyPeerAsync(d_x_, peer_device, src, main_device, bytes, copy_st_);
+        }
+        {
+            OnDevice od(main_device);
+            if ((e = cudaStreamWaitEvent(stage_st_, ready, 0)) != cudaSuccess) return e;
+            if ((e = cudaStreamWaitEvent(stage_st_, x_on_peer_ev_, 0)) != cudaSuccess) return e;   // the last layer's are fetched
+            if ((e = cudaMemcpyAsync(d.window->main, src, bytes, cudaMemcpyDeviceToDevice, stage_st_)) != cudaSuccess) return e;
+            if ((e = cudaEventRecord(x_window_ev_, stage_st_)) != cudaSuccess) return e;
+        }
+        if ((e = cudaStreamWaitEvent(copy_st_, x_window_ev_, 0)) != cudaSuccess) return e;
+        return cudaMemcpyAsync(d_x_, d.window->peer, bytes, cudaMemcpyDefault, copy_st_);
     }
 
     // Stages one non-peer blob (pinned RAM via H2D or main-card VRAM via P2P) into the double-buffered blob ring.
@@ -413,16 +457,16 @@ struct StqPeerPrefill::Impl {
         const void* blob_dev = nullptr;
         int blob_slot = -1;
         if (!stage_blob(e, blob_dev, blob_slot)) return false;
-        // one double-buffered plan slot per expert: never refill a slot the products have not consumed
-        const int b = (int) (fused_seq_++ & 1);
+        // a plan slot per expert: never refill a slot the products have not consumed
+        const int b = (int) (fused_seq_++ % kPlanSlots);
         if (fused_used_[b] && !ck(cudaEventSynchronize(plan_safe_ev_[b]), "wait plan_safe")) return false;
         fused_used_[b] = true;
-        FusedPlan& hp = *h_fused_plan_[b];
+        FusedPlan& hp = h_fused_plan_[b];
         hp.ptr = (unsigned long long) blob_dev;
         hp.start[0] = 0;
         hp.start[1] = e.n;
         hp.ng = 1;
-        if (!ck(cudaMemcpyAsync(d_fused_plan_ + b, h_fused_plan_[b], sizeof(FusedPlan), cudaMemcpyHostToDevice,
+        if (!ck(cudaMemcpyAsync(d_fused_plan_ + b, h_fused_plan_ + b, sizeof(FusedPlan), cudaMemcpyHostToDevice,
                                 comp_st_),
                 "upload fused plan"))
             return false;
@@ -443,8 +487,7 @@ struct StqPeerPrefill::Impl {
         }
         if (!ck(cudaEventRecord(out_ready_ev_[ob], comp_st_), "record out_ready")) return false;
         if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[ob], 0), "out wait ready")) return false;
-        if (!ck(cudaMemcpyPeerAsync(job.dst_main + (size_t) e.out_off * (size_t) n, main_device, d_out_[ob],
-                                    peer_device, (size_t) e.n * (size_t) n * sizeof(float), out_st_),
+        if (!ck(rows_out(job, (size_t) e.out_off * (size_t) n * sizeof(float), d_out_[ob], (size_t) e.n * (size_t) n * sizeof(float)),
                 "copy rows to main"))
             return false;
         if (!ck(cudaEventRecord(out_free_ev_[ob], out_st_), "record out_free")) return false;
@@ -498,8 +541,8 @@ struct StqPeerPrefill::Impl {
             } else {
                 if (!ck(cudaEventRecord(out_ready_ev_[ob], comp_st_), "record out_ready")) return false;
                 if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[ob], 0), "out wait ready")) return false;
-                if (!ck(cudaMemcpyPeerAsync(job.dst_main + (size_t) (e.out_off + r0) * (size_t) n, main_device,
-                                            d_out_[ob], peer_device, (size_t) nc * (size_t) n * sizeof(float), out_st_),
+                if (!ck(rows_out(job, (size_t) (e.out_off + r0) * (size_t) n * sizeof(float), d_out_[ob],
+                                 (size_t) nc * (size_t) n * sizeof(float)),
                         "copy rows to main"))
                     return false;
                 if (!ck(cudaEventRecord(out_free_ev_[ob], out_st_), "record out_free")) return false;
@@ -512,16 +555,13 @@ struct StqPeerPrefill::Impl {
     void queue_layer(const Job& job) {
         // worker thread: the peer card is current (OnDevice at the thread's start)
         const int n = d.n_embd;
-        if (!ck(cudaStreamWaitEvent(copy_st_, job.wait_x_ev ? job.wait_x_ev : x_ready_ev_, 0), "wait x_ready")) return;
         if (!ck(cudaStreamWaitEvent(copy_st_, x_free_ev_, 0), "wait x_free")) return;
         if (job.use_f16_x) {
-            if (!ck(cudaMemcpyPeerAsync(d_x_, peer_device, job.x_f16_main, main_device,
-                                        (size_t) job.n_tokens * (size_t) n * sizeof(uint16_t), copy_st_),
+            if (!ck(x_in(job, job.x_f16_main, (size_t) job.n_tokens * (size_t) n * sizeof(uint16_t)),
                     "copy x_f16 to peer"))
                 return;
         } else {
-            if (!ck(cudaMemcpyPeerAsync(d_x_, peer_device, job.x_main, main_device,
-                                        (size_t) job.n_tokens * (size_t) n * sizeof(float), copy_st_),
+            if (!ck(x_in(job, job.x_main, (size_t) job.n_tokens * (size_t) n * sizeof(float)),
                     "copy x to peer"))
                 return;
         }
@@ -565,12 +605,13 @@ struct StqPeerPrefill::Impl {
         if (job.reduce_out) {
             if (!ck(cudaEventRecord(out_ready_ev_[0], comp_st_), "record acc_ready")) return;
             if (!ck(cudaStreamWaitEvent(out_st_, out_ready_ev_[0], 0), "out wait acc")) return;
-            if (!ck(cudaMemcpyPeerAsync(job.dst_main, main_device, d_acc_, peer_device,
-                                        (size_t) job.n_tokens * (size_t) n * sizeof(float), out_st_),
+            if (!ck(rows_out(job, 0, d_acc_, (size_t) job.n_tokens * (size_t) n * sizeof(float)),
                     "copy acc to main"))
                 return;
             if (!ck(cudaEventRecord(acc_free_ev_, out_st_), "record acc_free")) return;
         }
+        // the event travels to RAM, the rows to the main card: a read behind the rows makes sure they are there first
+        if (job.window_rows) read_word(d.window->peer + d.window->x_bytes + job.window_rows - 4, d_word_, out_st_);
         if (!ck(cudaEventRecord(layer_done_ev_, out_st_), "record layer_done")) return;
     }
 };
@@ -702,6 +743,8 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
     m->job_.use_f16_x = m->fp16_x_only_ || (x_f16_main != nullptr && !any_fused);
     m->job_.reduce_out = reduce_out;
     m->job_.dst_main = dst_main;
+    const size_t rows_bytes = (size_t) (reduce_out ? (int64_t) n_tokens : total) * (size_t) m->d.n_embd * sizeof(float);
+    m->job_.window_rows = m->window_rows_ = m->d.window && rows_bytes <= m->d.window->rows_bytes ? rows_bytes : 0;
     m->job_.main_stream = main_stream;
     m->job_.wait_x_ev = (cudaEvent_t) x_ready_ev;
     m->job_.n_tokens = n_tokens;
@@ -735,6 +778,12 @@ bool StqPeerPrefill::join(void* main_stream, std::string& err) {
         err = std::string("deepseek41: stq peer prefill: ordering the main stream failed: ") + cudaGetErrorString(e);
         return false;
     }
+    if (m->window_rows_ && cudaMemcpyAsync(m->job_.dst_main, m->d.window->main + m->d.window->x_bytes, m->window_rows_,
+                                           cudaMemcpyDeviceToDevice, (cudaStream_t) main_stream) != cudaSuccess) {
+        err = "deepseek41: stq peer prefill: taking the rows out of the window failed";
+        return false;
+    }
+    m->window_rows_ = 0;
     return true;
 }
 

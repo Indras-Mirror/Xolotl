@@ -1,0 +1,21 @@
+#!/bin/bash
+# xolotl-direct-load - loads the Xolotl Direct modules (p2pgate, xolp2p, xolcard) at boot from root-owned copies.
+# Installed by kernel/xolotl-direct/install-boot.sh.  Never fatal: a module that does not fit is skipped and logged, and the engines
+# then use their normal paths.  Off: sudo touch /etc/xolotl-direct.disabled, or xolotl_direct=0 on the kernel command line.
+M=/usr/local/lib/xolotl-direct; MODS="p2pgate xolp2p xolcard"
+say() { echo "xolotl-direct: $*"; logger -t xolotl-direct "$*"; }
+[ "${1:-}" = stop ] && { for m in xolcard xolp2p p2pgate; do rmmod $m 2>/dev/null; done; say "unloaded"; exit 0; }
+[ -e /etc/xolotl-direct.disabled ] && { say "disabled (/etc/xolotl-direct.disabled)"; exit 0; }
+grep -qw "xolotl_direct=0" /proc/cmdline && { say "disabled on the kernel command line"; exit 0; }
+for i in $(seq 1 60); do [ -d /sys/module/nvidia ] && break; sleep 1; done
+[ -d /sys/module/nvidia ] || { say "nvidia is not loaded after 60 s - not loading"; exit 0; }
+for m in $MODS; do
+  [ -d /sys/module/$m ] && { say "$m is loaded already"; continue; }
+  v=$(modinfo -F vermagic "$M/$m.ko" 2>/dev/null | cut -d' ' -f1)
+  [ "$v" = "$(uname -r)" ] || { say "$m.ko is for kernel '$v', this is '$(uname -r)' - skipped (make -C kernel/xolotl-direct, then install-boot.sh again)"; continue; }
+  [ $m = p2pgate ] || [ -d /sys/module/p2pgate ] || { say "$m needs p2pgate - skipped"; continue; }
+  if insmod "$M/$m.ko"; then say "$m loaded"; else say "$m did not load - skipped"; fi
+done
+udevadm settle -t 5 || true
+for m in $MODS; do [ -e /dev/$m ] && { chgrp disk /dev/$m; chmod 0660 /dev/$m; }; done
+exit 0
