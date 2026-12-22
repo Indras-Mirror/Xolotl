@@ -52,9 +52,10 @@ says why a command was left alone. An agent that moves a long command to the bac
 
 - **Killed jobs and closed windows.** Agents stop a command with SIGKILL, so a trap would never run. A guard in a systemd unit of its own brings the model back.
 - **Things left behind.** The job runs in a systemd scope, so everything it started is known. A ComfyUI with an empty queue is stopped; one that was
-  open before stays and only drops its models; a training in the background is waited for while the cards work.
+  open before stays and only drops its models; work in the background is
+  waited for while it is busy, and everything else the job started (servers, watchers) is stopped when the frame closes. `--leave` keeps it.
 - **Overload.** The job may use the free RAM less 8 GB. The model loads only when the memory is really free again, and gets what is left if another program holds some.
-- **Two jobs at once** wait for each other. A frame inside a frame of the same engine just runs.
+- **Two jobs at once** wait for each other. A frame inside a frame of the same engine is a step: its own conditions, no second swap.
 - `serve.server` has no pause, so another client's request can load the model back early there; Xolotl-Ada refuses it.
 
 Services a job starts with `systemd-run` are outside its scope: name them `something-f$XOL_FRAME` and they are stopped with the frame.

@@ -27,10 +27,11 @@
   --stall S            nothing moved for this long: no output, no GPU, no CPU, no disk (default 900, 0 = off)
   --cleanup CMD        run before the model comes back, also when this process was killed (repeatable)
   --restore-timeout S  default 600        --no-restore   leave the model released
+  --leave              processes the job leaves off the cards (a web server you want to keep) go on; by default all it started is stopped
   --dry-run            show the plan
 
 What it guarantees: requests cannot reload the model while the job runs (Xolotl-Ada is paused);
-everything the job leaves on the cards is waited for or stopped; the ComfyUI queue is drained; the memory is free before the
+everything the job leaves running is waited for while it works, then stopped; the ComfyUI queue is drained; the memory is free before the
 model loads; a guard outside the session restores it when this process is killed.
 
 exit: the job's own status; 3 = no Xolotl engine; 4 = restore failed; 5 = not released (a turn kept running, or another lease);
@@ -40,6 +41,7 @@ import collections, fcntl, glob, json, os, re, shlex, signal, subprocess, sys, t
 RUN = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'xol-lease')
 COMFY = ['http://127.0.0.1:' + p for p in dict.fromkeys([os.environ.get('COMFYUI_PORT', '8188')] + os.environ.get('XOL_COMFY_PORTS', '8188').split(',')) if p]
 MARGIN_GIB = 8                      # RAM the job's scope must leave to the desktop
+SHARED = re.compile(r'(^|/)(adb|ssh-agent|gpg-agent|dbus-daemon)( |$)' + ('|' + os.environ['XOL_LEASE_SHARED'] if os.environ.get('XOL_LEASE_SHARED') else ''))      # never stopped as a leftover
 IDLE_S = float(os.environ.get('XOL_LEASE_IDLE_S', 60))     # a leftover GPU process idle this long is stopped
 SELF = os.path.realpath(__file__)
 
@@ -422,18 +424,58 @@ def end_pid(pid):
             time.sleep(0.25)
 
 
+def leftovers(L):
+    """What the job started and left behind, on the cards or not, apart from services the whole desktop shares."""
+    r = {}
+    for p in scope_pids(L) if not L.get('leave') else ():
+        try:
+            with open('/proc/%d/cmdline' % p, 'rb') as f:
+                c = f.read().replace(b'\0', b' ').decode(errors='replace').strip()
+        except OSError:
+            continue
+        if c and not SHARED.search(c):
+            r[p] = c
+    return r
+
+
+def cpu_s(pids):
+    n = 0
+    for p in pids:
+        try:
+            with open('/proc/%d/stat' % p) as f:
+                n += sum(int(x) for x in f.read().rsplit(')', 1)[1].split()[11:13])
+        except OSError:
+            pass
+    return n / os.sysconf('SC_CLK_TCK')
+
+
+def clean(L):
+    for c in L.get('cleanup', []):
+        try:
+            subprocess.run(['bash', '-c', c], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except subprocess.SubprocessError:
+            say('cleanup did not finish:', c)
+
+
 def settle(L, until):
     """Wait for work the job left running (a submitted render, a training in the background), then clear the cards."""
-    told, idle = False, None
+    told, idle, t0, used = False, None, time.time(), None
     while time.time() < until:
-        q, left = comfy_queue(), gpu_pids() & scope_pids(L)
+        q, left, rest = comfy_queue(), gpu_pids() & scope_pids(L), leftovers(L)
         if q:
             idle = None
             if not told:
                 say('ComfyUI still has %d prompt(s): waiting for them' % q)
                 told = True
-        elif not left:
+        elif not left and not rest:
             break
+        elif not left:              # off the cards: a build or a download may finish (10 min), a server nobody needs any more goes
+            was, used = used, (cpu_s(rest), time.time())
+            if was and (used[0] - was[0]) / (used[1] - was[1]) < 0.2 or time.time() - t0 > 600:
+                break
+            if was and not told:
+                say('the job left work running, waiting for it:', '; '.join(sorted({c[:80] for c in rest.values()})[:5]))
+                told = True
         elif all('main.py' in name_of(p) for p in left) and q is not None:
             break                   # ComfyUI with an empty queue
         elif gpu_util() > 5:
@@ -452,14 +494,22 @@ def settle(L, until):
     for p in gpu_pids() & scope_pids(L):
         say('stopping what the job left on the cards:', name_of(p))
         end_pid(p)
+    rest = leftovers(L)
+    if rest:
+        say('stopping what the job left running:', '; '.join(sorted({c[:80] for c in rest.values()})[:5]))
+        for sig, n in ((signal.SIGTERM, 20), (signal.SIGKILL, 8)):
+            for p in rest:
+                try:
+                    os.kill(p, sig)
+                except OSError:
+                    pass
+            while n and leftovers(L):
+                time.sleep(0.25)
+                n -= 1
     for u in COMFY:                 # one that was up before the lease: it stays, without its models
         if http(u + '/free', {'unload_models': True, 'free_memory': True}, timeout=20)[0] == 200:
             say('ComfyUI on %s was up before: its models are unloaded' % u.rsplit(':', 1)[1])
-    for c in L.get('cleanup', []):
-        try:
-            subprocess.run(['bash', '-c', c], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-        except subprocess.SubprocessError:
-            say('cleanup did not finish:', c)
+    clean(L)
     end = time.time() + 45          # the driver gives memory back a moment after a process ends
     while time.time() < end and L.get('free_vram_mib') is not None:
         if vram() <= L['free_vram_mib'] + 1536 and ram() >= L['free_ram_gib'] - 12:
@@ -657,7 +707,7 @@ def step(o):
 
     def stop(n, f):
         raise KeyboardInterrupt
-    L = dict(id=ancestors()[-1] + '-step-%d' % os.getpid(), cgroup=g, enter=enter)
+    L = dict(id=ancestors()[-1] + '-step-%d' % os.getpid(), cgroup=g, enter=enter, cleanup=o['cleanup'])
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, stop)
     try:
@@ -668,6 +718,7 @@ def step(o):
         stop_scope(L)
         return 130
     finally:
+        clean(L)
         try:
             os.rmdir(d)                                     # stays while something the step started still runs
         except OSError:
@@ -717,7 +768,7 @@ def guard(i):
 
 # --------------------------------------------------------------------------------------------------------------- main
 def parse(argv):
-    o = dict(sub='run', url=None, also=[], how='auto', need=0.0, wait=120, queue=1800, ttl=14400, restore=600, cleanup=[], goal='', every=5, stall=float(os.environ.get('XOL_LEASE_STALL_S') or 900), expect=[], no_restore=False, status=False, dry=False, job=[])
+    o = dict(sub='run', url=None, also=[], how='auto', need=0.0, wait=120, queue=1800, ttl=14400, restore=600, cleanup=[], goal='', every=5, stall=float(os.environ.get('XOL_LEASE_STALL_S') or 900), expect=[], no_restore=False, leave=False, status=False, dry=False, job=[])
     if argv and argv[0] in ('acquire', 'release', 'holder'):
         o['sub'], argv = argv[0], argv[1:]
     o.update({'while': [], 'done-when': [], 'fail-on': []})
@@ -748,6 +799,8 @@ def parse(argv):
             o['how'] = a[2:]
         elif a == '--no-restore':
             o['no_restore'] = True
+        elif a == '--leave':
+            o['leave'] = True
         elif a == '--status':
             o['status'] = True
         elif a == '--dry-run':
@@ -805,7 +858,7 @@ def main():
     for a in ancestors():                                   # already inside a lease of this very engine
         L = load(a)
         if L and o['sub'] == 'run' and any(e['url'] == url for e in L['engines']):
-            if not (o['goal'] or o['expect'] or o['while'] or o['done-when'] or o['fail-on'] or {'--ttl', '--stall'} & set(sys.argv[1:-len(o['job'])])):
+            if not (o['goal'] or o['expect'] or o['while'] or o['done-when'] or o['fail-on'] or o['cleanup'] or {'--ttl', '--stall'} & set(sys.argv[1:-len(o['job'])])):
                 os.execvp(o['job'][0], o['job'])
             already_true(o)
             return step(o)
@@ -819,7 +872,7 @@ def main():
     what = os.environ.pop('XOL_FRAME_NAME', '') or ' '.join(o['job'])[:120] if o['job'] else 'held by %s' % name_of(os.getppid())
     own = os.getppid() if o['sub'] == 'acquire' else os.getpid()
     L = dict(id=i, what=what, since=time.time(), ttl=o['ttl'], owner=[own, born(own)], guard=None, engines=engines, scope=None, cleanup=o['cleanup'],
-             depth=len(ancestors()), hold=o['sub'] == 'acquire', no_restore=o['no_restore'], restore_timeout=o['restore'])
+             depth=len(ancestors()), hold=o['sub'] == 'acquire', no_restore=o['no_restore'], leave=o['leave'], restore_timeout=o['restore'])
     if o['dry']:
         print(json.dumps(dict(engines=engines, vram_gib=round(vram() / 1024, 1), ram_free_gib=round(ram()), ttl=o['ttl'], job=o['job']), indent=1))
         return 0

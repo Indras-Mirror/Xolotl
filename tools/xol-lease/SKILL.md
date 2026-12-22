@@ -28,8 +28,8 @@ You cannot think while a frame is open. Write the whole job into the command, wi
 
 ## The frame's conditions
 
-Always on: a stall ends it (15 min without output, GPU, CPU or disk work), a time limit (`--ttl`, 4 h), and what the job leaves on the cards is
-waited for while it works and stopped once idle. The rest is yours to set, any that fit:
+Always on: a stall ends it (15 min without output, GPU, CPU or disk work), a time limit (`--ttl`, 4 h), and what the job leaves running is
+waited for while it works, then stopped (servers too; `--leave` keeps what is off the cards). The rest is yours to set, any that fit:
 
 | Option | Closes the frame when |
 |---|---|
