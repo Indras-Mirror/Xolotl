@@ -2,6 +2,18 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 22 Dec 2026: DeepSeek-V4.1-Flash-1214 XQ-EXL3 on Xolotl-Ada
+
+- **Mixed layers**: one layer's experts may be EXL3, Q2_0 (our ternary), Q3_K and MXFP4 at the same time, on the main card, the second card, the CPU pool
+  and the prompt path. Every expert is carried over with the same values as the GGUF release.
+- **Expert tier**: a pack larger than RAM + VRAM used to give every place the largest expert's size. RAM places and second-card slots now take their
+  experts' own sizes: 111 of 384 experts a layer stay on disk on a 4090 + 3060 with 110 GB of RAM (4090 alone with places of one size: 276).
+- **Prompts** read a layer's disk experts side by side (`FileAhead`) while the card runs the others: 19.7K tokens 548 -> 976 tok/s, a short turn 6.0 -> 3.8 s
+  (`--route-prior 1.0`).
+- 1214's FP8 rounding of the attention output, `--ablate` for DeepSeek, Engram tables in files beside the pack, Q2_0 experts on the fast CPU kernels.
+- Speed and what `--route-prior` costs: [src/ada/README.md](../../src/ada/README.md#speed-deepseek-v41-flash-1214). The previous engine (`tools/v41`) stays for the
+  GGUF release and for main cards older than RTX 40.
+
 ## 22 Dec 2026: Mistral 5 Nano engine, worktrees merged
 
 - **`src/ada` is a new engine, Xolotl-Ada** (`xolotl-ada`), built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) `349ca9f799` and
@@ -10,7 +22,7 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
   copy of the second card's experts so prompts do not read them back over its link (a 350-token turn 3.45 -> 1.0 s on a PCIe 3.0 x4 card).
 - Speed and settings: [src/ada/README.md](../../src/ada/README.md). Quality of the 3.0 bpw pack against the MXFP4 original, 841 positions
   of model-written text: KL 0.018, top-1 98.0 %.
-- It holds the DeepSeek V4.1 model as well: upstream's packs only for now; our 1214 XQ-EXL3 mix is being ported from `tools/v41`.
+- It holds the DeepSeek V4.1 model as well (next entry up).
 - Names and the pack format are Xolotl's: model files are `.xolotl`; packs written by Basalt's converter still open.
 - **The previous engine moved to `src/mistral5_hf`** (`xolotl-mistral-hf`, off by default, `-DXOLOTL_BUILD_MISTRAL_HF=ON`): Mistral's own safetensors,
   RTX 30 as the main card, calibration and logits dumps. It gained EXL3 expert and trunk sidecars, `--abl-proj`, `--logits-dump` and a

@@ -11,10 +11,13 @@
 > XQ / XQ-EXL3 quantisation, Kintsugi healing, expert tiering, run-time LoRAs and serving behind every model here.
 
 > **Notices (22 Dec)**
+> - **DeepSeek-V4.1-Flash-1214 now runs on Xolotl-Ada too**: 37 tok/s after a 20K prompt on a 4090 + 3060 at 512K context
+>   (our previous engine on the same prompts: 27), prompts at 925 tok/s, loads in 40 s, with drafting, vision and run-time ablation.
+>   One `.xolotl` pack, [uploading now](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) beside the GGUF release. RTX 40 series as the main card. [src/ada](src/ada/README.md).
 > - **Mistral 5 Nano (NemoChonk 95B-A7B) at 130-150 tok/s on a 4090 + 3060**, with 512K context, vision and prompts read at
 >   4,400-6,200 tok/s: a new engine, `xolotl-ada`, and our XQ-EXL3 3.0 bpw pack (44.6 GB). RTX 40 series as the main card.
 >   [src/ada](src/ada/README.md) ·
->   [Hugging Face](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored) (uploading today).
+>   [Hugging Face](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored).
 > - **One-line installer**: `curl -fsSL https://indrasmirror.au/xolotl/install.sh | sh` checks your cards, RAM and disk,
 >   lists the models that fit, downloads one, builds its engine and writes an `xol-<model>` launcher that re-tunes
 >   context, KV cache and offload to your hardware on every start. See [Install](#install).
@@ -55,6 +58,7 @@ Short version; full numbers, PR links and credits in the [changelog](docs/xolotl
 
 | | |
 | --- | --- |
+| **22 Dec** | **DeepSeek-V4.1-Flash-1214 XQ-EXL3 on Xolotl-Ada** - our mixed EXL3 + ternary + 2-bit + 3-bit + MXFP4 experts in one pack, on both cards, the CPU and the prompt path. 4090 + 3060, 512K context, 552B parameters: 37 tok/s decode and 925 tok/s prompt reading at 20K with `--route-prior 0.5` (previous engine 27.2 and 728 on the same prompts), next turn 3.8 s, load 40 s. The gain comes from sizing every RAM and VRAM place to its own expert and reading the rest in parallel. [Notes](src/ada/README.md#speed-deepseek-v41-flash-1214) |
 | **22 Dec** | **Mistral 5 Nano: new engine, Xolotl-Ada (`xolotl-ada`)** - mixed EXL3 + MXFP4 experts on the card, a second card and the CPU, MTP drafts, vision, run-time ablation. 4090 + 3060 at 512K context: 130-152 tok/s decode and 4,437-6,165 tok/s prompt reading (our previous engine: ~50 and ~450-500); KL to the original 0.018 on the text the model writes, top-1 98.0 %. Built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). [Notes](src/ada/README.md) |
 | **19 Dec** | **[DeepSeek-V4.1-Flash-1214 XQ-EXL3](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) is up** - mixed XQ + EXL3 experts in 126 GiB (12,861 EXL3, 1,512 GPTQ-fitted XQ, 987 native MXFP4), Q8_0 dense served as q6_K. Gates: API NLL 0.7217 / top-1 80.99 %, Gauntlet v3-small **4.50 = the 1214 API** task for task, uncensor LoRA 0/100 refusals chat and think with the Gauntlet still 4.50. Decode ~42-45 tok/s on a 4090 + 3060 with DSpark. The engine side (EXL3 dense projections `STRATA_DENSE_EXL3`, AVX2 / AVX-512 half-rate EXL3 CPU kernels) is merged into main. Kintsugi bands and the dense EXL3 A/B come next. |
 | **18 Dec** | **1214 XQ-EXL3: sensitivity and allocation done, encode running** - a mixed XQ + EXL3 map at 126 GiB (12,861 EXL3 experts, 1,512 GPTQ-fitted XQ experts), ~23 % lower modelled error than EXL3-only at 125 GiB. Realistic upload **Sun 20 Dec** (Mon 21 if a gate sends something back). Also **RTX 20 (sm_75) builds again** with the dense engine and EXL3 on ([#209](https://github.com/Indras-Mirror/Xolotl/issues/209)), and the macOS build is fixed. [HF progress](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) |
@@ -154,7 +158,8 @@ ninja -C build-xolotl      # strata + its xolotl name, xolotl-dense, glm_generat
 Get a model:
 
 - **DeepSeek-V4.1-Flash-1214:** the **[XQ-EXL3 build](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored)** of the December checkpoint (GGUF + `experts.exl3`
-  sidecar + 1214 Engram + `rank-1214.bin` + MTP / vision sidecar + uncensor LoRA; `SHA256SUMS`, then `reassemble.sh`).
+  sidecar + 1214 Engram + `rank-1214.bin` + MTP / vision sidecar + uncensor LoRA; `SHA256SUMS`, then `reassemble.sh`). With an RTX 40 card take the
+  `.xolotl` pack in the same repo and [Xolotl-Ada](src/ada/README.md) instead: it is faster.
 - **DeepSeek-V4.1-Flash:** the **[1017 builds](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)**
   of the October checkpoint (V4 recommended, with `v4/rank-1017-v4.bin`), or the earlier
   [GSQ build](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-GSQ-Uncensored) (152 GiB, mixed ternary /
