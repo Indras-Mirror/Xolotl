@@ -92,7 +92,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         put_words(&pl, dev_plan, (int) (sizeof(WindowPlan) / 4), stream);
         WindowPlan* dp = (WindowPlan*) dev_plan;
         kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
-                                               dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, stream);
+                                               dp->tok, ng, ne, per_expert ? ex_xq_ : act_buf, ex_scr_, ex_rows_, stream);
     };
     // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
     const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) -> bool {
@@ -107,6 +107,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         for (int i = 0; i < nu; ++i) {
             if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
             const int gt = el.gu_type_of(uniq[i]), dt = el.d_type_of(uniq[i]);
+            if (!is_exl3_type(gt)) continue;   // a mixed layer: dispatch_v8 runs these
             const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(gt, dt, n, g_.n_ff_exp);
             ptr[ng] = (unsigned long long) lk.dev[i];
             gstart[ng] = ne;
@@ -186,12 +187,13 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         return true;
     };
     const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) -> bool {
-        if (layer_is_exl3(el)) return dispatch_v8_exl3(fetched, dev_plan_base);
+        if (layer_is_exl3(el) && !dispatch_v8_exl3(fetched, dev_plan_base)) return false;
         bool done[core::ExpertTier::kMaxK] = {};
         int bucket = 0;
         for (int i0 = 0; i0 < nu; ++i0) {
             if (done[i0] || !lk.dev[i0] || lk.fetched[i0] != fetched) continue;
             const int gu_t = el.gu_type_of(uniq[i0]), d_t = el.d_type_of(uniq[i0]);
+            if (is_exl3_type(gu_t)) continue;
             WindowPlan pl{};
             int ng = 0, ne = 0;
             for (int i = i0; i < nu; ++i) {
@@ -387,7 +389,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // fetched ones in a second plan, once their copies landed, so the hits and the shared expert do not wait for them
     if (per_expert) {
         const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
-            if (layer_is_exl3(el)) {
+            const auto run_exl3 = [&] {
                 unsigned long long ptr[kMaxK];
                 int32_t gstart[kMaxK + 1], dst[kMaxK], tok_i[kMaxK];
                 uint32_t vec_off[kMaxK], dn_off[kMaxK];
@@ -398,6 +400,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 for (int k = 0; k < K; ++k) {
                     if (!lk.dev[k] || lk.fetched[k] != fetched) continue;
                     const int gt = el.gu_type_of(lk.experts[k]), dt = el.d_type_of(lk.experts[k]);
+                    if (!is_exl3_type(gt)) continue;   // a mixed layer: the ggml formats run below
                     const kernels::NativeExpertLayout lb =
                         kernels::exl3_expert_layout(gt, dt, g_.n_embd, g_.n_ff_exp);
                     ptr[ng] = (unsigned long long) lk.dev[k];
@@ -459,13 +462,14 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                                                 n_gu, (const int32_t*) (dp + off_di), d_b, n_d, ng,
                                                 (const float*) act_buf, ex_scr_, ex_rows_, stream,
                                                 g_.clamp_exp[(size_t) il]);
-                return;
-            }
+            };
+            if (layer_is_exl3(el)) run_exl3();
             bool done[kMaxK] = {};
             int bucket = 0;
             for (int k0 = 0; k0 < K; ++k0) {
                 if (done[k0] || !lk.dev[k0] || lk.fetched[k0] != fetched) continue;
                 const int gu_t = el.gu_type_of(lk.experts[k0]), d_t = el.d_type_of(lk.experts[k0]);
+                if (is_exl3_type(gu_t)) continue;
                 ExpertPlan pl{};
                 int m = 0;
                 for (int k = k0; k < K; ++k) {
@@ -486,7 +490,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 const kernels::NativeExpertLayout lb =
                     kernels::native_expert_layout(gu_t, d_t, g_.n_embd, g_.n_ff_exp);
                 kernels::native_expert_grouped_clamped(lb, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng,
-                                                       dp->dst, dp->tok, m, m, act_buf, ex_scr_, ex_rows_, stream);
+                                                       dp->dst, dp->tok, m, m, ex_xq_, ex_scr_, ex_rows_, stream);
                 ++bucket;
             }
         };
@@ -611,6 +615,7 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
     kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
     kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
     kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out, nullptr, T, kAttnEmbd, a.q, a.k, a.s1, stream);
     return true;
 }
 

@@ -293,6 +293,10 @@ void DirectFile::close() {
     impl_->inflight = 0;   // the port is gone, so no packet is left to retrieve
 }
 
+bool DirectFile::open_second(const std::string&, uint64_t&, std::string& err) {
+    err = "DirectFile: a table in two files is read on Linux only";
+    return false;
+}
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
@@ -391,7 +395,9 @@ void DirectFile::wake() {
 // Linux submits reads through io_uring in batches (no worker threads); other POSIX hosts and restricted Linux
 // environments where io_uring_setup is unavailable fall back to a pool of threads issuing blocking preads.
 struct DirectFile::Impl {
-    int fd = -1;
+    int fd = -1, fd2 = -1;   // fd2: open_second's file, its reads at kSecond + offset
+    static uint64_t in_file(uint64_t offset) { return offset & ~DirectFile::kSecond; }
+    int file_of(uint64_t offset) const { return offset & DirectFile::kSecond ? fd2 : fd; }
     bool no_buffering = false;
     uint64_t size = 0;
     std::mutex mu;
@@ -506,14 +512,14 @@ struct DirectFile::Impl {
             return sq_cap - (sq_tail_local - head);
         }
 
-        void push_read_sqe(int fd, uint32_t id) {
+        void push_read_sqe(const Impl& files, uint32_t id) {
             const uint32_t idx = sq_tail_local & *sq_mask;
             struct io_uring_sqe& sqe = sqes[idx];
             std::memset(&sqe, 0, sizeof sqe);
             const Req& r = reqs[id];
             sqe.opcode = IORING_OP_READ;
-            sqe.fd = fd;
-            sqe.off = r.offset + r.done;
+            sqe.fd = files.file_of(r.offset);
+            sqe.off = Impl::in_file(r.offset) + r.done;
             sqe.addr = (uint64_t) reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(r.buffer) + r.done);
             sqe.len = r.length - r.done;
             sqe.user_data = (uint64_t) id;
@@ -575,12 +581,12 @@ struct DirectFile::Impl {
             }
         }
 
-        void pump_overflow(int fd) {
+        void pump_overflow(const Impl& files) {
             // Limit outstanding reads to SQ capacity, which is no larger than CQ capacity.
             while (!overflow.empty() && sq_space() > 0 && inflight_io < sq_cap) {
                 const uint32_t id = overflow.front();
                 overflow.pop_front();
-                push_read_sqe(fd, id);
+                push_read_sqe(files, id);
             }
         }
 
@@ -678,7 +684,7 @@ struct DirectFile::Impl {
             uint32_t os_error = 0;
             auto* dst = static_cast<uint8_t*>(p.buffer);
             while (total < p.length) {
-                const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));
+                const ssize_t got = pread(file_of(p.offset), dst + total, p.length - total, (off_t) (in_file(p.offset) + total));
                 if (got < 0) {
                     if (errno == EINTR) continue;
                     ok = false;
@@ -760,11 +766,24 @@ void DirectFile::close() {
 #endif
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
-    impl_->fd = -1;
+    if (impl_->fd2 >= 0) ::close(impl_->fd2);
+    impl_->fd = impl_->fd2 = -1;
     impl_->no_buffering = false;
     impl_->size = 0;
     impl_->done.clear();
     impl_->queue.clear();
+}
+
+bool DirectFile::open_second(const std::string& path, uint64_t& bytes, std::string& err) {
+    if (!is_open() || impl_->fd2 >= 0) { err = "DirectFile: no first file, or two already"; return false; }
+    impl_->fd2 = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (impl_->no_buffering ? O_DIRECT : 0));
+    struct stat st;
+    if (impl_->fd2 < 0 || fstat(impl_->fd2, &st) != 0) {
+        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
+        return false;
+    }
+    bytes = (uint64_t) st.st_size;
+    return true;
 }
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
@@ -803,7 +822,7 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
             u.reqs[id] = Impl::Uring::Req{reqs[i].offset, reqs[i].buffer, reqs[i].length, 0, reqs[i].tag};
             u.overflow.push_back(id);
         }
-        u.pump_overflow(impl_->fd);
+        u.pump_overflow(*impl_);
         u.submit_pending();
         return accepted;
     }
@@ -844,7 +863,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         const auto deadline = clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
         for (;;) {
             u.reap_cqes(impl_->no_buffering, false);
-            u.pump_overflow(impl_->fd);
+            u.pump_overflow(*impl_);
             u.submit_pending();
             if (u.ready.empty()) u.drain_evfd();
             if (!u.ready.empty()) {

@@ -116,6 +116,11 @@ DsModel::~DsModel() {
         if (vhead_proxy_) cudaFree(vhead_proxy_);
         if (vhead_ws_) cudaFree(vhead_ws_);
     }
+    for (size_t l = 0; l < abl_.size(); ++l) {
+        if (!abl_[l].q) continue;
+        core::OnDevice here(card_device(card_of((int) l)));
+        cudaFree(const_cast<float*>(abl_[l].q));
+    }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
@@ -168,7 +173,15 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         const EngramInfo& e = pack_.engram;
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
-        if (ple_ram) {
+        if (!e.path2.empty()) {
+            if (ple_ram) {
+                err = "--ple-io ram: this pack's Engram tables are in files of their own; direct reads them";
+                return false;
+            }
+            if (!engram_->open(e.path, e.file_offset, e.rows1, 256, 1 << 20, err, e.row_bytes) ||
+                !engram_->open_rest(e.path2, e.file_offset2, e.rows - e.rows1, err))
+                return false;
+        } else if (ple_ram) {
             if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
@@ -176,6 +189,26 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             return false;
         }
     }
+    return true;
+}
+
+bool DsModel::load_ablation(const std::string& file, std::string& err) {
+    const Geometry& g = pack_.geo;
+    kernels::AblFile af;
+    if (!kernels::read_abl(file, g.n_layers, g.n_embd, af, err)) return false;
+    abl_.assign((size_t) g.n_layers, {});
+    for (int l = 0; l < g.n_layers; ++l) {
+        const kernels::AblFile::Layer& L = af.layers[(size_t) l];
+        if (L.k == 0) continue;
+        core::OnDevice here(card_device(card_of(l)));
+        void* q = nullptr;
+        if (cudaMalloc(&q, L.q.size() * 4) != cudaSuccess || cudaMemcpy(q, L.q.data(), L.q.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "out of device memory for the ablation";
+            return false;
+        }
+        abl_[(size_t) l] = {(const float*) q, L.k, L.s0, L.s1};
+    }
+    xolotl::log::info("xolotl deepseek41", "ablation: %s", af.summary.c_str());
     return true;
 }
 
@@ -769,6 +802,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!req.ablate_file.empty() && !load_ablation(req.ablate_file, err)) return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are

@@ -51,6 +51,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         const uint8_t* peer_blob = nullptr;
         bool peer_on_main = false;
         bool from_ram = true;
+        bool small = false;   // few enough rows for the fused trellis kernel, and in its formats
     };
     std::vector<ActiveExp> res_small, other, peer_list, ram_list;
     double main_bytes = 0;
@@ -59,7 +60,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         ActiveExp ae;
         ae.e = e;
         ae.ne = (int64_t) by[(size_t) e].size();
-        ae.L = kernels::exl3_expert_layout(el.gu_type_of(e), el.d_type_of(e), n, ff);
+        ae.L = expert_layout_of(el.gu_type_of(e), el.d_type_of(e), n, ff);
+        ae.small = ae.ne <= kStqFusedRows && fuses(ae.L);
         ae.ebytes = el.blob_size(e);
         if (ae.L.bytes != ae.ebytes) {
             err = "deepseek41: layer " + std::to_string(il) + " expert " + std::to_string(e) +
@@ -77,11 +79,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 ram_list.push_back(ae);
                 continue;
             }
-            if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows) {
+            if (ae.src.dev && ae.small && stq_v8_max_rows_ >= kStqFusedRows) {
                 res_small.push_back(ae);
                 continue;
             }
-            if (is_split_peer && ae.src.dev && ae.ne > kStqFusedRows) {
+            if (is_split_peer && ae.src.dev && !ae.small) {
                 // Split mode: main VRAM experts can also be offloaded to the idle partner GPU; prefer the pinned RAM
                 // copy (uses partner's own PCIe RX without contending with main) and fall back to P2P from main VRAM.
                 const uint8_t* pb = tier_ ? tier_->pinned_blob(tl, e) : nullptr;
@@ -95,7 +97,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             other.push_back(ae);
             continue;
         }
-        if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+        if (ae.src.dev && ae.small && stq_v8_max_rows_ >= kStqFusedRows)
             res_small.push_back(ae);
         else
             other.push_back(ae);
@@ -119,14 +121,14 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (x_f16_ != nullptr) {
             uint64_t fused_peer_bytes = 0;
             for (const ActiveExp& ae : peer_list)
-                if (ae.ne <= kStqFusedRows) fused_peer_bytes += ae.ebytes;
+                if (ae.small) fused_peer_bytes += ae.ebytes;
             const uint64_t x_f16_bytes = (uint64_t) T * (uint64_t) n * sizeof(uint16_t);
             if (fused_peer_bytes == 0) {
                 peer_f16_ok = true;
             } else if (sp->fp16_x_only() || fused_peer_bytes * 2 < x_f16_bytes) {
                 size_t w = 0;
                 for (size_t i = 0; i < peer_list.size(); ++i) {
-                    if (peer_list[i].ne <= kStqFusedRows) {
+                    if (peer_list[i].small) {
                         main_bytes += (double) peer_list[i].ebytes;
                         other.push_back(peer_list[i]);
                     } else {
@@ -141,7 +143,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             std::vector<ActiveExp> ram_elig;
             ram_elig.reserve(ram_list.size());
             for (const ActiveExp& ae : ram_list) {
-                if (peer_f16_ok && ae.ne <= kStqFusedRows) {
+                if (peer_f16_ok && ae.small) {
                     if (ae.from_ram) main_bytes += (double) ae.ebytes;
                     other.push_back(ae);
                 } else {
@@ -394,7 +396,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
         // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
-        if (ne <= kStqFusedRows) {
+        if (ae.small) {
             if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
             const size_t pslot = (size_t) buf * (size_t) NE + i;
             StqFusedPlan& hp = h_fused_plan_[pslot];
@@ -412,8 +414,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         const int d = (int) (stq_dq_seq_++ & 1);
         if (staged) cudaStreamWaitEvent(dq_st_, staged->copied, 0);
         cudaStreamWaitEvent(dq_st_, dq_free_[d], 0);
-        kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
-        kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        expert_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
+        expert_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
         cudaEventRecord(dq_done_[d], dq_st_);
         if (staged) cudaEventRecord(staged->done, dq_st_);
 

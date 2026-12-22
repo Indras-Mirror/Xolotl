@@ -64,9 +64,6 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
 /// out[i] = ids[i] when part_of[ids[i]] == part, else -1 (a negative id stays -1): the choices one part of a layer's experts
 /// takes.
 void choices_of_part(const int32_t* ids, int64_t n, const int32_t* part_of, int part, int32_t* out, void* stream);
-/// u[r] -= s Q (Q^T (u[r] + u2[r])) for `rows` rows of n values (u2 may be null; Q [n][k], k <= 8): the ablation of a write
-/// of u + u2.
-void abl_project(float* u, const float* u2, int rows, int n, const float* q, int k, float s, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);

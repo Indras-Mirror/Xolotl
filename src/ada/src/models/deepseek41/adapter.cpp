@@ -85,6 +85,10 @@ public:
 
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::ablate) {
+            o.ablate_file = value.text;
+            return true;
+        }
         if (row.id != model::Flag::draft_experts) return false;
         o.draft_experts = (int) value.number;
         return true;

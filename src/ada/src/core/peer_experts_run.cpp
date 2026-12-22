@@ -118,6 +118,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
     const size_t vec_bytes = xolotl::kernels::cpu::exl3_vec_bytes(n_embd_, n_ff_);
     int gu_t_of[kMetaMax], d_t_of[kMetaMax];
     size_t up_off_of[kMetaMax];
+    int n_native = 0;
     for (int g = 0; g < groups; ++g) {
         int gt = armed_L_.gu_type;
         int dt = armed_L_.d_type;
@@ -131,6 +132,12 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
             gt = stq_gu_types_[(size_t) layer][(size_t) e];
             dt = stq_d_types_[(size_t) layer][(size_t) e];
         }
+        gu_t_of[g] = gt;
+        d_t_of[g] = dt;
+        if (!is_exl3_family(gt)) {   // a mixed layer's ggml formats: launch_native_of runs them after the trellis groups
+            ++n_native;
+            continue;
+        }
         if (!xolotl::kernels::exl3_expert_supported(gt, dt, n_embd_, n_ff_)) {
             err = "peer experts: unsupported STQ/EXL3 expert type";
             return false;
@@ -138,8 +145,6 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
         const xolotl::kernels::NativeExpertLayout lb = xolotl::kernels::exl3_expert_layout(gt, dt, n_embd_, n_ff_);
         hm->vec_off[g] = (uint32_t) (lb.bytes - vec_bytes);
         hm->dn_off[g] = (uint32_t) lb.down_off;
-        gu_t_of[g] = gt;
-        d_t_of[g] = dt;
         up_off_of[g] = lb.up_off;
     }
     constexpr int kMaxRateBuckets = 32;
@@ -149,6 +154,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
     std::fill_n(gdone, groups, (uint8_t) 0);
     std::fill_n(ddone, groups, (uint8_t) 0);
     for (int g0 = 0; g0 < groups; ++g0) {
+        if (!is_exl3_family(gu_t_of[g0])) continue;
         if (!gdone[g0]) {
             if (n_gu >= kMaxRateBuckets) {
                 err = "peer experts: too many distinct STQ gate/up rates";
@@ -178,15 +184,85 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
             d_b[n_d++] = {t, off, dpos - off, 0};
         }
     }
+    // the ggml formats' groups by type pair: a bucket's count, group starts and entries, in the words the trellis groups leave
+    struct NativeBucket { int gt, dt, count_at, start_at, ng, r0, nr; };
+    NativeBucket nb[kMaxRateBuckets];
+    int n_nb = 0;
+    if (n_native > 0) {
+        static thread_local Meta t;
+        t = *hm;
+        uint8_t moved[kMetaMax];
+        std::fill_n(moved, groups, (uint8_t) 0);
+        int g1 = 0, r1 = 0, words = 0;
+        int new_of[kMetaMax];
+        const auto move = [&](int g) {
+            new_of[g] = g1;
+            hm->ptr[g1] = t.ptr[g];
+            hm->start[g1] = r1;
+            hm->vec_off[g1] = t.vec_off[g];
+            hm->dn_off[g1] = t.dn_off[g];
+            ++g1;
+            for (int r = t.start[g]; r < t.start[g + 1]; ++r, ++r1) {
+                hm->dst[r1] = r1;
+                hm->tok[r1] = t.tok[r];
+                hm->out_row[r1] = t.out_row[r];
+            }
+            moved[g] = 1;
+        };
+        for (int g = 0; g < groups; ++g)
+            if (is_exl3_family(gu_t_of[g])) move(g);
+        for (int i = 0; i < gpos; ++i) hm->gu_idx[i] = new_of[t.gu_idx[i]];
+        for (int i = 0; i < dpos; ++i) hm->d_idx[i] = new_of[t.d_idx[i]];
+        const int n_x3 = g1;
+        hm->count[0] = n_x3;
+        words = n_x3;
+        for (int g0 = 0; g0 < groups; ++g0) {
+            if (moved[g0]) continue;
+            if (n_nb >= kMaxRateBuckets) {
+                err = "peer experts: too many distinct expert formats";
+                return false;
+            }
+            NativeBucket& b = nb[n_nb++];
+            b = {gu_t_of[g0], d_t_of[g0], n_x3 + n_nb - 1, words, 0, r1, 0};
+            const int first = g1;
+            for (int g = g0; g < groups; ++g)
+                if (!moved[g] && gu_t_of[g] == b.gt && d_t_of[g] == b.dt) move(g);
+            b.ng = g1 - first;
+            b.nr = r1 - b.r0;
+            if (words + b.ng + 1 > kMetaMax) {
+                err = "peer experts: a mixed layer's plan is too large";
+                return false;
+            }
+            for (int g = 0; g < b.ng; ++g) hm->gu_idx[words + g] = hm->start[first + g] - b.r0;
+            hm->gu_idx[words + b.ng] = b.nr;
+            words += b.ng + 1;
+            hm->d_idx[b.count_at] = b.ng;
+        }
+        hm->start[groups] = r1;
+        for (int r = 0; r < rows && r < (int) row_of_.size() && hm == (Meta*) h_meta_; ++r) row_of_[(size_t) r] = hm->out_row[r];
+    }
     if (meta_map != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
         xolotl::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map, d_meta, kFullMetaWords, s);
     } else if (!ck(cudaMemcpyAsync(d_meta, h_meta, sizeof(Meta), cudaMemcpyHostToDevice, s), "stq plan", err)) {
         return false;
     }
-    xolotl::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok,
+    if (n_native > 0) {
+        namespace bk = xolotl::kernels;
+        bk::quantize_q8_1_rows(d_x_, armed_tok_, n_embd_, d_q8_, s);
+        const bool dep_prev = bk::native_grouped_set_dependents(false);
+        for (int i = 0, g0 = groups - n_native; i < n_nb; g0 += nb[i++].ng) {
+            const NativeBucket& b = nb[i];
+            const auto lb = bk::native_expert_layout(b.gt, b.dt, n_embd_, n_ff_, armed_L_.swiglu_limit);
+            bk::native_expert_grouped(lb, dm->ptr + g0, dm->gu_idx + b.start_at, dm->d_idx + b.count_at, dm->dst + b.r0, dm->tok + b.r0,
+                                      b.ng, b.nr, d_q8_, d_scratch_, d_out_, s);
+        }
+        bk::native_grouped_set_dependents(dep_prev);
+    }
+    if (n_gu > 0)
+        xolotl::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok,
                                             dm->vec_off, dm->dn_off, dm->gu_idx, gu_b, n_gu, dm->d_idx, d_b, n_d,
-                                            rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit);
+                                            n_nb > 0 ? nb[0].r0 : rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit);
     if (out_override != nullptr) {
         try {
             xolotl::kernels::scatter_rows_f32(d_out_, out_override, dm->out_row, rows, n_embd_, s);
@@ -593,6 +669,7 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     }
     if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && is_stq_layer(layer))) {
         armed_L_ = L;
+        armed_tok_ = n_tok;
         if (!ensure_stq_scratch(err)) return false;
         if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err))
             return false;

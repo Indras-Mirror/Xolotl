@@ -48,6 +48,9 @@ public:
     /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
     /// does not change.
     bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
+    /// One more file under the same queue: a read at kSecond + its offset goes to it (Linux; after `open`).
+    static constexpr uint64_t kSecond = 1ull << 62;
+    bool open_second(const std::string& path, uint64_t& bytes, std::string& err);
     void close();
     bool is_open() const;
     /// Whether the open file is read around the file cache. False for `mapped_elsewhere` on Windows, or when Linux

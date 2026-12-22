@@ -159,9 +159,8 @@ inline Staging expert_staging(const DsModel& m) {
     const int routed = rows * g.n_used;
     Staging st;
     for (const ExpertLayer& el : m.pack().experts) {
-        const bool ex = layer_is_exl3(el);
-        st.exl3 = st.exl3 || ex;
-        st.gguf = st.gguf || !ex;
+        st.exl3 = st.exl3 || layer_is_exl3(el);
+        st.gguf = st.gguf || layer_has_native(el);
         st.v8 = st.v8 || el.has_per_expert();
     }
     st.plan = (size_t) (st.v8 ? kMaxPlanBuckets : 1) * kPlanSlotBytes;

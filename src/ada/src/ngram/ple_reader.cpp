@@ -204,6 +204,7 @@ struct PleReader::Impl {
     const uint8_t* mapped_data = nullptr;   // RAM mode: the table, which the opener keeps in memory
     bool ram_mode = false;
     uint64_t table_offset = 0;
+    uint64_t split_row = UINT64_MAX, table2_offset = 0;   // open_rest: rows from split_row on are in the second file
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
     uint32_t max_inflight = 0;
@@ -351,7 +352,7 @@ struct PleReader::Impl {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        const uint64_t first = table_offset / PAGE, end = (table_offset + n_rows * (uint64_t) row_bytes) / PAGE;
+        const uint64_t first = table_offset / PAGE, end = (table_offset + std::min(n_rows, split_row) * (uint64_t) row_bytes) / PAGE;
         Job j;
         j.offset = (first + (end > first ? rng % (end - first) : 0)) * PAGE;
         j.keepalive = true;
@@ -575,6 +576,21 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     return true;
 }
 
+bool PleReader::open_rest(const std::string& path, uint64_t table_offset, uint64_t n_rows, std::string& err) {
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lk(m.mu);
+    uint64_t fsize = 0;
+    if (m.ram_mode || !m.file.open_second(path, fsize, err)) return false;
+    if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) m.row_bytes) {
+        err = "PleReader: the table extends past the end of " + path;
+        return false;
+    }
+    m.split_row = m.n_rows;
+    m.table2_offset = table_offset;
+    m.n_rows += n_rows;
+    return true;
+}
+
 bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err, uint32_t row_bytes) {
     close();
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
@@ -614,6 +630,7 @@ void PleReader::close() {
         }
     }
     m.file.close();
+    m.split_row = UINT64_MAX;
     m.mapped_data = nullptr;
     m.ram_mode = false;
     m.n_rows = 0;
@@ -696,7 +713,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             ++m.stats.cache_hits;
             continue;
         }
-        const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+        const uint64_t at = rows[i] < m.split_row ? m.table_offset + (uint64_t) rows[i] * rb
+                                                  : DirectFile::kSecond + m.table2_offset + (rows[i] - m.split_row) * rb;
         const uint64_t first = at / PAGE * PAGE;
         miss.push_back(Miss{first, (uint32_t) (at - first), rows[i], dst});
     }

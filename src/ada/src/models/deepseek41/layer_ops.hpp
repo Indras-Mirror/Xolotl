@@ -30,6 +30,14 @@ inline bool layer_is_exl3(const ExpertLayer& el) {
     return false;
 }
 
+/// Whether some expert of the layer is in a ggml format: a layer may mix those with EXL3 (experts.layout v8).
+inline bool layer_has_native(const ExpertLayer& el) {
+    if (!el.has_per_expert()) return !is_exl3_type(el.gu_type);
+    for (int t : el.expert_gu_type)
+        if (!is_exl3_type(t)) return true;
+    return false;
+}
+
 // The latest index source at or below layer il (-1 before the first).
 inline int index_source(int il) {
     int s = -1;

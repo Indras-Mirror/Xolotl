@@ -8,6 +8,7 @@
 // Every buffer is double-buffered with explicit events: the blob staging ring (copy_st_ writes, the consumer reads),
 // the dequant ring (dq_st_ writes, comp_st_ reads), the output ring (comp_st_ writes, out_st_ copies back) and the
 // fused-plan and token-index staging (host writes, streams read) - no in-flight staging is ever overwritten.
+#include "models/deepseek41/mixed_experts.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 
 #include "xolotl/core/gpu_mem_info.hpp"
@@ -462,8 +463,8 @@ struct StqPeerPrefill::Impl {
         if (!ck(cudaStreamWaitEvent(dq_st_, dq_free_ev_[dq], 0), "wait dq_free")) return false;
         if (blob_slot >= 0 && !ck(cudaStreamWaitEvent(dq_st_, blob_ready_ev_[blob_slot], 0), "dq wait blob"))
             return false;
-        xolotl::kernels::exl3_dequant_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
-        xolotl::kernels::exl3_dequant_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
+        expert_gu_f16(e.L, blob_dev, dq_gu_[dq], dq_st_);
+        expert_down_f16(e.L, blob_dev, dq_dn_[dq], dq_st_);
         if (!ck(cudaEventRecord(dq_ready_ev_[dq], dq_st_), "record dq_ready")) return false;
         if (blob_slot >= 0 && !ck(cudaEventRecord(blob_free_ev_[blob_slot], dq_st_), "record blob_free"))
             return false;
@@ -554,7 +555,7 @@ struct StqPeerPrefill::Impl {
         }
         int64_t tok_off = 0;
         for (const StqPeerPrefill::Expert& e : job.experts) {
-            const bool use_fused = !job.use_f16_x && !fp16_x_only_ && e.n <= kFusedRows;
+            const bool use_fused = !job.use_f16_x && !fp16_x_only_ && e.n <= kFusedRows && fuses(e.L);
             const bool ok = use_fused ? queue_fused(e, job, tok_off) : queue_large(e, job, tok_off);
             if (!ok) return;
             tok_off += e.n;
@@ -689,7 +690,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
     }
     bool any_fused = false;
     for (const Expert& e : experts) {
-        if (e.n <= kFusedRows) {
+        if (e.n <= kFusedRows && fuses(e.L)) {
             any_fused = true;
             break;
         }

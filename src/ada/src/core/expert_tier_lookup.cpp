@@ -1,6 +1,7 @@
 // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
 // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
 #include "xolotl/core/expert_tier.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
 
 #include "xolotl/kernels/cpu/exl3_cpu.hpp"
 #include "xolotl/log.hpp"
@@ -205,7 +206,7 @@ uint64_t ExpertTier::ram_bytes() const {
     for (int l = 0; l < n_layers_; ++l)
         n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                  ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + 1) * s_.layers[(size_t) l].blob_bytes;
+                 : ram_span(l);
     return n;
 }
 
@@ -353,7 +354,15 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
         }
         const kernels::cpu::NativeFmt& f = fmt_at_[base + (size_t) lk.experts[i0]];
         const bool fam0 = is_exl3_fam(f.gu_type);
-        bool quantized[kMaxRows] = {};
+        bool quantized[kMaxRows] = {}, q2_ready[kMaxRows] = {};
+        // a Q2_0 expert's gate and up take the Q2_0 kernels (ggml's dot for the type is scalar on x86)
+        const auto q2_act = [&](const kernels::cpu::NativeFmt& of, int t) -> const kernels::cpu::ActQ* {
+            if (!kernels::cpu::q2_native_kernels(of.gu_type) || of.n_embd > kernels::cpu::kActMaxWidth) return nullptr;
+            if (q2_act_.empty()) q2_act_.resize((size_t) kMaxRows);
+            if (!q2_ready[t]) kernels::cpu::act_quant_any(x + (size_t) t * n_embd, (int) of.n_embd, q2_act_[(size_t) t]);
+            q2_ready[t] = true;
+            return &q2_act_[(size_t) t];
+        };
         int n = 0;
         for (int i = i0; i < lk.k; ++i) {
             if (done[i] || lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
@@ -366,6 +375,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
                 cpu_jobs_[n].fmt = &fi;
                 cpu_jobs_[n].nt = 1;
                 cpu_jobs_[n].nact[0] = act_;
+                cpu_jobs_[n].act[0] = q2_act(fi, 0);
                 cpu_jobs_[n].out[0] = rows + (size_t) i * n_embd;
                 ++n;
                 continue;
@@ -385,6 +395,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
                     quantized[t] = true;
                 }
                 jb.nact[jb.nt] = act_ + (size_t) t * act_stride_;
+                jb.act[jb.nt] = q2_act(fi, t);
                 jb.out[jb.nt] = rows + (size_t) row[j] * n_embd;
                 ++jb.nt;
             }
@@ -422,6 +433,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     uint64_t best_cap = ~0ull;
     bool best_empty = false;
     const size_t base = (size_t) layer * n_expert_;
+    uint64_t spare_cap = ~0ull;   // a home leaves only for a RAM place that takes it
     auto scan = [&](int64_t lo, int64_t n) {
         for (int64_t s = lo; s < lo + n; ++s) {
             if (busy_[(size_t) s]) continue;
@@ -429,6 +441,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             if (need_bytes > 0 && cap < need_bytes) continue;
             const int32_t o = owner_[(size_t) s];
             const bool empty = o < 0;
+            if (spare_cap < ~0ull && !empty && blob_bytes_at(layer, o) > spare_cap) continue;
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
@@ -464,15 +477,18 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             }
         }
     };
-    if (homes_.main == 0 || (homes_too && spare_[(size_t) layer] >= 0))
+    if (homes_.main == 0 || (homes_too && spare_[(size_t) layer] >= 0)) {
+        if (homes_.main > 0 && !place_cap_.empty()) spare_cap = place_cap(layer, spare_[(size_t) layer]);
         scan(base_lo_[(size_t) layer], live_n(layer));
+        spare_cap = ~0ull;
+    }
     if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
     if (slot < 0 && !looks_.empty()) best = tick_;
     return slot;
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
+    if (homes_.peer == 0 || spare_[(size_t) layer] < 0 || peer_compact_) return false;   // compact homes stay
     const size_t base = (size_t) layer * n_expert_;
     int32_t slot = -1;
     uint64_t oldest = ~0ull;
@@ -490,13 +506,12 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (slot < 0 || oldest + core::policy::kPeerMoveAge >= on_main) return false;
     const int32_t place = spare_[(size_t) layer];
     spare_[(size_t) layer] = -1;
-    const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);
-    const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride;
+    const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : s_.layers[(size_t) layer].blob_bytes;
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int32_t local = core::policy::local_slot(blocks_, homes_.peer, layer, (int) (slot - (int64_t) layer * homes_.peer));
-    peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride, src,
+    peer_moves_.push_back({layer, e, out_e, local, place, ram_place(layer, place), src,
                            in_bytes, out_bytes});
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
@@ -519,8 +534,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
-    const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
-    const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : slot_stride;
+    const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     int32_t place = -1;
     const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) {
@@ -538,11 +552,11 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     ++claims_;
     if (later) {
         Queued q{{layer, e, slot, ev, home ? o : -1, place}, dst, src,
-                 home ? ram_[(size_t) layer] + (size_t) place * slot_stride : nullptr, bytes, home_bytes};
+                 home ? ram_place(layer, place) : nullptr, bytes, home_bytes};
         queue_.push_back(q);
         return slot;
     }
-    if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
+    if (home) pieces(ram_place(layer, place), dst, home_bytes, cudaMemcpyDeviceToHost);
     pieces(dst, src, bytes, cudaMemcpyHostToDevice);
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});

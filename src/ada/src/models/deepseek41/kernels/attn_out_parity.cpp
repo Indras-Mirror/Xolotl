@@ -2,6 +2,7 @@
 // (token, group) (bitwise, with an output hash) and against a double-precision CPU reference on dequantised weights.
 // Also the token's independence of the call's width. Prints a microbench line.
 #include "xolotl/artifact/dequant.hpp"
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/kernels/native_mmvq.hpp"
 #include "xolotl/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
@@ -122,6 +123,46 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
     return 0;
 }
 
+// The 1214 release's FP8 rounding before wo_a against the CPU reference (bitwise), over scales, zeros and tiny values.
+void run_round(dstest::Verdict& v) {
+    std::vector<float> x = dstest::randn((size_t) 3 * kAttnHeads * kAttnHeadDim, 5);
+    for (size_t i = 0; i < x.size(); ++i) x[i] *= std::ldexp(1.0f, (int) (i / 32 % 61) - 40);
+    std::fill(x.begin(), x.begin() + 40, 0.0f);
+    std::vector<float> want = x;
+    dstest::ref_round(want.data(), want.size(), dstest::Round::Fp8Pow2);
+    Dev<float> d(x);
+    round_attn_fp8(d.p, (int64_t) x.size(), g_stream);
+    dstest::check(cudaStreamSynchronize(g_stream), "sync");
+    const auto got = d.down();
+    size_t bad = 0;
+    for (size_t i = 0; i < got.size(); ++i) bad += got[i] != want[i];
+    std::printf("FP8 rounding of the attention output: %zu of %zu values differ\n", bad, got.size());
+    v.expect(bad == 0, "round_attn_fp8 equals the reference");
+}
+
+// y - s Q (Q^T y) against doubles.
+void run_ablation(dstest::Verdict& v) {
+    const int n = kAttnEmbd, k = 2, rows = 5;
+    const auto y = dstest::randn((size_t) rows * n, 9), q = dstest::randn((size_t) n * k, 10, 1.0f / std::sqrt((float) n));
+    Dev<float> dy(y), dq(q);
+    K::abl_project(dy.p, nullptr, rows, n, dq.p, k, 1.6f, g_stream);
+    dstest::check(cudaStreamSynchronize(g_stream), "sync");
+    const auto got = dy.down();
+    double worst = 0;
+    for (int r = 0; r < rows; ++r) {
+        double c[k] = {};
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < k; ++j) c[j] += (double) q[(size_t) i * k + j] * y[(size_t) r * n + i];
+        for (int i = 0; i < n; ++i) {
+            double want = y[(size_t) r * n + i];
+            for (int j = 0; j < k; ++j) want -= 1.6f * c[j] * q[(size_t) i * k + j];
+            worst = std::max(worst, std::fabs(got[(size_t) r * n + i] - want));
+        }
+    }
+    std::printf("ablation: largest difference %.2e\n", worst);
+    v.expect(worst < 2e-6, "abl_project equals the reference");
+}
+
 }  // namespace
 
 int main() {
@@ -130,6 +171,8 @@ int main() {
     for (int type : {14, 13, 8, 46})
         for (int T : {1, 2, 3, 4, 6, 8}) run(type, T, true, v);
     run(46, 16, true, v);
+    run_round(v);
+    run_ablation(v);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }

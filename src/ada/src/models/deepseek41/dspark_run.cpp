@@ -51,7 +51,7 @@ void DsparkDrafter::Impl::run_body() {
         a.rope = rope;
         a.out = attn;
         sparse_mqa(a, mws, st);
-        AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
+        AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type, main.geo().attn_out_fp8};
         attn_out(attn, ow, kT, xq, oa, attn_o, st);
         hc_post(attn_o, x, coef_a, kHcCoef, kT, kN, x2, st);
 
@@ -157,7 +157,7 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     ra.n_embd = kN;
     ra.k = kUsed;
     ra.weight_scale = 1.5f;
-    AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
+    AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type, main.geo().attn_out_fp8};
     attn_out(attn, ow, rows, xq, oa, attn_o, st);
     hc_post(attn_o, x, coef_a, kHcCoef, rows, kN, x2, st);
 

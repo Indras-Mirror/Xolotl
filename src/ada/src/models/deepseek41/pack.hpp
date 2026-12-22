@@ -19,6 +19,7 @@ struct Geometry {
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_shared = 0;
     float weight_scale = 1.0f, rms_eps = 1e-20f, hc_eps = 1e-6f;
     int sinkhorn_iters = 20;
+    bool attn_out_fp8 = false;   ///< attention.output_fp8: the 1214 release rounds the attention output to FP8 before wo_a
     int idx_heads = 0, idx_dim = 0, idx_top_k = 0;
     float rope_base = 10000.f, comp_rope_base = 160000.f;
     /// The longest context the model was extended to, and the YaRN extension of the compressed layers' rotation.
@@ -64,6 +65,8 @@ struct EngramInfo {
     std::string path;              ///< the part file that holds the table
     uint64_t file_offset = 0;      ///< offset of row 0 in `path`
     uint64_t rows = 0;
+    std::string path2;             ///< meta.engram.files: the rows from rows1 on are in a second file ("" = one table)
+    uint64_t file_offset2 = 0, rows1 = 0;
     int type = 20;                 ///< ggml row type: IQ4_NL (20), Q5_K (13), Q6_K (14), MXFP4 (39) or MXFP8 (43)
     uint32_t row_bytes = 144;
     int row_values = 256;

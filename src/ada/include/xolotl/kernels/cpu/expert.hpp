@@ -25,8 +25,8 @@ namespace xolotl::kernels::cpu {
 inline constexpr int QK = 64;       // QK2_0: weights per fp16 scale
 inline constexpr int QKA = 32;      // QK8_1/QK8_0: ACTIVATION elements per scale
 inline constexpr int BB = 18;       // bytes per 64-weight Q2_0 block: 2 fp16-scale + 16 codes
-/// The widest activation one quantized block holds.
-inline constexpr int kActMaxWidth = 2560;
+/// The widest activation one quantized block holds (DeepSeek V4.1: 5120).
+inline constexpr int kActMaxWidth = 5120;
 inline constexpr int MAXC = kActMaxWidth / QKA;   // activation chunks across the widest reduction
 
 // ---- the blob's internal layout (one expert) ----

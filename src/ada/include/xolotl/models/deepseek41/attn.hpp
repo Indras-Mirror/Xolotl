@@ -158,14 +158,19 @@ struct AttnOutWeights {
     int wo_a_type;
     const void* wo_b;                                  ///< [5120 rows][8192]
     int wo_b_type;
+    bool round_fp8 = false;                            ///< round_attn_fp8 on `attn` first (in place)
 };
+
+/// The 1214 release's rounding of the attention output before wo_a (its act_quant, block 32): each 32 consecutive of the
+/// `n` values to E4M3 codes times a power of two, in place. `n` is a multiple of 32.
+void round_attn_fp8(float* x, int64_t n, void* stream);
 
 size_t attn_out_scratch_bytes(int n_tokens);
 size_t attn_out_scratch_floats(int n_tokens);
 
 /// oa[t][g*1024 + r] = wo_a[g] . attn[t][g*4096 ..]; out = wo_b . oa. `xq_scratch`: attn_out_scratch_bytes,
 /// `oa_scratch`: attn_out_scratch_floats.
-void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+void attn_out(float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
               float* out, void* stream);
 
 }  // namespace xolotl::models::deepseek41

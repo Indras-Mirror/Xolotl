@@ -4,6 +4,7 @@
 // balance leaves the larger slots (cards(), card_of()).
 #pragma once
 
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/core/expert_tier.hpp"
 #include "xolotl/core/pooled_kv.hpp"
 #include "xolotl/core/ram_table.hpp"
@@ -100,6 +101,8 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    /// The layer's ablation (--ablate; q null: none): site 0 its attention's output, site 1 its shared expert's.
+    kernels::Abl abl(int il) const { return abl_.empty() ? kernels::Abl{} : abl_[(size_t) il]; }
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
@@ -222,6 +225,8 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
+    bool load_ablation(const std::string& file, std::string& err);
+    std::vector<kernels::Abl> abl_;          ///< [layer], each Q on the layer's card
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;

@@ -26,6 +26,7 @@
 #include "xolotl/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
+#include "models/deepseek41/mixed_experts.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"

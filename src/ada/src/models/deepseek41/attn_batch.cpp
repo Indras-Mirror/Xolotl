@@ -253,6 +253,7 @@ private:
             return false;
         }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
+        if (g_.attn_out_fp8) round_attn_fp8(attn_, (int64_t) S * kAttnHeads * kAttnHeadDim, stream);
         mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
         mmq::Product p;
         p.w = oa->ptr;
@@ -271,6 +272,7 @@ private:
         ctx_.run(p, stream);
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out, nullptr, S, kAttnEmbd, a.q, a.k, a.s0, stream);
         return true;
     }
 

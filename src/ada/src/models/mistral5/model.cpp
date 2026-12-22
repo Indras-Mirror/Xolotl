@@ -355,16 +355,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     }
     // the ablation sidecar: a mixer's record also covers the feed-forward after it, a dense MLP being a block of its own
     if (!req.ablate_file.empty()) {
-        AblFile af;
+        kernels::AblFile af;
         int mixers = 0, at = -1;
         for (const Block& b : g.blocks) mixers += b.kind != Kind::Mlp;
-        if (!read_abl(req.ablate_file, mixers, g.n_embd, af, err)) return fail(err);
+        if (!kernels::read_abl(req.ablate_file, mixers, g.n_embd, af, err)) return fail(err);
         const float* q = nullptr;
         for (BlockWeights& w : blocks_) {
             const bool mlp = w.b.kind == Kind::Mlp;
             if (!mlp) ++at;
             if (at < 0) continue;
-            const AblFile::Layer& L = af.layers[(size_t) at];
+            const kernels::AblFile::Layer& L = af.layers[(size_t) at];
             if (L.k == 0) continue;
             if (!mlp) {
                 void* p = device_buf(L.q.size() * 4);

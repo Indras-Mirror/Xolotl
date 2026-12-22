@@ -74,7 +74,7 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
-    // --draft-vocab: the MTP head's tokens; --ablate: the ablation sidecar (abl.hpp)
+    // --draft-vocab: the MTP head's tokens; --ablate: the ablation sidecar (kernels/ablation.hpp)
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
         if (row.id == model::Flag::draft_vocab) draft_vocab_file() = value.text;
         else if (row.id == model::Flag::ablate) o.ablate_file = value.text;

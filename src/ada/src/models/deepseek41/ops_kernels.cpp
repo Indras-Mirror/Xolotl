@@ -489,7 +489,8 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // caches are small) the largest chunk the context allows
     const uint64_t prompt_room = std::max(caches + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                           prefillp::workspace_bytes(d, (int) std::min<int64_t>(prefillp::kMaxChunk, context())));
-    r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
+    // (a pack with EXL3 / STQ experts stages no groups ahead: prefillp::chunk_bytes)
+    r.homes = prompt_room + (d.stq_dq_bytes > 0 ? 0 : prefillp::ahead_bytes(d)) + prefillp::kMargin + mod_room + (card == 0 && pack_.vision.bytes ? kVisionRoom : 0);
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
     r.modules = mod_room;
     return r;

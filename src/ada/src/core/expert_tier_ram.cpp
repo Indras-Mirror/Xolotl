@@ -127,6 +127,18 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
             }
         }
+        if (homes_.file > 0 && any_per_expert()) {   // each place its first expert's size, the spare the layer's largest
+            const size_t n = (size_t) cover_ + 1;
+            place_off_.assign((size_t) n_layers_ * n, 0);
+            place_cap_.assign((size_t) n_layers_ * n, 0);
+            for (int l = 0; l < n_layers_; ++l) {
+                uint64_t* cap = &place_cap_[(size_t) l * n];
+                cap[cover_] = core::policy::ram_place_bytes(s_.layers[(size_t) l].blob_bytes);
+                for (int e = 0; e < n_expert_; ++e)
+                    if (const int32_t p = ram_idx_[(size_t) l * n_expert_ + e]; p >= 0) cap[p] = core::policy::ram_place_bytes(blob_bytes_at(l, e));
+                for (size_t p = 1; p < n; ++p) place_off_[(size_t) l * n + p] = place_off_[(size_t) l * n + p - 1] + cap[p - 1];
+            }
+        }
     }
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
@@ -135,17 +147,13 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l]
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
-        ram_total += core::ram_padded(span);
+        ram_total += core::ram_padded(ram_span(l));
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty();
     for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t span = ram_span(l);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -372,9 +380,7 @@ bool ExpertTier::land_ram(std::string& err) {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
     for (int l = 0; l < n_layers_; ++l)
-        loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
-                            ? ram_compact_span_[(size_t) l]
-                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
+        loaded_bytes += ram_span(l);
     xolotl::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
     return true;

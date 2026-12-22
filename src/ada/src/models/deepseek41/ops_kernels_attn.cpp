@@ -215,8 +215,9 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         sparse_mqa_batch(ba, kMaxT, mws_, stream);
     }
 
-    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type, g_.attn_out_fp8};
     attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out, nullptr, R, kAttnEmbd, a.q, a.k, a.s0, stream);
     return true;
 }
 

@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 7e9cc5f33dfa1263e02896a74b3aad0c503c4b51b5b12e951bc6bd56149237f3
+// table sha256 abf6cc6cab508573749ab5d89a2d64bb8db4bdfecdc9b9b4e909f20ac472a58e
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // XOLOTL_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -9,7 +9,7 @@
 //   min_models  the models on which a value under `min` is raised to it
 //   choices     the values a Choice takes, `|` between them; error: the text of another value, under `area`
 // XOLOTL_FLAG_SHORT(short, id): a second spelling.  XOLOTL_FLAG_COMMAND(id, name): read before any model opens.
-XOLOTL_FLAG(ablate, "--ablate", String, false, false, 0x201, 0x0, 0, "", "", "xolotl")
+XOLOTL_FLAG(ablate, "--ablate", String, false, false, 0x203, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(adapt_decay, "--adapt-decay", F64, false, false, 0x1, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(adapt_every, "--adapt-every", Int, false, false, 0x1, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(adapt_swaps, "--adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "xolotl")

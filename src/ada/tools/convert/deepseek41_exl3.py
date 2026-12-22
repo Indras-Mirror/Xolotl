@@ -166,7 +166,7 @@ class Experts:
                 self.count[og, od] += 1
                 rows.append(f"e {l} {e} {og} {od} {og} {size}\n")
                 big, at = max(big, size), at + size
-            self.lines.append(f"{l} {MXFP4} {MXFP4} {start} {big} {MXFP4}\n" + "".join(rows))
+            self.lines.append(f"{l} {EXL3 + 3} {EXL3 + 3} {start} {big} {EXL3 + 3}\n" + "".join(rows))
         self.bytes = at
 
     def native(self, l, role, ty, slot) -> np.ndarray:

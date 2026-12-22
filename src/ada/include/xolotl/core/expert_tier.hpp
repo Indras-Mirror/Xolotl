@@ -666,11 +666,23 @@ private:
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
     std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    /// v8 layers with experts in the file: RAM places of their first experts' own sizes, the spare of the largest.
+    /// [layer * (cover_ + 1) + place]; empty: every place of a layer is its blob_bytes.
+    std::vector<uint64_t> place_off_, place_cap_;
+    uint64_t place_cap(int layer, int place) const {
+        return place_cap_.empty() ? s_.layers[(size_t) layer].blob_bytes : place_cap_[(size_t) layer * (cover_ + 1) + place];
+    }
+    uint8_t* ram_place(int layer, int place) const {
+        return ram_[(size_t) layer] + (size_t) (place_off_.empty() ? (uint64_t) place * s_.layers[(size_t) layer].blob_bytes
+                                                                   : place_off_[(size_t) layer * (cover_ + 1) + place]);
+    }
+    uint64_t ram_span(int layer) const;     ///< the layer's bytes in the RAM tier, its spare place included
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
+    std::vector<kernels::cpu::ActQ> q2_act_;///< [row] a decode batch's inputs for the Q2_0 experts of a v8 layer (the Q2_0 kernels' own form)
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section

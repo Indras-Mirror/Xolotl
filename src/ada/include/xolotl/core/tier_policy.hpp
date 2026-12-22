@@ -509,4 +509,23 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
     return best;
 }
 
+/// pick_victim over places of their own sizes (`cap` by place): of the experts whose place takes `need` bytes, the one used
+/// longest ago, among the places no more than half again as large as needed when there is one.
+inline int pick_victim_sized(const int32_t* idx, const uint64_t* stamp, const uint64_t* cap, uint64_t need, int n_expert, const int* busy,
+                             int n_busy) {
+    int best = -1, close = -1;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0 || cap[idx[e]] < need) continue;
+        bool skip = false;
+        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
+        if (skip) continue;
+        if (best < 0 || stamp[e] < stamp[best]) best = e;
+        if (cap[idx[e]] <= need + need / 2 && (close < 0 || stamp[e] < stamp[close])) close = e;
+    }
+    return close >= 0 ? close : best;
+}
+
+/// A RAM place for `bytes` of an expert: whole pages.
+inline uint64_t ram_place_bytes(uint64_t bytes) { return (bytes + 4095) / 4096 * 4096; }
+
 }  // namespace xolotl::core::policy

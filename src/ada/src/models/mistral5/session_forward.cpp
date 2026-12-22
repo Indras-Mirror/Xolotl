@@ -365,7 +365,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 glu(w, w.ffh, (int64_t) rows * b.up.rows);
                 mx8(w, b.down, w.ffh, rows, w.upd, false);
             }
-            abl_project(w.upd, nullptr, rows, E, b.abl.q, b.abl.k, b.abl.s1, stream_);
+            bk::abl_project(w.upd, nullptr, rows, E, b.abl.q, b.abl.k, b.abl.s1, stream_);
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
@@ -395,7 +395,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
-        abl_project(w.upd, nullptr, rows, E, b.abl.q, b.abl.k, b.abl.s0, stream_);
+        bk::abl_project(w.upd, nullptr, rows, E, b.abl.q, b.abl.k, b.abl.s0, stream_);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
@@ -404,7 +404,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b.moe, rows, true, w.routed, warm);
-        abl_project(w.upd, w.routed, rows, E, b.abl.q, b.abl.k, b.abl.s1, stream_);
+        bk::abl_project(w.upd, w.routed, rows, E, b.abl.q, b.abl.k, b.abl.s1, stream_);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     if (only_block >= 0) {

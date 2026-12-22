@@ -9,7 +9,7 @@
 #include "xolotl/model/batch_driver.hpp"
 #include "xolotl/spec/draft_ctx.hpp"
 #include "xolotl/models/mistral5/kernels.hpp"
-#include "models/mistral5/abl.hpp"
+#include "xolotl/kernels/ablation.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
 
@@ -69,7 +69,7 @@ struct BlockWeights {
     SdsaWeights sdsa;
     Mx8 up, down;     ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
-    Abl abl;          ///< its mixer's and feed-forward's ablation (q null: none)
+    kernels::Abl abl;          ///< its mixer's and feed-forward's ablation (q null: none)
 };
 /// The MTP block: its input projection of [rms(embedding) | rms(hidden)], a sparse attention with BF16 caches, the
 /// routed and shared experts, and its final norm before the model's head.

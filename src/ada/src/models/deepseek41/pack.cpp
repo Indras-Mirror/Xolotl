@@ -62,6 +62,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.rms_eps = (float) num_or(member(*gj, "attention.layer_norm_rms_epsilon"), 1e-20);
     g.hc_eps = (float) num_or(member(*gj, "hyper_connection.epsilon"), 1e-6);
     g.sinkhorn_iters = u("hyper_connection.sinkhorn_iterations", 20);
+    g.attn_out_fp8 = u("attention.output_fp8") != 0;
     g.idx_heads = u("attention.indexer.head_count");
     g.idx_dim = u("attention.indexer.key_length");
     g.idx_top_k = u("attention.indexer.top_k");
@@ -306,8 +307,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         EngramInfo& e = p.engram;
         const Json* sec_j = ej->get("section");
         const std::string sec_name = sec_j && sec_j->is_string() ? sec_j->s : "engram";
-        const core::ModelFile::Section* sec = p.file.find(sec_name);
-        if (!sec) {
+        const Json* files = ej->get("files");   // the tables where they are, one file per Engram layer, instead of a section
+        if (files && (!files->is_array() || files->items.size() != 2)) {
+            err = path + ": meta.engram.files lists two tables";
+            return false;
+        }
+        const core::ModelFile::Section* sec = files ? nullptr : p.file.find(sec_name);
+        if (!sec && !files) {
             err = path + ": meta.engram names a missing section";
             return false;
         }
@@ -318,9 +324,26 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.engram is missing rows, row_bytes or row_values";
             return false;
         }
-        e.path = sec->path;
-        e.file_offset = sec->offset;
         e.rows = rows_j->u64();
+        if (files) {
+            const auto at = [&](int i, std::string& file, uint64_t& off, uint64_t& rows) {
+                const Json &f = files->items[(size_t) i], *fp = f.get("path"), *fo = f.get("offset"), *fr = f.get("rows");
+                if (!fp || !fp->is_string() || !fo || fo->type != Json::Type::Int || fo->neg || !fr || fr->type != Json::Type::Int || fr->neg)
+                    return false;
+                file = fp->s;
+                off = fo->u64();
+                rows = fr->u64();
+                return true;
+            };
+            uint64_t rows2 = 0;
+            if (!at(0, e.path, e.file_offset, e.rows1) || !at(1, e.path2, e.file_offset2, rows2) || e.rows1 + rows2 != e.rows) {
+                err = path + ": meta.engram.files does not cover the table's rows";
+                return false;
+            }
+        } else {
+            e.path = sec->path;
+            e.file_offset = sec->offset;
+        }
         const uint64_t row_bytes_u = rb_j->u64();
         const uint64_t row_values_u = rv_j->u64();
         e.type = (int) num_or(ej->get("type_id"), 20);
@@ -336,7 +359,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         e.row_bytes = (uint32_t) row_bytes_u;
-        if (e.rows > sec->bytes / (uint64_t) e.row_bytes) {
+        if (sec && e.rows > sec->bytes / (uint64_t) e.row_bytes) {
             err = path + ": meta.engram rows exceed its section size";
             return false;
         }

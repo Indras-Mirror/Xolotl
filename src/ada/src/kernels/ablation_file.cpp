@@ -1,5 +1,5 @@
-// src/models/mistral5/abl.cpp - see abl.hpp.
-#include "models/mistral5/abl.hpp"
+// src/kernels/ablation_file.cpp - reads the ablation sidecar (ablation.hpp).
+#include "xolotl/kernels/ablation.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -7,7 +7,7 @@
 #include <cstring>
 #include <fstream>
 
-namespace xolotl::models::mistral5 {
+namespace xolotl::kernels {
 
 bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, std::string& err) {
     std::string path = spec;
@@ -63,4 +63,4 @@ bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, s
     return true;
 }
 
-}  // namespace xolotl::models::mistral5
+}  // namespace xolotl::kernels

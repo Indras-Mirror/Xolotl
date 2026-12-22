@@ -469,6 +469,7 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         dense(up, nf, n, xq1_, nc, su, stream);
         mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
         dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out + (size_t) t0 * n, nullptr, nc, n, a.q, a.k, a.s1, stream);
     }
     return true;
 }

@@ -758,57 +758,6 @@ __global__ void choices_of_part_kernel(const int32_t* __restrict__ ids, const in
 }
 }  // namespace
 
-namespace {
-constexpr int kAblK = 8;
-__global__ void __launch_bounds__(256) abl_project_kernel(float* __restrict__ u, const float* __restrict__ u2, int rows, int n,
-                                                          const float* __restrict__ q, int k, float s) {
-    __shared__ float red[8][kAblK];
-    __shared__ float c[kAblK];
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    bk::pdl_wait();
-    for (int r = blockIdx.x; r < rows; r += gridDim.x) {
-        float* y = u + (size_t) r * n;
-        const float* y2 = u2 ? u2 + (size_t) r * n : nullptr;
-        float acc[kAblK] = {};
-        for (int h = tid; h < n; h += 256) {
-            const float v = y2 ? y[h] + y2[h] : y[h];
-#pragma unroll
-            for (int j = 0; j < kAblK; ++j)
-                if (j < k) acc[j] = fmaf(q[(size_t) h * k + j], v, acc[j]);
-        }
-#pragma unroll
-        for (int j = 0; j < kAblK; ++j) {
-            float a = acc[j];
-            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
-            if (lane == 0) red[warp][j] = a;
-        }
-        __syncthreads();
-        if (tid < kAblK) {
-            float a = 0.0f;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) a += red[w][tid];
-            c[tid] = a * s;
-        }
-        __syncthreads();
-        for (int h = tid; h < n; h += 256) {
-            float d = 0.0f;
-#pragma unroll
-            for (int j = 0; j < kAblK; ++j)
-                if (j < k) d = fmaf(q[(size_t) h * k + j], c[j], d);
-            y[h] -= d;
-        }
-        __syncthreads();
-    }
-}
-}  // namespace
-
-void abl_project(float* u, const float* u2, int rows, int n, const float* q, int k, float s, void* stream) {
-    if (rows <= 0 || k <= 0 || s == 0.0f || !q) return;
-    bk::launch_pdl(abl_project_kernel, dim3((unsigned) std::min(rows, 65535)), dim3(256), 0, (cudaStream_t) stream, u, u2, rows, n, q,
-                   std::min(k, kAblK), s);
-    check("abl_project");
-}
-
 void choices_of_part(const int32_t* ids, int64_t n, const int32_t* part_of, int part, int32_t* out, void* stream) {
     if (n <= 0) return;
     choices_of_part_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(ids, part_of, part, out, n);
