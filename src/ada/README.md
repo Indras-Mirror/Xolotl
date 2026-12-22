@@ -37,7 +37,7 @@ One reply of 300 tokens moves by several tok/s with what it is about; the two ru
 Without NVMe direct (it needs kernel modules and is off by default) the same engine reads the 19.7K prompt at about 1,110 tok/s and writes about as fast.
 
 `--route-prior` makes the router prefer experts a card already holds. It is faster and moves the output away from the original model as it goes up. Against
-DeepSeek's own API on 15 prompts (teacher-forced continuations, mean of the prompts). Speeds: four 300-token replies after a 9K text, and 60-token replies in a
+DeepSeek's own API on 15 prompts (teacher-forced continuations, mean of the prompts). Speeds: four 300-token replies to one-sentence questions, and 60-token replies in a
 ten-turn chat, one run each. Our previous engine ran with the 1.0 setting:
 
 | `--route-prior` | Same top token | KL (API top 20) | Long replies | Short replies in a chat |

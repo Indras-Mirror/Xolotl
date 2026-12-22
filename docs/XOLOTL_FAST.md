@@ -88,7 +88,7 @@ replace the `:` between files with `;` (a one-file list works either way).
 The shadow above belongs to the V4 GGUF and its engine. DeepSeek-V4.1-Flash-1214 on [Xolotl-Ada](../src/ada/README.md) has a fast mode without a second copy:
 `--route-prior 1.0`. The router then prefers experts that a card already holds, so fewer of them come from RAM and the drive.
 
-RTX 4090 + RTX 3060, 512K context, 22 Dec 2026, one run each (long: four 300-token replies after a 9K text; short: 60-token replies in a ten-turn chat);
+RTX 4090 + RTX 3060, 512K context, 22 Dec 2026, one run each (long: four 300-token replies to one-sentence questions; short: 60-token replies in a ten-turn chat);
 accuracy against DeepSeek's API on 15 prompts:
 
 | `--route-prior` | Same top token | KL (API top 20) | Long replies | Short replies in a chat |
