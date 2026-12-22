@@ -744,8 +744,10 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
         template_kw = {}
     elif not isinstance(template_kw, dict):
         raise ValueError("chat_template_kwargs must be an object")
-    kwargs = {**llama_budget(req.get("reasoning_budget")),
-              **effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort"))}
+    effort = req.get("reasoning_effort")
+    if effort is None or effort == "":
+        effort = reasoning.get("effort")
+    kwargs = {**llama_budget(req.get("reasoning_budget")), **effort_kwargs(effort)}
     if reasoning.get("enabled") is False:                 # the generic off switch; true is the route's default
         kwargs["enable_thinking"] = False
     if req.get("enable_thinking") is False:               # the top-level switch (vLLM, DashScope); true is the default
