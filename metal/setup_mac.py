@@ -417,7 +417,12 @@ def main(argv=None) -> int:
         S.warn(f"--family {a.family}: {model} is a {family} file; using {family}")
     fam = S.FAMILIES[family]
     tag = fam["tag"] + model
+    shard_names = model_shard_names(model)
+    native = data / "metal" / f"{tag.lower()}-metal.gguf"
     need = (0 if a.gguf_dir else S.MODELS[model]["download_gb"]) + 6   # --gguf-dir: the files are there already
+    # The original shards stay on disk while Metal writes a separate file for the GPU.
+    if not a.update and len(shard_names) > 2 and not (native.exists() and S.done(native)):
+        need += MAC_MODELS[model]["shard1_gb"]
     if free < need:
         S.warn(f"about {need:.0f} GB are needed on the disk ({free:.0f} GB free): kept as you chose; it may run out")
 
@@ -436,7 +441,7 @@ def main(argv=None) -> int:
         # update.sh's own text: "The model files are not touched".  The questions are asked anyway, so when the
         # answers name a model (or an image encoder) that is not here, say it: a silent exit reads like a broken
         # download (an M1 Max chose IQ3_S in update.sh and got no model and no message).
-        files = [Path(a.gguf_dir) / n if a.gguf_dir else models_root / tag / n for n in model_shard_names(model)]
+        files = [Path(a.gguf_dir) / n if a.gguf_dir else models_root / tag / n for n in shard_names]
         pack = S.find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
         pack_done = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
         if not (all(f.exists() and S.done(f) for f in files) and pack_done):
@@ -451,7 +456,7 @@ def main(argv=None) -> int:
     S.step(5, f"downloading {fam['title']} {model}")
     models_dir = Path(a.gguf_dir) if a.gguf_dir else models_root / tag
     models_dir.mkdir(parents=True, exist_ok=True)
-    files = [models_dir / n for n in model_shard_names(model)]
+    files = [models_dir / n for n in shard_names]
     for s in files:
         if s.exists() and S.done(s):
             S.ok(f"{s.name} already downloaded")
@@ -481,8 +486,7 @@ def main(argv=None) -> int:
     # them (an engine of 70-90 GB with a repack froze the 128 GB M5 Max twice).  A lock beside the GPU's file tells the engine
     # and start() to wait; a running engine stops setup here.
     lock_dir = data / "metal" if len(files) > 2 else files[0].parent
-    native0 = data / "metal" / f"{tag.lower()}-metal.gguf"
-    work = (len(files) > 2 and not (native0.exists() and S.done(native0))) or \
+    work = (len(files) > 2 and not (native.exists() and S.done(native))) or \
         not ((pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists())
     prep_lock = lock_dir / PREPARE_LOCK
     if work:
@@ -496,7 +500,6 @@ def main(argv=None) -> int:
     if len(files) > 2:
         # many shards: the experts and dense tensors into one GGUF the GPU maps (or streams), the n-gram table read
         # from its own shard (every tensor checked byte for byte: --verify)
-        native = data / "metal" / f"{tag.lower()}-metal.gguf"
         native.parent.mkdir(parents=True, exist_ok=True)
         if not (native.exists() and S.done(native)):
             S.say(f"  Writing the model's experts and weights into one file for the GPU (one time, "
