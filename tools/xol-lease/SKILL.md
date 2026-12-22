@@ -34,13 +34,22 @@ waited for while it works and stopped once idle. The rest is yours to set, any t
 | Option | Closes the frame when |
 |---|---|
 | `--expect PATH` | the job ends without having written this file (a glob is fine; an old file does not count) |
-| `--done-when CMD` | your own test succeeds: the goal is reached, even if the program hangs or never exits |
+| `--done-when CMD` | your own test succeeds: the goal is reached, even if the program hangs or never exits. Use it instead of `timeout`: you are back within seconds. If it is true before the job starts (old results), the command is refused |
 | `--while CMD` | your own test stops succeeding |
 | `--fail-on REGEX` | the output contains it |
 | `--stall S`, `--ttl S`, `--every S` | other times: stall, limit, how often your tests run |
 | `--goal TEXT` | (closes nothing) your note to yourself: what this is for and what comes next. You get it back |
 
 `CMD` is any shell test: `--done-when '[ $(ls out/*.png | wc -l) -ge 8 ]'`, `--while 'pgrep -f train.py'`.
+**Several jobs, each with its own conditions, in one swap:** put `xol-lease` in front of each one inside the frame. An inner one is a step: it stops
+and reports by itself, the next one starts, and the model is swapped only once. No supervisor script needed.
+
+```bash
+xol-lease --goal "tiles, then the model" -- bash -c '
+  xol-lease --done-when "[ \$(ls tiles/*.png | wc -l) -ge 6 ]" -- python make_tiles.py
+  xol-lease --fail-on "loss nan" --done-when "grep -q \"val 0.00\" train.log" -- bash -c "python train.py | tee train.log"'
+```
+
 Whatever runs inside can change the frame: `xol-lease tell done`, `tell fail "no input image"`, `tell extend 1800`, `tell note "epoch 3 best"`.
 
 ## When you are back

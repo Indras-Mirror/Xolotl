@@ -13,7 +13,7 @@ xol-lease --goal "then crop the best one" --expect "out/*.png" --fail-on "Traceb
 ```
 
 The caller says what the job should look like (a file that must exist, a test that must stay true, an error that must not appear, a time limit).
-As soon as that no longer holds, or nothing moves any more, the frame is closed, the model returns, and it is told why. Frames nest.
+As soon as that no longer holds, or nothing moves any more, the frame is closed, the model returns, and it is told why. Frames nest, and several jobs can each have their own conditions in one swap.
 
 With DeepSeek-V4.1-Flash-1214 (155 GB pack, RTX 4090 + 3060, 110 GB of RAM, 22 Dec 2026) stepping off takes 7 to 10 s and coming back 30 to 40 s.
 

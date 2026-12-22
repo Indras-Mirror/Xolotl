@@ -17,10 +17,12 @@
 
   Conditions of the frame (the job and everything it starts). When one breaks, the frame is closed: the job is stopped, the model comes
   back and is told why, with the job's last lines.
+  Several jobs, one swap: put xol-lease in front of each inside the frame. An inner one is a step with conditions of its own, no second swap.
   --goal TEXT          in your own words: what this is for and what you do next; you get it back when the frame closes
   --expect PATH        a file (or glob) the job must have written when it ends; missing or old = failed (repeatable)
-  --while CMD          must stay true (exit 0), checked every --every seconds (default 15) (repeatable)
-  --done-when CMD      the goal: once true the frame closes as done, also when the program itself hangs or keeps running
+  --while CMD          must stay true (exit 0), checked every --every seconds (default 5) (repeatable)
+  --done-when CMD      the goal: once true (twice, 2 s apart, so that a last file is finished) the frame closes as done, also when the program
+                       itself hangs or keeps running; true before the job started = refused, nothing is unloaded
   --fail-on REGEX      the job's output must not contain this (repeatable)
   --stall S            nothing moved for this long: no output, no GPU, no CPU, no disk (default 900, 0 = off)
   --cleanup CMD        run before the model comes back, also when this process was killed (repeatable)
@@ -363,10 +365,12 @@ def release_all(L, wait_s, need_ram):
 
 
 # --------------------------------------------------------------------------------------------- what the job leaves behind
+def cgroup(L):
+    return L.get('cgroup') or (out('systemctl', '--user', 'show', L['scope'], '-p', 'ControlGroup', '--value').strip() if L.get('scope') else '')
+
+
 def scope_pids(L):
-    if not L.get('scope'):
-        return set()
-    g = out('systemctl', '--user', 'show', L['scope'], '-p', 'ControlGroup', '--value').strip()
+    g = cgroup(L)
     r = set()
     if g:
         for root, _, files in os.walk('/sys/fs/cgroup' + g):
@@ -380,6 +384,18 @@ def scope_pids(L):
 
 
 def stop_scope(L):
+    if L.get('cgroup'):             # a step: only its own processes, the frame around it goes on
+        for sig, n in ((signal.SIGTERM, 40), (signal.SIGKILL, 20)):
+            for p in scope_pids(L):
+                try:
+                    os.kill(p, sig)
+                except OSError:
+                    pass
+            for _ in range(n):
+                if not scope_pids(L):
+                    return
+                time.sleep(0.25)
+        return
     if L.get('scope') and scope_pids(L):
         subprocess.run(['systemctl', '--user', 'stop', L['scope']], capture_output=True)
 
@@ -486,7 +502,7 @@ class Frame:
         self.L, self.o, self.t0 = L, o, time.time()
         self.last, self.moved, self.why, self.code = collections.deque(maxlen=25), time.time(), None, None
         self.bad = [re.compile(x) for x in o['fail-on']]
-        self.child = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.child = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=L.get('enter'))
         self.readers = [threading.Thread(target=self.pump, args=(a, b), daemon=True) for a, b in ((self.child.stdout, sys.stdout.buffer), (self.child.stderr, sys.stderr.buffer))]
         for t in self.readers:
             t.start()
@@ -522,7 +538,7 @@ class Frame:
 
     def usage(self):
         """CPU microseconds and disk bytes the scope has used so far."""
-        g = '/sys/fs/cgroup' + out('systemctl', '--user', 'show', self.L['scope'], '-p', 'ControlGroup', '--value').strip()
+        g = '/sys/fs/cgroup' + cgroup(self.L)
         cpu = disk = 0
         try:
             with open(g + '/cpu.stat') as f:
@@ -536,7 +552,8 @@ class Frame:
             pass
         return cpu, disk, time.time()
 
-    def true(self, cmd):
+    @staticmethod
+    def true(cmd):
         try:
             return subprocess.run(['bash', '-c', cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
         except subprocess.SubprocessError:
@@ -577,7 +594,7 @@ class Frame:
                 return self.close(75, 'it stalled: no output, no GPU, CPU or disk work for %d s' % (now - self.moved))
         if now >= self.next_check and (o['while'] or o['done-when']):
             for c in o['done-when']:
-                if self.true(c):
+                if self.true(c) and not time.sleep(2) and self.true(c):
                     return self.close(0, 'its goal is reached: ' + c)
             for c in o['while']:
                 if not self.true(c):
@@ -609,7 +626,7 @@ class Frame:
         if miss and self.rc == 0:
             self.rc = 77
         state = {0: 'done', 75: 'STALLED', 76: 'CONDITION BROKEN', 77: 'FAILED', 124: 'TIME LIMIT'}.get(self.rc if (self.why or self.rc in (0, 77)) else -1, 'FAILED (exit %d)' % self.rc)
-        say('frame closed: %s after %.0f s%s' % (state, time.time() - self.t0, ' - ' + self.why if self.why else ''))
+        say(('step' if self.L.get('cgroup') else 'frame') + ' closed: %s after %.0f s%s' % (state, time.time() - self.t0, ' - ' + self.why if self.why else ''))
         for x in self.notes[-20:]:
             say('  note from the job: ' + x)
         for f in have[:20]:
@@ -621,6 +638,47 @@ class Frame:
         if o['goal']:
             say('  your goal was: ' + o['goal'])
         return self.rc
+
+
+def step(o):
+    """A frame inside a frame of the same engine: the cards are free already, so only its conditions are left to watch. It gets a cgroup of
+    its own inside the frame's scope: stopping the step leaves the rest of the job alone, stopping the frame takes the step with it."""
+    with open('/proc/self/cgroup') as f:
+        g = f.read().strip().split('::')[-1] + '/step-%d' % os.getpid()
+    d = '/sys/fs/cgroup' + g
+    try:
+        os.mkdir(d)
+    except OSError as e:
+        die('cannot watch the conditions of a step here (%s)' % e, 2)
+
+    def enter():
+        with open(d + '/cgroup.procs', 'w') as f:
+            f.write('0')
+
+    def stop(n, f):
+        raise KeyboardInterrupt
+    L = dict(id=ancestors()[-1] + '-step-%d' % os.getpid(), cgroup=g, enter=enter)
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, stop)
+    try:
+        frame = Frame(L, o, o['job'], dict(os.environ))
+        frame.run()
+        return frame.report()
+    except KeyboardInterrupt:
+        stop_scope(L)
+        return 130
+    finally:
+        try:
+            os.rmdir(d)                                     # stays while something the step started still runs
+        except OSError:
+            pass
+
+
+def already_true(o):
+    for c in o['done-when']:
+        if Frame.true(c):
+            die('--done-when is true already, before the job has run: ' + c +
+                '\n  Results of an earlier run? Move them away, or test for something only this run makes.', 2)
 
 
 def guard(i):
@@ -659,7 +717,7 @@ def guard(i):
 
 # --------------------------------------------------------------------------------------------------------------- main
 def parse(argv):
-    o = dict(sub='run', url=None, also=[], how='auto', need=0.0, wait=120, queue=1800, ttl=14400, restore=600, cleanup=[], goal='', every=15, stall=float(os.environ.get('XOL_LEASE_STALL_S') or 900), expect=[], no_restore=False, status=False, dry=False, job=[])
+    o = dict(sub='run', url=None, also=[], how='auto', need=0.0, wait=120, queue=1800, ttl=14400, restore=600, cleanup=[], goal='', every=5, stall=float(os.environ.get('XOL_LEASE_STALL_S') or 900), expect=[], no_restore=False, status=False, dry=False, job=[])
     if argv and argv[0] in ('acquire', 'release', 'holder'):
         o['sub'], argv = argv[0], argv[1:]
     o.update({'while': [], 'done-when': [], 'fail-on': []})
@@ -747,7 +805,10 @@ def main():
     for a in ancestors():                                   # already inside a lease of this very engine
         L = load(a)
         if L and o['sub'] == 'run' and any(e['url'] == url for e in L['engines']):
-            os.execvp(o['job'][0], o['job'])
+            if not (o['goal'] or o['expect'] or o['while'] or o['done-when'] or o['fail-on'] or {'--ttl', '--stall'} & set(sys.argv[1:-len(o['job'])])):
+                os.execvp(o['job'][0], o['job'])
+            already_true(o)
+            return step(o)
 
     engines = [dict(url=url, kind=kind, model=h.get('model') or url, how=o['how'])]
     for u in o['also'] + [x for x in os.environ.get('XOL_LEASE_ALSO', '').split(',') if x.strip()]:
@@ -763,6 +824,7 @@ def main():
         print(json.dumps(dict(engines=engines, vram_gib=round(vram() / 1024, 1), ram_free_gib=round(ram()), ttl=o['ttl'], job=o['job']), indent=1))
         return 0
 
+    already_true(o)
     if L['hold']:                                           # acquire: this process is the owner until the cards are free
         L['owner'] = [os.getpid(), born(os.getpid())]
     if not claim(L, o['queue']):
