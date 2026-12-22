@@ -274,6 +274,13 @@ private:
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
     FileAhead file_ahead_;                   // routed_stq's reads of the experts only the file has (one card's layers)
+    std::deque<std::pair<cudaEvent_t, int64_t>> file_out_;   // copies out of its ring in flight: event, blob
+    void file_release(bool wait_oldest);
+    struct StqTimes {   // ms the host waited in a chunk's layers, and the file experts' bytes
+        double ids = 0, room = 0, read = 0, join = 0, host = 0;
+        uint64_t asked = 0, hit = 0, missed = 0;
+        int own = 0, pulled = 0, given = 0;   // experts: the second card's, those of them the main card took, those it was handed
+    } stq_times_;
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

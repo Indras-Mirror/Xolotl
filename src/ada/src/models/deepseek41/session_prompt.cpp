@@ -36,7 +36,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             return {};
         }
         {
-            if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
+            if (plan_tokens > prefillp::short_prompt(m_.prompt_dims())) release_short_prompt();
             open_prompt_path(plan_tokens);
             if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
@@ -220,7 +220,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     sync_rewind(pos);
     settle_tier();
     std::string err;
-    if (n_rows > prefillp::kShortPrompt) release_short_prompt();
+    if (n_rows > prefillp::short_prompt(m_.prompt_dims())) release_short_prompt();
     if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
@@ -381,7 +381,7 @@ void Session::open_prompt_path(int n_tokens) {
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t || prefill_) return;
-    short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
+    short_prompt_ = n_tokens <= prefillp::short_prompt(m_.prompt_dims());   // its workspaces fit beside the copies
     if (short_prompt_) return;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

@@ -21,6 +21,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (blas_) cublasDestroy(blas_);
     for (cudaEvent_t e : pf_events_) cudaEventDestroy(e);
     for (const auto& o : pf_out_) cudaEventDestroy(o.first);
+    for (const auto& o : file_out_) cudaEventDestroy(o.first);
     for (Stage& b : stage_) {
         if (b.copied) cudaEventDestroy(b.copied);
         if (b.done) cudaEventDestroy(b.done);

@@ -102,6 +102,10 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
 }
 
+/// Prompts up to this many tokens read beside a tier's copies. A pass over a pack with EXL3 / STQ experts takes seconds of expert
+/// reads however few tokens it has, so there a prompt past one short chunk goes the long way, which reads it in one pass.
+inline int short_prompt(const Dims& d) { return d.stq_dq_bytes > 0 ? kShortChunk : kShortPrompt; }
+
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;

@@ -1,6 +1,6 @@
-// src/models/deepseek41/file_ahead.hpp - a prompt layer's file experts, read side by side into the pinned ring while the card runs
-// the experts that are in memory. One batch at a time: its blobs lie one behind the other in the ring, each at its file offset's
-// place in a page, so the reads go around the file cache where the file system allows it.
+// src/models/deepseek41/file_ahead.hpp - the experts of a prompt's layers that only the file has, read by a few threads into a pinned
+// ring while the cards work: the experts a layer asked for first, then those the next layer will probably ask for. A blob keeps its
+// file offset's place in a page, so the reads go around the file cache where the file system allows it.
 #pragma once
 
 #include "xolotl/platform/file.hpp"
@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__linux__)
@@ -22,9 +24,6 @@ namespace xolotl::models::deepseek41 {
 
 class FileAhead {
 public:
-    struct Blob {
-        uint64_t off = 0, bytes = 0;
-    };
     static constexpr uint64_t kPage = 4096;
     static constexpr int kReaders = 8;
 
@@ -33,7 +32,7 @@ public:
         fd_ = fd;
         const uint64_t lead = (kPage - (uint64_t) (uintptr_t) ring % kPage) % kPage;
         ring_ = ring + lead;
-        room_ = ring_bytes > lead ? ring_bytes - lead : 0;
+        room_ = ring_bytes > lead ? (ring_bytes - lead) / kPage * kPage : 0;
 #if defined(__linux__)
         direct_ = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
 #else
@@ -46,7 +45,6 @@ public:
         {
             std::lock_guard<std::mutex> g(mu_);
             quit_ = true;
-            next_ = batch_.size();
         }
         cv_.notify_all();
         for (std::thread& t : th_) t.join();
@@ -55,81 +53,133 @@ public:
 #endif
     }
 
-    /// Starts the reads of blobs[from..] as far as the ring takes them; the end of the batch (`from`: the ring does not take one).
-    /// Nothing may still read the last batch's places.
-    size_t start(const std::vector<Blob>& blobs, size_t from) {
-        std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [&] { return busy_ == 0 && next_ >= batch_.size(); });
-        batch_.clear();
-        first_ = from;
-        uint64_t at = 0;
-        size_t i = from;
-        for (; i < blobs.size(); ++i) {
-            const uint64_t skip = blobs[i].off % kPage, len = (skip + blobs[i].bytes + kPage - 1) / kPage * kPage;
-            if (at + len > room_) break;
-            batch_.push_back({blobs[i].off, blobs[i].bytes, ring_ + at, 0});
-            at += len;
+    /// Queues the read of blob `id`; `asked`: a layer waits for it, so it goes before the guesses. False: the ring has no room yet.
+    bool request(int64_t id, uint64_t off, uint64_t bytes, bool asked) {
+        const uint64_t len = (off % kPage + bytes + kPage - 1) / kPage * kPage;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            uint64_t at = head_;
+            if (at % room_ + len > room_) at += room_ - at % room_;   // a blob does not wrap
+            if (len > room_ || at + len > tail() + room_) return false;
+            items_.push_back({id, off, bytes, at, ring_ + at % room_, kQueued, false});
+            by_id_[id] = &items_.back();
+            head_ = at + len;
+            (asked ? asked_ : guessed_).push_back(&items_.back());
         }
-        next_ = 0;
-        lk.unlock();
-        cv_.notify_all();
-        return i;
+        cv_.notify_one();
+        return true;
     }
-    /// Blob `i` of the running batch once it is read; null when the read failed.
-    const uint8_t* wait(size_t i) {
+    bool has(int64_t id) const {
+        std::lock_guard<std::mutex> g(mu_);
+        return by_id_.count(id) != 0;
+    }
+    /// Where blob `id` lies in the order the ring frees its room: the order to use the blobs in.
+    uint64_t place(int64_t id) const {
+        std::lock_guard<std::mutex> g(mu_);
+        return by_id_.at(id)->at;
+    }
+    /// A guess came true: its read goes before the other guesses.
+    void ask(int64_t id) {
+        std::lock_guard<std::mutex> g(mu_);
+        Item* const it = by_id_.at(id);
+        const auto q = std::find(guessed_.begin(), guessed_.end(), it);
+        if (q == guessed_.end()) return;
+        guessed_.erase(q);
+        asked_.push_back(it);
+    }
+    /// Blob `id` once it is read; null when the read failed.
+    const uint8_t* wait(int64_t id) {
         std::unique_lock<std::mutex> lk(mu_);
-        Read& r = batch_[i - first_];
-        done_cv_.wait(lk, [&] { return r.state != 0; });
-        return r.state > 0 ? r.page + r.off % kPage : nullptr;
+        Item* const it = by_id_.at(id);
+        done_cv_.wait(lk, [&] { return it->state >= kRead; });
+        return it->state == kRead ? it->page + it->off % kPage : nullptr;
+    }
+    /// Nothing reads blob `id` any more. One that is not read yet is dropped, or its room kept until its read ends.
+    void release(int64_t id) {
+        std::lock_guard<std::mutex> g(mu_);
+        const auto f = by_id_.find(id);
+        if (f == by_id_.end()) return;
+        drop(f->second);
+        by_id_.erase(f);
+        trim();
+    }
+    /// Drops everything and waits for the reads under way.
+    void clear() {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (auto& [id, it] : by_id_) drop(it);
+        by_id_.clear();
+        done_cv_.wait(lk, [&] { return busy_ == 0; });
+        trim();
     }
 
 private:
-    struct Read {
+    enum State { kQueued, kReading, kRead, kFailed };
+    struct Item {
+        int64_t id;
         uint64_t off, bytes;
+        uint64_t at;     ///< place in the endless ring
         uint8_t* page;   ///< where the page of `off` goes
-        int state;       ///< 0 not read, 1 read, -1 failed
+        int state;
+        bool released;
     };
-    bool read(const Read& r) const {
-        const uint64_t skip = r.off % kPage;
+    uint64_t tail() const { return items_.empty() ? head_ : items_.front().at; }
+    void drop(Item* it) {
+        it->released = true;
+        if (it->state != kQueued) return;
+        for (auto* q : {&asked_, &guessed_}) {
+            const auto p = std::find(q->begin(), q->end(), it);
+            if (p != q->end()) q->erase(p);
+        }
+        it->state = kFailed;
+    }
+    void trim() {
+        while (!items_.empty() && items_.front().released && items_.front().state >= kRead) items_.pop_front();
+    }
+    bool read(uint64_t off, uint64_t bytes, uint8_t* page) const {
+        const uint64_t skip = off % kPage;
 #if defined(__linux__)
         if (direct_ >= 0) {
-            const uint64_t len = (skip + r.bytes + kPage - 1) / kPage * kPage;
+            const uint64_t len = (skip + bytes + kPage - 1) / kPage * kPage;
             uint64_t got = 0;
-            while (got < skip + r.bytes) {   // the file's last page may be short
-                const ssize_t n = ::pread(direct_, r.page + got, (size_t) (len - got), (off_t) (r.off - skip + got));
-                if (n <= 0 || (n % (ssize_t) kPage && got + (uint64_t) n < skip + r.bytes)) break;
+            while (got < skip + bytes) {   // the file's last page may be short
+                const ssize_t n = ::pread(direct_, page + got, (size_t) (len - got), (off_t) (off - skip + got));
+                if (n <= 0 || (n % (ssize_t) kPage && got + (uint64_t) n < skip + bytes)) break;
                 got += (uint64_t) n;
             }
-            if (got >= skip + r.bytes) return true;
+            if (got >= skip + bytes) return true;
         }
 #endif
-        return platform::pread_all(fd_, r.page + skip, (size_t) r.bytes, r.off);
+        return platform::pread_all(fd_, page + skip, (size_t) bytes, off);
     }
     void run() {
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
-            cv_.wait(lk, [&] { return quit_ || next_ < batch_.size(); });
+            cv_.wait(lk, [&] { return quit_ || !asked_.empty() || !guessed_.empty(); });
             if (quit_) return;
-            Read& r = batch_[next_++];
-            const Read copy = r;
+            std::deque<Item*>& q = asked_.empty() ? guessed_ : asked_;
+            Item* const it = q.front();   // a deque's items stay where they are while others come and go at its ends
+            q.pop_front();
+            it->state = kReading;
             ++busy_;
             lk.unlock();
-            const bool ok = read(copy);
+            const bool ok = read(it->off, it->bytes, it->page);
             lk.lock();
             --busy_;
-            r.state = ok ? 1 : -1;
+            it->state = ok ? kRead : kFailed;
+            if (it->released) trim();
             done_cv_.notify_all();
         }
     }
 
     int fd_ = -1, direct_ = -1;
     uint8_t* ring_ = nullptr;
-    uint64_t room_ = 0;
+    uint64_t room_ = 0, head_ = 0;
     std::vector<std::thread> th_;
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable cv_, done_cv_;
-    std::vector<Read> batch_;
-    size_t first_ = 0, next_ = 0;
+    std::deque<Item> items_;   // in ring order
+    std::unordered_map<int64_t, Item*> by_id_;
+    std::deque<Item*> asked_, guessed_;
     int busy_ = 0;
     bool quit_ = false;
 };

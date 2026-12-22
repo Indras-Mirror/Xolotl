@@ -1,7 +1,15 @@
 // src/models/deepseek41/prefill_ffn_stq.cpp - PrefillFfnImpl routed_stq, the STQ/EXL3 routed path.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 
+#include <chrono>
+
 namespace xolotl::models::deepseek41 {
+
+namespace {
+double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+constexpr float kFileUseLeast = 0.4f;   // read ahead an expert the last chunk used (0.5) or, less certain, several before it did
+}  // namespace
+
 
 // STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
 // ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
@@ -17,6 +25,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
     bool x_pre_staged = false;
+    const double t_ids = now_ms();
     if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
         cudaEventSynchronize(ids_ev_out_);
         x_pre_staged = ids_x_f16_ready_;
@@ -28,6 +37,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     }
     const int buf = il & 1;
     cudaEventSynchronize(h_done_[buf]);
+    const double t_host = now_ms();
+    stq_times_.ids += t_host - t_ids;
     int32_t* const map_h = h_map_[buf];
     int32_t* const tok_h = h_tok_[buf];
     std::vector<std::vector<int32_t>> by((size_t) NE);   // pair = t * K + slot
@@ -139,7 +150,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 peer_f16_ok = true;
             }
         }
-        if (const prefill::ShareRates* rates = stq_share_rates_for(tl)) {
+        // An expert crosses a narrow link (a x4 slot) in more time than the main card needs to fetch and run it, and those copies hold
+        // the layer up: there each card keeps to its own experts.
+        const prefill::ShareRates* rates = stq_share_rates_for(tl);
+        if (rates && rates->link1 * 2 < rates->link0) rates = nullptr;
+        stq_times_.own += (int) peer_list.size();
+        if (rates) {
             std::vector<ActiveExp> ram_elig;
             ram_elig.reserve(ram_list.size());
             for (const ActiveExp& ae : ram_list) {
@@ -180,6 +196,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             const prefillp::StqPeerSplit split = prefillp::plan_stq_peer_split(
                 rates->link0, rates->link1, rates->rows0, rates->rows1, T, n, kStqFusedRows, peer_f16_ok,
                 main_work, main_bytes, p_items, r_items, use_reduce);
+            stq_times_.pulled += (int) split.pull_from_peer;
+            stq_times_.given += (int) split.give_from_ram;
             if (split.pull_from_peer > 0) {
                 other.insert(other.end(), peer_list.begin(),
                              peer_list.begin() + (ptrdiff_t) split.pull_from_peer);
@@ -195,16 +213,71 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     // the experts only the file has go last, their reads start now: the card runs the others meanwhile
     const auto in_file = [](const ActiveExp& a) { return !a.src.dev && !a.src.pinned && !a.src.peer; };
     const size_t file_at = (size_t) (std::stable_partition(other.begin(), other.end(), [&](const ActiveExp& a) { return !in_file(a); }) - other.begin());
-    std::vector<FileAhead::Blob> file_blobs;
-    size_t file_end = 0;   // file_blobs up to here are in the ring or on their way
-    if (file_at < other.size() && m_.cards() == 1 && m_.prompt_host().ring != nullptr) {
-        const PromptHost& host = m_.prompt_host();
+    PromptHost& host = m_.prompt_host();
+    const bool file_reads = tier_ && m_.cards() == 1 && host.ring != nullptr;
+    const auto blob_id = [&](int layer, int e) { return (int64_t) layer * NE + e; };
+    const auto ask_file = [&](int layer, int e, bool asked) {
+        const ExpertLayer& l = m_.pack().experts[(size_t) layer];
+        return file_ahead_.request(blob_id(layer, e), m_.pack().experts_range.offset + l.blob_offset(e), l.blob_size(e), asked);
+    };
+    size_t file_end = file_at;   // other[file_at..file_end) are in the ring or on their way
+    bool guessed = !file_reads || il + 1 >= tier_lo_ + run_layers_;
+    // Asks for this layer's experts as the ring takes them, then for those of the next layer that the last chunks used most.
+    const auto feed = [&] {
+        while (file_end < other.size() && ask_file(il, other[file_end].e, true)) ++file_end;
+        if (file_end < other.size() || guessed) return;
+        guessed = true;
+        const float* const use = host.file_use.data() + (size_t) (il + 1) * (size_t) NE;
+        std::vector<int> next;
+        for (int e = 0; e < NE; ++e) {
+            if (use[e] < kFileUseLeast) continue;
+            const core::ExpertTier::Source at = tier_->locate(tl + 1, e);
+            if (!at.dev && !at.pinned && !at.peer) next.push_back(e);
+        }
+        std::stable_sort(next.begin(), next.end(), [&](int a, int b) { return use[a] > use[b]; });
+        for (int e : next)
+            if (!ask_file(il + 1, e, false)) break;
+    };
+    if (file_reads) {
+        host.file_use.resize(m_.pack().experts.size() * (size_t) NE);
         if (!file_ahead_.is_open())
             file_ahead_.open(m_.pack().experts_range.path, m_.experts_fd(), host.ring, (uint64_t) host.ring_pieces * host.slot);
-        for (size_t i = file_at; i < other.size(); ++i)
-            file_blobs.push_back({m_.pack().experts_range.offset + el.blob_offset(other[i].e), other[i].ebytes});
-        cudaStreamSynchronize(copy_);   // the last layer's copies out of the ring
-        file_end = file_ahead_.start(file_blobs, 0);
+        if (il == tier_lo_) {   // a chunk that failed may have left some behind
+            while (!file_out_.empty()) file_release(true);
+            file_ahead_.clear();
+        }
+        // the guesses for this layer that came true, in the ring's order, then the rest
+        std::vector<uint8_t> hit((size_t) NE, 0);
+        std::vector<std::pair<uint64_t, ActiveExp>> have;
+        std::vector<ActiveExp> rest;
+        for (size_t i = file_at; i < other.size(); ++i) {
+            const int64_t id = blob_id(il, other[i].e);
+            stq_times_.asked += other[i].ebytes;
+            if (file_ahead_.has(id)) {
+                file_ahead_.ask(id);
+                stq_times_.hit += other[i].ebytes;
+                hit[(size_t) other[i].e] = 1;
+                have.push_back({file_ahead_.place(id), other[i]});
+            } else {
+                rest.push_back(other[i]);
+            }
+        }
+        std::sort(have.begin(), have.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        size_t at = file_at;
+        for (const auto& h : have) other[at++] = h.second;
+        file_end = at;
+        for (const ActiveExp& a : rest) other[at++] = a;
+        float* const use = host.file_use.data() + (size_t) il * (size_t) NE;
+        for (int e = 0; e < NE; ++e) {
+            const int64_t id = blob_id(il, e);
+            if (!hit[(size_t) e] && file_ahead_.has(id)) {
+                stq_times_.missed += el.blob_size(e);
+                file_ahead_.release(id);
+            }
+            use[e] = 0.5f * use[e] + (by[(size_t) e].empty() ? 0.0f : 0.5f);
+        }
+        file_release(false);
+        feed();
     }
     assign_rows(res_small);
     assign_rows(other);
@@ -396,17 +469,41 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
                     return false;
                 }
-            } else if (const size_t fi = i - file_at; i >= file_at && !file_blobs.empty() && (fi < file_end || [&] {
-                           cudaStreamSynchronize(copy_);
-                           file_end = file_ahead_.start(file_blobs, fi);
-                           return fi < file_end;
-                       }())) {
-                const uint8_t* const read = file_ahead_.wait(fi);
+            } else if (file_reads) {
+                double t0 = now_ms();
+                while (i >= file_end) {   // the ring is full of blobs whose copies still run
+                    if (file_out_.empty()) {
+                        err = "deepseek41: an STQ expert blob does not fit the read ring";
+                        return false;
+                    }
+                    file_release(true);
+                    feed();
+                }
+                stq_times_.room += now_ms() - t0;
+                t0 = now_ms();
+                const int64_t id = blob_id(il, e);
+                const uint8_t* const read = file_ahead_.wait(id);
+                stq_times_.read += now_ms() - t0;
                 if (read == nullptr) {
                     err = "deepseek41: short read of an STQ expert blob";
                     return false;
                 }
                 cudaMemcpyAsync(B.blobs, read, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                cudaEvent_t ev = nullptr;
+                if (pf_events_.empty()) {
+                    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                        err = "deepseek41: cannot create an event for the read ring";
+                        cudaStreamSynchronize(copy_);
+                        return false;
+                    }
+                } else {
+                    ev = pf_events_.back();
+                    pf_events_.pop_back();
+                }
+                cudaEventRecord(ev, copy_);
+                file_out_.push_back({ev, id});
+                file_release(false);
+                feed();
             } else {
                 cudaEventSynchronize(B.copied);
                 const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
@@ -470,7 +567,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     }
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them
+        const double t0 = now_ms();
         if (!sp->join(st, err)) return false;
+        stq_times_.join += now_ms() - t0;
         pj.disarm();
     }
     cudaEventRecord(h_done_[buf], st);
@@ -479,7 +578,29 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         cudaStreamSynchronize(dq_st_);
     }
     weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, peer_acc_dev);
+    stq_times_.host += now_ms() - t_host;
+    if (il == tier_lo_ + run_layers_ - 1) {
+        const StqTimes& t = stq_times_;
+        xolotl::log::info("xolotl deepseek41", "expert reads of %d tokens: %.0f ms for the cards, %.0f ms submitting (%.0f for ring room, %.0f for the "
+                          "file, %.0f for the second card: %d experts, %d of them taken over, %d handed to it); %.2f GiB from the file, %.2f of them ahead, "
+                          "%.2f more not used\n", T, t.ids, t.host,
+                          t.room, t.read, t.join, t.own, t.pulled, t.given, (double) t.asked / (1 << 30), (double) t.hit / (1 << 30), (double) t.missed / (1 << 30));
+        stq_times_ = StqTimes{};
+    }
     return true;
+}
+
+// Blobs whose copies to the card are done leave the read ring; `wait_oldest`: at least one does.
+void PrefillFfnImpl::file_release(bool wait_oldest) {
+    while (!file_out_.empty()) {
+        const auto [ev, id] = file_out_.front();
+        if (!wait_oldest && cudaEventQuery(ev) != cudaSuccess) return;
+        cudaEventSynchronize(ev);
+        wait_oldest = false;
+        file_ahead_.release(id);
+        pf_events_.push_back(ev);
+        file_out_.pop_front();
+    }
 }
 
 }  // namespace xolotl::models::deepseek41

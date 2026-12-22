@@ -37,6 +37,7 @@ public:
     uint64_t bytes() const { return bytes_; }
 
     size_t slot = 0;                    ///< bytes of one staged expert (staged_stride of the largest layer)
+    std::vector<float> file_use;        ///< [layer * n_expert + e]: how often the last chunks used an expert the file had to give
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
