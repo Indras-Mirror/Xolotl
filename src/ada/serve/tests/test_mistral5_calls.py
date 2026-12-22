@@ -151,14 +151,23 @@ class Effort(Base):
         for given, want in (({}, "high"), ({"reasoning_effort": "low"}, "low"), ({"reasoning_effort": "minimal"}, "low"),
                             ({"reasoning_effort": "medium"}, "high"), ({"reasoning_effort": "high"}, "high"),
                             ({"reasoning_effort": "xhigh"}, "max"), ({"reasoning_effort": "max"}, "max"),
+                            ({"reasoning_effort": False}, "low"),
                             ({"chat_template_kwargs": {"enable_thinking": False}}, "low")):
             with self.subTest(given=given):
                 self.assertEqual(self.effort(**given), want)
 
+    def test_only_an_unset_effort_falls_back_to_reasoning(self):
+        for value, want in ((False, "low"), (None, "max"), ("", "max")):
+            with self.subTest(value=value):
+                self.assertEqual(self.effort(reasoning_effort=value, reasoning={"effort": "max"}), want)
+
     def test_a_number_is_refused(self):
         self.serve(ANSWER)
-        with self.assertRaises(Exception):
-            self.post({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": 5})
+        for value in (0, 5):
+            with self.subTest(value=value):
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    self.post({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": value})
+                self.assertEqual(e.exception.code, 400)
 
 
 class Format(Base):
