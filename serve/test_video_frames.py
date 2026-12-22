@@ -8,6 +8,9 @@ XOLOTL_VIDEO_TEST_DIR overrides the directory, and the tests are skipped when th
 import base64
 import io
 import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -115,6 +118,32 @@ class Frames(unittest.TestCase):
         self.assertEqual(len([p for p in content if p.get("type") == "video"]), 3)
         self.assertEqual([p for p in content if p.get("type") == "image"], [])
         self.assertTrue(content[0]["text"].startswith("<"))
+
+
+class Rotation(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg and ffprobe")
+    def test_portrait_pixels_in_frames_and_native_video(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, clip = Path(td) / "source.mp4", Path(td) / "portrait.mp4"
+            ffmpeg = ["ffmpeg", "-v", "error"]
+            if " libx264 " not in subprocess.check_output([*ffmpeg, "-encoders"], text=True):
+                self.skipTest("native video needs libx264")
+            subprocess.run([*ffmpeg, "-f", "lavfi", "-i", "color=size=160x96:rate=4:duration=1", "-c:v", "libx264", src],
+                           check=True)
+            result = subprocess.run([*ffmpeg, "-display_rotation", "90", "-i", src, "-c", "copy", clip],
+                                    capture_output=True, text=True)
+            if "Unrecognized option 'display_rotation'" in result.stderr:
+                self.skipTest("needs ffmpeg with -display_rotation")
+            result.check_returncode()
+            with mock.patch.multiple(fe, VIDEO_LOAD=server.Vision.load, VIDEO_NATIVE=None):
+                source = url(clip)
+                frames = fe._frame_items(source)
+                chunks = fe._video_items(source)
+            for item, name in ((frames[1], "frame.png"), (chunks[1], "native.mp4")):
+                with self.subTest(output=name):
+                    out = Path(td) / name
+                    out.write_bytes(base64.b64decode(item["source"].split(",", 1)[1]))
+                    self.assertEqual(fe._ffprobe(str(out), "stream=width,height")[:2], ["96", "160"])
 
 
 class Mode(unittest.TestCase):

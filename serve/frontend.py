@@ -185,6 +185,15 @@ def _ffprobe(path: str, entries: str, extra=()) -> list[str]:
     return [x for x in r.stdout.replace("\n", ",").split(",") if x.strip()]
 
 
+def _video_size(path: str) -> tuple[int, int]:
+    # ffprobe reports the stored size. ffmpeg rotates the frames before applying the scale filter.
+    size = _ffprobe(path, "stream=width,height:stream_side_data=rotation")
+    w, h = int(size[0]), int(size[1])
+    if len(size) > 2 and int(size[2]) % 180 == 90:
+        return h, w
+    return w, h
+
+
 def _video_items(source: str) -> list:
     """A video source -> the template items of its chunks: "<t seconds>" text + a {"type": "video"} item per chunk; the
     first chunk's item carries the re-encoded video (data: URL), the rest {"chunk": k} (the same encoded file's records)."""
@@ -209,7 +218,7 @@ def _video_items(source: str) -> list:
                 src, out = os.path.join(td, "in"), os.path.join(td, "out.mp4")
                 Path(src).write_bytes(data)
                 try:
-                    w, h = (int(x) for x in _ffprobe(src, "stream=width,height")[:2])
+                    w, h = _video_size(src)
                     dur = float(_ffprobe(src, "format=duration")[0]) if _ffprobe(src, "format=duration") else \
                         float(_ffprobe(src, "stream=duration")[0])
                 except (ValueError, IndexError) as e:
@@ -281,8 +290,7 @@ def _frame_items(source: str, settings: dict | None = None) -> list:
             src = os.path.join(td, "in")
             Path(src).write_bytes(data)
             try:
-                size = _ffprobe(src, "stream=width,height")
-                w, h = int(size[0]), int(size[1])
+                w, h = _video_size(src)
                 duration = _ffprobe(src, "format=duration")
                 dur = float(duration[0]) if duration else float(_ffprobe(src, "stream=duration")[0])
             except (ValueError, IndexError) as e:
