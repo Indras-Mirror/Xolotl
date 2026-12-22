@@ -1469,31 +1469,30 @@ struct NcEngine::Impl {
         for (int e = 0; e < E; ++e) {
             std::string ep = prefix + ".experts." + std::to_string(e);
             auto& sl = m.slices[(size_t)e];
-            if (st.find(ep + ".w1.weight")) {
+            // SK tensors (a mixed XQ build's experts-sk.safetensors shard) win over an MXFP4 slice of the same expert
+            const char* sk_suf = nullptr;
+            strata::quant::sk::SkCode sc = strata::quant::sk::SkCode::S3_K;
+            if (st.find(ep + ".w1.s4k"))      { sk_suf = ".s4k"; sl.fmt = ExpertFmt::S4_K; sc = strata::quant::sk::SkCode::S4_K; }
+            else if (st.find(ep + ".w1.s3k")) { sk_suf = ".s3k"; sl.fmt = ExpertFmt::S3_K; sc = strata::quant::sk::SkCode::S3_K; }
+            else if (st.find(ep + ".w1.s2k")) { sk_suf = ".s2k"; sl.fmt = ExpertFmt::S2_K; sc = strata::quant::sk::SkCode::S2_K; }
+            if (sk_suf) {
+                if (!st.find(ep + ".w2" + sk_suf)) { err = "expert " + ep + " has w1" + sk_suf + " but no w2" + sk_suf; return false; }
+                if (exl3_sc.find(m.capture_id, e)) { err = "expert " + ep + " is in both the --exl3 sidecar and the SK shard"; return false; }
+                sk_expert_count++;
+                const size_t sb = strata::quant::sk::superblock_bytes(sc);
+                sl.nbytes = (size_t)I * (size_t)(L / strata::quant::sk::QK_S) * sb + (size_t)L * (size_t)(I / strata::quant::sk::QK_S) * sb;
+            } else if (st.find(ep + ".w1.weight") || exl3_sc.find(m.capture_id, e)) {
+                // MXFP4, or a lean base (nano_pack.py) whose MXFP4 slice was stripped because the --exl3 sidecar supplies
+                // this expert (fmt/nbytes overridden by the exl3 loop below)
                 sl.fmt = ExpertFmt::MXFP4;
                 sl.nbytes = eb.total();
-            } else {
-                strata::quant::sk::SkCode sc = strata::quant::sk::SkCode::S3_K;
-                if (st.find(ep + ".w1.s4k"))      { sl.fmt = ExpertFmt::S4_K; sc = strata::quant::sk::SkCode::S4_K; }
-                else if (st.find(ep + ".w1.s3k")) { sl.fmt = ExpertFmt::S3_K; sc = strata::quant::sk::SkCode::S3_K; }
-                else if (st.find(ep + ".w1.s2k")) { sl.fmt = ExpertFmt::S2_K; sc = strata::quant::sk::SkCode::S2_K; }
-                else if (exl3_sc.find(m.capture_id, e)) {
-                    // lean base (nano_pack.py): the MXFP4 slice was stripped from the safetensors; the --exl3 sidecar
-                    // supplies this expert (fmt/nbytes overridden by the exl3 loop below)
-                    sl.fmt = ExpertFmt::MXFP4;
-                    sl.nbytes = eb.total();
-                }
-                else { err = "missing expert weights for " + ep; return false; }
-                sk_expert_count++;
-                size_t sb = strata::quant::sk::superblock_bytes(sc);
-                size_t w1b = (size_t)I * (size_t)(L / strata::quant::sk::QK_S) * sb;
-                size_t w2b = (size_t)L * (size_t)(I / strata::quant::sk::QK_S) * sb;
-                sl.nbytes = w1b + w2b;
-            }
+            } else { err = "missing expert weights for " + ep; return false; }
         }
         m.exl3.assign((size_t)E, nullptr);
         m.exl3_dev.assign((size_t)E, nullptr);
+        // the format of the layer's slot-pool experts: MXFP4 as soon as one is present (expert 0 may be SK or EXL3)
         m.base_fmt = m.slices.empty() ? ExpertFmt::MXFP4 : m.slices[0].fmt;
+        for (const auto& sl : m.slices) if (sl.fmt == ExpertFmt::MXFP4) { m.base_fmt = ExpertFmt::MXFP4; break; }
         if (exl3_sc.loaded()) {
             for (int e = 0; e < E; ++e) {
                 if (const NcExl3Expert* x = exl3_sc.find(m.capture_id, e)) {
