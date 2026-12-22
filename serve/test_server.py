@@ -1380,6 +1380,31 @@ class UnfinishedToolCall(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         json.loads(a[api, True][1])
 
+    def test_anthropic_collect_drops_only_the_cut_call(self):
+        from serve.server import anthropic_collect
+
+        def block(start, delta, field, text):
+            yield "content_block_start", {"content_block": start}
+            for char in text:
+                yield "content_block_delta", {"delta": {"type": delta, field: char}}
+            yield "content_block_stop", {}
+
+        thinking, answer, path = "想" * 256, "a" * 257, "b" * 512
+        events = [
+            ("message_start", {"message": {}}),
+            *block({"type": "thinking", "thinking": ""}, "thinking_delta", "thinking", thinking),
+            None,
+            *block({"type": "text", "text": ""}, "text_delta", "text", answer),
+            *block({"type": "tool_use", "id": "a", "input": {}}, "input_json_delta", "partial_json",
+                   json.dumps({"path": path})),
+            *block({"type": "tool_use", "id": "b", "input": {}}, "input_json_delta", "partial_json", '{"path":'),
+        ]
+        self.assertEqual(anthropic_collect(events)["content"], [
+            {"type": "thinking", "thinking": thinking},
+            {"type": "text", "text": answer},
+            {"type": "tool_use", "id": "a", "input": {"path": path}},
+        ])
+
     def test_collect_keeps_calls_whose_arguments_parse(self):
         from serve.server import openai_collect
 
