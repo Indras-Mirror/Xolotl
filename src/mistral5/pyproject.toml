@@ -1,0 +1,28 @@
+# The Python side of Basalt: the server (serve/) and the tools it imports. Not a package: `uv sync` installs these
+# into .venv at the top of the tree, where `basalt serve` finds its interpreter, and uv.lock pins every version.
+[project]
+name = "basalt"
+version = "0"            # never published: the release version is in CMakeLists.txt
+requires-python = ">=3.12, <3.15"   # pyyaml and markupsafe wheels in uv.lock stop at 3.14
+dependencies = [
+    "numpy==2.5.3",
+    "jinja2==3.1.6",
+    "markupsafe==3.0.3",
+    "regex==2026.9.10",
+    "pyyaml==6.0.3",      # gguf-py's
+    "tqdm==4.70.1",       # gguf-py's
+    "pillow==12.3.0",
+    "pypdf==7.0.1",
+    "psutil==7.2.2",
+]
+
+# What the tests need beyond the server: `uv sync --group test`.
+[dependency-groups]
+test = [
+    "safetensors==0.8.0",   # tools/quality_suite tests
+    "pytest==9.1.1",
+    "pytest-xdist==3.9.0",
+]
+
+[tool.uv]
+package = false

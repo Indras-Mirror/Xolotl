@@ -3338,17 +3338,26 @@ if(CMAKE_CUDA_COMPILER_LOADED)
   target_include_directories(exl3_gemv_check PRIVATE include)
 endif()
 
-# ---- Mistral 5 (NemoChonk Nano-95B-A7B / Flash-422B-A24B): Xolotl's Mistral engine in src/mistral5 ----
-# xolotl-mistral reads HF safetensors (or GGUF) directly, MTP from the same files; xolotl-mistral-fast is the .strata pack
-# runtime.  NVIDIA CUDA only (no HIP/SYCL/Metal lane).  ON for native CUDA builds; -DXOLOTL_BUILD_MISTRAL=OFF skips it.
-set(_xolotl_mistral_default OFF)
+# ---- Mistral 5 Nano (NemoChonk-Nano-95B-A7B): xolotl-mistral, src/mistral5 ----
+# A CMake project of its own (its target names meet ours), configured and built by one target here on request:
+#   cmake --build build --target xolotl-mistral      -> src/mistral5/bin/xolotl-mistral
+# RTX 40 series main card (sm_89); XOLOTL_MISTRAL_PEER_AMPERE adds the kernels an RTX 30 card needs to hold experts.
+option(XOLOTL_MISTRAL_PEER_AMPERE "xolotl-mistral: RTX 30 cards (sm_86, sm_80) as second cards" ON)
 if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
-  set(_xolotl_mistral_default ON)
+  include(ExternalProject)
+  ExternalProject_Add(xolotl-mistral EXCLUDE_FROM_ALL ON
+    SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/mistral5 BINARY_DIR ${CMAKE_BINARY_DIR}/mistral5 PREFIX ${CMAKE_BINARY_DIR}/mistral5-ep
+    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
+               -DPEER_AMPERE=${XOLOTL_MISTRAL_PEER_AMPERE}
+    BUILD_ALWAYS ON INSTALL_COMMAND "" USES_TERMINAL_BUILD ON)
 endif()
-option(XOLOTL_BUILD_MISTRAL "Build xolotl-mistral / xolotl-mistral-fast: Xolotl's Mistral 5 NemoChonk engine (CUDA)" ${_xolotl_mistral_default})
-if(XOLOTL_BUILD_MISTRAL)
+
+# ---- xolotl-mistral-hf (src/mistral5_hf): Mistral 5 from Mistral's own safetensors (Nano, Flash-422B), RTX 30 cards as the main
+# card, and the calibration / logits dumps; xolotl-mistral-fast is its .strata pack runtime.  NVIDIA CUDA only.
+option(XOLOTL_BUILD_MISTRAL_HF "Build xolotl-mistral-hf / xolotl-mistral-fast (CUDA)" OFF)
+if(XOLOTL_BUILD_MISTRAL_HF)
   if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-    message(FATAL_ERROR "XOLOTL_BUILD_MISTRAL needs native NVIDIA CUDA: -DSTRATA_ENABLE_CUDA=ON with HIP off")
+    message(FATAL_ERROR "XOLOTL_BUILD_MISTRAL_HF needs native NVIDIA CUDA: -DSTRATA_ENABLE_CUDA=ON with HIP off")
   endif()
-  add_subdirectory(src/mistral5)
+  add_subdirectory(src/mistral5_hf)
 endif()

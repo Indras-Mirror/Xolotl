@@ -1,0 +1,11 @@
+get_property(_basalt_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT _basalt_is_multi_config AND NOT CMAKE_BUILD_TYPE)
+  set(_basalt_env_build_type "$ENV{CMAKE_BUILD_TYPE}")
+  if(DEFINED CMAKE_BUILD_TYPE OR NOT _basalt_env_build_type)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
+    # A normal variable set by a toolchain or an include can shadow the cache.
+    set(CMAKE_BUILD_TYPE Release)
+  endif()
+  unset(_basalt_env_build_type)
+endif()
+unset(_basalt_is_multi_config)

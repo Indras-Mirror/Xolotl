@@ -1,185 +1,173 @@
-# src/mistral5/CMakeLists.txt - Xolotl's Mistral 5 engine (NemoChonk Nano-95B-A7B / Flash-422B-A24B).
-#
-# Derived from Strata's NemoChonk engine (Niko1221/Strata engine/src/nemochonk v0.2.35, MIT: LICENSE + NOTICE.md beside this
-# file).  Layout: the engine sources here (nc_* = the base engine, ncx/ = the fast pack runtime), support/ = the few
-# engine-tree files they use (S_K codecs, suffix drafter, safetensors_lite, three strata/ headers on a PRIVATE include path),
-# the zstd decoder in third_party/zstd-dec and stb_image from third_party/stb.  NVIDIA CUDA only.
-#
-# Targets: xolotl-mistral (HF safetensors / GGUF; CLI, --bench, --serve, OpenAI HTTP), xolotl-mistral-fast (.strata pack
-# runtime: pool overlap, DMTP spec decode, vision), xolotl-mistral-test, xolotl-mistral-fast-cpu-expert-test,
-# xolotl-mistral-fast-vision-test.  Option XOLOTL_BUILD_MISTRAL (top-level CMakeLists, ON for native CUDA builds).
+# basalt: a local inference engine for one NVIDIA GPU.
+cmake_minimum_required(VERSION 3.24)
+# The compute capability defaults by target architecture (120 on x86-64, 121 on Arm64), which is known only after
+# project(): cmake/target_arch.cmake sets it there when the caller named none.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(_basalt_cuda_arch_default ON)
+endif()
+# The generator, its build tool and nvcc, before project() runs any of them (cmake/requirements.cmake).
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
+basalt_check_build_tools()
+# Set the default after reading the toolchain and before enabling the languages.
+list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
+project(basalt VERSION 0.10.0 LANGUAGES C CXX CUDA)
+list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
+if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
+  unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
+endif()
+basalt_check_host_compiler()
+include(cmake/target_arch.cmake)
+# The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
+# as a definition on every compile command: a new version recompiles those sources alone.
+file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
+     CONTENT "#define BASALT_VERSION \"@PROJECT_VERSION@\"\n" @ONLY)
 
-set(_nc_src "${CMAKE_CURRENT_SOURCE_DIR}")
-set(_nc_sup "${CMAKE_CURRENT_SOURCE_DIR}/support")
-set(_nc_root "${PROJECT_SOURCE_DIR}")
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(NOT DEFINED NEMOCHONK_VERSION OR NEMOCHONK_VERSION STREQUAL "")
-  set(NEMOCHONK_VERSION "0.1.85")   # upstream engine/CMakeLists project(strata VERSION 0.1.85), release v0.2.35
+option(BUILD_TESTING "Build the tests and parity programs" OFF)
+option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
+# Covers the project's own C++ and CUDA sources only; off by default so a newer compiler's new warning cannot break a user build.
+option(WERROR "Treat compiler warnings as errors" OFF)
+# Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
+# allows a non-Blackwell card to serve as the expert tier, but adds build time.
+option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
+option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
+option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
+# The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
+# translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
+if(BASALT_NVTX)
+  find_path(BASALT_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)
+  if(BASALT_NVTX_INCLUDE_DIR)
+    add_compile_definitions(BASALT_NVTX=1)
+    include_directories(SYSTEM ${BASALT_NVTX_INCLUDE_DIR})
+    # The NVTX headers include <windows.h>, so trace.hpp carries it into engine code: the two defines of
+    # platform/win.hpp keep its min and max macros from breaking std::min and std::max there.
+    if(WIN32)
+      add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+  else()
+    message(STATUS "basalt: NVTX off, the CUDA toolkit has no nvtx3/nvToolsExt.h")
+  endif()
+endif()
+if(BUILD_TESTING)
+  enable_testing()
 endif()
 
-find_package(Threads REQUIRED)
+# Every test is registered through one of these so it carries a label: `cpu` tests run with no GPU or driver present,
+# `gpu` tests need a device. `ctest -L cpu` is what the hosted CI runs.
+function(_basalt_labelled_test label)
+  add_test(${ARGN})
+  cmake_parse_arguments(_t "" "NAME" "" ${ARGN})
+  set_property(TEST ${_t_NAME} APPEND PROPERTY LABELS ${label})
+endfunction()
+function(basalt_cpu_test)
+  _basalt_labelled_test(cpu ${ARGN})
+endfunction()
+function(basalt_gpu_test)
+  _basalt_labelled_test(gpu ${ARGN})
+endfunction()
+
+# the toolkit libraries (cudart, cuBLAS) come from the CUDA compiler's own toolkit: without a root, FindCUDAToolkit can take
+# them from a distribution package's library root instead (Debian's nvidia-cuda-toolkit), an older cuBLAS beside a newer nvcc
+if(NOT DEFINED CUDAToolkit_ROOT AND NOT DEFINED ENV{CUDAToolkit_ROOT} AND CMAKE_CUDA_COMPILER_TOOLKIT_ROOT)
+  set(CUDAToolkit_ROOT "${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}")
+endif()
+# the CUDA language gives the .cu compile rules but not the imported targets, so the runtime is brought in explicitly
+# for the host-side programs that call it themselves
 find_package(CUDAToolkit REQUIRED)
-enable_language(C)   # mistral5_zstd (vendored zstd decoder) is plain C
+# Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
+# When PEER_ADA or PEER_AMPERE is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally
+# compile for sm_89 (Ada) or sm_86 / sm_80 (Ampere) so a non-Blackwell card can serve as the expert tier.
+# cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (BASALT_CUDA_CC).
+message(STATUS "basalt: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
+# The CUDA runtime is linked statically everywhere (CUDA code takes it so by default, CMAKE_CUDA_RUNTIME_LIBRARY), so a
+# program never needs a cudart library at run time; only the driver's own library loads. cuBLAS is reached through
+# `cublas_library` (cmake/cublas.cmake), never linked.
+set(_gpu_runtime_target CUDA::cudart_static)
+set(_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 
-set(_nc_is_x86 OFF)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
-  set(_nc_is_x86 ON)
+# MSVC reports __cplusplus as 199711L unless /Zc:__cplusplus is given. cuda.h applies alignas(TENSOR_MAP_ALIGN) to
+# CUtensorMap only when __cplusplus says C++11 or later, so without the option the type keeps the 8-byte alignment
+# of its single array member and the TMA descriptors inside a __grid_constant__ kernel-argument struct fault on a
+# misaligned address. The option has to be global: the alignment is decided in the translation unit that reads the
+# header, which is not necessarily one that links the target carrying a compile option.
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+  add_compile_options($<$<COMPILE_LANGUAGE:C>:/Zc:__cplusplus>)
 endif()
-
-# ---- mistral5_core: nc_* base engine (GDP, DSA, MoE, MTP) + the S_K codecs + suffix drafter ----
-set(_nc_core_srcs
-  ${_nc_src}/nc_cpu_mxfp4.cpp
-  ${_nc_src}/nc_kernels.cu
-  ${_nc_src}/nc_kquant_kernels.cu
-  ${_nc_src}/nc_engine.cu
-  ${_nc_src}/nc_exl3.cu
-  ${_nc_src}/nc_abl.cu
-  ${_nc_root}/src/kernels/cuda/exl3_gemv.cu   # strata::kernels::exl3 (EXL3 GPU decode kernels, the Glimmer / 1214 path)
-  ${_nc_root}/src/dsv41/vendor/exl3_cpu.cpp   # strata::dsv41k::cpu (EXL3 CPU band kernels, AVX2 / AVX-512)
-)
-if(_nc_is_x86)
-  # AVX2+FMA+F16C strictly isolated to runtime-dispatched x86 TUs (never compiled into the baseline TUs).
-  list(APPEND _nc_core_srcs
-    ${_nc_src}/nc_cpu_mxfp4_avx2.cpp
-    ${_nc_src}/nc_sk_dispatch.cpp
-    ${_nc_sup}/quant/sk_codecs_base.cpp
-    ${_nc_sup}/quant/x86/sk_codecs_avx2.cpp
-  )
-else()
-  list(APPEND _nc_core_srcs ${_nc_sup}/quant/sk_codecs.cpp)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>)
+  # nvcc takes host-compiler options through -Xcompiler, and this reaches every CUDA target.
+  string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=/Zc:__cplusplus")
 endif()
-
-list(APPEND _nc_core_srcs ${_nc_sup}/spec/suffix_drafter.cpp)
-add_library(mistral5_core STATIC ${_nc_core_srcs})
-set_target_properties(mistral5_core PROPERTIES
-  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(mistral5_core PUBLIC
-  ${_nc_src}
-  ${_nc_sup}/include
-  ${_nc_root}                     # third_party/stb/stb_image.h (nc_mmproj.hpp)
-  PRIVATE
-  ${_nc_root}/include             # strata/kernels/exl3.hpp, strata/dsv41/exl3_cpu.hpp (EXL3 experts)
-  ${_nc_sup}/quant
-)
-target_link_libraries(mistral5_core PUBLIC
-  CUDA::cudart
-  CUDA::cublas
-  Threads::Threads
-)
-if(_nc_is_x86)
-  target_compile_definitions(mistral5_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
-  set_source_files_properties(${_nc_src}/nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
-  set_source_files_properties(${_nc_sup}/quant/sk_codecs_base.cpp PROPERTIES
-                              COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
-  set_source_files_properties(${_nc_sup}/quant/x86/sk_codecs_avx2.cpp PROPERTIES
-                              COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=off")
-endif()
-target_compile_options(mistral5_core PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math --expt-relaxed-constexpr>
-  $<$<COMPILE_LANGUAGE:CXX>:-O3>
-)
-
-# ---- xolotl-mistral-exl3-test: the EXL3 routed-expert lanes (GPU + CPU) on a real sidecar (EXCLUDE_FROM_ALL) ----
-add_executable(xolotl-mistral-exl3-test EXCLUDE_FROM_ALL ${_nc_src}/nc_exl3_test.cpp)
-set_target_properties(xolotl-mistral-exl3-test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-target_link_libraries(xolotl-mistral-exl3-test PRIVATE mistral5_core)
-
-# ---- xolotl-mistral: upstream strata-nemochonk (HF safetensors or GGUF dir; CLI, --bench, --serve, OpenAI HTTP) ----
-add_executable(xolotl-mistral ${_nc_src}/nc_main.cpp)
-set_target_properties(xolotl-mistral PROPERTIES
-  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_compile_definitions(xolotl-mistral PRIVATE NEMOCHONK_VERSION="${NEMOCHONK_VERSION}")
-target_compile_options(xolotl-mistral PRIVATE $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>)
-target_link_libraries(xolotl-mistral PRIVATE mistral5_core)
+# CCCL in CUDA 13.2 and later rejects cl.exe's traditional preprocessor (C1189); nvcc's default Windows host is cl.exe.
 if(WIN32)
-  target_link_libraries(xolotl-mistral PRIVATE ws2_32)
+  file(TO_CMAKE_PATH "${CMAKE_CUDA_HOST_COMPILER}" _cuda_host)
+  get_filename_component(_cuda_host "${_cuda_host}" NAME)
+  string(TOLOWER "${_cuda_host}" _cuda_host)
+  if(_cuda_host STREQUAL "" OR _cuda_host MATCHES "^cl(\\.exe)?$")
+    string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=/Zc:preprocessor")
+  endif()
 endif()
 
-# ---- nc_unit_test: upstream's unit test binary (mostly GPU; the --peer-auto cases need no GPU) ----
-add_executable(xolotl-mistral-test ${_nc_src}/nc_unit_test.cpp)
-set_target_properties(xolotl-mistral-test PROPERTIES
-  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_link_libraries(xolotl-mistral-test PRIVATE mistral5_core)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/cuda_host_flags.cmake)
 
-# ---- ncx: .strata v3.1 pack runtime (fast engine: pool overlap, DMTP-5 spec decode, vision) ----
-set(_ncx_zd "${_nc_root}/third_party/zstd-dec")
-add_library(mistral5_zstd STATIC
-  ${_ncx_zd}/common/debug.c ${_ncx_zd}/common/entropy_common.c ${_ncx_zd}/common/error_private.c
-  ${_ncx_zd}/common/fse_decompress.c ${_ncx_zd}/common/xxhash.c ${_ncx_zd}/common/zstd_common.c
-  ${_ncx_zd}/decompress/huf_decompress.c ${_ncx_zd}/decompress/zstd_ddict.c
-  ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
-target_include_directories(mistral5_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
-target_compile_definitions(mistral5_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+# The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/cublas.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/python_env.cmake)
 
-add_executable(xolotl-mistral-fast
-  ${_nc_src}/ncx/ncx_main.cu ${_nc_src}/ncx/ncx_peer.cu ${_nc_src}/ncx/ncx_kernels.cu
-  ${_nc_src}/ncx/ncx_pack.cpp ${_nc_src}/ncx/ncx_vision.cu ${_nc_src}/ncx/ncx_vision_cpu.cpp
-  ${_nc_src}/ncx/ncx_vision_img.cpp)
-set_target_properties(xolotl-mistral-fast PROPERTIES
-  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(xolotl-mistral-fast PRIVATE ${_nc_src}/ncx ${_nc_root}/third_party/stb)
-target_link_libraries(xolotl-mistral-fast PRIVATE mistral5_core mistral5_zstd)
-target_compile_options(xolotl-mistral-fast PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>)
-target_compile_definitions(xolotl-mistral-fast PRIVATE NCX_VERSION="${NEMOCHONK_VERSION}")
+# BASALT_MODELS: which models this build contains (all by default).
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/flag_table.cmake)
 
-# ---- mistral5_fast_vision: Pixtral vision encoder of the .strata Vision pack (GPU cuBLAS / CPU AVX2) ----
-add_library(mistral5_fast_vision STATIC
-  ${_nc_src}/ncx/ncx_vision.cu ${_nc_src}/ncx/ncx_vision_cpu.cpp ${_nc_src}/ncx/ncx_vision_img.cpp
-  ${_nc_src}/ncx/ncx_kernels.cu ${_nc_src}/ncx/ncx_pack.cpp)
-set_target_properties(mistral5_fast_vision PROPERTIES
-  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(mistral5_fast_vision PUBLIC ${_nc_src}/ncx ${_nc_src} PRIVATE ${_nc_root}/third_party/stb)
-target_link_libraries(mistral5_fast_vision PUBLIC CUDA::cudart CUDA::cublas Threads::Threads mistral5_zstd)
-target_compile_options(mistral5_fast_vision PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>)
+# The application manifest, for every program that names a file path in its command line. Windows decodes argv and
+# the CRT's narrow opens in the machine's ANSI code page unless the image says otherwise, so the same pack path
+# opens at one call site and fails at another. The manifest says the process code page is UTF-8 and that long paths
+# are in use; it is listed as a source, so CMake hands it to its own manifest step, which embeds it in the
+# RT_MANIFEST resource. Nothing changes on Linux, where a path is bytes.
+set(_basalt_manifest ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/basalt.exe.manifest)
+function(basalt_embed_manifest target)
+  if(MSVC)
+    target_sources(${target} PRIVATE ${_basalt_manifest})
+    # a manifest edit has to relink the program, and the link command is the only thing that reads the file
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${_basalt_manifest})
+  endif()
+endfunction()
 
-add_executable(xolotl-mistral-fast-vision-test ${_nc_src}/ncx/ncx_vision_test.cpp)
-set_target_properties(xolotl-mistral-fast-vision-test PROPERTIES
-  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_link_libraries(xolotl-mistral-fast-vision-test PRIVATE mistral5_fast_vision)
-
-# ---- mistral5_fast_cpuexp: CPU routed experts (compute VRAM-pool misses in place on the CPU from RAM slabs) ----
-set(_ncx_cpuexp_srcs ${_nc_src}/ncx/ncx_cpu_expert.cpp)
-if(_nc_is_x86)
-  list(APPEND _ncx_cpuexp_srcs
-    ${_nc_src}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_src}/ncx/ncx_cpu_expert_avx2q.cpp
-    ${_nc_src}/ncx/ncx_cpu_expert_avx512.cpp ${_nc_src}/ncx/ncx_cpu_expert_avx512vnni.cpp)
-endif()
-add_library(mistral5_fast_cpuexp STATIC ${_ncx_cpuexp_srcs})
-set_target_properties(mistral5_fast_cpuexp PROPERTIES
-  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(mistral5_fast_cpuexp PUBLIC ${_nc_src}/ncx)
-target_link_libraries(mistral5_fast_cpuexp PUBLIC Threads::Threads)
-if(_nc_is_x86)
-  target_compile_definitions(mistral5_fast_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
-  target_compile_options(mistral5_fast_cpuexp PRIVATE -O3)
-  set_source_files_properties(${_nc_src}/ncx/ncx_cpu_expert_avx2.cpp ${_nc_src}/ncx/ncx_cpu_expert_avx2q.cpp
-                              PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-  set_source_files_properties(${_nc_src}/ncx/ncx_cpu_expert_avx512.cpp PROPERTIES
-                              COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
-  set_source_files_properties(${_nc_src}/ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
-                              COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
+# The vector-extension flags per file, in each compiler's spelling. MSVC has no per-feature ISA switches: /arch:
+# turns on the whole rung (and a TU built with it may use those instructions anywhere in itself, exactly as the
+# GNU flags do), so the run-time probe still decides which of these objects runs.
+#
+# /arch:AVX512 predefines __AVX__, __AVX2__ and __AVX512F/BW/VL/DQ__ but leaves __F16C__, __AVX512VNNI__ and
+# __AVX512VBMI__ undefined, while accepting the intrinsics of all three. The sources branch on those macros (the
+# ggml dot products pick their VNNI form by __AVX512VNNI__), so they are defined to match what the GNU flags give:
+# without it a file compiles down its no-VNNI path and runs slower than the same build on Linux. __BMI2__ is left
+# alone because -mavx2 and -mavx512* do not enable BMI2 either, so that branch is out on both platforms.
+if(MSVC)
+  set(_isa_avx512_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1;-D__AVX512VBMI__=1")
+  set(_isa_avx2_flags "/arch:AVX2;-D__F16C__=1")
+  set(_isa_avxvnni_flags "/arch:AVX2;-D__F16C__=1")
+  set(_isa_avxvnniint8_flags "/arch:AVX2;-D__F16C__=1")
+  set(_isa_avx1_flags "/arch:AVX")
 else()
-  target_compile_options(mistral5_fast_cpuexp PRIVATE -O3)
+  set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+  set(_isa_avx2_flags "-mavx2;-mfma;-mf16c")
+  set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
+  # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
+  # only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
+  set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
+  set(_isa_avx1_flags "-mavx")
 endif()
-target_link_libraries(xolotl-mistral-fast PRIVATE mistral5_fast_cpuexp)
 
-add_executable(xolotl-mistral-fast-cpu-expert-test
-  ${_nc_src}/ncx/ncx_cpu_expert_test.cpp ${_nc_src}/ncx/ncx_kernels.cu ${_nc_src}/ncx/ncx_pack.cpp)
-set_target_properties(xolotl-mistral-fast-cpu-expert-test PROPERTIES
-  CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
-  CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-target_include_directories(xolotl-mistral-fast-cpu-expert-test PRIVATE ${_nc_src}/ncx ${_nc_src})
-target_link_libraries(xolotl-mistral-fast-cpu-expert-test PRIVATE mistral5_fast_cpuexp mistral5_zstd CUDA::cudart)
-target_compile_options(xolotl-mistral-fast-cpu-expert-test PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>
-  $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2>)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/artifact_tools.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/core_libs.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/programs.cmake)
+if(BUILD_TESTING)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_runs_kernels.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_host.cmake)
+endif()
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_prefill_libs.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_prefill_cpu.cmake)

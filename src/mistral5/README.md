@@ -1,47 +1,60 @@
-# xolotl-mistral: Xolotl's Mistral 5 engine
+# xolotl-mistral: Xolotl's Mistral 5 Nano engine
 
-Native engine for Mistral 5 NemoChonk: Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview, 95.2B total / 6.7B active) and
-Flash (NemoChonk-Flash-422B-A24B-Preview). The architecture is hybrid GDP linear attention + DSA sparse MQA + a 512-expert
-latent-shortcut MoE + MTP, with a Pixtral vision tower.
+Runs NemoChonk-Nano-95B-A7B (Mistral 5 Nano) from one `.basalt` pack: our XQ-EXL3 mixes and the original MXFP4 experts, with MTP
+drafting, vision, run-time ablation and up to 1M context. The main card is an RTX 40 series (`sm_89`); older cards
+(RTX 30, `sm_86` / `sm_80`) can help by holding experts. RTX 30 as the main card, the Flash-422B model and Mistral's own safetensors: use
+[`src/mistral5_hf`](../mistral5_hf/README.md).
 
-## Binaries
+## Speed
 
-| Target | What it is |
-|---|---|
-| `xolotl-mistral` | The base engine. Reads the HF safetensors directory (or a GGUF) directly, MTP from the same files. CLI, `--bench`, `--serve` (Xolotl's engine line protocol for `serve/server.py`), `--port` (OpenAI HTTP+SSE). |
-| `xolotl-mistral-fast` | The `.strata` v3.1 pack runtime: VRAM expert pool with copy/compute overlap, DMTP speculative decoding with GDP rollback, vision, CPU routed experts. |
-| `xolotl-mistral-test`, `xolotl-mistral-fast-cpu-expert-test`, `xolotl-mistral-fast-vision-test` | Unit tests (mostly GPU). |
+Nano XQ-EXL3 3.0 bpw, 512K context, int8 KV, MTP drafts, ablation and vision on. Ryzen 7 5700X, RTX 4090 (PCIe 4.0 x16), RTX 3060 (PCIe 3.0
+x4), 22 Dec 2026, one run each, 300 tokens generated:
 
-Measured on one RTX 4090 (20 Dec 2026, Nano preview, HF safetensors, `xolotl-mistral`): loads in 100-134 s with about 29 %
-of the experts in VRAM and the rest in RAM (CPU AVX2). Prompt reading runs at 102 tok/s at 4K and 277 tok/s at 32K. Decode is
-9.5-10 tok/s, or 14.6-15.8 tok/s with MTP (69-80 % of drafts accepted). Decode is bound by the experts that run on the CPU;
-our XQ-EXL3 quant is the next step.
+| Prompt | 4090 + 3060: prompt / decode | 4090 alone: prompt / decode |
+| ---: | ---: | ---: |
+| 6,994 | 4,437 / 130 tok/s | 4,623 / 76 tok/s |
+| 18,763 | 5,025 / 151 tok/s | 5,355 / 99 tok/s |
+| 73,885 | 5,701 / 143 tok/s | 6,163 / 106 tok/s |
 
 ## Build
 
-On by default in native CUDA builds (`XOLOTL_BUILD_MISTRAL`, `-DXOLOTL_BUILD_MISTRAL=OFF` skips it). Needs NVIDIA CUDA,
-sm_80 or newer.
+This folder is a CMake project of its own (CMake 3.30+, Ninja, GCC 13+, CUDA 13). From the top of Xolotl:
 
-```
-cmake --build build --target xolotl-mistral xolotl-mistral-fast
-build/src/mistral5/xolotl-mistral --info --model /path/to/NemoChonk-Nano-95B-A7B-Preview
-build/src/mistral5/xolotl-mistral --model /path/to/NemoChonk-Nano-95B-A7B-Preview --chat "hello" --gen 128
-build/src/mistral5/xolotl-mistral --model /path/to/NemoChonk-Nano-95B-A7B-Preview --bench --pp 4096,32768 --tg 128 --mtp 2
+```sh
+cmake -S src/mistral5 -B build-mistral -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DPEER_AMPERE=ON
+cmake --build build-mistral          # src/mistral5/bin/xolotl-mistral, and src/mistral5/.venv for the server
 ```
 
-## Layout
+or `cmake --build build --target xolotl-mistral` in a Xolotl build folder, which runs the same two steps. Leave `-DPEER_AMPERE=ON` out without
+an RTX 30 card.
 
-- `nc_*`: the base engine. `nc_engine.cu` has the GDP/DSA/MoE/MTP forward, the safetensors and GGUF loaders and the CUDA graph
-  buckets. `nc_kernels.cu` and `nc_kquant_kernels.cu` hold the kernels, `nc_cpu_mxfp4*` the CPU MXFP4/K-quant experts,
-  `nc_main.cpp` the CLI and serve protocol, `nc_tekken.hpp` the tokenizer, `nc_mmproj.hpp` Pixtral vision from an mmproj GGUF.
-- `ncx/`: the fast pack runtime (`ncx_pack.*` reader, expert pool, DMTP, `ncx_vision*`, `ncx_cpu_expert*`, `ncx_serve.inc`).
-- `support/`: the engine-tree files these sources use: the S_K codec tiers (`quant/`), the suffix drafter (`spec/`),
-  `image/vae/safetensors_lite.hpp`, and three headers under `support/include/strata/` that are on a PRIVATE include path, so they
-  never shadow Xolotl's own `include/strata`.
-- External: the zstd decoder in `third_party/zstd-dec` (BSD) and `stb_image.h` from `third_party/stb` (public domain).
+## Run
+
+```sh
+src/mistral5/bin/xolotl-mistral serve PACK.basalt --port 8160 --max-context 524288 --kv int8 --vision dynamic
+```
+
+- `--gpu 0,1 --gpu-mode peer`: a second card holds experts. Where RAM has room, prompts read those experts from a RAM copy instead of
+  over the second card's link.
+- `--ablate FILE[:SCALE]`: an ablation sidecar (ABLQ, ABL2 or ABL3), applied while the engine runs.
+- `--spec N`: rows a decode window may hold with the MTP drafter (default 4, 1 for no drafts).
+- APIs: OpenAI chat completions and responses, Anthropic messages. More: [the model's page](docs/models/mistral5.md),
+  [all options](docs/configuration/index.md).
+
+## Packs
+
+```sh
+.venv/bin/python tools/convert/convert.py --help             # Mistral's checkpoint -> an MXFP4 pack
+.venv/bin/python tools/convert/mistral5_exl3.py --help       # that pack + EXL3 experts -> a mixed pack
+```
+
+A mixed pack lists each expert's own format (`experts.layout` v8); `exl3_gateless_parity` (`-DBUILD_TESTING=ON`) checks the card's, the
+CPU's and the prompt path's arithmetic against a double-precision reference.
 
 ## Origin and licence
 
-Derived from the NemoChonk engine of Strata (Niko1221/Strata, `engine/src/nemochonk`, v0.2.35, commit `1503ce9f3`), MIT.
-`LICENSE` and `NOTICE.md` stay with these files as the MIT licence requires. The CUDA kernels are unchanged from that release;
-the build, layout and names are Xolotl's. Only the NVIDIA CUDA lane is included (no HIP/SYCL/Metal).
+Built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) at `349ca9f799`, the RTX 40 fork of
+[Basalt](https://github.com/jesdga95/basalt) (MIT; [LICENSE](LICENSE), [third-party licences](THIRD_PARTY_LICENSES)). Only what the Mistral 5
+model needs is here. Internal names (the `basalt` namespace, CMake targets, the pack format) are kept so upstream fixes stay easy to take
+over. Xolotl added: per-expert mixes of EXL3 and MXFP4 on the card, a second card and the CPU, the trellis-to-MXFP8 prompt path, run-time
+ablation, and the RAM copy of a second card's experts.

@@ -1,0 +1,789 @@
+# Every flag and config key of basalt, basalt-bench and the server, declared once.
+#
+# The engine's parser rows, defaults and --help, the option lines of basalt-bench --help, the server's argument
+# parser and config checks, the JSON schema of basalt_config.json and the flag rows of docs/configuration are
+# written from this file or read from it:
+# after an edit run `python3 tools/flags/gen.py` and commit what it writes (tools/flags/gen.py --check fails in CI
+# when a written file differs from this table).
+#
+# One section per program; its entries stand in the order of that program's help. An entry is `<name>.<key>`, the
+# name being the flag without its dashes (a short option keeps its dash: "-t").
+#
+#   flag     the facts. No `value`: a switch.
+#            value    the word(s) after the flag as the help shows them: "N", "on|off", "[P]"
+#            type     how the value is read. engine and bench: string, int, i64, f64, count (digits only, `limit` i32
+#                     or mib), choice (one of `choices`, else `error`), custom (the program's own code reads it); the
+#                     engine reads int and i64 as decimal digits with an optional '-' and f64 as a finite number, the
+#                     whole word ("12x" is refused), basalt-bench reads its numbers as C does. server: its converter.
+#            form     "optional": the value may be left out; "two": two values (`parts`). eq: `--flag=VALUE` is read too.
+#            default  what the program uses when the flag is not given; min: a smaller value is raised to it
+#                     (min_models: on these models only)
+#            models   the models that take the flag (none named: every model); except: every model but these
+#            error    the text of a refused value ({value}: what was typed); area: the log tag it is written under
+#            scope    server: where the config file takes the key: server (default), entry, model-entry, command-line
+#            forward  the value goes on to the engine flag (or server option) of the same name
+#            label    the name the server's start line shows the engine flag under
+#            command  read by `basalt` before any model is opened
+#            short    a second, one-letter spelling; section: bench: the part of the usage text the flag stands in
+#            action   server: switch, append (default_none: the list starts as none), on-off (--name and --no-name),
+#                     optional (the value may be left out: `const` is the option alone)
+#            hidden   server: left out of --help
+#            path     a file path, read relative to the config file; max: the largest value ({max} in the help)
+#   help     the text beside `--name VALUE` in --help; "\n" starts a line under the text's first. A list of
+#            {usage, text, pad} writes blocks under other usages. {default}, {min}, {max}: the entry's own facts.
+#            help_in: the entry whose help covers this flag.
+#   doc      the cells of the flag's row in docs/configuration (where, binary, type, default, text); `where` left out
+#            is the entry's scope. The page holds the row's place and first cell. doc_in: the entry whose row names
+#            this flag too.
+
+[engine]
+help.flag = {short = "-h"}
+model.flag = {value = "FILE", type = "string"}
+model.help = "the .basalt model file (required): the dense weights, experts, source tensors\n(embedding, PLE table, native projections, head), draft layer and 8-bit\nhyper-connection copies all come from it; the expert profile from\n--expert-profile, else data/profiles"
+expert-profile.flag = {value = "P", type = "string"}
+expert-profile.help = "the expert profile to place at start (the format of data/profiles)\ninstead of the engine's own for the model"
+expert-profile.doc = {type = "file", default = "`data/profiles/<arch>-<layers>x<experts>.prof`", text = "Which experts start in VRAM."}
+tokens.flag = {value = "LIST", type = "custom"}
+tokens.help = "the prompt as comma-separated token IDS (required)"
+tokens.doc = {binary = "CLI", default = "required", text = "The prompt as token ids."}
+tokens-file.flag = {value = "PATH", type = "custom"}
+tokens-file.help = "pretokenized prompt, commas or whitespace (alternative to --tokens)"
+tokens-file.doc_in = "tokens"
+ple-io.flag = {value = "direct|ram", type = "string", default = "direct", models = ["qwen4exp", "deepseek41", "hy4flash"]}
+ple-io.help = "n-gram table reads. direct (default): 4 KiB SSD\nreads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start"
+ple-io.doc = {type = "`direct`, `ram`", default = "`direct`", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."}
+ple-row-cache.flag = {value = "N", type = "i64", default = 1048576, models = ["qwen4exp"]}
+ple-row-cache.help = "bounded cache of fetched rows, 90 B each (default {default}; 0 = off)"
+ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwen4-35B-A3B. Bounded cache of fetched n-gram rows, 90 bytes each."}
+ple-inflight.flag = {value = "N", type = "int", default = 256, models = ["qwen4exp"]}
+ple-inflight.help = "outstanding SSD reads (default {default})"
+ple-inflight.doc = {type = "integer, at least 1", default = "256", text = "Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`."}
+ple-delay-us.flag = {value = "U", type = "f64", default = 0.0, models = ["qwen4exp"]}
+ple-delay-us.help = "fault injection: each row read completes no earlier than U us"
+ple-delay-us.doc = {binary = "engine", default = "0", text = "Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory)."}
+kv.flag = {value = "FORMAT", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "mistral5", "museglimmer"]}
+kv.help = [
+  {usage = "--kv fp16|int8", text = "KV storage: int8 codes + fp16 scale per 64 values, half the\nVRAM; default fp16"},
+  {usage = "--kv nvfp4", text = "4-bit K/V: E2M1 codes + an E4M3 scale per 16 values, K after a Hadamard\nrotation; about half of int8's memory, one card"},
+  {usage = "--kv k8v4", text = "hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n(vs int8's 1,056); works with --kv-resident"},
+  {usage = "--kv k8v5", text = "hybrid: rotated Q8_0 K + rotated Q5_1 V, 45.3% of fp16;\nexperimental, one card, not with --kv-resident"},
+  {usage = "--kv zha", text = "experimental hierarchical attention for Inkling 2 and Muse Glimmer\nwith INT8 leaves in host RAM, one card and one slot, --spec 0"},
+  {usage = "--kv fp8", text = "compressed-attention caches (their default): FP8 window rows and FP4\ncompressed rows and index keys, rounded as the model's reference; fp16 keeps\nthem unrounded. Each model takes its own --kv values (docs/models)"},
+]
+kv.doc = {type = "Flash-Next and Qwen4-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v4`, `k8v5` (experimental); DeepSeek: `fp8`, `fp16`; Qwen3.8-27B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Qwen3.6-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Hy4-flash: `fp16`, `fp8`, `f32`; Inkling 2 Mini: `fp16`, `fp8`, `int8`, `nvfp4`, `zha` (experimental); ERNIE-5.5-Flash: `fp8`, `fp16`; Gemma 4: `fp16`, `fp8`; Mistral 5 Nano: `fp8`, `int8`; Muse Glimmer 1.5: `fp16`, `fp8`, `int8`, `nvfp4`, `zha` (experimental)", default = "Flash-Next `fp16`, Qwen4-35B-A3B `fp16`, DeepSeek `fp8`, Qwen3.8-27B `fp16`, Qwen3.6-35B-A3B `fp16`, Hy4-flash `fp16`, Inkling 2 Mini `fp16`, ERNIE-5.5-Flash `fp8`, Gemma 4 `fp16`, Mistral 5 Nano `fp8`, Muse Glimmer 1.5 `fp16`", text = "KV storage. Qwen3.8-27B: `int8` takes about half of `fp16`'s memory per position, `nvfp4` about a quarter, on one card and not with `kv-resident` ([guide](../models/qwen38-27b.md#memory)). Flash-Next and Qwen4-35B-A3B: `int8` halves VRAM (recommended for Qwen4-35B-A3B; `fp16`, `int8` and `nvfp4` are the measured values, [guide](../models/qwen4-35b-a3b.md#memory-and-cards)); `nvfp4` is 4-bit after rotation (E2M1 codes with an E4M3 scale per 16 values), about half of `int8`'s memory, and shares windows resident or streamed; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056); `k8v5` rotates both sides and packs K as Q8_0 and V as Q5_1 (Flash-Next 928 bytes per cell, 45.3% of fp16; Qwen3.8-27B 29 KiB per position against `int8`'s 33; Qwen3.6-35B-A3B 9.1 KiB against 10.3); `k8v4` does not run with `kv-resident`, and `k8v5` keeps every cell on one card. DeepSeek: `fp8` rounds as the model's reference (FP8 window rows, FP4 compressed rows and index keys, 920 bytes per position); `fp16` keeps the unrounded values (3,200 bytes per position). Hy4-flash: `fp8` stores the sparse layers' latent rows as FP8, `f32` keeps them in fp32 (twice `fp16`'s memory). Inkling 2 Mini: `fp8` halves the full-attention caches (E4M3, unit scale), `int8` stores signed 8-bit codes with an fp16 scale per 64 channels (18 KiB per position), and `nvfp4` stores E2M1 codes with an E4M3 scale per 16 channels on the 8 full-attention visits (10 KiB per position; fixed sliding-window rings stay FP8; [guide](../models/inkling2.md#memory)). ERNIE-5.5-Flash: `fp8` stores compressed HCA rows (128:1), FP8 MLA-DSA latent rows and MXFP4 indexer keys (~4.5 KB per position vs. ~8.7 KB in `fp16`; [guide](../models/ernie55.md#memory)). Gemma 4: `fp8` stores the attention caches as unit-scale E4M3 ([guide](../models/gemma4.md)). Muse Glimmer 1.5: `int8` stores signed 8-bit codes with an fp16 scale per 64 channels (272 bytes per position and layer against `fp16`'s 512), `fp8` unit-scale E4M3, `nvfp4` Meta's recipe: the 13 global layers store E2M1 codes with an E4M3 scale per 16 channels (144 bytes per position and layer) and the 39 window layers keep fp16 ([guide](../models/museglimmer.md#memory)). Mistral 5 Nano: `fp8` stores the sparse attention's rows as the release does (E4M3 with a power-of-two scale per 128 channels, 528 bytes per position and layer), `int8` the same rows as signed 8-bit codes with a scale per 128 channels. A model refuses another model's values, naming the accepted ones; `/v1/models` lists them per model as `kv` ([models](models.md#requests-and-turns))."}
+kv-resident.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+kv-resident.help = "KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\nwhole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\nall of it in VRAM. A context of N cells or fewer is not streamed.\nThe dense stack: each attention layer keeps its first N cells in VRAM and\nthe rest in pinned RAM, read over the bus by every decoded token (no minimum)"
+kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480) or `0`", default = "0", text = "Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v4`, `k8v5` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged."}
+serve.help = "stay resident and take requests on stdin (the server's mode)"
+exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp"]}
+exp.help = "diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\nlogits on stderr; beside_loan=1 makes a prompt read beside decoding slots\nlend cache slots even when the card has room for its buffers"
+gpu.flag = {value = "A,B,..|all", type = "string"}
+gpu.help = "the GPUs to use, as nvidia-smi numbers them (within CUDA_VISIBLE_DEVICES when\nset): exactly these, the first the main card; all = every visible card, in order.\nDefault: GPU 0 alone"
+gpu-mode.flag = {value = "MODE", type = "string"}
+gpu-mode.help = "what two or more GPUs do together, required with them: peer (the main card runs\nevery layer and the others help), split (the layers are divided) or tensor"
+gpu-share.flag = {value = "A,B,..", type = "string"}
+gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu\n(like 3,1); not with one card"
+gpu-plan.help = "print the GPU choice as one JSON line and exit (no model needed)"
+gpu-plan.doc = {binary = "engine", default = "", text = "Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit."}
+plan-reclaim-mib.flag = {value = "CARD:MIB,..", type = "custom"}
+plan-reclaim-mib.help = "--gpu-plan: count this much more of each card as free, by --gpu number (like\n0:21504,1:3100): the memory of a running server the planned start replaces"
+plan-reclaim-mib.doc = {binary = "engine", default = "none", text = "With `--gpu-plan`: memory per card, in MiB and by `--gpu` number, to count as free on top of what the driver reports, for a start that replaces processes running now (a server it restarts). [GPUs](gpus.md#a-start-that-replaces-a-running-server)"}
+mtp-window.flag = {value = "N", type = "i64", default = 32768, models = ["qwen4exp"]}
+mtp-window.help = "the drafter attends to the last N cells (default {default}; 0 = every cell)"
+mtp-window.doc = {type = "cells", default = "32768 (`0` = all)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. The MTP drafter attends to the last N cells."}
+stop-eos.help = "stop when the model emits an end-of-turn token"
+stop-eos.doc = {binary = "CLI", default = "off", text = "Stop at an end-of-turn token."}
+eos-ids.flag = {value = "LIST", type = "custom"}
+eos-ids.help = "the end-of-turn token ids for --stop-eos (default the pack's); implies it"
+eos-ids.doc = {binary = "engine", default = "the pack's", text = "The end-of-turn tokens."}
+prompt-cache-root.flag = {value = "N", type = "i64", min = 0, default = 2048}
+prompt-cache-root.help = "--serve: checkpoint a prompt's first turn boundary when it is at least N tokens\nlong (default {default}, 0 = never)"
+prompt-cache-root.doc = {type = "tokens", default = "2048 (`0` = never)", text = "Checkpoint the end of the system prompt when it is at least this long."}
+stall-seconds.flag = {value = "N", type = "int", default = 60}
+stall-seconds.help = "--serve: end the engine when a request's heartbeat stops for N s and restart it,\nrather than leave a stuck kernel holding the GPU (default {default}, 0 = never).  A\nprompt layer reading experts from the SSD can take longer than a decode step"
+stall-seconds.doc = {type = "seconds", default = "60 (`0` = never)", text = "End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076)."}
+max-new.flag = {value = "N", type = "i64", default = 16}
+max-new.help = "tokens to generate (default {default})"
+max-new.doc = {binary = "CLI", default = "16", text = "Tokens to generate."}
+max-context.flag = {value = "N", type = "i64", default = 8192, label = "ctx"}
+max-context.help = "KV/state capacity (default {default})"
+max-context.doc = {type = "tokens", default = "8192", text = "Longest context. Every slot reaches it. The KV cache grows with it."}
+rope-scaling.flag = {value = "T", type = "string", models = ["qwen4exp", "qwen35", "qwen35moe"]}
+rope-scaling.help = "extend the context past the trained one: none, linear\n(position interpolation) or yarn - llama.cpp's types and names.\nDefault: the model file's rope keys, else none. Fixed at startup:\nK in the cache is post-RoPE, so one run one scaling"
+rope-scaling.doc = {type = "`none`, `linear`, `yarn`", default = "model's, else `none`", text = "Flash-Next and Qwen3.8-27B. Extend past the trained length (Qwen3.8-27B: `--max-context` up to 262,144 x `rope-scale`). Fixed for the run, and it changes every position's rotation, short prompts too ([precision](../precision/qwen38-27b.md#context-past-262144))."}
+rope-scale.flag = {value = "F", type = "f64", default = 0.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+rope-scale.help = "the extension factor for linear/yarn (default: the model file's\nfactor, else 1 = off)"
+rope-scale.doc = {type = "number", default = "model's, else 1", text = "Flash-Next and Qwen3.8-27B. Factor for `linear` and `yarn`."}
+rope-freq-base.flag = {value = "N", type = "f64", default = 0.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+rope-freq-base.help = "the raw ggml knobs: the frequency base (0 = the model's) and"
+rope-freq-base.doc = {type = "number", default = "0 (model's own)", text = "Flash-Next and Qwen3.8-27B. Raw RoPE values. Leave at 0 unless you know them."}
+rope-freq-scale.flag = {value = "F", type = "f64", default = 0.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+rope-freq-scale.help = "the angle shrink (0 = 1/--rope-scale)"
+rope-freq-scale.doc_in = "rope-freq-base"
+yarn-orig-ctx.flag = {value = "N", type = "f64", default = 0.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+yarn-orig-ctx.help = "the trained context the correction targets (0 = the model's)"
+yarn-orig-ctx.doc = {type = "number", default = "0 (the model's 262144), auto, 1, 32, 1", text = "Flash-Next and Qwen3.8-27B. YaRN parameters, as in llama.cpp."}
+yarn-ext-factor.flag = {value = "F", type = "f64", default = -1.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+yarn-ext-factor.help = [{usage = "--yarn-ext-factor F --yarn-attn-factor F --yarn-beta-fast F --yarn-beta-slow F", text = "\nYaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1"}]
+yarn-ext-factor.doc_in = "yarn-orig-ctx"
+yarn-attn-factor.flag = {value = "F", type = "f64", default = 1.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+yarn-attn-factor.help_in = "yarn-ext-factor"
+yarn-attn-factor.doc_in = "yarn-orig-ctx"
+yarn-beta-fast.flag = {value = "F", type = "f64", default = 32.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+yarn-beta-fast.help_in = "yarn-ext-factor"
+yarn-beta-fast.doc_in = "yarn-orig-ctx"
+yarn-beta-slow.flag = {value = "F", type = "f64", default = 1.0, models = ["qwen4exp", "qwen35", "qwen35moe"]}
+yarn-beta-slow.help_in = "yarn-ext-factor"
+yarn-beta-slow.doc_in = "yarn-orig-ctx"
+greedy.help = "argmax (the default)"
+greedy.doc = {binary = "CLI", default = "on", text = "Argmax decoding."}
+seed.flag = {value = "S", type = "custom", default = 0}
+seed.help = "enable sampling with this Philox seed"
+seed.doc = {binary = "CLI", default = "", text = "Sample with this seed under `--top-k` 20, `--top-p` 0.95, `--temperature` 1.0; the same seed gives the same text on every model, and `--temperature 0` stays greedy."}
+top-k.flag = {value = "N", type = "int", default = 20}
+top-k.help = [{usage = "--top-k N --top-p F --temperature F", text = ""}]
+top-p.flag = {value = "F", type = "custom", default = 0.95}
+top-p.help_in = "top-k"
+temperature.flag = {value = "F", type = "custom", default = 1.0}
+temperature.help_in = "top-k"
+dump-residual.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
+dump-residual.help = "write the final R (hc x n_embd, f32) for head bisection"
+dump-residual.doc = {binary = "CLI", text = "Write residual or head inputs as f32, for bisecting."}
+dump-routing.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
+dump-routing.help = "write the routed expert ids and weights per layer per position"
+dump-routing.doc = {binary = "CLI", text = "Routed expert ids and weights per layer and position."}
+no-capture.flag = {models = ["qwen4exp"]}
+no-capture.help = "run the layers directly instead of replaying graphs"
+no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Needs `--no-pool`."}
+vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
+vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
+vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
+no-prompt-skip.flag = {models = ["deepseek41"]}
+no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
+no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
+prompt-cache.flag = {value = "N", type = "int", min = 0, default = 6}
+prompt-cache.help = "--serve: keep N conversation checkpoints between requests (default {default}, ~118 MB\nof RAM each; 0 = read every prompt from the start)"
+prompt-cache.doc = {type = "integer", default = "6", text = "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."}
+checkpoint-pool-mib.flag = {value = "N", type = "count", limit = "mib", default = 4096}
+checkpoint-pool-mib.help = "--serve: page-locked RAM every slot's checkpoints share, held from the start\n(default {default}); past it the least recently used checkpoint leaves"
+checkpoint-pool-mib.doc = {type = "MiB", default = "4096", text = "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."}
+conversation-cache-mib.flag = {value = "N", type = "count", limit = "mib", default = 0, label = "ram-cache"}
+conversation-cache-mib.help = "--serve: RAM budget for parked conversations, held page-locked\nwhile they stay parked (default {default} = off)"
+conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked."}
+conversation-cache-prefault-mib.flag = {value = "N", type = "count", limit = "mib", default = 0}
+conversation-cache-prefault-mib.help = "--serve: background RAM buffer budget for parking (default {default})"
+conversation-cache-prefault-mib.doc = {type = "MiB", default = "0 (off)", text = "Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled."}
+conversation-cache-slots.flag = {value = "N", type = "count", limit = "i32", default = 4}
+conversation-cache-slots.help = "--serve: at most N parked conversations (default {default})"
+conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most ordinary parked conversations; idle slots have their own count limit within the same RAM budget."}
+conversation-cache-min-free-mib.flag = {value = "N", type = "count", limit = "mib", default = 2560}
+conversation-cache-min-free-mib.help = "--serve: physical RAM floor when parking (default {default})"
+conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "Physical RAM kept free when parking."}
+ram-reserve-mib.flag = {value = "N", type = "count", limit = "mib", default = 2048}
+ram-reserve-mib.help = "RAM left free for the rest of the system (default {default}); the expert tiers leave\nit and the --serve RAM guard holds it (0 = keep nothing, guard off)"
+ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"}
+conversation-cache-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = 0}
+conversation-cache-min-tokens.help = "--serve: park only conversations of at least N tokens (default {default} = park every one)"
+conversation-cache-min-tokens.doc = {type = "tokens", default = "0", text = "Park only conversations of at least this many tokens."}
+conversation-idle-seconds.flag = {value = "S", type = "int", default = 0}
+conversation-idle-seconds.help = "--serve: an idle conversation leaves VRAM once it has had no turn for S seconds,\nto a tier that takes it, else dropped, also when a running request\nwants its room (default {default} = never)"
+conversation-idle-seconds.doc = {type = "seconds", default = "0 (never)", text = "An idle conversation leaves VRAM once it has had no turn for this long: to RAM or the disk tier when one takes it, else it is dropped. Its cells go back to the KV pool and the expert cache. When a running request wants its room, an expired conversation no tier takes is dropped too, where without this setting it stays in VRAM."}
+conversation-cache-disk-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = -1}
+conversation-cache-disk-min-tokens.help = "--serve: the disk tier stores only conversations of at least N\ntokens (default: the model's floor, 8192 for most); RAM parking is unchanged"
+conversation-cache-disk-min-tokens.doc = {type = "tokens", default = "the model's floor (8192 for most)", text = "Store on disk only conversations of at least this many tokens; RAM parking is unchanged."}
+conversation-cache-disk-mib.flag = {value = "N", type = "count", limit = "mib", default = 0, label = "disk-cache"}
+conversation-cache-disk-mib.help = "--serve: park conversations on disk, at most N MiB, and read them back\nwhen a prompt starts with one, also after a restart (default {default} = off)"
+conversation-cache-disk-mib.doc = {type = "MiB", default = "0 (off)", text = "Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
+conversation-cache-disk-queue-mib.flag = {value = "N", type = "count", limit = "mib", default = 4096}
+conversation-cache-disk-queue-mib.help = "--serve: at most N MiB of RAM for queued conversation writes\n(default {default}). Direct writes from a session bypass the queue"
+conversation-cache-disk-queue-mib.doc = {type = "MiB", default = "4096", text = "RAM limit for queued snapshots, including the one being written. Direct writes from a session bypass this limit. Set `conversation-cache-disk-mib` to 0 to disable disk caching. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib)"}
+conversation-cache-eviction.flag = {value = "NAME", type = "choice", choices = ["lru", "value"], default = "lru", error = "--conversation-cache-eviction: lru or value"}
+conversation-cache-eviction.help = "--serve: which parked conversation leaves the RAM cache first when\nit is under pressure: lru (default, the oldest) or value (the least expected\nprefill saved per MiB of RAM kept)"
+conversation-cache-eviction.doc = {type = "`lru` or `value`", default = "`lru`", text = "Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept."}
+conversation-cache-dir.flag = {value = "DIR", type = "string"}
+conversation-cache-dir.help = "--serve: the disk tier's folder (required with a budget unless the\nserver starts the engine, which uses the model cache folder)"
+conversation-cache-dir.doc = {type = "directory", default = "model cache folder", text = "Another folder for the disk tier."}
+vram-elastic.flag = {models = ["qwen4exp"]}
+vram-elastic.help = "--serve (opt-in): the expert cache in segments (--vram-segment-mib,\ndefault 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\ngive VRAM back to other programs between requests and take it back later"
+vram-elastic.doc = {type = "switch", default = "off", text = "Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram))."}
+vram-segment-mib.flag = {value = "N", type = "i64", default = 512, models = ["qwen4exp"]}
+vram-segment-mib.help_in = "vram-elastic"
+vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flash-Next only. Segment size for `vram-elastic`."}
+release-vram-commit.flag = {models = ["qwen4exp"]}
+release-vram-commit.help = "--serve, Windows: release eligible large GPU eviction backing allocations\nonce loaded and between requests; if another program then pushes the engine's VRAM out, the engine can hang"
+release-vram-commit.doc = {type = "switch", default = "off", text = "Flash-Next only, Windows. Release eligible GPU eviction backing allocations of at least 64 MiB created after context setup once the model is loaded and between requests. If another program then pushes the engine's VRAM out, the engine can hang."}
+max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
+max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag"
+prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 16384, models = ["qwen4exp"]}
+prompt-cache-every.help = "--serve: also checkpoint every N fresh prompt tokens (default {default}, 0 = off)"
+prompt-cache-every.doc = {type = "tokens", default = "16384 (`0` = off)", text = "Flash-Next only. Also checkpoint every N freshly read tokens (RAM only)."}
+turn-token.flag = {value = "ID", type = "i64", default = -1}
+turn-token.help = "--serve: the token that opens a chat turn (default the pack's)"
+turn-token.doc = {type = "token id", default = "the pack's", text = "The token that opens a chat turn; checkpoints go at the last one."}
+tail-role-token.flag = {value = "ID", type = "i64", default = -1}
+tail-role-token.help = "--serve: a turn of this role right before the last turn is left out of\nthe conversation checkpoint (a trailing effort turn; default {default} = off)"
+tail-role-token.doc = {type = "token id", default = "-1 (off)", text = "A short trailing turn that opens with this token keeps the checkpoint in front of it."}
+short-read.flag = {value = "N", type = "i64", min = 0, default = 64, models = ["qwen4exp"]}
+short-read.help = "--serve: read at most N fresh text tokens through the decode windows instead\nof the batched prompt path (default {default}, 0 = off)"
+short-read.doc = {type = "tokens", default = "64 (`0` = off)", text = "Flash-Next only. A fresh part of at most N tokens is read through decode windows."}
+suffix-draft.flag = {value = "N", type = "int", min_models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "ernie55"], default = 3, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4"]}
+suffix-draft.help = "prompt lookup: draft from an earlier repeat of the last N+ tokens of context\nwhen it pays (default {default}; 0 = MTP only)"
+suffix-draft.doc = {type = "tokens", default = "3 (`0` = the drafter only)", text = "Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens."}
+spec.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next", "mistral5", "museglimmer"]}
+spec.help = "speculative decoding: verify windows of at most N tokens (the last accepted\ntoken plus up to N-1 MTP drafts, sized per window by the drafts' joint chance\nof acceptance against a threshold adapted per request); 0 or 1 = no\nspeculation (default: the pack's drafter decides, 8 with an MTP drafter\nand 6 with a DSpark or DFly2 one; 0 without a drafter)"
+spec.doc = {type = "integer", default = "8 (MTP; 4 on Mistral 5 Nano), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0", text = "Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off."}
+drafter.flag = {value = "NAME", type = "choice", choices = ["mtp", "dflash2", "dmtp"], default = "", error = "--drafter: mtp, dflash2 or dmtp", models = ["qwen4exp"]}
+drafter.help = "a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\nDFlash 2 block behind it, the default on one card or beside a peer when the pack has the section;\nnot with a layer split), dflash2 (the plain block drafter, the default otherwise) or mtp"
+drafter.doc = {type = "`dmtp`, `dflash2`, `mtp`", default = "`dmtp` on one card or beside a peer when the pack has its section, else `dflash2`", text = "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."}
+dmtp-weights.flag = {value = "FORMAT", type = "choice", choices = ["bf16", "nvfp4"], default = "nvfp4", error = "--dmtp-weights: bf16 or nvfp4", models = ["qwen4exp"]}
+dmtp-weights.help = "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"
+draft-vocab.flag = {value = "FILE", type = "string", models = ["inkling2", "mistral5", "qwen4exp"]}
+draft-vocab.help = "the token list the drafter's head scores instead of the model's own: a text\nlist of ids where the engine ships one (none = every token), else int32 ids as\nthe converter's --draft-vocab takes them, in place of the pack's list (a\ndrafter whose head scores the whole vocabulary refuses it)"
+draft-vocab.doc = {type = "file or `none`", default = "Inkling 2 Mini: the shipped `data/draft-vocab/inkling2-dflash2.txt`; Mistral 5 Nano: the shipped `data/draft-vocab/mistral5-mtp.txt`; Qwen4-35B-A3B: the pack's", text = "The token list the drafter's head scores. Inkling 2 Mini and Mistral 5 Nano: a text list of ids (the DFlash 2 drafter's, the MTP block's), `none` scores the whole vocabulary. Qwen4-35B-A3B: int32 ids (the converter's `--draft-vocab` form, checked at start) in place of the pack's `mtp/draft_vocab`; a head that scores the whole vocabulary refuses it. [drafting](../models/qwen4-35b-a3b.md#drafting)"}
+draft-experts.flag = {value = "N", type = "int", default = 32, models = ["deepseek41", "ernie55"]}
+draft-experts.help = "a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\nthe N most routed by the shipped ranking takes 32, 64, 96 or 128 (default {default}; 0 = all);\none that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\ndefault and any negative N: sized by the card's free VRAM)"
+draft-experts.doc = {type = "DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128", default = "DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM", text = "DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default)."}
+relaxed-drafting.flag = {value = "[P]", form = "optional", type = "custom", models = ["qwen4exp"]}
+relaxed-drafting.help = "sampled requests keep a draft the target gives probability >= P even when\nthe target's own draw differs: faster, but NOT the exact sampling distribution\n(docs/precision/qwen38-flash-next.md#relaxed-drafting).\nP in (0, 1]; lower is faster and further from exact; the flag alone = 0.5.  Tool calls,\ncontrol tokens, logit_bias and greedy requests stay exact.  Default off (exact)"
+relaxed-drafting.doc = {type = "`true` or 0 to 1", default = "off", text = "Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting)"}
+route-tail-skip.flag = {value = "[R]", form = "optional", type = "custom", models = ["qwen4exp", "deepseek41", "hy4flash", "ernie55"]}
+route-tail-skip.help = "MoE models that take it (docs/configuration): a decode window drops a routed\nexpert no GPU holds when every entry naming it ranks R or lower by router weight\n(0-based of the model's k): neither copied nor computed, the others keep their\nweights.  Faster, but LESS ACCURATE than the model\n(docs/precision/quality.md#lossy-routing-flags).\nR in 1..k-1, lower drops more; the flag alone = k-1.  Default off (exact)"
+route-tail-skip.doc = {type = "`true` or 1 to k-1 (k: the model's routed experts per token; 1 to 9 on Flash-Next and Qwen4-35B-A3B)", default = "off", text = "Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry; alone, R is k-1. Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags)"}
+route-prior.flag = {value = "[LAMBDA]", form = "optional", type = "custom", models = ["qwen4exp", "deepseek41", "hy4flash", "ernie55"]}
+route-prior.help = "MoE models that take it (docs/configuration): a decode window picks its k\nexperts as if each one a GPU holds had LAMBDA added to its router logit; the\nweights stay the router's.  Faster, but LESS ACCURATE than the model\n(docs/precision/quality.md#lossy-routing-flags).\nLAMBDA in (0, 16], higher routes harder toward held experts; the flag alone = the\nmodel's own value (docs/configuration).  Default off (exact)"
+route-prior.doc = {type = "`true` or 0 to 16", default = "off", text = "Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash and ERNIE-5.5-Flash. **Changes output.** Adds LAMBDA to held experts' router scores; alone, LAMBDA is 0.5 (DeepSeek 0.1, Hy4-flash 0.01, ERNIE-5.5-Flash 0.05). Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. [precision](../precision/qwen38-flash-next.md#lossy-routing-flags)"}
+grammar.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "off", error = "--grammar: on or off"}
+grammar.help = "--serve: enforce a request's \"grammar\" (tool-call, JSON-schema or JSON-object\ngrammar) on the sampled tokens; the vocabulary comes from the pack.  Default off"
+script-filter.flag = {value = "M", type = "choice", choices = ["auto", "ban-cjk", "ban-latin", "off"], default = "off", error = "--script-filter: auto, ban-cjk, ban-latin or off"}
+script-filter.help = "--serve: suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai,\nArabic, Hebrew, Devanagari): off (default, exact), auto (-10 logit penalty on\nnon-prompt scripts with adaptive unlock; extra redraw only on hits), ban-cjk\n(-inf hard ban on CJK/Hangul even on Chinese/Korean prompts), or ban-latin\n(keeps Latin inside code spans and fences). Overridable per request"
+script-filter.doc = {type = "`off`, `auto`, `ban-cjk`, `ban-latin`", default = "off", text = "Suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai, Arabic, Hebrew, Devanagari) in `--serve` without touching the unhit hot path (hits incur one masked redraw): `auto` applies a `-10` logit penalty on scripts absent from the system/last user turn with adaptive unlock; `ban-cjk` hard-bans (`-inf`) CJK/Hangul even on Chinese/Korean prompts; `ban-latin` keeps Latin inside code spans and fences. Overridable per request via `script_filter`."}
+more-samplers.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "off", error = "--more-samplers: on or off"}
+more-samplers.help = "--serve: a request may set tfs, typ, top_a, xtc, dyna and sm (koboldcpp's tail\nfilters and dynamic temperature; top_k 1..64).  Default off: such a request is refused"
+kv-pool.flag = {value = "on|full|N", type = "custom", default = "on"}
+kv-pool.help = "a model with a KV pool backs every slot's cells from it, each slot reaching the whole\n--max-context. on (default): the pool grows as conversations grow and shrinks as they\nend. N: the KV of N tokens is allocated at start and held, a floor: above it the\npool grows and shrinks as with on, back down to N and no lower (N: a count, 300000, 300k\nor 1M; k is x1000, M is x1000000). full: the floor is --max-running x --max-context, all\nallocated at start and never trimmed. A start whose floor does not fit is refused with\nthe largest N that does. --max-context still caps each conversation."
+mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
+mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
+mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
+control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"]}
+control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
+control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}
+control-vector.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
+control-vector.help_in = "control-vector-scaled"
+control-vector.doc = {type = "file", default = "off", text = "Flash-Next only. A vector at scale 1."}
+control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom", models = ["qwen4exp"]}
+control-vector-layer-range.help = "the layers it follows (inclusive; default 1 .. the last)"
+control-vector-layer-range.doc = {type = "`A B`", default = "1 to last layer", text = "Flash-Next only. Layers it applies to, inclusive."}
+cvec-mode.flag = {value = "add|project", type = "choice", choices = ["project", "add"], default = "add", error = "--cvec-mode: add or project, got '{value}'", models = ["qwen4exp"]}
+cvec-mode.help = "h += s v (default) or h -= s (h.v) v with v unit"
+cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."}
+cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"]}
+cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
+cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
+ablate.flag = {value = "FILE", type = "string", models = ["mistral5", "qwen4exp"]}
+ablate.help = "project the post-MoE residual stream away from an external direction bank\n(a controlvector GGUF of direction.<layer> unit rows; Mistral 5: an ABLQ, ABL2 or\nABL3 sidecar, FILE[:SCALE], projected out of every mixer, MLP and expert write).\nOff by default"
+ablate.doc = {type = "file", default = "off", text = "Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`). Mistral 5 Nano: an ABLQ, ABL2 or ABL3 sidecar (up to 8 directions a layer), `FILE[:SCALE]`, projected out of what each mixer, MLP and expert layer writes."}
+prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
+prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
+prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}
+no-pool.flag = {models = ["qwen4exp"]}
+no-pool.help = "skip the CPU expert pool (the GPU-only floor)"
+no-pool.doc = {binary = "CLI", text = "Skip the CPU expert pool: the GPU-only floor."}
+dump-mixed.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
+dump-mixed.help = "write the post-attention residual (n_embd, f32)"
+dump-mixed.doc_in = "dump-residual"
+dump-final-r.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
+dump-final-r.help = "append the residual after the last layer (hc x n_embd, f32; the MTP head's input)\nafter every position"
+dump-final-r.doc_in = "dump-residual"
+stage-timing.flag = {models = ["qwen4exp"]}
+stage-timing.help = "per-stage KERNEL-COUNT shares.  NOT a time profile: an uncaptured\nevent interval includes host gaps, so run with --gpu-only-full first"
+stage-timing.doc = {binary = "CLI", text = "Per-stage shares by kernel count. Needs `--no-capture`."}
+graph-only.flag = {models = ["qwen4exp"]}
+graph-only.help = "MEASURE: replay the 48 `pre` graphs only.  OMITS the 48 `post` graphs\nand the LM head, so it is NOT the GPU floor"
+graph-only.doc = {binary = "CLI", text = "Time the per-layer `pre` graphs only."}
+gpu-only-full.flag = {models = ["qwen4exp"]}
+gpu-only-full.help = "MEASURE: replay pre+post for all 48 layers plus the LM head, no pool.\nTHE TRUE PER-TOKEN GPU FLOOR.  Quote this one, not --graph-only."
+gpu-only-full.doc = {binary = "CLI", text = "Replay every graph and the head, no pool: the per-token GPU floor. Not with `gpu-mode split`."}
+stats.flag = {models = ["qwen4exp"]}
+stats.help = "print the per-stage breakdown"
+stats.doc = {binary = "CLI", text = "Per-token wall time, host phases and the pool's breakdown."}
+profile.flag = {models = ["qwen4exp"]}
+profile.help = "GPU stage times of the decode windows (serve path)"
+profile.doc = {binary = "serve", text = "GPU stage times per request. Not for A/B timing."}
+wait-stats.flag = {models = ["qwen4exp"]}
+wait-stats.help = "the host's wait times in the decode loop (serve path)"
+wait-stats.doc = {binary = "serve", text = "Host wait times in the decode loop."}
+gap-warnings.flag = {value = "[N|all]", form = "optional", eq = true, type = "custom"}
+gap-warnings.help = [
+  {usage = "--gap-warnings [N|all]", text = "a warning line per decode gap over N ms (50), with its cause;\nall: no per-slot limit; at most 1000 lines an hour (serve path)", pad = 1},
+]
+gap-warnings.doc = {binary = "serve", text = "A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on."}
+trace-ring.flag = {value = "SECONDS", form = "optional", eq = true, type = "custom"}
+trace-ring.help = "flight recorder: the last SECONDS (at most 60) of trace events,\ndumped to a file on request (serve path)"
+trace-ring.doc = {binary = "serve", text = "Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on."}
+trace-dir.flag = {value = "DIR", type = "string"}
+trace-dir.help = "where the trace dumps go (default: basalt-traces, serve path)"
+trace-dir.doc = {binary = "serve", text = "Where the trace dumps go (default `basalt-traces`)."}
+trace-gap-ms.flag = {value = "MS", eq = true, type = "custom"}
+trace-gap-ms.help = "a decode gap of MS ms or more dumps the flight recorder too, at\nmost once a minute (serve path)"
+trace-gap-ms.doc = {binary = "serve", text = "A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute."}
+decode-timing.flag = {models = ["qwen4exp"]}
+decode-timing.help = "decode windows, host phases, adaptive swap bytes and the time to the\nfirst token by phase (serve path)"
+decode-timing.doc = {binary = "serve", text = "Qwen4: decode windows, host phases, adaptive swap bytes and the time to the first token by phase."}
+draft-log.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next", "mistral5", "museglimmer"]}
+draft-log.help = "one line per decode window for draft-policy study"
+draft-log.doc = {binary = "serve", text = "One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window)."}
+reproducible.help = "decisions use fixed costs instead of measured times, so greedy requests replayed\none at a time repeat their text and expert placement (benchmarks)"
+reproducible.doc = {binary = "serve", text = "Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `\"reproducible\": true` under `engine`."}
+force-zero-doorbell.flag = {models = ["qwen4exp"]}
+force-zero-doorbell.help = "TEST: every decode window on the zero-doorbell graph; the routed\nexperts not in VRAM drop out, so the output is wrong (serve path)"
+force-zero-doorbell.doc = {binary = "serve", text = "Scheduling test on a card that cannot hold every expert. The output is wrong by design."}
+ppl-base.flag = {value = "FILE", type = "string"}
+ppl-base.help = "llama.cpp KL-divergence base for ppl= requests (wikitext KLD gate)"
+ppl-base.doc = {binary = "serve", default = "", text = "Base file for `ppl=` requests (wikitext KLD), and where `ppl=` and `score=` requests write rows."}
+ppl-out.flag = {value = "FILE", type = "string"}
+ppl-out.help = "where ppl= and score= requests write their per-row lines"
+ppl-out.doc_in = "ppl-base"
+gpu-stages.flag = {models = ["qwen4exp"]}
+gpu-stages.help = "capture the layer as three graphs (mixer / ffn+router / post)\nand time them from OUTSIDE the capture.  The per-stage table on the\nreal graph that --stage-timing cannot give.  Prints and exits."
+gpu-stages.doc = {binary = "CLI", text = "Time each layer's three graphs, print, exit. Not with `gpu-mode split`."}
+expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp"]}
+expert-profile-save.help = "--serve: save what the adaptive tier learned (the experts in\nVRAM, then the routing counted since the start) as a profile at P, on\nQUIT and every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only) between requests; a start with P already there\nplaces that profile instead of the engine's; it is the format of\ndata/profiles"
+expert-profile-save.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it."}
+expert-profile-save-every.flag = {value = "F", type = "f64", default = 10.0, models = ["qwen4exp"]}
+expert-profile-save-every.help_in = "expert-profile-save"
+expert-profile-save-every.doc = {type = "minutes", default = "10 (`0` = on exit only)", text = "Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only."}
+expert-cache.flag = {value = "N|auto", type = "custom", default = 0}
+expert-cache.help = "keep N expert blobs resident in VRAM and compute their rows on the\nGPU.  Default auto with an expert profile.  auto = as many as fit in the VRAM\nleft after the weights, the session and --vram-reserve-mib"
+expert-cache.doc = {type = "`auto` or a count", default = "`auto`", text = "Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed."}
+vram-reserve-mib.flag = {value = "N", type = "int", default = 0, label = "reserve"}
+vram-reserve-mib.help = [
+  {usage = "--vram-reserve-mib N", text = "VRAM left free on the primary GPU for graphs, scratch and the head when\n--expert-cache auto sizes the tier. The value given is kept on every model (0\nincluded); unset, each model leaves its own spare. A model\nraises a value below the floor it needs (128 MiB; 256 on Windows and WSL2)\nand the start log says so", pad = 2},
+]
+vram-reserve-mib.doc = {type = "MiB", default = "unset: each model's own spare (700 on Flash-Next, which lowers it to 300 on a card with too few slots; 544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots; 1 GiB on Gemma 4, Inkling-2-Mini and Muse Glimmer 1.5; 1536 on Hy4-flash with one card, 512 a card on a split; 512 MiB on Mistral 5 Nano)", text = "VRAM kept free on the main card for graphs, scratch and the head. Flash-Next and Qwen4-35B-A3B count what they load after the expert cache (the windows' buffers and graphs, what the first requests allocate) beside it, so that much is free once the engine is ready and between requests, and only a request's scratch comes out of it. A value given means the same on every model and is kept, 0 included. The one exception is a floor the model needs (128 MiB on Linux, 256 on Windows and WSL2, which a driver pages below; GLM's late-loading room can set it higher): a smaller value is raised to it, and the start log's `VRAM reserve` line says so. Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it."}
+peer-exclusive.flag = {models = ["qwen4exp"]}
+peer-exclusive.help = "with --resident-experts: experts on the peer are held only there, not\nalso in RAM (less RAM).  The peer is filled from the file; swaps move\npeer-held experts between the GPUs and RAM through host memory.  Auto when not set\n(on only when it keeps every expert off the SSD)."
+no-prompt-split.flag = {models = ["qwen4exp"]}
+no-prompt-split.help = "Qwen4-35B-A3B peer mode: read long prompts entirely on the main card.\nThe peer still computes its experts' rows."
+peer-reserve-mib.flag = {value = "N[,N..]", form = "list", type = "custom", default = 600}
+peer-reserve-mib.help = [
+  {usage = "--peer-reserve-mib N[,N..]", text = "VRAM each peer leaves free on its card; a list gives one value per peer in --gpu order (default {default})", pad = 2},
+]
+peer-reserve-mib.doc = {type = "MiB, or a list", default = "600", text = "VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards)"}
+adapt-every.flag = {value = "N", type = "int", default = 4, models = ["qwen4exp"]}
+adapt-every.help = "adaptive expert tier: a round every N decode windows (default 1 for a\nserver, with or without the peer tier; 4 with the layers split over GPUs\nand outside --serve; 0 = the VRAM experts stay as loaded)"
+adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode split` (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. An adaptive round every N windows. [adaptive](adaptive.md)"}
+adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp"]}
+adapt-decay.help = "factor the routing counts are multiplied by after each round (default\n0.85 on a server with or without the peer tier, 0.7 with the layers\nsplit over GPUs and outside --serve); lower forgets sooner"
+adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
+prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
+prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
+prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
+adapt-swaps.flag = {value = "N", type = "int", default = 96, models = ["qwen4exp"]}
+adapt-swaps.help = "most experts a round swaps into the main GPU (default {default}; 0 = off). On a\nserver without a layer split, a round after one that found twice as many\nmisses swaps four times as many, and the RAM copy keeps 4 N free places"
+adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
+peer-adapt-swaps.flag = {value = "N", type = "int", default = -1, models = ["qwen4exp"]}
+peer-adapt-swaps.help = [
+  {usage = "--peer-adapt-swaps N", text = "peer cache swaps per adaptation step (default: --adapt-swaps)", pad = 2},
+]
+peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the peer card."}
+pool-workers.flag = {value = "N", type = "int", default = 0, label = "pool"}
+pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
+pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "basalt generate"}
+pool-affinity.help = "Which cores size the worker pool (workers are not pinned): all (one\nworker per physical core), auto (hybrid CPUs: the P-cores minus the\nhost's, plus the E-cores) or p-cores (the P-cores minus the host's).\nAuto when not set."
+mmap-experts.flag = {models = ["qwen4exp"]}
+mmap-experts.help = "opt OUT of the default resident RAM copy, back to a file mapping.\nThe A/B arm: the mmap's rate depends on the OS page cache holding\nthe experts, so cold and warm runs differ."
+mmap-experts.doc = {type = "switch", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
+shared-expert-arena.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
+shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nPut this file on /dev/shm, not ordinary SSD storage.\nA small header binds an existing backing file to the same model."
+shared-expert-arena.doc = {type = "file path", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`)."}
+resident-cpu-experts.flag = {models = ["qwen4exp"]}
+resident-cpu-experts.help = "with mmap and a static profile, keep the experts the GPU cache does not\nhold resident in ordinary RAM (and the prompt path's lend region as far as\nRAM allows); adaptive swaps exchange them, so none is read from the file again."
+resident-cpu-experts.doc = {type = "switch", default = "off (implied by `resident-experts`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."}
+resident-experts.flag = {models = ["qwen4exp"]}
+resident-experts.help = "(the default with an expert profile) the low-RAM resident mode: --mmap-experts --resident-cpu-experts\nwith the copy page-locked when possible, the RAM floor left free (see\ndocs/running.md, Memory floors), plain mmap if it does not fit.  Same answers as --mmap-experts for the same placement.\nThe copy leaves --ram-reserve-mib free beside what the engine takes after it,\nand the OS file cache's floor while some experts stay in the file."
+resident-experts.doc = {type = "switch", default = "on with a profile", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short."}
+resident-budget-gib.flag = {value = "N", type = "custom"}
+resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\na budget that would leave less than the RAM floor free is refused, naming\nthe largest safe value."
+resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}
+diag-batch-check.doc = {binary = "CLI", text = "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."}
+diag-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["deepseek41"]}
+diag-drafter-gpu.doc = {binary = "CLI, serve", text = "DeepSeek: the card the drafter runs on."}
+diag-dump.flag = {value = "FILE", type = "string"}
+diag-dump.doc = {binary = "CLI", text = "DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's)."}
+diag-fixed-experts.flag = {models = ["qwen4exp"]}
+diag-fixed-experts.doc = {binary = "CLI, serve", text = "Flash-Next: a prompt's experts all run on the GPU and a window's verifiers see none in VRAM, so the CPU pool computes every window row; two placements of the same experts (a split and its `--diag-gpu-same` reference) then compute the same rows."}
+diag-gpu-check.doc = {binary = "CLI", text = "With `--tokens-file`, `--max-new N` and two or more cards: the prompt and N greedy steps, each step's logits recorded (`--diag-gpu-trace FILE`) or compared with a reference run's (`--diag-gpu-ref FILE`, which feeds the reference's picks so every step sees the same context): bitwise steps, greedy identity, KLD (mean and worst step), top-1 ([several GPUs](../architecture/multi-gpu.md))."}
+diag-gpu-cut.flag = {value = "N", type = "int", default = 0}
+diag-gpu-cut.doc = {binary = "CLI, serve", text = "With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model."}
+diag-gpu-ref.flag = {value = "FILE", type = "string"}
+diag-gpu-same.doc = {binary = "serve", text = "Flash-Next with `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference."}
+diag-gpu-trace.flag = {value = "FILE", type = "string"}
+diag-logits.flag = {value = "FILE", type = "string"}
+diag-logits.doc = {binary = "CLI", text = "Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting."}
+diag-main-card-bits.flag = {models = ["qwen4exp"]}
+diag-main-card-bits.doc = {binary = "CLI, serve", text = "Flash-Next: the other cards' stages run the main card's cuBLAS algorithms and plan by its SM count, so a peer's prompt stages and a split are bitwise against the main card (and `--diag-gpu-same`). A normal run lets each card use its own, which costs nothing and keeps the BF16 KLD level; the flag costs a little prefill speed."}
+diag-rows.flag = {value = "N", type = "int", default = 0, models = ["hy4flash", "ernie55"]}
+diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
+diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a step through the decode path."}
+diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next"]}
+diag-teacher.doc = {binary = "CLI", text = "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
+diag-tier-frozen.doc = {binary = "CLI, serve", text = "Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model."}
+diag-sleep-refuse.flag = {}
+diag-tier-ram.flag = {value = "N", type = "int", default = -1}
+diag-tier-ram.doc = {binary = "CLI, serve", default = "off", text = "Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements."}
+diag-tier-vram.flag = {value = "N", type = "int", default = -1}
+diag-tier-vram.doc_in = "diag-tier-ram"
+diag-tree-verify.flag = {models = ["qwen35", "qwen35moe"]}
+diag-tree-verify.doc = {binary = "CLI", text = "Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two."}
+image.flag = {value = "FILE", type = "string"}
+image.help = "a picture for the one-shot prompt: its embedding block goes before the prompt\ntoken at --image-at N (every --image needs one; they rise and stay inside the prompt)"
+image.doc = {binary = "CLI, serve", default = "", text = "A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's)."}
+image-at.flag = {value = "N", type = "i64"}
+image-at.help = "the prompt index of the --image before it"
+image-at.doc_in = "image"
+image-pad-id.flag = {value = "N", type = "i64", default = -1}
+image-pad-id.help = "--serve: the prompt token that stands for a picture's rows (default the pack's)"
+image-pad-id.doc_in = "image"
+prefill-until.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp"]}
+prefill-until.help = "batch the first N prompt positions; the rest run teacher-forced"
+prefill-until.doc = {binary = "CLI", text = "Batch the first P prompt positions; run the rest teacher-forced."}
+spec-corrupt.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp"]}
+spec-corrupt.help = "replace every Nth draft with a wrong token, to test rejection"
+spec-corrupt.doc = {binary = "CLI", text = "Replace every Nth draft with a wrong token, to test rejection."}
+spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next"]}
+spec-oracle.help = "with --spec N on a pack without a drafter: draft from the expected continuation\nin FILE (the verify exactness test)"
+spec-oracle.doc = {binary = "CLI", text = "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
+version.flag = {command = true}
+list-flags.flag = {command = true}
+list-flags.doc = {binary = "engine", default = "", text = "Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config."}
+
+[server]
+mock-engine.flag = {action = "switch"}
+mock-engine.help = "run a scripted engine instead of the model, for clients and tests (no --model needed)"
+mock-engine.doc = {type = "switch", default = "off", text = "Run a scripted engine instead of a model, for clients and tests; `model` is not needed."}
+model.flag = {scope = "model-entry", path = true}
+model.help = "the .basalt model file: the engine, tokenizer, sampling and vision come from it"
+model.doc = {type = "path", default = "required", text = "The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling."}
+engine-bin.flag = {scope = "command-line", hidden = true}
+alias.flag = {scope = "model-entry"}
+alias.help = "the model name the API reports (default: the name stored in the model file)"
+alias.doc = {type = "string", default = "name in the file", text = "The model name the API reports."}
+max-running.flag = {value = "N", type = "running-count", max = 64, scope = "entry"}
+max-running.help = "the most requests that run at once, 1..{max} (default 1); the rest queue and are admitted as the pool has room, beside one conversation of the whole --max-context that the pool always holds. The batch windows are sized for N at start, so more costs more memory. With --kv-pool full: the slots, each with the whole context's cache held from start. A model of one slot refuses it"
+max-running.doc = {type = "1..64", default = "1", text = "The most requests that run at once, vLLM's `max_num_seqs` (running.md). 1 given is the same as leaving it out, on every model. The batch windows and the slots' shared buffers are sized for it at start, so more slots reserve more memory. Slots come from the model's KV pool, made beside one conversation of the whole `max-context`, on one card or several: a card that cannot hold them all beside it gets fewer (the start log says how many), never a smaller context. GLM and ERNIE run one slot and refuse it."}
+kv-pool.flag = {value = "on|full|N", type = "kv-pool", default = "on", scope = "entry"}
+kv-pool.help = "back every slot's KV cells from one pool (for a model that has one), each slot reaching the whole --max-context. on (default): the pool grows as conversations grow and shrinks as they end. N (a count of tokens: 300000, 300k or 1M; k is x1000, M is x1000000): the KV of N tokens is allocated at start and held, a floor; above it the pool grows and shrinks as with on, never below N. full: the floor is --max-running x --max-context, all allocated at start and never trimmed. A start whose floor does not fit is refused with the largest N that does"
+kv-pool.doc = {type = "true, `\"full\"` or a token count", default = "true", text = "A model with a KV pool backs every slot's cells from one pool, each slot reaching the whole `max-context`. `true`: it grows and shrinks with the conversations. A count (`300000`, `\"300k\"`, `\"1M\"`): that many tokens of KV held from start, a floor; above it the pool grows and shrinks as with `true`. `\"full\"`: each of `max-running` slots holds its whole `max-context`, all allocated at start and never trimmed (`max-running` 1 holds one). A floor that does not fit is refused with the largest count that does."}
+pool-spread.flag = {action = "on-off", default = false}
+pool-spread.help = "in GPU pool mode, route requests without a session ID by load first and shared prompt prefix second (off by default); sessions keep their affinity"
+pool-spread.doc = {type = "switch", default = "off", text = "In request pools, route requests without a session ID by load first, with prompt-prefix matching as the tie-break."}
+config.flag = {value = "FILE", scope = "command-line"}
+config.help = "a JSON file {\"server\": {...}, \"engine\": {...}, \"models\": [{\"model\": FILE, ...}]}: settings named without the dashes. \"server\" holds what the server shares, \"engine\" what applies to every model that takes it, a model entry that model's own; a list gives a flag several values; the command line wins over it, for every model"
+config.doc = {type = "path", default = "none", text = "The config file. Command line only."}
+vision.flag = {value = "MODE|GPU", type = "vision", action = "optional", const = "", default = "off", scope = "entry"}
+vision.help = "image input: off (default), dynamic (inside the engine: it borrows expert-cache slots on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card"
+vision.doc = {type = "`off`, `dynamic`, `cpu`, GPU number", default = "`off`", text = "Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision)"}
+vision-exe.flag = {value = "PATH", scope = "entry"}
+vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
+vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
+media-cache.flag = {action = "switch", scope = "entry"}
+media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
+media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
+vision-cache-mib.flag = {value = "N", type = "int", default = 1024, scope = "entry"}
+vision-cache-mib.help = "disk cache budget in MiB for encoded vision embeddings (default 1024)"
+vision-cache-mib.doc = {type = "integer (MiB)", default = "`1024`", text = "Disk cache retention budget in MiB for encoded vision embeddings (`SVE1` files under the temp `basalt-vision-*` folder) for both `dynamic` and sidecar encoders. Raising it avoids re-encoding earlier images in long multi-image histories; with `media-cache` on, retained embeddings also stay in RAM."}
+image-url-host.flag = {value = "HOST[:PORT]", type = "image-url-host", action = "append"}
+image-url-host.help = "let requests from other machines name http(s) image URLs on exactly this host (repeatable; without a port, 80 and 443). A name must resolve to public addresses; an IP address is taken as written. Requests from this machine need no flag"
+image-url-host.doc = {type = "`HOST` or `HOST:PORT`, repeatable", default = "none", text = "Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md)"}
+image-dir.flag = {value = "DIR", action = "append", path = true}
+image-dir.help = "let requests from other machines name image files under this directory (repeatable). Requests from this machine need no flag"
+image-dir.doc = {type = "directory, repeatable", default = "none", text = "Allow image files under this directory from other machines. [image sources](image-sources.md)"}
+image-remote-only.flag = {action = "switch"}
+image-remote-only.help = "treat requests from this machine as remote too, so they get only data: URLs and what --image-url-host and --image-dir allow. For a server behind anything on this machine that forwards other people's requests"
+image-remote-only.doc = {type = "switch", default = "off", text = "Treat this machine's requests as remote too. [image sources](image-sources.md)"}
+host.flag = {default = "127.0.0.1"}
+host.help = "the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices on your network (give --api-key)"
+host.doc = {type = "address", default = "`127.0.0.1`", text = "Listen address. `0.0.0.0` serves the network; never without `api-key`."}
+script.flag = {action = "append", default_none = true}
+script.help = "the mock engine's answer (default: a short greeting); given more than once, requests get them in turn and the last one repeats"
+script.doc = {type = "string, repeatable", default = "a short greeting", text = "The mock engine's answers, in turn; the last one repeats."}
+port.flag = {type = "int", default = 8080}
+port.help = "the TCP port to listen on (default 8080)"
+port.doc = {type = "integer", default = "`8080`", text = "TCP port."}
+web-host.flag = {}
+web-host.help = "the address the page listens on, with --web-port (default 127.0.0.1: this PC only)"
+web-host.doc = {type = "address", default = "`127.0.0.1`", text = "The page's listen address. Needs `web-port`."}
+web-port.flag = {type = "int"}
+web-port.help = "give the page a port of its own: the page, its data, /status and the model controls listen on --web-host/--web-port, the client APIs (/v1, Anthropic, Kobold, /metrics) on --host/--port, and each port answers 404 for the other's routes (/health answers on both). Must differ from --port. Omitted: one port serves everything"
+web-port.doc = {type = "integer, not `port`", default = "none (one port)", text = "The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port)"}
+gpu.flag = {scope = "entry"}
+gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main card (0,1), or all (default: GPU 0 alone)"
+gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}
+gpu-mode.flag = {scope = "entry"}
+gpu-mode.help = "what the GPUs do together, required with two or more: peer (the main card runs every layer, the others help), split (the layers are divided), tensor or pool (one replica per GPU)"
+gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"pool\"` (server only); `\"tensor\"` parses but every model refuses it", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"}
+gpu-share.flag = {scope = "entry"}
+gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu (3,1); default: by the mode"
+gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"}
+tokenizer.flag = {default = "{root}/pack/full/tokenizer", path = true}
+tokenizer.help = "tokenizer directory for the mock engine (a byte tokenizer if absent)"
+tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "The mock engine's tokenizer (a byte tokenizer if absent)."}
+open.flag = {action = "switch"}
+open.help = "open the local page in the browser once the model is ready"
+open.doc = {type = "switch", default = "off", text = "Open the web page when ready."}
+fit-max-tokens.flag = {action = "switch", scope = "entry"}
+fit-max-tokens.help = "clamp max_tokens to the remaining context instead of rejecting the request with 400"
+fit-max-tokens.doc = {type = "switch", default = "off", text = "Clamp `max_tokens` to the remaining context instead of a 400."}
+grammar.flag = {action = "on-off", default = true, scope = "entry"}
+grammar.help = "hold every tool call and JSON response format to a grammar in the engine (on by default; a request with strict: true gets it either way); --no-grammar turns it off"
+grammar.doc = {type = "switch (`--no-grammar`)", default = "on", text = "Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400."}
+more-samplers.flag = {choices = ["on", "off"]}
+more-samplers.help = "on: a request may set tfs, typical, top_a, xtc, dynatemp and smoothing (they need top_k 1..64); off (the default) such a request gets a 400"
+more-samplers.doc = {type = "`on`, `off`", default = "off", text = "`on`: a request may set `tfs`, `typical`, `top_a`, `xtc_*`, `dynatemp_*` and `smoothing_*` (they need `top_k` 1 to 64); off: such a request gets a 400. [sampling](sampling.md#the-optional-samplers-and-raw-grammars)"}
+gbnf-grammar.flag = {choices = ["on", "off"]}
+gbnf-grammar.help = "on: a request on any generation API may hold its text to its own `grammar` (GBNF text) or `grammar_schema` (a JSON schema); off (the default) such a request gets a 400. The chat APIs' grammar for tools and response formats is --grammar's either way"
+gbnf-grammar.doc = {type = "`on`, `off`", default = "off", text = "`on`: a request on any generation API may hold its text to its own `grammar` (GBNF) or `grammar_schema` (a JSON schema); off: such a request gets a 400. The grammar of tools and response formats is `grammar`'s either way. [sampling](sampling.md#the-optional-samplers-and-raw-grammars)"}
+api-key.flag = {default = "", scope = "command-line"}
+api-key.help = "require this key on /v1/* (Authorization: Bearer ... or x-api-key); command line only, not allowed in a --config file"
+api-key.doc = {type = "string", default = "none", text = "Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only."}
+api-key-file.flag = {value = "FILE", default = "", scope = "command-line"}
+api-key-file.help = "read that key from the first line of FILE, which keeps it out of the process list; command line only"
+api-key-file.doc = {type = "path", default = "none", text = "Read that key from the first line of this file, which keeps it out of the process list. Not with `api-key`. Command line only."}
+allowed-host.flag = {value = "NAME", action = "append"}
+allowed-host.help = "also answer to this Host name (repeatable; \"*\" turns the check off)"
+allowed-host.doc = {type = "string, repeatable", default = "none", text = "Also answer to this `Host` name; `\"*\"` turns the check off."}
+cors-origin.flag = {value = "ORIGIN", action = "append"}
+cors-origin.help = "let web pages from this origin use /v1/* (repeatable)"
+cors-origin.doc = {type = "string, repeatable", default = "none", text = "Let web pages from this origin call `/v1/*`."}
+session-headers.flag = {value = "NAMES", default = ""}
+session-headers.help = "comma-separated HTTP header names prepended to the session-id lookup order"
+session-headers.doc = {type = "comma-separated header names", default = "none", text = "HTTP headers read first for a request's session id, before the built-in list (`x-opencode-session-id`, `x-session-id`, `x-claude-code-session-id` and others); the request body's `session_id` comes last. The id picks the slot that keeps the conversation."}
+max-payload-mib.flag = {value = "MIB", type = "int", default = 256}
+max-payload-mib.help = "the largest request body the server reads, in MiB; a bigger one gets a 413 (default 256)"
+max-payload-mib.doc = {type = "MiB", default = "`256`", text = "Largest request body the server reads; a bigger one gets a 413."}
+debug.flag = {action = "switch"}
+debug.help = "log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)"
+debug.doc = {type = "switch", default = "off", text = "One log line per request, and the raw model text."}
+request-lines.flag = {action = "switch"}
+request-lines.help = "echo the engine's per-request summary on stdout, for a supervisor that only sees this output"
+request-lines.doc = {type = "switch", default = "off", text = "Echo the per-request summary on stdout."}
+lazy.flag = {action = "switch"}
+lazy.help = "start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays"
+lazy.doc = {type = "switch", default = "off", text = "Start unloaded; load on the first request. Drops a sidecar encoder."}
+idle-unload.flag = {value = "SECONDS", type = "float", scope = "entry"}
+idle-unload.help = "unload the model after this many seconds without requests; the next request loads it again"
+idle-unload.doc = {type = "seconds", default = "off", text = "Unload after this long idle. Frees VRAM for other programs."}
+model-cache-mib.flag = {value = "MIB", type = "int", default = 0}
+model-cache-mib.help = "park a model the router switches away from in RAM, up to this many MiB across all parked models (least recently used out first), so switching back is a RAM copy and not a load from the SSD; 0 = off (Linux; the driver suspends the engine's GPU state)"
+model-cache-mib.doc = {type = "MiB", default = "off", text = "Park a model the router switches away from in RAM, up to this many MiB over all parked models (least recently used out first), so switching back is a RAM copy and not an SSD load. Several models and Linux only. [models](models.md#parking-models-in-ram)"}
+max-loaded-models.flag = {value = "N", type = "int", default = 1}
+max-loaded-models.help = "the most models loaded at once (default 1): a request for a loaded model runs at once, one for another loads it, first ending the models on its cards and, with the count full, the least recently used idle one; two models never share a card"
+max-loaded-models.doc = {type = "integer, at least 1", default = "`1`", text = "The most models loaded at once. A request for a loaded model runs at once; one for another model loads it, first ending the models on its cards and, with the count full, the least recently used idle one. Two loaded models never share a card. [models](models.md#several-models-loaded-at-once)"}
+max-queue.flag = {value = "N", type = "int", default = 0}
+max-queue.help = "the most requests waiting for their model's turn; one more gets a 429 with Retry-After (0 = no limit, the default)"
+max-queue.doc = {type = "integer", default = "off", text = "The most requests waiting for their model's turn; one more gets a 429 with `Retry-After`. [models](models.md#queue-limits)"}
+queue-timeout.flag = {value = "SECONDS", type = "float", default = 0}
+queue-timeout.help = "the longest a request waits for its model's turn; then it gets a 503 with Retry-After (0 = no limit, the default)"
+queue-timeout.doc = {type = "seconds", default = "off", text = "The longest a request waits for its model's turn; then it gets a 503 with `Retry-After`. [models](models.md#queue-limits)"}
+idle-sleep.flag = {value = "SECONDS", type = "float", scope = "entry"}
+idle-sleep.help = "put the model to sleep after this many seconds without requests: its VRAM is freed, its RAM copy, conversations and learned expert placement stay, and the next request wakes it in a few seconds (Linux; the driver suspends the engine's GPU state)"
+idle-sleep.doc = {type = "seconds", default = "off", text = "Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep)"}
+temperature.flag = {value = "N", type = "sampling", scope = "entry"}
+temperature.help = "default temperature for requests that leave it out, over the model file's: 0 = greedy; higher is more random"
+temperature.doc = {type = "number (`top-k`, `penalty-last-n`, `seed`: integer)", default = "the model file's `sampling`, else the engine's", text = "Default for a request that leaves the field out. See [sampling](sampling.md)."}
+top-p.flag = {value = "N", type = "sampling", scope = "entry"}
+top-p.help = "default top_p for requests that leave it out, over the model file's: nucleus cutoff, 0 < value <= 1 (1 = off)"
+top-p.doc_in = "temperature"
+top-k.flag = {value = "N", type = "sampling", scope = "entry"}
+top-k.help = "default top_k for requests that leave it out, over the model file's: keep the K likeliest tokens (0 = off: every token)"
+top-k.doc_in = "temperature"
+min-p.flag = {value = "N", type = "sampling", scope = "entry"}
+min-p.help = "default min_p for requests that leave it out, over the model file's: drop tokens less likely than this times the likeliest, 0..1 (0 = off)"
+min-p.doc_in = "temperature"
+presence-penalty.flag = {value = "N", type = "sampling", scope = "entry"}
+presence-penalty.help = "default presence_penalty for requests that leave it out, over the model file's: flat penalty on a token seen in the window"
+presence-penalty.doc_in = "temperature"
+frequency-penalty.flag = {value = "N", type = "sampling", scope = "entry"}
+frequency-penalty.help = "default frequency_penalty for requests that leave it out, over the model file's: penalty growing with how often a token was seen"
+frequency-penalty.doc_in = "temperature"
+repetition-penalty.flag = {value = "N", type = "sampling", scope = "entry"}
+repetition-penalty.help = "default repetition_penalty for requests that leave it out, over the model file's: multiplicative penalty on seen tokens, > 0 (1 = off)"
+repetition-penalty.doc_in = "temperature"
+penalty-last-n.flag = {value = "N", type = "sampling", scope = "entry"}
+penalty-last-n.help = "default penalty_last_n for requests that leave it out, over the model file's: the window the penalties look back over, in tokens (at most 4096)"
+penalty-last-n.doc_in = "temperature"
+seed.flag = {value = "N", type = "sampling", scope = "entry"}
+seed.help = "default seed for requests that leave it out, over the model file's: fix the random draw, an integer"
+seed.doc_in = "temperature"
+tfs.flag = {value = "N", type = "sampling"}
+tfs.help = "default tfs for requests that leave it out, over the model file's: tail-free cutoff 0..1 (0 or 1 = off)"
+tfs.doc = {type = "number", default = "the model file's `sampling`, else off", text = "Default for a request that leaves the field out; needs `more-samplers` `on` when it switches the sampler on. Ranges: [sampling](sampling.md)."}
+typical.flag = {value = "N", type = "sampling"}
+typical.help = "default typical for requests that leave it out, over the model file's: locally typical cutoff 0..1 (0 or 1 = off)"
+typical.doc_in = "tfs"
+top-a.flag = {value = "N", type = "sampling"}
+top-a.help = "default top_a for requests that leave it out, over the model file's: keep p >= top_a * p_max^2, 0..1 (0 = off)"
+top-a.doc_in = "tfs"
+xtc-threshold.flag = {value = "N", type = "sampling"}
+xtc-threshold.help = "default xtc_threshold for requests that leave it out, over the model file's: xtc's drop threshold 0..0.5"
+xtc-threshold.doc_in = "tfs"
+xtc-probability.flag = {value = "N", type = "sampling"}
+xtc-probability.help = "default xtc_probability for requests that leave it out, over the model file's: xtc's drop chance 0..1 (0 = off)"
+xtc-probability.doc_in = "tfs"
+dynatemp-min.flag = {value = "N", type = "sampling"}
+dynatemp-min.help = "default dynatemp_min for requests that leave it out, over the model file's: dynamic temperature floor >= 0 (off when = dynatemp-max)"
+dynatemp-min.doc_in = "tfs"
+dynatemp-max.flag = {value = "N", type = "sampling"}
+dynatemp-max.help = "default dynatemp_max for requests that leave it out, over the model file's: dynamic temperature ceiling >= 0"
+dynatemp-max.doc_in = "tfs"
+dynatemp-exponent.flag = {value = "N", type = "sampling"}
+dynatemp-exponent.help = "default dynatemp_exponent for requests that leave it out, over the model file's: dynamic temperature entropy exponent >= 0"
+dynatemp-exponent.doc_in = "tfs"
+smoothing-factor.flag = {value = "N", type = "sampling"}
+smoothing-factor.help = "default smoothing_factor for requests that leave it out, over the model file's: koboldcpp smoothing strength >= 0 (0 = off)"
+smoothing-factor.doc_in = "tfs"
+smoothing-curve.flag = {value = "N", type = "sampling"}
+smoothing-curve.help = "default smoothing_curve for requests that leave it out, over the model file's: koboldcpp smoothing curve (a number)"
+smoothing-curve.doc_in = "tfs"
+thinking-temperature.flag = {value = "N", type = "sampling"}
+thinking-temperature.help = "default thinking_temperature for requests that leave it out, over the model file's: the thinking block's temperature; temperature applies after </think>"
+thinking-temperature.doc = {type = "number >= 0", default = "the model file's `sampling`, else off", text = "Default `thinking_temperature` for a request that leaves it out: the thinking block's temperature; `temperature` applies after `</think>`. See [sampling](sampling.md)."}
+min-free-vram-mib.flag = {type = "int", scope = "entry"}
+min-free-vram-mib.help = "load an unloaded model only when this much VRAM is free, else answer 503"
+min-free-vram-mib.doc = {type = "integer", default = "off", text = "Load an unloaded model only when this much VRAM is free; else 503."}
+reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "high", "xhigh", "max"], scope = "entry"}
+reasoning-effort.help = "default reasoning effort for requests that name none (no effort, thinking switch or budget); unset, the model's template decides"
+reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max`", default = "unset (the template's default)", text = "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."}
+reasoning-budget-tokens.flag = {value = "N", type = "budget", scope = "entry"}
+reasoning-budget-tokens.help = "default thinking budget for requests that leave reasoning_budget_tokens out (0 = none): at the budget the thinking is closed and the answer starts, so set it below the request's max_tokens"
+reasoning-budget-tokens.doc = {type = "integer", default = "`0`", text = "Thinking budget for requests that name none. A request's own value wins."}
+reasoning-wrap-up.flag = {choices = ["model", "bare"], default = "model", scope = "entry"}
+reasoning-wrap-up.help = "how a thinking budget closes: model uses the model's wrap-up (default), bare writes only its close"
+reasoning-wrap-up.doc = {type = "`model` or `bare`", default = "`model`", text = "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."}
+thinking-loop-tokens.flag = {value = "N", type = "budget", default = 256, scope = "entry"}
+thinking-loop-tokens.help = "end the thinking and let the model answer when it repeats one token this many times in a row inside the thinking (0 = never)"
+thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thinking when one token repeats this many times in a row; `0` turns it off."}
+thinking-max-codeblocks.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
+thinking-max-codeblocks.help = "end the thinking and let the model answer once it completes N fenced code blocks inside the thinking (0 = off; e.g. 6-8 stops runaway draft-rewrite loops)"
+thinking-max-codeblocks.doc = {type = "integer", default = "`0`", text = "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."}
+force-call-on-reopen.flag = {action = "switch"}
+force-call-on-reopen.help = "for models that think in blocks: when tools are offered and the model opens a second thinking block before saying anything or calling a tool, close it and force a call, as tool_choice required would (default: the model decides)"
+force-call-on-reopen.doc = {type = "switch", default = "off", text = "For a model that thinks in blocks: when tools are offered and it opens a second thinking block before saying anything or calling a tool, close the block and force a call, as `tool_choice` `required` would. Off: the model decides."}
+video-max-tokens.flag = {value = "N", type = "video-tokens", scope = "entry"}
+video-max-tokens.help = "the most image tokens one video may take over all its frames (default: the model's own budget, else 8192): frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and max_frames) and scaled down together to fit"
+video-max-tokens.doc = {type = "64 to 262144", default = "the model's own video budget, else 8192", text = "The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video)"}
+answer-room.flag = {value = "auto|N", type = "answer-room", default = "auto", scope = "entry"}
+answer-room.help = "output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget of 0 opts out"
+answer-room.doc = {type = "`auto` or integer", default = "`auto`", text = "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}
+totals-file.flag = {value = "PATH", default = ""}
+totals-file.help = "file for persistent token counts (default: <config>.totals.json next to the config, and with several models <config>.totals.<model>.json, the name lowercased with spaces dropped; 'none' or 'off' disables)"
+totals-file.doc = {type = "path, `none` or `off`", default = "`<config>.totals.json` next to the config; with several models `<config>.totals.<model>.json` (the model's name lowercased, letters, digits and dots)", text = "File that keeps the request and token counts across restarts. `none` or `off`: not kept. With no config file and no `totals-file`, the counts are not kept either."}
+health-loading.flag = {choices = ["200", "503"], default = "200"}
+health-loading.help = "GET /health while a model loads (the start-up load, a swap, a wake): 200 (the default) answers 200 with \"loaded\": false and the load's percent, as the web page reads; 503 answers 503 with the same fields plus \"progress\" (0..1), \"message\" and a Retry-After, for a proxy in front that takes any 200 as ready"
+health-loading.doc = {type = "`200` or `503`", default = "`200`", text = "The answer of `GET /health` while a model loads (the start-up load, a swap, a wake): `200` answers 200 with `\"loaded\": false` and the load's percent; `503` answers 503 with the same fields plus `progress` (0..1) and `message`, for a proxy in front that takes any 200 as ready."}
+totals-reset.flag = {action = "switch"}
+totals-reset.help = "reset the persistent counters: move the current file to .prev.json and start fresh"
+totals-reset.doc = {type = "switch", default = "off", text = "Start the totals fresh: the current file moves to `.prev.json`."}
+cost-in.flag = {value = "USD", type = "cost", default = 0}
+cost-in.help = "price per million input tokens in US dollars (default 0)"
+cost-in.doc = {type = "USD per million tokens, at least 0", default = "`0`", text = "Price of a million input and output tokens, for the dollar figure in the totals."}
+cost-out.flag = {value = "USD", type = "cost", default = 0}
+cost-out.help = "price per million output tokens in US dollars (default 0)"
+cost-out.doc_in = "cost-in"
+cost-cache-write.flag = {value = "USD", type = "cost"}
+cost-cache-write.help = "price per million new (cache-write) input tokens (default: same as --cost-in)"
+cost-cache-write.doc = {type = "USD per million tokens, at least 0", default = "`cost-in`", text = "Price of a million new (written) and reused (cache-hit) input tokens. A price given on the command line wins over the one saved in the totals file; `POST /api/pricing` changes them while the server runs."}
+cost-cache-hit.flag = {value = "USD", type = "cost"}
+cost-cache-hit.help = "price per million reused (cache-hit) input tokens (default: same as --cost-in)"
+cost-cache-hit.doc_in = "cost-cache-write"
+
+[bench]
+"-t".flag = {value = "LIST", type = "custom", section = "run"}
+"-t".help = "decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\nunder a matching JSON-array schema and passes --grammar on unless overridden); they\nalways run in that order, because draft state carries across requests: one fixture\nalone does not match a full run"
+"-t".doc = {default = "`conv,struct,prose`", text = "Decode fixtures, run in that order. `grammar` is opt-in: runs `conv.ids` under a multi-field JSON-object schema and passes `--grammar on` unless overridden."}
+"-p".flag = {value = "LIST", type = "custom", section = "run"}
+"-p".help = "prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)"
+"-p".doc = {default = "`-p 16384` with no `-t` or `-p`", text = "Prefill depths, e.g. `32k`."}
+"-r".flag = {value = "N", type = "int", default = 1, section = "run"}
+"-r".help = "repetitions of the whole set (default {default}); with N > 1 the table shows mean +- stddev\nand the first repetition is the cold one"
+"-r".doc = {default = "1", text = "Repetitions; above 1 the table shows mean and deviation."}
+quality.flag = {value = "FILE", type = "string", section = "run"}
+quality.help = "the quality suite against a stored BF16 .safetensors reference: KLD / top-1 / PPL\nwith conversation-level bootstrap error bars. Alone it runs only the quality suite;\nwith -p / -t it runs after them"
+quality.doc = {binary = "bench", default = "", text = "Run the quality suite against a stored BF16 `.safetensors` reference. [quality suite](../precision/quality-suite.md)"}
+smoke.flag = {section = "run"}
+smoke.help = "quality suite: fixed smoke slice (every 20th conversation shorter than 5000 tokens)"
+smoke.doc = {binary = "bench", default = "", text = "Quality suite: deterministic smoke slice (every 20th conversation shorter than 5,000 tokens)."}
+quality-top.flag = {value = "K", type = "int", default = 256, section = "run"}
+quality-top.help = "quality suite: top-K ids written per row by the engine (default {default}, 1..256)"
+quality-top.doc = {binary = "bench", default = "256", text = "Quality suite: top-K ids written per row (`score_top=K`, 1..256)."}
+quality-role.flag = {value = "R", type = "choice", choices = ["assistant", "other", "all"], default = "assistant", error = "--quality-role takes assistant, other, or all", section = "run"}
+quality-role.help = "quality suite: rows to score: assistant (default), other, or all"
+quality-role.doc = {binary = "bench", default = "`assistant`", text = "Quality suite: rows to score (`assistant`, `other`, or `all`)."}
+quality-max-context.flag = {value = "N", type = "int", default = 5120, section = "run"}
+quality-max-context.help = "quality suite: --max-context N for the engine (unless overridden after --)\nand skip conversations longer than N (default {default})"
+quality-max-context.doc = {binary = "bench", default = "5120", text = "Quality suite: `--max-context N` for the engine (unless overridden after `--`) and skip longer conversations."}
+quality-boot.flag = {value = "B", type = "int", default = 2000, section = "run"}
+quality-boot.help = "quality suite: conversation bootstrap resamples, fixed seed 0 (default {default})"
+quality-boot.doc = {binary = "bench", default = "2000", text = "Quality suite: conversation-level bootstrap resamples (fixed seed 0)."}
+kld.flag = {value = "[N]", form = "optional", type = "custom", default = 20, section = "run"}
+kld.help = "the wikitext KLD gate on N chunks (default {default}): PPL / KLD / top-1 against --kld-base,\nthrough the decode path, adaptation off, --spec 5. Alone it runs\nonly the gate; with -p / -t it runs after them"
+kld.doc = {binary = "bench", default = "20 chunks", text = "Run the wikitext PPL/KLD/top-1 gate through decode. [wikitext KLD](../precision/quality.md#wikitext-kld)"}
+kld-base.flag = {value = "FILE", type = "string", section = "run"}
+kld-base.help = "llama.cpp KL-divergence base for the wikitext KLD gate"
+kld-base.doc = {binary = "bench", default = "", text = "The llama.cpp KL-divergence base for `--kld`."}
+kld-t.flag = {value = "T", type = "int", default = 3, section = "run"}
+kld-t.help = "tokens per verify window in the wikitext KLD gate (default {default})"
+kld-t.doc = {binary = "bench", default = "3", text = "Tokens per verify window in `--kld`."}
+seed.flag = {value = "N", type = "custom", default = 0, section = "run"}
+seed.help = "sampling seed (N >= 1) sent with every decode request, so the sampled fixtures\n(conv, prose) give the same text on every run; without it each request is seeded\nfrom the clock"
+seed.doc = {default = "", text = "Seed every decode request."}
+community.flag = {section = "community"}
+community.help = "the fixed preset \"community-1\" for the public benchmark table: the three decode\nfixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\nwhere the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\nKV format used), and the engine's own defaults otherwise (no warm-up, no repetition, drafting at its\ndefault). The decode fixtures and each prefill run in their own fresh engine process, so\nevery number is cold. Prints the table, writes the row to its own file, runs/MODEL/ID.json, and prints it; the ID is a hash of the\nsetup (submitter, model, quant, GPUs, CPU, RAM, system), so a run of the same setup overwrites its file and keeps its notes. prefill_16k_tps and\nprefill_64k_tps = engine tokens/s of those requests; the row also records the CPU, the RAM read speed and, per GPU, the\nPCIe link (maximum generation and width) and the pinned host-to-device copy speed, measured before the engine starts; decode_tps = tokens / decode time\nsummed over conv, struct and prose (token-weighted); the per-fixture decode speeds, acceptance and draft length and the engine\narguments are recorded too. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n--model, --submitter, --community-dir, --fixtures, --logs and --print-command may be given with it:\nany other option or engine flag would make rows incomparable and is refused"
+community.doc = {default = "", text = "The community preset and its row, which names the model ([community runs](../community.md))."}
+submitter.flag = {value = "NAME", type = "string", section = "community"}
+submitter.help = "the name shown in the table, written into the row (required with --community)"
+submitter.doc_in = "community"
+community-dir.flag = {value = "DIR", type = "string", section = "community"}
+community-dir.help = "the community folder the run file is written under, DIR/runs/MODEL/ID.json (default: docs/community\nof the checkout this build came from); when it cannot be written the row is printed instead"
+community-dir.doc_in = "community"
+hardware.flag = {section = "hardware"}
+hardware.help = "measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\nhost-to-device copy speed (the figures --community records), then exit; no model, no engine"
+hardware.doc = {default = "", text = "Measure CPU, RAM and each GPU's link, then exit."}
+model.flag = {value = "FILE", type = "string", section = "engine"}
+model.help = "a .basalt model file"
+config.flag = {value = "FILE", eq = true, type = "string", section = "engine"}
+config.help = "read the model, GPUs and engine flags from a single-model serve config (needs Python).\nCommand-line flags win. Cannot be used with --model, --community or --hardware"
+config.doc = {default = "", text = "Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`."}
+gpu.flag = {value = "A,B,..|all", type = "string", forward = true, section = "engine"}
+gpu.help = "the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n--gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\nother --flag is an engine flag, passed on as given (same names as `basalt`; the engine\nrejects a bad one at startup); --print-command shows the command and exits"
+gpu-mode.flag = {value = "MODE", type = "string", forward = true, section = "engine"}
+gpu-share.flag = {value = "A,B,..", type = "string", forward = true, section = "engine"}
+print-command.flag = {section = "engine"}
+print-command.doc_in = "logs"
+engine.flag = {value = "BIN", type = "string", section = "engine"}
+engine.help = "engine binary (default: basalt beside this program, else the build's)"
+engine.doc = {default = "`basalt` beside the bench, `data/bench`", text = "Binary and fixtures."}
+set.flag = {value = "\"F V ...\"", type = "custom", section = "engine"}
+set.help = "FLAG VALUE pairs that replace or add engine arguments (repeatable)"
+set.doc = {default = "", text = "Replace or add engine arguments (repeatable)."}
+spec.flag = {value = "N", type = "string", forward = true, section = "engine"}
+spec.help = "speculation window for the engine (--spec N, e.g. 7; also --spec after --); without it\nthe engine default (speculation with the pack drafter, window 8); --spec 0 is a\nplain-decode baseline"
+"-o".flag = {value = "md|json", type = "choice", choices = ["md", "json"], default = "md", error = "-o takes md or json", section = "output"}
+"-o".help = "a markdown table (default), or the full detail as JSON on stdout: per-repetition\nvalues, tokens, drafted, accepted, ms/window, verify ms by window width, GPU names,\ndriver, clocks, model, expert tiers, engine arguments, lossy flags"
+power-label.flag = {value = "W", type = "string", section = "output"}
+power-label.help = "the power limit to print, instead of the one read from the GPU"
+power-label.doc = {default = "read from the GPU", text = "The power limit to print."}
+logs.flag = {value = "DIR", type = "string", section = "output"}
+logs.help = "keep the engine log, the draft log and the quality rows there"
+logs.doc = {default = "", text = "Logs, window stats, command printing."}
+no-windows.flag = {section = "output"}
+no-windows.help = "do not ask the engine for the per-window log (no window statistics)"
+no-windows.doc_in = "logs"
+fixtures.flag = {value = "DIR", type = "string", section = "output"}
+fixtures.doc_in = "engine"
+help.flag = {section = "output"}
+
+[launcher]
+python.flag = {value = "PY", type = "string"}
+model.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}
+config.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}

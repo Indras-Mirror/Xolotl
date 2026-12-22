@@ -1,0 +1,73 @@
+# The loads tools/check_pdl_order.py may find before a programmatic dependent's grid dependency wait (ACQBULK).
+# One line a kernel family: the qualified name without template arguments (a regex), then the roots its pre-wait
+# LDG*.CONSTANT addresses may come from: p+N (the kernel parameter bytes at offset N: the pointer or a field used in
+# the index), sym (a __device__ table), ? (an address the trace cannot follow).  A root here was audited: the data
+# is constant, or written before the chain's first plain launch.  Never list a buffer the kernel before writes.
+
+# weights (the first blocks / rows of w, its index from n_in and the segment's rows)
+basalt::kernels::native_small_q80_kernel p+0,p+24
+basalt::kernels::native_small_q80_heads_kernel p+0,p+24
+basalt::kernels::native_small_q80_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96     # end[0] (p+8) and y[2] (p+88, nvcc 13.2) bleed through the merged seg_pick selects: the loads are the weight blocks' 16-bit words
+basalt::kernels::native_q80_mma_kernel p+0,p+24
+basalt::kernels::native_q80_mma_wide_kernel p+0,p+24
+basalt::kernels::native_q80_mma_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96       # end[0]; the p+88 (y[2]) loads are 16-bit weight-scale prefetches, the output word bleeds through the merged seg_pick selects
+basalt::kernels::dense_sk_kernel p+0,p+16,p+24,p+40                                 # w0, n0, w1, n1: the int8 rows held before the window lands
+basalt::kernels::q4_(moe|flash|a3b)::gr_down_staged(_deep)?_kernel p+48,p+904     # m.a[0].w_down; T (a[] is 8 x 112, xn p+896, T p+904)
+basalt::kernels::q4_(moe|flash)::attn_merge_v2 p+144                              # a.steps: the hoisted __ldg(steps + qi * kStepCount + kStepWidth), the n_ids word; the step table is an input, never written in the chain
+basalt::kernels::router_logits_2304_kernel p+8                                     # gate
+basalt::kernels::q80p_rows_kernel p+0,p+24,p+28,p+32,p+40                         # w; the n_out, n_scr and per_block row-range ints; k is set before the window's graph
+basalt::kernels::q80p_wide_kernel p+0,p+24                                         # w and its row count (the decoded rows); x is read after the wait
+basalt::kernels::q80p_screen_kernel p+32                                           # k, as q80p_rows_kernel's
+basalt::kernels::i8p_screen_kernel p+48                                            # k (the int8 head's list length), set before the window's graph as q80p's
+basalt::kernels::moe_plan_kernel p+16                                              # blobs: the constant blob table
+basalt::kernels::head_topk::topk_sliced_kernel p+16,p+32,p+40                  # the head's row scales and draft-vocab row ids (map.per in the index): set at load
+basalt::kernels::mx_screen_score_kernel p+32                                       # map: the draft head's row tokens, set at load; its context rows are rewritten before the drafts' graph, never in it
+
+# the grid and value tables
+basalt::kernels::dense_tc_kernel sym,p+24                                          # n_in
+basalt::kernels::dense_tc_tile_kernel sym
+basalt::kernels::dense_tc_one_kernel sym
+basalt::kernels::dense_tc_pair_kernel sym,p+16,p+44                                  # the second matrix's weights and rows
+basalt::kernels::qproj_half_kernel sym
+basalt::kernels::mmvq_multi_kernel sym
+basalt::kernels::mmvq_iq3s_mma_kernel sym
+basalt::kernels::pk_moe_kernel sym
+basalt::kernels::dm_glue_gu_kernel sym,p+24,p+72,p+80,p+184,p+200,p+216,p+264,p+280    # p+216: ring.ring and p+280: the ring block's xh flag (kernel arguments, where nvcc schedules them before the wait); the gu2 grid, indexed by thread and n_expert; the plan words (n_expert, ring.n_tok, ring.n_embd, ring.ring, host_seq_m, kinds) index xq_m[token * 0x10] and bleed through the merged chains
+mkmid(_a3b)?::k_mid sym
+
+# the expert plan, written before the chain's plain gate/up launch (native_expert_grouped)
+basalt::kernels::native_down_stream_kernel p+0,p+8,p+16,p+56
+basalt::kernels::(gelu|relu2|swiglu_clamp|swiglu_softcap)_q8_1_entries_kernel p+16,p+24
+
+# dec_moe_combine: the dependent of dm_wait_kernel, a plain launch behind the down kernel and the side streams' joins
+basalt::kernels::dm_combine4_kernel p+0,p+24,p+32,p+40,p+56,p+64,p+104
+
+# a cooperative plain launch (its ACQBULK comes from an inlined helper)
+basalt::kernels::dm_peer_kernel ?,sym,p+56,p+72,p+88,p+92,p+104                    # n_embd (p+88) feeds a weight address in the mixer variants (#1709)
+
+# the expert chain's plan words (group pointers, starts, count; the layout's fields in the index): written by the gate/up kernel before its launch_dependents; read early on purpose to prefetch
+basalt::kernels::native_down_sub8_kernel p+0,p+16,p+56,p+80
+basalt::kernels::native_down_multi_kernel p+0,p+16,p+56,p+80,p+104,?
+basalt::kernels::native_down_mxfp4_cpasync_kernel p+0,p+16
+basalt::kernels::swiglu_q8_1_entries_pdl_kernel p+16,p+24
+
+# the hc read's int8-row weights: the row scales that follow the codes (i8_down, i8_up), read ahead of the wait; every
+# load's base is one of those two parameters plus the scales' offset, the other roots are the item and slot indices
+# (apply and c_k bleed through the uniform-register reuse in the address chains; the loads themselves are the nc scale reads)
+basalt::kernels::hc_fused_kernel p+24,p+48,p+64,p+352,p+360,p+368,p+400,sym
+
+# the int8-row gemv's weight rows (the first batch of steps, m.w[k] for the block's matrix) and the q8 planes chain's
+# codes base, row scales and segment words (weights; the activations x are read after the wait)
+basalt::kernels::native_i8row_gemv_kernel ?
+basalt::kernels::native_q8p_chain_gemv_kernel p+0,p+16,p+24,p+28,p+44,p+56,p+112
+# combine_stream_down stages constant down and injection weights before wait_for_dependencies; producer activations and
+# outputs are accessed after the wait (present on the PR branch's FP8 mix path)
+basalt::kernels::combine_stream_down p+96
+
+# the Mistral 5 DeltaProduct's weights, read before the wait (the batch window's variant of the conv prep and the gate norm)
+basalt::models::mistral5::gdp_conv_prep_segs_kernel p+16,p+24                        # w and its column count: the block's channel's conv taps
+basalt::models::mistral5::gdp_gate_norm_kernel p+24                                   # w: the norm's weights for the lane's two values
+# Muse Glimmer's post-attention norm: its norm weights (w, and add_norm_pack's next norm w_next), loaded at start and
+# never written in the chain; the residual x and the attention output y are read after the wait
+basalt::models::museglimmer::add_norm_kernel p+16
+basalt::models::museglimmer::add_norm_pack_kernel p+16,p+32
