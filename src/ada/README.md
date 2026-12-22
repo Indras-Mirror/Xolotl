@@ -17,9 +17,9 @@ x4), 22 Dec 2026, one run each, 300 tokens generated:
 
 | Prompt | 4090 + 3060: prompt / decode | 4090 alone: prompt / decode |
 | ---: | ---: | ---: |
-| 6,994 | 4,437 / 130 tok/s | 4,623 / 76 tok/s |
-| 18,763 | 5,025 / 151 tok/s | 5,355 / 99 tok/s |
-| 73,885 | 5,701 / 143 tok/s | 6,163 / 106 tok/s |
+| 7.0K | 4,794 / 133 tok/s | 4,623 / 76 tok/s |
+| 18.8K | 5,353 / 152 tok/s | 5,355 / 99 tok/s |
+| 73.9K | 6,165 / 150 tok/s | 6,163 / 106 tok/s |
 
 ## Build
 
@@ -51,6 +51,7 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 ```sh
 .venv/bin/python tools/convert/convert.py --help             # Mistral's checkpoint -> an MXFP4 pack
 .venv/bin/python tools/convert/mistral5_exl3.py --help       # that pack + EXL3 experts -> a mixed pack
+.venv/bin/python tools/convert/deepseek41_exl3.py --help     # DeepSeek V4.1: our XQ-EXL3 GGUF + sidecar -> a pack (the engine side is in progress)
 ```
 
 A mixed pack lists each expert's own format (`experts.layout` v8); `exl3_gateless_parity` (`-DBUILD_TESTING=ON`) checks the card's, the
