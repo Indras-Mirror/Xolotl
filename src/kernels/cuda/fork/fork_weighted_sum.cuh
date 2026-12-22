@@ -132,10 +132,18 @@ __global__ void decode_hit_dispatch_par_kernel(const int32_t* __restrict__ ids, 
 __device__ bool hit_pf_wait(int32_t s, unsigned need, int lv, int nres, const int32_t* ready, const int32_t* ready_item,
                             int item_wait, long long wait_ns, int32_t* err, unsigned long long* stat) {
     unsigned long long t0, t, t_need = 0;
+#if defined(__HIPCC__)
+    t0 = (unsigned long long) wall_clock64() * 10ull;   // the 100 MHz steady counter, in ns
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+#endif
     bool home = false, first = true, at_once = false;
     for (;;) {
+#if defined(__HIPCC__)
+        t = (unsigned long long) wall_clock64() * 10ull;
+#else
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
         if (!home && ready_item) {
             bool all_home = true;
             for (int j = 0; j < kHitPfMax; ++j)

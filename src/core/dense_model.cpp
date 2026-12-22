@@ -19,7 +19,9 @@
 #include "strata/prefill/moe_mmq.hpp"
 #endif
 
+#ifndef STRATA_USE_HIP
 #include <cuda.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -45,6 +47,16 @@ namespace {
 // every KV head and pinned host RAM (mapped for the GPU, read over PCIe) for the rest.  Every kernel sees the same
 // flat [kv_head][cell][bytes] array as before, so nothing that reads or writes the cache changes; a context that
 // stays under N cells never touches host RAM.  The driver entry points are resolved at run time (as core/vmm.cpp does).
+#ifdef STRATA_USE_HIP
+// #231: not in the AMD build (nobody has checked HIP's virtual memory API for host pages): --kv-resident is refused.
+struct SpillBuf { uintptr_t va = 0; };
+void spill_free(SpillBuf&) {}
+bool spill_alloc(SpillBuf&, int, int64_t, uint64_t, int64_t, std::string& err) {
+    err = "dense model: the KV cache does not fit in VRAM and this AMD (HIP) build cannot keep part of it in host RAM "
+          "(--kv-resident is CUDA only): use a smaller --ctx or a smaller KV type";
+    return false;
+}
+#else
 struct SpillApi {
     bool ok = false;
     int dev = -1;
@@ -188,6 +200,7 @@ bool spill_alloc(SpillBuf& b, int heads, int64_t cells, uint64_t cb, int64_t hot
     }
     return true;
 }
+#endif  // STRATA_USE_HIP
 
 using namespace strata::kernels;
 

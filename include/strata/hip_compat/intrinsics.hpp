@@ -141,6 +141,16 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
     return static_cast<unsigned>(__ballot(predicate));
 }
 
+__device__ __forceinline__ int any_sync(uint32_t mask, int predicate) {
+    require_full_wave_mask(mask);
+    return __ballot(predicate) != 0;
+}
+
+__device__ __forceinline__ int all_sync(uint32_t mask, int predicate) {
+    require_full_wave_mask(mask);
+    return __ballot(!predicate) == 0;
+}
+
 }  // namespace strata::hip_compat
 
 #define __dp4a(a, b, c) (::strata::hip_compat::dp4a((a), (b), (c)))
@@ -153,6 +163,13 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
 #define __shfl_up_sync(...) (::strata::hip_compat::shfl_up_sync(__VA_ARGS__))
 #define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
 #define __ballot_sync(mask, predicate) (::strata::hip_compat::ballot_sync((mask), (predicate)))
+#define __any_sync(mask, predicate) (::strata::hip_compat::any_sync((mask), (predicate)))
+#define __all_sync(mask, predicate) (::strata::hip_compat::all_sync((mask), (predicate)))
+// CUDA's uncached load (HIP has it for halves only); the coherent read of a value another block wrote
+__device__ __forceinline__ float __ldcg(const float* p) { return *(const volatile float*) p; }
+#ifndef __grid_constant__
+#define __grid_constant__
+#endif
 #if HIP_VERSION_MAJOR < 7
 #define __syncwarp(...) (::strata::hip_compat::syncwarp(__VA_ARGS__))
 #endif

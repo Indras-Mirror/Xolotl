@@ -3,7 +3,11 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+// #231: the tensor-core attention kernels are NVIDIA only (WMMA, PTX); an AMD (HIP) build always takes the older kernels.
+#if !defined(__HIPCC__)
+#define STRATA_DENSE_TC 1
 #include <mma.h>
+#endif
 #include <cstdlib>
 
 #include <cfloat>
@@ -771,6 +775,7 @@ __global__ void attn_chunk_g_kernel(const float* __restrict__ q, const uint8_t* 
         __syncthreads();                                  // sacc is rewritten by the next head
     }
 }
+#ifdef STRATA_DENSE_TC
 // ---- tensor-core chunk attention: block = (KV head, tile of BQ = 48 / G tokens) x the G query heads that share the KV
 // head = 48 rows (G 6: 8 tokens, Qwen3.8-27B; G 12: 4 tokens, Swift / 24 heads over 2 KV heads).  K/V cells are dequantized to half in shared memory once per block and multiplied with WMMA.
 // Two passes over the cells: pass 1 finds each row's max, pass 2 recomputes S, forms P = exp(S - max) and accumulates
@@ -1611,6 +1616,7 @@ bool dense_tc_attn_on() {
     }
     return g_dense_tc_attn == 1;
 }
+#endif  // STRATA_DENSE_TC
 // grid (ceil(n_out / 4), rows): one warp per output row of W for one input row.
 __global__ void gemv_f32_rows_kernel(const float* __restrict__ W, const float* __restrict__ X, float* __restrict__ y,
                                      int n_in, int n_out) {
@@ -1943,6 +1949,7 @@ void dense_attn_decode_multi_fmt(const float* q, const void* k_cache, const void
     const uint8_t* K = (const uint8_t*) k_cache;
     const uint8_t* V = (const uint8_t*) v_cache;
     int chunk = kChunk;                                    // the merge's split length
+#ifdef STRATA_DENSE_TC
     if (head_dim == 256 && dense_tc_attn_on()) {
 #define STRATA_ATTTCD(KF, VF) chunk = launch_attn_decode_tc_mt<KF, VF>(q, K, V, scratch, col_stride, max_splits, n_head, n_kv, n_ctx0, n, max_ctx, scale, st)
         switch (k_fmt * 3 + v_fmt) {
@@ -1958,7 +1965,9 @@ void dense_attn_decode_multi_fmt(const float* q, const void* k_cache, const void
         }
 #undef STRATA_ATTTCD
         check("dense_attn_decode_tc");
-    } else {
+    } else
+#endif
+    {
     const dim3 grid(n_head, splits_for(n_ctx0 + n - 1));
 #define STRATA_ATTM(KF, VF)                                                                                       \
     do {                                                                                                            \
@@ -2048,6 +2057,7 @@ void dense_attn_chunk_fmt(const float* q, const void* k_cache, const void* v_cac
                           int T, int pos0, int n_head, int n_kv, int head_dim, int max_ctx, float scale, void* stream) {
     if (T < 1 || pos0 < 0 || pos0 + T > max_ctx)
         throw std::runtime_error("dense_attn_chunk: positions outside the cache");
+#ifdef STRATA_DENSE_TC
     // xolotl (3 Dec 2026): the flash attention (default; STRATA_DENSE_TC_ATTN=0 = off) also runs the prompt through the flash decode kernel (the T tokens as
     // its columns, token t sees cells [0, pos0 + t]; one split, direct output): single pass with cp.async tiles where
     // attn_chunk_tc_kernel makes two passes over the prefix.  4090, Swift 27B geometry, T 512: prefix 100K 71 -> 29 ms,
@@ -2101,6 +2111,7 @@ void dense_attn_chunk_fmt(const float* q, const void* k_cache, const void* v_cac
         check("dense_attn_chunk_tc");
         return;
     }
+#endif  // STRATA_DENSE_TC
     if (n_head % n_kv != 0)
         throw std::runtime_error("dense_attn_chunk: n_head must be a multiple of n_kv");
     check_kv_formats("dense_attn_chunk", k_fmt, v_fmt, head_dim);

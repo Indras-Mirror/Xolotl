@@ -4615,8 +4615,12 @@ __device__ __forceinline__ void q4_repeated_pair(const Q4KBlock* expert, const Q
         for (int r=0;r<2;++r) {
             const auto& w=expert[(row+4*r)*6+block];
             uint4 h;
+#if defined(__HIPCC__)
+            h=*reinterpret_cast<const uint4*>(&w);
+#else
             asm("ld.global.v4.u32 {%0,%1,%2,%3},[%4];"
                 : "=r"(h.x),"=r"(h.y),"=r"(h.z),"=r"(h.w) : "l"(&w));
+#endif
             const int shift=16*(group&1);
             const unsigned s0=h.y>>shift,m0=h.z>>shift,top=h.w>>shift;
             const unsigned sc=group<2 ? s0&0x3f3f : (top&0x0f0f)|((s0&0xc0c0)>>2);

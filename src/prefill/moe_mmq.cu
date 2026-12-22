@@ -609,7 +609,7 @@ void Context::run(const Product& p, void* stream) {
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, p.tab ? 0 : (int64_t) (p.expert_bytes / type_bytes((int) t)), 0, 0,
                         1, 1, 0, 0, 0,
-                        p.max_rows, J_best};
+                        p.max_rows, (int) J_best};
     if (glu_gate_) {   // run_glu's fused path (glu_supported checked there)
         a.fusion.gate = glu_gate_;
         a.fusion.glu_op = GGML_GLU_OP_SWIGLU_CLAMP;

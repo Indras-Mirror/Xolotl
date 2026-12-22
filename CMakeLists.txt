@@ -1063,13 +1063,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # xolotl: xolotl-dense (see option STRATA_DENSE).  Same shape as the production build: dense_model.cpp in
   # strata_engine with STRATA_DENSE_MMQ=1 (its MMQ prompt path; set on that one file only, it is the only reader),
   # dense_kernels.cu in strata_kernels, the binary linked against strata_engine + strata_mmq.
-  if(STRATA_DENSE AND STRATA_ENABLE_CUDA AND STRATA_NATIVE_EXPERTS)
+  # AMD (STRATA_ENABLE_HIP, wave32; #231): the same engine with the older attention kernels and without --kv-resident.
+  # The MMQ prompt path needs STRATA_PREFILL_MMQ=ON there (strata_mmq); without it the prompt is read a token at a time.
+  if(STRATA_DENSE AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND STRATA_NATIVE_EXPERTS)
     target_sources(strata_engine PRIVATE src/core/dense_model.cpp)
-    set_source_files_properties(src/core/dense_model.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_DENSE_MMQ=1)
+    set(_strata_dense_mmq)
+    if(STRATA_ENABLE_CUDA OR STRATA_PREFILL_MMQ)
+      set(_strata_dense_mmq strata_mmq)
+      set_source_files_properties(src/core/dense_model.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_DENSE_MMQ=1)
+    endif()
     target_sources(strata_kernels PRIVATE src/kernels/cuda/dense_kernels.cu src/kernels/cuda/dense_looped.cu)
     add_executable(xolotl-dense src/program/dense_main.cpp)
     target_include_directories(xolotl-dense PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(xolotl-dense PRIVATE strata_engine strata_mmq ${_strata_gpu_runtime_target})
+    target_link_libraries(xolotl-dense PRIVATE strata_engine ${_strata_dense_mmq} ${_strata_gpu_runtime_target})
     # 2026-11-08: renamed from strata-dense (the Xolotl name; the port is Mirko Perrone's, see CREDITS.md).  The old
     # name stays next to it - a symlink on Linux / macOS, a copy on Windows - so existing configs and scripts keep
     # working.
@@ -1085,7 +1091,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # the text half of the point-and-press model Dexter-1 0.8B on the same engine (docs/POINTER.md)
     add_executable(xolotl-pointer src/program/pointer_main.cpp)
     target_include_directories(xolotl-pointer PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(xolotl-pointer PRIVATE strata_engine strata_mmq ${_strata_gpu_runtime_target})
+    target_link_libraries(xolotl-pointer PRIVATE strata_engine ${_strata_dense_mmq} ${_strata_gpu_runtime_target})
   endif()
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
@@ -2835,6 +2841,9 @@ if(STRATA_NATIVE_EXPERTS)
       # the same K-quant instances as the CUDA branch: on HIP they serve the dense GGUF projections
       # of Gemm::native (STRATA_DENSE_MMQ=1), the mixed-quant packs' attention/PLE tensors
       list(APPEND _strata_mmq_types q4_k q5_k q5_1 q6_k)
+    endif()
+    if(STRATA_DENSE AND NOT "q5_0" IN_LIST _strata_mmq_types)
+      list(APPEND _strata_mmq_types q5_0)   # as in the CUDA branch: one missing type puts the whole dense prompt on run()
     endif()
     foreach(_t IN LISTS _strata_mmq_types)
       list(APPEND _strata_mmq_sources "${_strata_mmq}/template-instances/mmq-instance-${_t}.cu")

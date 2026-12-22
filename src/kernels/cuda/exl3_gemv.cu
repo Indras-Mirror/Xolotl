@@ -127,7 +127,10 @@ __device__ __forceinline__ void lane_decode_words_f(const LaneWords& W, const La
 // Turing (sm_75, issue #209) has no m16n8k16 f16 MMA: there it is two m16n8k8 MMAs on the K halves (a0/a1 + b0 = k 0-7,
 // a2/a3 + b1 = k 8-15, the PTX fragment layouts of the two shapes line up), the same products accumulated in two steps.
 __device__ __forceinline__ void mma_16816(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(__HIPCC__)
+    (void) d; (void) a; (void) b0; (void) b1;
+    __builtin_trap();   // no tensor-core path on AMD: every entry point below refuses before it launches one of these
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(b0));
@@ -717,6 +720,9 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
                            const int32_t* ent_dst, const int32_t* ent_tok, long long cap_groups, long long cap_entries,
                            const float* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
                            cudaStream_t stream, float swiglu_limit, int grp_b) {
+#if defined(__HIPCC__)
+    return cudaErrorNotSupported;   // EXL3 needs NVIDIA's tensor cores (mma_16816)
+#endif
     if (cap_entries <= 0) return cudaSuccess;
     if (n_embd % 128 || n_ff % 128 || cap_entries > 65535 || cap_groups <= 0 || cap_groups > 65535) return cudaErrorInvalidValue;
     ExpArgs a{};
@@ -740,6 +746,9 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
 
 cudaError_t expert_rows(const RowGroups& rg, const __half* x, long long x_stride, int n_embd, int n_ff, float* scratch, float* out,
                         cudaStream_t stream, float swiglu_limit) {
+#if defined(__HIPCC__)
+    return cudaErrorNotSupported;   // EXL3 needs NVIDIA's tensor cores (mma_16816)
+#endif
     if (rg.n <= 0) return cudaSuccess;
     const int rows = rg.start[rg.n];
     if (rg.n > kRowGroupsMax || rows <= 0 || rows > 65535 || n_embd % 128 || n_ff % 128) return cudaErrorInvalidValue;
@@ -794,6 +803,9 @@ size_t assign_scratch(Job* jobs, int n_jobs, int rows) {
 namespace {
 template <class P>
 cudaError_t launch_linear(const Job* jobs_host, const P& src, int n_jobs, int rows, float* scratch, cudaStream_t stream) {
+#if defined(__HIPCC__)
+    return cudaErrorNotSupported;   // EXL3 needs NVIDIA's tensor cores (mma_16816)
+#endif
     if (n_jobs <= 0) return cudaSuccess;
     if (rows < 1 || rows > 8) return cudaErrorInvalidValue;
     int max_k = 0, max_n = 0;
