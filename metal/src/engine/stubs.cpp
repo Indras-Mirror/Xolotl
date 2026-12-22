@@ -2,12 +2,14 @@
 // The kernel-library entry points with no Metal implementation yet: each stops the engine with its name
 // (metal/src/engine/missing.cpp).  Regenerate after porting one.
 
+#include "strata/kernels/abl_proj.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/dequant_s2.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/exl3.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -18,6 +20,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_flash_attn.hpp"
 #include "strata/kernels/native_gdn.hpp"
@@ -51,9 +54,11 @@
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/soft_route.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/iq3_one.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
@@ -82,6 +87,8 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/exchange_storage.hpp"
+#include "strata/core/exl3_model.hpp"
+#include "strata/core/exl3_ops.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -119,6 +126,14 @@
 
 namespace strata::metal_engine { void missing(const char* name); }
 
+auto strata::core::Exl3Model::expert_slot_sizes(std::vector<int64_t> & p0) const -> void { strata::metal_engine::missing("strata::core::Exl3Model::expert_slot_sizes"); }
+auto strata::core::Exl3Model::expert_slot_sizes(std::vector<int64_t> & p0, const std::vector<char> & p1) const -> void { strata::metal_engine::missing("strata::core::Exl3Model::expert_slot_sizes"); }
+auto strata::core::Exl3Model::inject_dense(WeightTable & p0, std::string & p1) const -> bool { strata::metal_engine::missing("strata::core::Exl3Model::inject_dense"); return {}; }
+auto strata::core::Exl3Model::load(const std::string & p0, int64_t p1, int64_t p2, int64_t p3, int64_t p4, std::string & p5) -> bool { strata::metal_engine::missing("strata::core::Exl3Model::load"); return {}; }
+auto strata::core::Exl3Model::set_v_head_maps(int p0, int p1, int p2, int p3) -> void { strata::metal_engine::missing("strata::core::Exl3Model::set_v_head_maps"); }
+auto strata::core::Exl3Model::upload_dense(std::string & p0) -> bool { strata::metal_engine::missing("strata::core::Exl3Model::upload_dense"); return {}; }
+auto strata::core::Exl3Model::upload_experts(ExpertCache & p0, std::string & p1) -> bool { strata::metal_engine::missing("strata::core::Exl3Model::upload_experts"); return {}; }
+auto strata::core::Exl3Model::upload_experts_tiered(ExpertCache & p0, const std::vector<char> & p1, std::vector<uint64_t> & p2, std::string & p3) -> bool { strata::metal_engine::missing("strata::core::Exl3Model::upload_experts_tiered"); return {}; }
 auto strata::core::RemoteExpertOpt::accumulate(const RemoteExperts & p0) -> void { strata::metal_engine::missing("strata::core::RemoteExpertOpt::accumulate"); }
 auto strata::core::RemoteExpertOpt::adapt(const std::vector<float> & p0, const std::vector<int32_t> & p1, const std::vector<std::pair<int32_t, int32_t>> & p2, int p3, ExpertSource & p4) -> bool { strata::metal_engine::missing("strata::core::RemoteExpertOpt::adapt"); return {}; }
 auto strata::core::RemoteExpertOpt::attach(RemoteExperts & p0) -> void { strata::metal_engine::missing("strata::core::RemoteExpertOpt::attach"); }
@@ -131,6 +146,16 @@ auto strata::core::RemoteExpertOpt::owns(int64_t p0, int32_t p1) const -> bool {
 auto strata::core::RemoteExpertOpt::prepare(const RemoteExperts & p0, void * p1) const -> void { strata::metal_engine::missing("strata::core::RemoteExpertOpt::prepare"); }
 auto strata::core::RemoteExpertOpt::reduce(RemoteExperts & p0, const void * p1, std::string & p2) -> bool { strata::metal_engine::missing("strata::core::RemoteExpertOpt::reduce"); return {}; }
 strata::core::RemoteExpertOpt::~RemoteExpertOpt() { strata::metal_engine::missing("strata::core::RemoteExpertOpt::~RemoteExpertOpt"); }
+namespace strata::core::exl3ops { float * expert_rows_scratch(long long p0, int p1, int p2) { strata::metal_engine::missing("strata::core::exl3ops::expert_rows_scratch"); return {}; } }
+namespace strata::core::exl3ops { float * expert_scratch(long long p0, int p1, int p2) { strata::metal_engine::missing("strata::core::exl3ops::expert_scratch"); return {}; } }
+namespace strata::core::exl3ops { bool init(long long p0, int p1, int p2, std::string & p3) { strata::metal_engine::missing("strata::core::exl3ops::init"); return {}; } }
+namespace strata::core::exl3ops { bool linear(const Exl3Record & p0, const float * p1, long long p2, float * p3, long long p4, int p5, cudaStream_t p6, std::string & p7) { strata::metal_engine::missing("strata::core::exl3ops::linear"); return {}; } }
+namespace strata::core::exl3ops { const Exl3ExpertPair * pair(int p0, int p1) { strata::metal_engine::missing("strata::core::exl3ops::pair"); return {}; } }
+namespace strata::core::exl3ops { PrefillBufs prefill_bufs() { strata::metal_engine::missing("strata::core::exl3ops::prefill_bufs"); return {}; } }
+namespace strata::core::exl3ops { void set_model(const Exl3Model * p0, int p1) { strata::metal_engine::missing("strata::core::exl3ops::set_model"); } }
+namespace strata::core::exl3ops { bool swiglu_mlp(const Exl3Record & p0, const Exl3Record & p1, const Exl3Record & p2, const float * p3, long long p4, float * p5, long long p6, int p7, cudaStream_t p8, std::string & p9, long long p10) { strata::metal_engine::missing("strata::core::exl3ops::swiglu_mlp"); return {}; } }
+namespace strata::core { void set_exl3_active(bool p0) { strata::metal_engine::missing("strata::core::set_exl3_active"); } }
+namespace strata::kernels { bool abl_proj_load(const std::string & p0, int p1, std::string & p2, std::string & p3) { strata::metal_engine::missing("strata::kernels::abl_proj_load"); return {}; } }
 namespace strata::kernels { void add_inplace(float * p0, const float * p1, int64_t p2, void * p3) { strata::metal_engine::missing("strata::kernels::add_inplace"); } }
 namespace strata::kernels { void add_streams_broadcast(const float * p0, const float * p1, float * p2, int64_t p3, int p4, int p5, void * p6) { strata::metal_engine::missing("strata::kernels::add_streams_broadcast"); } }
 namespace strata::kernels { void argmax_rows(const float * p0, int p1, int p2, void * p3, int32_t * p4, void * p5) { strata::metal_engine::missing("strata::kernels::argmax_rows"); } }
@@ -164,6 +189,9 @@ namespace strata::kernels::cpu { bool iq128_down_supported(int p0) noexcept { st
 namespace strata::kernels::cpu { void iq128_gu_rows(int p0, const uint8_t * p1, size_t p2, size_t p3, int p4, const void *const * p5, int p6, float *const * p7, int p8, int p9) { strata::metal_engine::missing("strata::kernels::cpu::iq128_gu_rows"); } }
 namespace strata::kernels::cpu { bool iq128_supported(int p0) noexcept { strata::metal_engine::missing("strata::kernels::cpu::iq128_supported"); return {}; } }
 namespace strata::kernels::cpu { void iq256_gu_rows(int p0, const uint8_t * p1, size_t p2, size_t p3, int p4, const void *const * p5, int p6, float *const * p7, int p8, int p9, float p10) { strata::metal_engine::missing("strata::kernels::cpu::iq256_gu_rows"); } }
+namespace strata::kernels::cpu { void iq256_rows(int p0, const uint8_t * p1, size_t p2, int p3, const void *const * p4, int p5, float *const * p6, int p7, int p8) { strata::metal_engine::missing("strata::kernels::cpu::iq256_rows"); } }
+namespace strata::kernels::cpu { void iq3_one_rows(int p0, const uint8_t * p1, size_t p2, int p3, const void *const * p4, int p5, float *const * p6, int p7, int p8) { strata::metal_engine::missing("strata::kernels::cpu::iq3_one_rows"); } }
+namespace strata::kernels::cpu { bool iq3_one_selftest(int p0, int p1, double & p2, double & p3) { strata::metal_engine::missing("strata::kernels::cpu::iq3_one_selftest"); return {}; } }
 namespace strata::kernels::cpu { void iq4nl256_down_rows(const uint8_t * p0, size_t p1, int p2, const void *const * p3, int p4, float *const * p5, int p6, int p7) { strata::metal_engine::missing("strata::kernels::cpu::iq4nl256_down_rows"); } }
 namespace strata::kernels::cpu { void iq512_gu_rows(int p0, const uint8_t * p1, size_t p2, size_t p3, int p4, const void *const * p5, int p6, float *const * p7, int p8, int p9, float p10) { strata::metal_engine::missing("strata::kernels::cpu::iq512_gu_rows"); } }
 namespace strata::kernels::cpu { void kq256_gu_rows(int p0, const uint8_t * p1, size_t p2, size_t p3, int p4, const void *const * p5, int p6, float *const * p7, int p8, int p9) { strata::metal_engine::missing("strata::kernels::cpu::kq256_gu_rows"); } }
@@ -194,12 +222,20 @@ namespace strata::kernels { void doorbell_ring(uint32_t * p0, void * p1) { strat
 namespace strata::kernels { void doorbell_wait(const uint32_t * p0, const uint32_t * p1, void * p2) { strata::metal_engine::missing("strata::kernels::doorbell_wait"); } }
 namespace strata::kernels { void embedding_gather(const uint8_t * p0, const float * p1, const float * p2, int64_t p3, int p4, int p5, int p6, float * p7, void * p8) { strata::metal_engine::missing("strata::kernels::embedding_gather"); } }
 namespace strata::kernels { void embedding_gather_dev(const uint8_t * p0, const float * p1, const float * p2, const int32_t * p3, int p4, int64_t p5, int p6, int p7, int p8, uint64_t p9, uint64_t p10, float * p11, void * p12) { strata::metal_engine::missing("strata::kernels::embedding_gather_dev"); } }
+namespace strata::kernels::exl3 { cudaError_t decode_matrix(const uint16_t * p0, int p1, int p2, int p3, int p4, __half * p5, cudaStream_t p6, bool p7) { strata::metal_engine::missing("strata::kernels::exl3::decode_matrix"); return {}; } }
+namespace strata::kernels::exl3 { cudaError_t effective_rows_q8_0(const uint16_t * p0, const __half * p1, const __half * p2, int p3, int p4, int p5, int p6, int p7, int p8, __half * p9, uint8_t * p10, cudaStream_t p11) { strata::metal_engine::missing("strata::kernels::exl3::effective_rows_q8_0"); return {}; } }
+namespace strata::kernels::exl3 { cudaError_t expert_grouped(const unsigned long long * p0, const int32_t * p1, const int32_t * p2, const int32_t * p3, const int32_t * p4, long long p5, long long p6, const float * p7, long long p8, int p9, int p10, float * p11, float * p12, cudaStream_t p13, float p14, int p15) { strata::metal_engine::missing("strata::kernels::exl3::expert_grouped"); return {}; } }
+namespace strata::kernels::exl3 { cudaError_t expert_rows(const RowGroups & p0, const __half * p1, long long p2, int p3, int p4, float * p5, float * p6, cudaStream_t p7, float p8) { strata::metal_engine::missing("strata::kernels::exl3::expert_rows"); return {}; } }
+namespace strata::kernels::exl3 { cudaError_t rows_in(const void * p0, int p1, const uint16_t * p2, long long p3, const __half * p4, HeadMap p5, int p6, int p7, __half * p8, long long p9, cudaStream_t p10) { strata::metal_engine::missing("strata::kernels::exl3::rows_in"); return {}; } }
+namespace strata::kernels::exl3 { cudaError_t rows_out(const float * p0, long long p1, const __half * p2, HeadMap p3, int p4, int p5, float * p6, long long p7, cudaStream_t p8) { strata::metal_engine::missing("strata::kernels::exl3::rows_out"); return {}; } }
+namespace strata::kernels::exl3 { cudaError_t swiglu(const float * p0, long long p1, const float * p2, long long p3, float * p4, long long p5, int p6, int p7, cudaStream_t p8) { strata::metal_engine::missing("strata::kernels::exl3::swiglu"); return {}; } }
 namespace strata::kernels { void f32_to_bf16_bulk(const float * p0, uint16_t * p1, int64_t p2, void * p3) { strata::metal_engine::missing("strata::kernels::f32_to_bf16_bulk"); } }
 namespace strata::kernels { void fetch_blobs(const unsigned long long * p0, const int32_t * p1, uint8_t * p2, int64_t p3, int p4, void * p5) { strata::metal_engine::missing("strata::kernels::fetch_blobs"); } }
 namespace strata::kernels { void force_token(int32_t * p0, const int32_t * p1, int p2, void * p3) { strata::metal_engine::missing("strata::kernels::force_token"); } }
 namespace strata::kernels { void fused_gdn_ab(const float * p0, const uint16_t * p1, const uint16_t * p2, const float * p3, const float * p4, float * p5, float * p6, int p7, int p8, void * p9) { strata::metal_engine::missing("strata::kernels::fused_gdn_ab"); } }
 namespace strata::kernels { void fused_gdn_conv_l2(float * p0, const float * p1, const float * p2, float * p3, int p4, int p5, float p6, void * p7) { strata::metal_engine::missing("strata::kernels::fused_gdn_conv_l2"); } }
 namespace strata::kernels { void fused_gdn_step_norm(float * p0, const float * p1, const float * p2, const float * p3, const float * p4, const float * p5, const float * p6, const float * p7, float p8, float * p9, int p10, int p11, void * p12) { strata::metal_engine::missing("strata::kernels::fused_gdn_step_norm"); } }
+namespace strata::kernels { void fused_gdn_step_norm_silu(float * p0, const float * p1, const float * p2, const float * p3, const float * p4, const float * p5, const float * p6, const float * p7, float p8, float * p9, int p10, int p11, void * p12) { strata::metal_engine::missing("strata::kernels::fused_gdn_step_norm_silu"); } }
 namespace strata::kernels { void fused_gr_dequant_q8_0(const uint8_t * p0, uint16_t * p1, int64_t p2, void * p3) { strata::metal_engine::missing("strata::kernels::fused_gr_dequant_q8_0"); } }
 namespace strata::kernels { void fused_gr_quantize_q8_0(const uint16_t * p0, uint8_t * p1, int64_t p2, void * p3) { strata::metal_engine::missing("strata::kernels::fused_gr_quantize_q8_0"); } }
 namespace strata::kernels { void fused_gr_read(const FusedGrArgs & p0, void * p1) { strata::metal_engine::missing("strata::kernels::fused_gr_read"); } }
@@ -243,6 +279,14 @@ namespace strata::kernels { KvStreamCounters kv_stream_counters(const KvStreamMa
 namespace strata::kernels { void kv_stream_reset(const KvStreamMap & p0, void * p1) { strata::metal_engine::missing("strata::kernels::kv_stream_reset"); } }
 namespace strata::kernels { void kv_stream_resolve(const KvStreamMap & p0, const QsaAttnPools & p1, const KvHostPools & p2, int p3, const int32_t * p4, const int32_t * p5, int64_t p6, int64_t p7, const QsaShapes & p8, void * p9) { strata::metal_engine::missing("strata::kernels::kv_stream_resolve"); } }
 namespace strata::kernels { void logits_nonfinite_rows(const float * p0, int p1, int p2, uint32_t * p3, void * p4) { strata::metal_engine::missing("strata::kernels::logits_nonfinite_rows"); } }
+namespace strata::kernels { bool loop_adapter_load(const std::string & p0, int p1, float p2, int64_t p3, int64_t p4, int64_t p5, std::string & p6, std::string & p7) { strata::metal_engine::missing("strata::kernels::loop_adapter_load"); return {}; } }
+namespace strata::kernels { void loop_cd_hidden(const float * p0, const float * p1, float * p2, float p3, int p4, void * p5) { strata::metal_engine::missing("strata::kernels::loop_cd_hidden"); } }
+namespace strata::kernels { void loop_cross_pass_mixer(const float * p0, const float * p1, float * p2, int p3, int p4, int p5, void * p6) { strata::metal_engine::missing("strata::kernels::loop_cross_pass_mixer"); } }
+namespace strata::kernels { void loop_gdn_ab_epilogue(const float * p0, const float * p1, const float * p2, const float * p3, float * p4, float * p5, int p6, int p7, void * p8) { strata::metal_engine::missing("strata::kernels::loop_gdn_ab_epilogue"); } }
+namespace strata::kernels { void loop_lora_add(const float * p0, int p1, float * p2, int p3, int p4, int64_t p5, LoopTarget p6, int p7, void * p8) { strata::metal_engine::missing("strata::kernels::loop_lora_add"); } }
+namespace strata::kernels { void loop_lora_add_f16(const uint16_t * p0, int p1, float * p2, int p3, int p4, int64_t p5, LoopTarget p6, int p7, void * p8) { strata::metal_engine::missing("strata::kernels::loop_lora_add_f16"); } }
+namespace strata::kernels { void loop_lora_add_rows(const float * p0, int p1, float * p2, int p3, int p4, int64_t p5, LoopTarget p6, int p7, int p8, void * p9) { strata::metal_engine::missing("strata::kernels::loop_lora_add_rows"); } }
+namespace strata::kernels { void loop_workspace_entry(const float * p0, const float * p1, float * p2, int p3, int p4, void * p5) { strata::metal_engine::missing("strata::kernels::loop_workspace_entry"); } }
 namespace strata::kernels { void map_ids(int32_t * p0, const int32_t * p1, int p2, void * p3) { strata::metal_engine::missing("strata::kernels::map_ids"); } }
 namespace strata::kernels { void moe_combine(const float * p0, const float * p1, const float * p2, float * p3, int64_t p4, int64_t p5, void * p6) { strata::metal_engine::missing("strata::kernels::moe_combine"); } }
 namespace strata::kernels { void moe_group_resident(const int32_t * p0, int p1, int p2, const uint8_t * p3, int64_t p4, unsigned long long * p5, int32_t * p6, int32_t * p7, int32_t * p8, int32_t * p9, void * p10) { strata::metal_engine::missing("strata::kernels::moe_group_resident"); } }
@@ -287,8 +331,10 @@ namespace strata::kernels { void native_qsa_rms_norm_weighted(const float * p0, 
 namespace strata::kernels { void native_quantize_q8_1(const float * p0, void * p1, int p2, int p3, void * p4) { strata::metal_engine::missing("strata::kernels::native_quantize_q8_1"); } }
 namespace strata::kernels { void native_rope_apply(const float * p0, float * p1, int p2, int p3, int p4, const RopeScaling & p5, const int * p6, void * p7) { strata::metal_engine::missing("strata::kernels::native_rope_apply"); } }
 namespace strata::kernels { void native_route_resident(const float * p0, int32_t * p1, float * p2, const int32_t * p3, int p4, float p5, int p6, int p7, unsigned long long * p8, void * p9) { strata::metal_engine::missing("strata::kernels::native_route_resident"); } }
+namespace strata::kernels { void native_route_resident_topk(const float * p0, int32_t * p1, float * p2, const int32_t * p3, int p4, int p5, int p6, float p7, int p8, int p9, unsigned long long * p10, void * p11) { strata::metal_engine::missing("strata::kernels::native_route_resident_topk"); } }
 namespace strata::kernels { void native_router_top10(const float * p0, int32_t * p1, float * p2, void * p3) { strata::metal_engine::missing("strata::kernels::native_router_top10"); } }
 namespace strata::kernels { void native_router_top10_multi(const float * p0, int32_t * p1, float * p2, int p3, void * p4) { strata::metal_engine::missing("strata::kernels::native_router_top10_multi"); } }
+namespace strata::kernels { void native_router_topk(const float * p0, int32_t * p1, float * p2, int p3, int p4, int p5, void * p6) { strata::metal_engine::missing("strata::kernels::native_router_topk"); } }
 namespace strata::kernels { bool & pdl_scope() { strata::metal_engine::missing("strata::kernels::pdl_scope"); static std::remove_cv_t<std::remove_reference_t<bool &>> s{}; return s; } }
 namespace strata::kernels { bool pdl_supported() { strata::metal_engine::missing("strata::kernels::pdl_supported"); return {}; } }
 namespace strata::kernels { void ple_block(const float * p0, const float * p1, const float * p2, const PleWeights & p3, PleOut & p4, void * p5, void * p6) { strata::metal_engine::missing("strata::kernels::ple_block"); } }
@@ -314,6 +360,7 @@ namespace strata::kernels { void resident_plan(const int32_t * p0, int p1, int p
 namespace strata::kernels { void rms_norm_weighted(float * p0, const float * p1, int64_t p2, int64_t p3, float p4, void * p5) { strata::metal_engine::missing("strata::kernels::rms_norm_weighted"); } }
 namespace strata::kernels { void rope_neox_apply(const float * p0, float * p1, int64_t p2, int p3, int p4, const float * p5, const float * p6, const int * p7, void * p8) { strata::metal_engine::missing("strata::kernels::rope_neox_apply"); } }
 namespace strata::kernels { void route_prior_top10(const float * p0, const int32_t * p1, float p2, int32_t * p3, float * p4, int p5, void * p6) { strata::metal_engine::missing("strata::kernels::route_prior_top10"); } }
+namespace strata::kernels { void route_prior_topk(const float * p0, const int32_t * p1, float p2, int32_t * p3, float * p4, int p5, int p6, int p7, void * p8) { strata::metal_engine::missing("strata::kernels::route_prior_topk"); } }
 namespace strata::kernels { void router_top10(const float * p0, int p1, int p2, int p3, int * p4, float * p5, void * p6) { strata::metal_engine::missing("strata::kernels::router_top10"); } }
 namespace strata::kernels { void row_top_prob(const float * p0, int p1, int p2, const int32_t * p3, float * p4, void * p5) { strata::metal_engine::missing("strata::kernels::row_top_prob"); } }
 namespace strata::kernels { void row_top_prob_split(const float * p0, int p1, int p2, const int32_t * p3, float * p4, void * p5, void * p6) { strata::metal_engine::missing("strata::kernels::row_top_prob_split"); } }
@@ -324,8 +371,10 @@ namespace strata::kernels { void sample_tokens(const float * p0, int p1, int p2,
 namespace strata::kernels { void scale_inplace(float * p0, int64_t p1, float p2, void * p3) { strata::metal_engine::missing("strata::kernels::scale_inplace"); } }
 namespace strata::kernels { void scatter_rows_f32(const float * p0, float * p1, const int32_t * p2, int64_t p3, int64_t p4, void * p5) { strata::metal_engine::missing("strata::kernels::scatter_rows_f32"); } }
 namespace strata::kernels { void shared_expert(const uint8_t * p0, const uint8_t * p1, const uint16_t * p2, const SForm & p3, const uint8_t * p4, const float * p5, const float * p6, const SForm & p7, const uint8_t * p8, const float * p9, const float * p10, const SForm & p11, const uint8_t * p12, const float * p13, const float * p14, const uint16_t * p15, float * p16, float * p17, int64_t p18, int64_t p19, int p20, void * p21, const float * p22, const NativeSharedWeights * p23) { strata::metal_engine::missing("strata::kernels::shared_expert"); } }
-namespace strata::kernels { void shared_expert_multi(int p0, const float * p1, const uint16_t * p2, const NativeSharedWeights & p3, const uint16_t * p4, float * p5, float * p6, float * p7, float * p8, int64_t p9, int64_t p10, void * p11, const void * p12, int p13) { strata::metal_engine::missing("strata::kernels::shared_expert_multi"); } }
+namespace strata::kernels { void shared_expert_gate(int p0, const float * p1, const uint16_t * p2, const uint16_t * p3, float * p4, float * p5, int64_t p6, void * p7) { strata::metal_engine::missing("strata::kernels::shared_expert_gate"); } }
+namespace strata::kernels { void shared_expert_multi(int p0, const float * p1, const uint16_t * p2, const NativeSharedWeights & p3, const uint16_t * p4, float * p5, float * p6, float * p7, float * p8, int64_t p9, int64_t p10, void * p11, const void * p12, int p13, int p14, int64_t p15) { strata::metal_engine::missing("strata::kernels::shared_expert_multi"); } }
 namespace strata::kernels { void silu_inplace(float * p0, int64_t p1, void * p2) { strata::metal_engine::missing("strata::kernels::silu_inplace"); } }
+namespace strata::kernels { void soft_route_boundary(const float * p0, const int32_t * p1, float * p2, int64_t p3, int p4, int p5, float p6, void * p7) { strata::metal_engine::missing("strata::kernels::soft_route_boundary"); } }
 namespace strata::kernels { void spec_draft_sample(float * p0, int p1, const int32_t * p2, const int32_t * p3, int p4, const SamplerParams * p5, int32_t * p6, int p7, int p8, const int32_t * p9, void * p10, int32_t * p11, float * p12, int32_t * p13, int p14, float p15, void * p16) { strata::metal_engine::missing("strata::kernels::spec_draft_sample"); } }
 namespace strata::kernels { void topk_512_step(const float * p0, const QsaShapes & p1, int64_t p2, const int32_t * p3, int32_t * p4, void * p5) { strata::metal_engine::missing("strata::kernels::topk_512_step"); } }
 namespace strata::kernels { void wait_flag_ge(const uint32_t * p0, uint32_t p1, void * p2) { strata::metal_engine::missing("strata::kernels::wait_flag_ge"); } }

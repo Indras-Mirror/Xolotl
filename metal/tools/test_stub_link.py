@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile/link current Metal fallback ABIs and verify that each fails closed.
+"""Check Metal fallback signatures, unsupported calls and the unloaded host path.
 
 Runs on a CPU without a Metal SDK on Linux, using CUDA headers only for the
 shared host declarations (CUDA_INCLUDE_DIR, default /usr/local/cuda/include).
@@ -19,6 +19,13 @@ SOURCE = r'''
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
 #include "strata/kernels/cpu/ptq1_0.hpp"
+#include "strata/core/exl3_ops.hpp"
+#include "strata/kernels/abl_proj.hpp"
+#include "strata/kernels/expert_keep.hpp"
+#include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/lora_stack.hpp"
+#include "strata/kernels/native_router.hpp"
+#include "strata/kernels/shared_expert.hpp"
 #include <cstdlib>
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
@@ -33,6 +40,29 @@ int main(int argc, char** argv) {
     case 4: cpu::q2_0_rows_q8_0(nullptr, 0, 0, nullptr, 0, nullptr, 0, 0); break;
     case 5: cpu::ptq1_0_rows_q8_0(nullptr, 0, 0, nullptr, 0, nullptr, 0, 0); break;
     case 6: cpu::ptq1_0_vec_dot_q8_0(0, nullptr, 0, nullptr, 0, nullptr, 0, 1); break;
+    case 7: shared_expert_multi(1, nullptr, nullptr, NativeSharedWeights{}, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, 0, 0, nullptr); break;
+    case 8: native_router_topk(nullptr, nullptr, nullptr, 0, 0, 0, nullptr); break;
+    case 9: cpu::iq256_rows(0, nullptr, 0, 0, nullptr, 0, nullptr, 0, 0); break;
+    case 10: {
+        // generate constructs the model and probes optional hooks even without an adapter.
+        strata::core::Exl3Model model;
+        if (strata::core::exl3_active() || strata::core::exl3ops::ready() || loop_adapter().loaded()) return 3;
+        if (!expert_keep_load(6, 8) || !expert_keep_init(6, 8) || !expert_keep_kept(2, 4)) return 4;
+        std::string summary, err;
+        if (!head_lora_load_env(4, 8, summary, err) || !lora_stack_load_env(6, summary, err)) return 5;
+        if (native_router_topk_supported(512, 10)) return 6;
+        // A partial stage keeps the global GDN and QSA slot ordinals.
+        const auto steps = build_loop_schedule(8, 3, 4, 7);
+        if (steps.size() != 3 || steps[0].layer != 4 || steps[0].gdn_slot != 3 || steps[0].pending_before ||
+            steps[1].qsa_slot != 1 || steps[1].gdn_slot != -1 || !steps[1].pending_before ||
+            steps[1].materialize_after || steps[2].gdn_slot != 4 || !steps[2].materialize_after) return 7;
+        return 0;
+    }
+    case 11: {
+        std::string summary, err;
+        return !lora_stack_load_env(6, summary, err) && !err.empty() ? 0 : 8;
+    }
     default: return 2;
     }
     return 0; // Every fallback must stop before reaching this line.
@@ -40,7 +70,7 @@ int main(int argc, char** argv) {
 '''
 NAMES = ["qwen35_gdn_out_norm", "native_expert_grouped", "cpu::iq256_gu_rows",
          "cpu::iq512_gu_rows", "cpu::q2_0_rows_q8_0", "cpu::ptq1_0_rows_q8_0",
-         "cpu::ptq1_0_vec_dot_q8_0"]
+         "cpu::ptq1_0_vec_dot_q8_0", "shared_expert_multi", "native_router_topk", "cpu::iq256_rows"]
 
 
 def main():
@@ -66,6 +96,7 @@ def main():
         command += [str(source), str(ROOT / "metal/src/engine/stubs.cpp"),
                     str(ROOT / "metal/src/engine/stubs_0145.cpp"),
                     str(ROOT / "metal/src/engine/stubs_144.cpp"),
+                    str(ROOT / "metal/src/engine/stubs_unloaded.cpp"),
                     str(ROOT / "metal/src/engine/missing.cpp"), "-o", str(binary)]
         subprocess.run(command, check=True)
         env = os.environ.copy()
@@ -79,7 +110,11 @@ def main():
                                         capture_output=True, text=True)
             if diagnostic.returncode != 0 or f"strata metal: STUB strata::kernels::{name}" not in diagnostic.stderr:
                 raise AssertionError((name, diagnostic.returncode, diagnostic.stdout, diagnostic.stderr))
-        print("Metal fallback ABI link: 7 passed; default exit 86: 7 passed; diagnostic log mode: 7 passed")
+        for key in ("STRATA_EXPERT_KEEP", "XOLOTL_HEAD_LORA", "STRATA_HEAD_LORA", "XOLOTL_LORA_STACK", "STRATA_LORA_STACK"):
+            env.pop(key, None)
+        subprocess.run([str(binary), "10"], env=env, check=True)
+        subprocess.run([str(binary), "11"], env={**env, "XOLOTL_LORA_STACK": "requested"}, check=True)
+        print(f"Metal fallback ABI, exit 86 and log mode passed for {len(NAMES)} calls. Host checks passed.")
 
 
 if __name__ == "__main__":
