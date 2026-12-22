@@ -128,6 +128,8 @@
   string values, union/nullable tool parameters, IQ code bytes by shift, IQ1_M on MMQ, and the ideas behind the
   DeepSeek-V4.1 Engram read-ahead and late shared expert
   Qwen4-35B-A3B (4 Dec 2026): splitting llama.cpp's merged Qwen4 tensors at read time (11ea13b01) and the `qwen4exp-40x256` expert profile the 35B verify window uses.
+- **[Steelman Labs](https://github.com/Steelman-Labs/dexter)** (Apache-2.0): Dexter-1 0.8B, the point-and-press model, its input layout, readout and session
+  code, which `tools/pointer` follows and imports (docs/POINTER.md)
 - **[mehzhure](https://github.com/mehzhure)**: the Windows 11 / CUDA 12.8 port report with patches (#148): the tokenizer
   pack's special-id names (Glimmer's finish_reason), the MSVC + CUDA 12.x shared runtime, the 12.8 `cudaMemcpyBatchAsync`
   form; then the rest of it as six pull requests (#149-#154): the MSVC POSIX shims, positional shard reads in `ds4_moe`,

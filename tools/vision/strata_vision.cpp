@@ -10,7 +10,8 @@
 //
 // Resident: prints "READY <n_embd>", then per stdin line
 //   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
-//   QUIT
+//   PAIR <earlier image> <newest image> <output path>   ->  the same answer: two frames of one size read as one video patch
+//   QUIT                                                   (Qwen's temporal pair; no spaces in the paths)
 // The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd],
 // row i at grid position (x = i % nx, y = i / nx).  The text model is opened vocab-only (no weights).
 #include "ggml-backend.h"
@@ -64,6 +65,21 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     img = rest.substr(0, sp);
     out = rest.substr(sp + 1);
     return !img.empty() && !out.empty();
+}
+
+// a raw 8-bit PPM (P6, no comments: what tools/pointer writes) straight into a bitmap: mtmd's own loader hashes every file first, 6-8 ms
+// for a screenshot.  nullptr: not such a file, the general loader takes it.
+mtmd_bitmap* read_ppm(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return nullptr;
+    unsigned w = 0, h = 0, top = 0;
+    mtmd_bitmap* bm = nullptr;
+    if (std::fscanf(f, "P6 %u %u %u", &w, &h, &top) == 3 && top == 255 && w > 0 && h > 0 && w <= 16384 && h <= 16384 && std::fgetc(f) == '\n') {
+        std::vector<unsigned char> rgb((size_t) w * h * 3);
+        if (std::fread(rgb.data(), 1, rgb.size(), f) == rgb.size()) bm = mtmd_bitmap_init(w, h, rgb.data());
+    }
+    std::fclose(f);
+    return bm;
 }
 
 }  // namespace
@@ -289,26 +305,48 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
-        std::string img, out;
-        if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
+        std::string img, out, img0;                  // img0: PAIR's earlier frame
+        if (line.rfind("PAIR ", 0) == 0) {
+            std::istringstream is(line.substr(5));
+            is >> img0 >> img >> out;
+        }
+        if (img0.empty() ? !parse_enc(line, img, out) : out.empty()) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
         const auto t0 = std::chrono::steady_clock::now();
 #if defined(STRATA_MTMD_HELPER_NO_OPT)   // llama.cpp trees whose helper takes no init options (Muse Glimmer's, tools/glimmer)
-        mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false);
+        mtmd_helper_bitmap_wrapper bw{read_ppm(img), nullptr};
+        if (!bw.bitmap) bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false);
 #else
         mtmd_helper_init_opt hopt = mtmd_helper_init_opt_default();
         if (video_fps >= 0.0f) {                     // Qwen native video: every frame at this rate, no timestamp texts (the
             hopt.video_params.fps_target = video_fps;  // server writes the model's own "<t seconds>" before each chunk)
             hopt.video_params.timestamp_interval_ms = 0;
         }
-        mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false, hopt);
+        mtmd_helper_bitmap_wrapper bw{read_ppm(img), nullptr};
+        if (!bw.bitmap) bw = mtmd_helper_bitmap_init_from_file(ctx, img.c_str(), false, hopt);
 #endif
         if (!bw.bitmap) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
+        mtmd_bitmap* bm0 = nullptr;
+        if (!img0.empty()) {
+#if !defined(STRATA_MTMD_HELPER_NO_OPT)
+            bm0 = read_ppm(img0);
+            if (!bm0) bm0 = mtmd_helper_bitmap_init_from_file(ctx, img0.c_str(), false, mtmd_helper_init_opt_default()).bitmap;
+#endif
+            if (!bm0 || mtmd_bitmap_get_nx(bm0) != mtmd_bitmap_get_nx(bw.bitmap) || mtmd_bitmap_get_ny(bm0) != mtmd_bitmap_get_ny(bw.bitmap)) {
+                std::printf("ERR PAIR needs two readable images of one size\n");
+                std::fflush(stdout);
+                if (bm0) mtmd_bitmap_free(bm0);
+                mtmd_bitmap_free(bw.bitmap);
+                continue;
+            }
+            mtmd_bitmap_set_mergeable(bm0, true);
+            mtmd_bitmap_set_mergeable(bw.bitmap, true);
+        }
         mtmd_input_chunks* chunks = mtmd_input_chunks_init();
-        const std::string prompt = mtmd_default_marker();
+        const std::string mark = mtmd_default_marker(), prompt = bm0 ? mark + mark : mark;
         mtmd_input_text txt{prompt.c_str(), prompt.size(), false, true};
-        const mtmd_bitmap* bm[1] = {bw.bitmap};
+        const mtmd_bitmap* bm[2] = {bm0 ? bm0 : bw.bitmap, bw.bitmap};
         std::string err;
-        if (mtmd_tokenize(ctx, chunks, &txt, bm, 1) != 0) err = "the image could not be preprocessed";
+        if (mtmd_tokenize(ctx, chunks, &txt, bm, bm0 ? 2 : 1) != 0) err = "the image could not be preprocessed";
         // every media chunk in order: one picture is one image chunk (the record and the OK line as before); an audio
         // clip is audio chunks ('SVA1' records, 1-D), a video its frames and soundtrack (local, Indra's Mirror: LFM3-Omni)
         struct Rec { int32_t tag, n, nx, ny; size_t at; };
@@ -362,6 +400,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         mtmd_input_chunks_free(chunks);
         mtmd_bitmap_free(bw.bitmap);
+        if (bm0) mtmd_bitmap_free(bm0);
         if (bw.video_ctx) mtmd_helper_video_free(bw.video_ctx);
     }
     mtmd_free(ctx);

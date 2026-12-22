@@ -1082,6 +1082,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dense_alias.cmake
         WORKING_DIRECTORY $<TARGET_FILE_DIR:xolotl-dense>)
     endif()
+    # the text half of the point-and-press model Dexter-1 0.8B on the same engine (docs/POINTER.md)
+    add_executable(xolotl-pointer src/program/pointer_main.cpp)
+    target_include_directories(xolotl-pointer PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(xolotl-pointer PRIVATE strata_engine strata_mmq ${_strata_gpu_runtime_target})
   endif()
   # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
   # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
