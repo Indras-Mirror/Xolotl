@@ -311,7 +311,8 @@ int main(int argc, char ** argv) {
             // mixed-quant packs through Gemm::native).  Skipped when the build does not have them.
             for (const auto & [name, type] : std::initializer_list<std::pair<const char *, ggml_type>>{
                      {"Q4_K", GGML_TYPE_Q4_K}, {"Q5_K", GGML_TYPE_Q5_K}, {"Q6_K", GGML_TYPE_Q6_K},
-                     {"Q5_1", GGML_TYPE_Q5_1}}) {
+                     {"Q5_1", GGML_TYPE_Q5_1}, {"Q5_0", GGML_TYPE_Q5_0}, {"Q3_K", GGML_TYPE_Q3_K}, {"Q2_K", GGML_TYPE_Q2_K},
+                     {"Q4_0", GGML_TYPE_Q4_0}, {"Q4_1", GGML_TYPE_Q4_1}}) {   // the last five: tensors of dense GGUFs (#231)
                 if (!supported((int) type)) {
                     std::cout << "synthetic-" << name << " skipped: not built (STRATA_MMQ_KQUANTS off?)\n";
                     continue;
