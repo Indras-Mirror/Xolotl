@@ -28,6 +28,7 @@ constexpr int kEmbedRows = 512;                    // token embeddings a chunk s
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
+constexpr int kStqShareRows = 1024;                // the same for an EXL3 pack
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens

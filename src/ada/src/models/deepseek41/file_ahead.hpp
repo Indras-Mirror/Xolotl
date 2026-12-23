@@ -6,6 +6,7 @@
 #include "xolotl/platform/file.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -45,6 +46,12 @@ public:
         for (int i = 0; i < kReaders; ++i) th_.emplace_back([this] { run(); });
     }
     bool is_open() const { return !th_.empty(); }
+    /// Bytes read so far, and for how long there was something to read.
+    struct Work { uint64_t bytes = 0; double busy_ms = 0; };
+    Work work() const {
+        std::lock_guard<std::mutex> g(mu_);
+        return work_;
+    }
     ~FileAhead() {
         {
             std::lock_guard<std::mutex> g(mu_);
@@ -127,6 +134,8 @@ private:
         bool released;
     };
     uint64_t tail() const { return items_.empty() ? head_ : items_.front().at; }
+    static uint64_t pages(const Item& it) { return (it.off % kPage + it.bytes + kPage - 1) / kPage * kPage; }
+    static double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     void drop(Item* it) {
         it->released = true;
         if (it->state != kQueued) return;
@@ -165,17 +174,20 @@ private:
             Item* const it = q.front();   // a deque's items stay where they are while others come and go at its ends
             q.pop_front();
             it->state = kReading;
-            ++busy_;
+            if (busy_++ == 0) since_ = now_ms();
             lk.unlock();
             const bool ok = read(it->off, it->bytes, it->page);
             lk.lock();
-            --busy_;
+            if (--busy_ == 0) work_.busy_ms += now_ms() - since_;
+                work_.bytes += pages(*it);
             it->state = ok ? kRead : kFailed;
             if (it->released) trim();
             done_cv_.notify_all();
         }
     }
 
+    Work work_;
+    double since_ = 0;
     std::function<bool(uint64_t, uint64_t, uint8_t*)> reader_;
     int fd_ = -1, direct_ = -1;
     uint8_t* ring_ = nullptr;

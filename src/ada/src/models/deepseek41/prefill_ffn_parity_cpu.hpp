@@ -38,7 +38,8 @@ inline void test_cpu_rows(Verdict& v, cudaStream_t st, int n, int ff, float limi
 
     cpu::NativeFmt fmt;
     std::string err;
-    host.act = (uint8_t*) xolotl::platform::alloc_aligned(cap * cpu::kNativeActBytes, 64);
+    host.act_stride = cpu::kNativeActBytes;
+    host.act = (uint8_t*) xolotl::platform::alloc_aligned(cap * host.act_stride, 64);
     const bool ready = host.act && cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, n, ff, fmt, err, limit);
     v.expect(ready, "CPU expert format and activations");
     if (!ready) return;

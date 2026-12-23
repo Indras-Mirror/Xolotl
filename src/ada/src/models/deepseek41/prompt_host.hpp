@@ -37,13 +37,14 @@ public:
     uint64_t bytes() const { return bytes_; }
 
     size_t slot = 0;                    ///< bytes of one staged expert (staged_stride of the largest layer)
-    std::vector<float> file_use;        ///< [layer * n_expert + e]: how often the last chunks used an expert the file had to give
+    std::vector<float> file_use;        ///< [layer * n_expert + e]: the share of the last chunks' tokens that chose an expert
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
     int share_rows = 0;                 ///< capacity of the CPU expert buffers
     float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped
-    uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized inputs
+    uint8_t* act = nullptr;             ///< [share_rows][act_stride] the CPU's quantized inputs
+    size_t act_stride = 0;
     std::vector<float> embed;           ///< [kEmbedRows][4 streams][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]

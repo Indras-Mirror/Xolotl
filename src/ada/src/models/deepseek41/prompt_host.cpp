@@ -70,7 +70,9 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
     // The CPU takes at most as many rows as there are pinned experts. Each distinct input serves at least one row.
-    share_rows = std::min(g.n_expert, prefillp::kShareRows);
+    // The EXL3 path measures the CPU's part against the link instead (routed_stq); its activations stay floats.
+    share_rows = all_stq ? prefillp::kStqShareRows : std::min(g.n_expert, prefillp::kShareRows);
+    act_stride = std::max(kernels::cpu::kNativeActBytes, all_stq ? n * sizeof(float) : 0);
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
@@ -85,13 +87,13 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
               pin(stage[0], stage_cap * slot, kPortable) &&
               pin(stage[1], stage_cap * slot, kPortable) &&
               pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
-    act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
+    act = ok ? (uint8_t*) platform::alloc_aligned(act_stride * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
     }
-    bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
+    bytes_ = pinned_ + act_stride * (size_t) share_rows;
     // pages written once now, so the free memory the tier reads already lacks them
     auto take = [&](auto& v, size_t count) {
         v.assign(count, 0);

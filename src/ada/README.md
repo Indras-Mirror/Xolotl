@@ -43,6 +43,20 @@ speeds below are from before that. The same chats before / after, 300 to 350 tok
 | Three turns at 9K | 35.0, 41.4, 38.5 tok/s | 51.0, 54.5, 48.7 tok/s |
 | A short story | 27.4 tok/s | 38.2 tok/s |
 
+**24 Dec, a new message is read sooner:** the CPU computes the RAM experts that only a few tokens of the prompt need, so they no longer cross the
+4090's link, which is what a prompt waits for. Seconds to the first token, two texts, one run each:
+
+| New tokens in the message | Before | After |
+| ---: | ---: | ---: |
+| 176 | 2.64 | 2.04 |
+| 474 | 3.45 | 2.81 |
+| 680 | 3.98 | 3.46 |
+| 2,050 | 5.23, 5.34 | 5.05, 5.07 |
+| 4,150 | 7.26 | 6.89 |
+| 6,087 and 8,174, first request | 8.39, 9.87 | 7.99, 10.06 |
+
+With 16 GB less RAM for experts, measured before the change, the same messages took 22 to 45 % longer.
+
 A real session on the same PC, 11 answers while the context grew from 11K to 41K, same settings:
 
 | | |
@@ -100,6 +114,9 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 - `--route-prior X` (DeepSeek): see the table above. `XOLOTL_NVME_DIRECT=512 XOLOTL_NVME_DECODE=96` (DeepSeek) and `XOLOTL_CARD_LINK`: [Xolotl Direct](../../docs/XOLOTL_DIRECT.md).
 - Experts read from the drive (a pack bigger than RAM): the bus copies its share of the RAM experts to the card while the CPU computes the rest.
   `XOLOTL_BUS_BESIDE_FILE=0` leaves them all to the CPU, as before 24 Dec.
+- Prompts of an EXL3 pack on one main card: the CPU takes a share of the RAM experts beside the link. `XOLOTL_PROMPT_CPU=0` turns it off; the value
+  is the CPU's time against the link's (default 1.0, more did not help).
+- The `time=` part of a reply's closing line in the server log says what the reply waited for: the main card, the CPU, the second card, the drive.
 - `--ablate FILE[:SCALE]`: an ablation sidecar (ABLQ, ABL2 or ABL3), applied while the engine runs.
 - `--spec N`: rows a decode window may hold with the MTP drafter (default 4, 1 for no drafts).
 - APIs: OpenAI chat completions and responses, Anthropic messages. More: [Nano](docs/models/mistral5.md), [DeepSeek](docs/models/deepseek41.md),

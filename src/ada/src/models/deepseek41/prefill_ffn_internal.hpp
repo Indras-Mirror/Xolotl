@@ -277,9 +277,19 @@ private:
     FileAhead file_ahead_;                   // routed_stq's reads of the experts only the file has (one card's layers)
     std::deque<std::pair<cudaEvent_t, int64_t>> file_out_;   // copies out of its ring in flight: event, blob
     void file_release(bool wait_oldest);
+    struct Guess {   // the next layer's experts to read ahead; those from `at` on have not been asked for
+        int layer = -1;
+        std::vector<int> experts;
+        size_t at = 0;
+    } guess_;
+    void guess_more();
+    bool ask_file(int layer, int e, bool asked);
+    void guess_while(int il, const std::function<bool()>& busy);
     bool file_blob(size_t i, const size_t& asked_to, int64_t id, const std::function<void()>& feed, const uint8_t*& read, std::string& err);
     bool file_used(int64_t id, cudaStream_t stream, std::string& err);
-    struct StqTimes {   // ms the host waited in a chunk's layers, and the file experts' bytes
+    struct StqTimes {
+        int cpu = 0;           // experts the CPU computed
+        double cpu_wait = 0;   // ms the host waited in a chunk's layers, and the file experts' bytes
         double ids = 0, room = 0, read = 0, join = 0, host = 0;
         uint64_t asked = 0, hit = 0, missed = 0;
         int own = 0, pulled = 0, given = 0;   // experts: the second card's, those of them the main card took, those it was handed
