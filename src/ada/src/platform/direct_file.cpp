@@ -110,6 +110,7 @@ namespace {
 struct Req {
     OVERLAPPED ov;
     uint64_t tag;
+    HANDLE file = INVALID_HANDLE_VALUE;   // the file this read went to
 };
 
 /// The completion key of a posted packet that carries no request. A `wake` is turned into a WAKE_TAG completion
@@ -122,6 +123,7 @@ constexpr ULONG_PTR NUDGE_KEY = 2;
 
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
+    HANDLE file2 = INVALID_HANDLE_VALUE;   // open_second's file, its reads at kSecond + offset
     bool no_buffering = false;          // opened with FILE_FLAG_NO_BUFFERING
     HANDLE port = nullptr;
     uint64_t size = 0;
@@ -157,11 +159,13 @@ struct DirectFile::Impl {
             // close() waiting for a packet that has already been taken.
             ++inflight;
         }
+        const uint64_t offset = p.offset & ~DirectFile::kSecond;
         std::memset(&r->ov, 0, sizeof r->ov);
-        r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
-        r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
+        r->ov.Offset = (DWORD) (offset & 0xFFFFFFFFull);
+        r->ov.OffsetHigh = (DWORD) (offset >> 32);
         r->tag = p.tag;
-        if (!ReadFile(file, p.buffer, p.length, nullptr, &r->ov)) {
+        r->file = p.offset & DirectFile::kSecond ? file2 : file;
+        if (!ReadFile(r->file, p.buffer, p.length, nullptr, &r->ov)) {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
@@ -182,6 +186,7 @@ struct DirectFile::Impl {
     /// reads nobody wants any more; a cancelled read still produces a packet.
     void drain() {
         if (file != INVALID_HANDLE_VALUE) CancelIoEx(file, nullptr);
+        if (file2 != INVALID_HANDLE_VALUE) CancelIoEx(file2, nullptr);
         if (port == nullptr) return;
         for (;;) {
             {
@@ -284,8 +289,9 @@ void DirectFile::close() {
     impl_->drain();       // ... and every read already in flight has finished writing
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
+    if (impl_->file2 != INVALID_HANDLE_VALUE) CloseHandle(impl_->file2);
     impl_->port = nullptr;
-    impl_->file = INVALID_HANDLE_VALUE;
+    impl_->file = impl_->file2 = INVALID_HANDLE_VALUE;
     impl_->size = 0;
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->immediate.clear();
@@ -293,9 +299,25 @@ void DirectFile::close() {
     impl_->inflight = 0;   // the port is gone, so no packet is left to retrieve
 }
 
-bool DirectFile::open_second(const std::string&, uint64_t&, std::string& err) {
-    err = "DirectFile: a table in two files is read on Linux only";
-    return false;
+bool DirectFile::open_second(const std::string& path, uint64_t& bytes, std::string& err) {
+    if (!is_open() || impl_->file2 != INVALID_HANDLE_VALUE) { err = "DirectFile: no first file, or two already"; return false; }
+    const DWORD buffering = impl_->no_buffering ? FILE_FLAG_NO_BUFFERING : 0;
+    const HANDLE h = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) GetLastError()) + ")";
+        return false;
+    }
+    // the reads of both files complete through the port the first one opened, with its key (0: a read)
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(h, &sz) || CreateIoCompletionPort(h, impl_->port, 0, 1) == nullptr) {
+        err = "DirectFile: cannot use " + path + " as the second file (" + os_error_text((uint32_t) GetLastError()) + ")";
+        CloseHandle(h);
+        return false;
+    }
+    impl_->file2 = h;
+    bytes = (uint64_t) sz.QuadPart;
+    return true;
 }
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
@@ -373,7 +395,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                 // The packet carries an NTSTATUS; asking for the finished request's result turns it into the
                 // system error code the message can name.
                 DWORD b = 0;
-                c.os_error = GetOverlappedResult(impl_->file, &r->ov, &b, FALSE) ? 0u : (uint32_t) GetLastError();
+                c.os_error = GetOverlappedResult(r->file, &r->ov, &b, FALSE) ? 0u : (uint32_t) GetLastError();
             }
             if (n < max) out[n++] = c;
             else impl_->immediate.push_back(c);
