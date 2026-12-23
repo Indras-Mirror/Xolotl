@@ -34,6 +34,27 @@ x4), 22 Dec 2026, one run each, 300 tokens generated:
 
 One reply of 300 tokens moves by several tok/s with what it is about; the two runs of the rows above gave 29.1 to 30.7 and 37.0 to 37.8 tok/s.
 
+**24 Dec, about 1.3x faster decode:** the bus now takes a share of the RAM experts the CPU used to compute alone. The table above and the `--route-prior`
+speeds below are from before that. The same chats before / after, 300 to 350 tokens each, sampled, one run:
+
+| Chat | Before | After |
+| --- | ---: | ---: |
+| A question about a 4K file, and the next turn | 41.2, 41.6 tok/s | 48.9, 51.9 tok/s |
+| Three turns at 9K | 35.0, 41.4, 38.5 tok/s | 51.0, 54.5, 48.7 tok/s |
+| A short story | 27.4 tok/s | 38.2 tok/s |
+
+A real session on the same PC, 11 answers while the context grew from 11K to 41K, same settings:
+
+| | |
+| --- | ---: |
+| Decode, all answers together | 57 tok/s (47 to 75) |
+| Drafts accepted | 66 to 87 % |
+| First prompt, 11.1K tokens | 15.1 s (737 tok/s) |
+| Next turns with 3.7K to 6.1K new tokens | 5.6 to 7.5 s (660 to 880 tok/s) |
+| Next turns with 0.5K to 0.6K new tokens | 3.0 to 3.4 s |
+
+A turn has a fixed cost of about 2.5 to 3 s, because its experts have to reach the cards whatever its length, so short turns read at a lower tok/s.
+
 Without NVMe direct (it needs kernel modules and is off by default) the same engine reads the 19.7K prompt at about 1,110 tok/s and writes about as fast.
 
 `--route-prior` makes the router prefer experts a card already holds. It is faster and moves the output away from the original model as it goes up. Against

@@ -2,7 +2,7 @@
 
 <h1 align="center">Xolotl</h1>
 
-<p align="center"><b>DeepSeek-V4.1-Flash 1214, all 552 billion parameters, on one gaming PC at 42-45 tok/s</b> (RTX 4090 + 3060, DSpark) with the same Gauntlet score as DeepSeek's own API, Mistral 5 Nano (95B) at 130-150 tok/s on the same two cards, and Qwen4-35B-A3B at 214-264 tok/s with the full 1M context on one 4090, alongside ERNIE-5.5-Flash, GLM-5.3-Flash, Hy4-flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B, LFM3-Omni and EXL3 models, all behind one OpenAI- and Anthropic-compatible server. One-line install that tunes itself to your PC. Linux · NVIDIA · MIT.</p>
+<p align="center"><b>DeepSeek-V4.1-Flash 1214, all 552 billion parameters, on one gaming PC at about 50 tok/s</b> (RTX 4090 + 3060, DSpark; the quant has the same Gauntlet score as DeepSeek's own API), Mistral 5 Nano (95B) at 130-150 tok/s on the same two cards, and Qwen4-35B-A3B at 214-264 tok/s with the full 1M context on one 4090, alongside ERNIE-5.5-Flash, GLM-5.3-Flash, Hy4-flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B, LFM3-Omni and EXL3 models, all behind one OpenAI- and Anthropic-compatible server. One-line install that tunes itself to your PC. Linux · NVIDIA · MIT.</p>
 
 > **Built from [Strata](https://github.com/Niko1221/Strata), and grown a long way past it.** Niko1221's engine, server
 > and core kernels are still at the heart of it; Xolotl adds more than 150,000 lines on top: its own engines for
@@ -11,8 +11,8 @@
 > XQ / XQ-EXL3 quantisation, Kintsugi healing, expert tiering, run-time LoRAs and serving behind every model here.
 
 > **New this week**
-> - **[Xolotl-Ada](src/ada/README.md), a new engine for RTX 40 cards**: Mistral 5 Nano at 130-150 tok/s, and DeepSeek-V4.1-Flash-1214 at 37 tok/s after a 20K
->   prompt that it reads at 1,226 tok/s (our previous engine: 27 and 728). Both on a 4090 + 3060 at 512K context, with drafting and vision.
+> - **[Xolotl-Ada](src/ada/README.md), a new engine for RTX 40 cards**: Mistral 5 Nano at 130-150 tok/s, and DeepSeek-V4.1-Flash-1214 at 57 tok/s on average in a
+>   real session at 11K to 41K of context (24 Dec). It reads a 20K prompt at 1,226 tok/s. Both on a 4090 + 3060 at 512K context, with drafting and vision.
 > - **[xol-release](#xol-release-a-local-model-that-can-use-its-own-gpu)**: the model steps off the cards for a job (pictures, training, a build, another model as
 >   its worker) and comes back with its conversation still warm.
 > - **[Xolotl Direct](docs/XOLOTL_DIRECT.md) for both cards** (opt-in, Linux): the drive writes experts straight into VRAM and the two cards reach each other's
@@ -49,6 +49,7 @@ Short version; full numbers, PR links and credits in the [changelog](docs/xolotl
 
 | | |
 | --- | --- |
+| **24 Dec** | **DeepSeek-V4.1-Flash-1214 writes about 1.3x faster on Xolotl-Ada**: the bus now helps the CPU with the experts in RAM. A real session on a 4090 + 3060: 57 tok/s on average over 11 answers (47 to 75), a turn that adds 0.5K to 6K tokens is read in 3 to 7.5 s. Also fixed: with NVMe direct on, an expert could be partly wiped after a prompt, which made some answers loop. [Numbers](src/ada/README.md#speed-deepseek-v41-flash-1214) |
 | **22 Dec** | **[xol-release](#xol-release-a-local-model-that-can-use-its-own-gpu)**: a local model lends its cards to a job and comes back when the job is done, stuck or off course. [Tool, skill and hook](tools/xol-lease/README.md) |
 | **22 Dec** | **DeepSeek-V4.1-Flash-1214 on Xolotl-Ada**: 552B parameters on a 4090 + 3060 at 512K context, 37.4 tok/s decode and 1,226 tok/s prompt reading at 20K (`--route-prior 0.7` and [Xolotl Direct](docs/XOLOTL_DIRECT.md); previous engine 27.2 and 728), next turn 2.4 s, load 40 s. One `.xolotl` pack [on Hugging Face](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) beside the GGUF release. [Notes](src/ada/README.md#speed-deepseek-v41-flash-1214) |
 | **22 Dec** | **Mistral 5 Nano (NemoChonk 95B-A7B)**: [our XQ-EXL3 3.0 bpw pack](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored) (44.6 GB) on the new engine, 130-152 tok/s decode and 4,437-6,165 tok/s prompt reading at 512K context; KL to the original 0.018 on the text the model writes, top-1 98.0 %. Built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada). [Notes](src/ada/README.md) |
