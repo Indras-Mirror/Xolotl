@@ -272,7 +272,8 @@ int adapter_generate(xolotl::model::ModelSession* sess, const std::vector<int64_
     // --diag-logits: a file's row i is the distribution the pick at token i came from, and a session owes
     // DecodeRequest::logits the logits of one row - the window's last - so a drafted window would leave the file's later
     // slots unwritten and its earlier ones the wrong position. One row per window keeps every row of the dump real.
-    const bool logits_only = g_diag_logits && max_rows > 1;
+    // A teacher run knows every row's position and copies each one out, so its windows stay whole.
+    const bool logits_only = g_diag_logits && max_rows > 1 && !(teacher && !oracle.empty());
     if (logits_only) xolotl::log::info("xolotl generate", "--diag-logits: no drafting, one row per window");
     const int cap = logits_only ? 1 : max_rows;
     std::vector<int32_t> window((size_t) cap), rows((size_t) cap), drafts((size_t) cap);
