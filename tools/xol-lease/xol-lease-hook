@@ -31,7 +31,7 @@ NO_LOAD = re.compile(r'\s(--help|-h|--version|-V)(\s|$)|py_compile|CUDA_VISIBLE_
 
 ENGINES = re.compile(r'^(xolotl-ada|ds41_generate)$|serve\.server')
 STOPS = re.compile(r'^(systemctl\b.*\b(stop|kill|restart)\b.*\bxolotl|(pkill|killall)\b.*(xol|serve\.server))')
-BUILD = re.compile(r'^(ninja|make|gmake|nvcc|cargo\s+(build|test|run)|cmake\s+--build|bazel\s+(build|test))\b(?!.*\s(-n|--dry-run|clean|help|-t\s))')
+BUILD = re.compile(r'^(docker\s+(buildx\s+)?build\b(?!.*\s--help)|(ninja|make|gmake|nvcc|cargo\s+(build|test|run)|cmake\s+--build|bazel\s+(build|test)|(\./)?gradlew?)\b(?!.*\s(-n|--dry-run|clean|help|-t\s)))')
 BUILD_RAM_GIB = float(os.environ.get('XOL_BUILD_RAM_GIB') or 14)    # a parallel C++ / CUDA build may need this much
 
 

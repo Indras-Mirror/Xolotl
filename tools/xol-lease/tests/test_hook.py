@@ -8,7 +8,7 @@ T=[('ls -la','pass'),('cd /x/ComfyUI/user && python3 -c "import json; print(json
 ('python3 - <<EOF\nimport torch\nprint(torch.cuda.is_available())\nEOF','lease'),('cat > a.py <<EOF\nimport torch\nEOF','pass'),('curl -s http://127.0.0.1:8188/queue','pass'),('curl -X POST http://127.0.0.1:8188/prompt -d @wf.json','lease'),
 ('xol-lease -- python3 x.py','own'),('ffmpeg -i a.mp4 -c:v libx264 b.mp4','pass'),('ffmpeg -i a.mp4 -c:v h264_nvenc b.mp4','lease'),('timeout 60 python3 tmp/gen.py','lease'),('nvidia-smi -q','pass'),('bash -c "python3 tmp/gen.py"','lease'),('python3 tmp/gen.py --help','pass'),
 ('for i in 1 2; do python3 tmp/gen.py $i; done','lease'),('cat notes.md  # train cuda','pass'),('python3 -m http.server 8000','pass'),('xolotl-ada serve x.xolotl --port 8300','lease'),('python -m serve.server --config x.json','lease'),('pkill -f xolotl-ada','stop'),('systemctl --user stop xolotl','stop'),
-('ninja -C build -j6','lease'),('make clean','pass'),('cmake -S . -B build','pass')]
+('ninja -C build -j6','lease'),('docker build -t x .','lease'),('./gradlew assembleDebug','lease'),('docker ps','pass'),('make clean','pass'),('cmake -S . -B build','pass')]
 m.ram=lambda:5
 bad=0
 for c,w in T:
