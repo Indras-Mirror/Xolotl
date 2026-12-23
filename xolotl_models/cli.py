@@ -992,8 +992,15 @@ def _strip_jsonc(text: str) -> str:
             j = text.find("\n", i); i = n if j < 0 else j; continue
         if text.startswith("/*", i):
             j = text.find("*/", i + 2); i = n if j < 0 else j + 2; continue
+        if ch in "]}":
+            # Comments are already gone and quoted brackets never reach here.
+            j = len(out) - 1
+            while j >= 0 and out[j].isspace():
+                j -= 1
+            if j >= 0 and out[j] == ",":
+                out.pop(j)
         out.append(ch); i += 1
-    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+    return "".join(out)
 
 
 def opencode_entry(model_name: str, port: int, ctx: int, output: int = 32768) -> dict:
