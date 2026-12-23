@@ -387,6 +387,11 @@ if(BUILD_TESTING)
   target_link_libraries(expert_cache_segmented_test PRIVATE model_qwen4exp_engine)
   xolotl_gpu_test(NAME expert_cache_segmented_test COMMAND expert_cache_segmented_test)
   set_tests_properties(expert_cache_segmented_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  # the shared tail is clear when a grow returns: a refill on another stream is never wiped
+  add_executable(expert_cache_shared_tail_test tests/core/expert_cache_shared_tail_test.cpp)
+  target_link_libraries(expert_cache_shared_tail_test PRIVATE model_qwen4exp_engine)
+  xolotl_gpu_test(NAME expert_cache_shared_tail_test COMMAND expert_cache_shared_tail_test)
+  set_tests_properties(expert_cache_shared_tail_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   # the window dispatch's exit hygiene: job_of reset on every return, and a plan branch without a residency table
   add_executable(expert_dispatch_test tests/core/expert_dispatch_test.cpp)
   target_link_libraries(expert_dispatch_test PRIVATE model_qwen4exp_engine)

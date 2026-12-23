@@ -240,7 +240,9 @@ bool ExpertCache::map_segment(size_t i) {
     // its owner left bytes of its own there, and an empty slot must hold finite values (see open_sized)
     else if (vmm::map_handle(at, n, tail_handle_)) {
         segs_[i] = tail_handle_;
-        if (cudaMemset(at, 0, (size_t) tail_bytes_) != cudaSuccess) {
+        // cudaMemset returns before the card has cleared the bytes, and the copies that refill the slots run on streams of their
+        // own: without the wait it cleared the front of the first expert put back (its owner's prompt over, at every prompt)
+        if (cudaMemset(at, 0, (size_t) tail_bytes_) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
             (void) unmap_segment(i);
             segs_[i] = 0;
         }
