@@ -77,6 +77,8 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 - `--gpu 0,1 --gpu-mode peer`: a second card holds experts. Where RAM has room, prompts read those experts from a RAM copy instead of
   over the second card's link.
 - `--route-prior X` (DeepSeek): see the table above. `XOLOTL_NVME_DIRECT=512 XOLOTL_NVME_DECODE=96` (DeepSeek) and `XOLOTL_CARD_LINK`: [Xolotl Direct](../../docs/XOLOTL_DIRECT.md).
+- Experts read from the drive (a pack bigger than RAM): the bus copies its share of the RAM experts to the card while the CPU computes the rest.
+  `XOLOTL_BUS_BESIDE_FILE=0` leaves them all to the CPU, as before 24 Dec.
 - `--ablate FILE[:SCALE]`: an ablation sidecar (ABLQ, ABL2 or ABL3), applied while the engine runs.
 - `--spec N`: rows a decode window may hold with the MTP drafter (default 4, 1 for no drafts).
 - APIs: OpenAI chat completions and responses, Anthropic messages. More: [Nano](docs/models/mistral5.md), [DeepSeek](docs/models/deepseek41.md),

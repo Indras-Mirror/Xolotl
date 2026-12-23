@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -696,14 +697,19 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fet
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
-    // with the RAM tier caching the file the bus stays with the reads and the promotions
-    if (s_.diag_tier_frozen || reads_.is_open()) return drive_n_;
+    // a layer the drive writes experts for keeps to those: one event is waited for, not two
+    if (s_.diag_tier_frozen || drive_n_ > 0) return drive_n_;
+    // The bus takes its share of the misses beside a RAM tier that caches the file, too (XOLOTL_BUS_BESIDE_FILE=0: it keeps to the
+    // reads and the promotions, and the CPU computes every miss).  A source cannot change under the copy: a file read replaces an
+    // expert of its own layer that this window does not name, and the next one comes a pass later.
+    static const bool beside_file = [] { const char* e = std::getenv("XOLOTL_BUS_BESIDE_FILE"); return e == nullptr || *e != '0'; }();
+    if (reads_.is_open() && !beside_file) return 0;
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
     // every pinned RAM miss is eligible (hot ones claim a permanent slot, cold ones stage in scratch without thrashing LRU).
     const auto eligible = [&](int i) {
-        return !lk.dropped[i] && pinned(layer, lk.experts[i]) && cuda_pinned(layer) &&
+        return !lk.dropped[i] && !lk.reading[i] && pinned(layer, lk.experts[i]) && cuda_pinned(layer) &&   // reading: not in RAM yet
                (use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
     for (int i = 0; i < lk.k; ++i)
