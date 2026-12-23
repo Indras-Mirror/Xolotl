@@ -1403,6 +1403,17 @@ bool read_media(const std::string& path, int n_embd, std::vector<float>& rows, s
     return true;
 }
 
+// a picture row's fingerprint, never 0 (= a text token): a later prompt with the same token and the same row there has already been read
+uint64_t row_hash(const float* row, int n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull, w;
+    for (int i = 0; i + 2 <= n; i += 2) {
+        std::memcpy(&w, row + i, 8);
+        h = (h ^ w) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 32;
+    }
+    return h | 1;
+}
+
 bool parse_ids(const char* p, std::vector<int32_t>& ids) {
     ids.clear();
     while (*p == ' ') ++p;
@@ -1756,7 +1767,7 @@ int main(int argc, char** argv) {
     // the image placeholders the server expands to one per encoder row (the chat template writes <|patch|>)
     const std::vector<int32_t> media_ids = token_ids_named(m, {"<|patch|>"});
     auto is_media = [&](int32_t t) { return std::find(media_ids.begin(), media_ids.end(), t) != media_ids.end(); };
-    size_t fed_media = SIZE_MAX;  // the first media token the state has read (its rows are not in `fed`)
+    std::vector<uint64_t> fed_rows;   // the picture rows behind `fed`'s tokens (row_hash; 0 = a text token), for the last prompt's part of it
     std::vector<int32_t> fed;     // every token the state has consumed
     const bool has_gate = !m.abl.gate.empty();
     bool fed_abl = false;         // the state (and its checkpoint) was read with the switched projection on
@@ -1868,18 +1879,20 @@ int main(int argc, char** argv) {
         if (max_new < 1 || !parse_ids(endp, ids)) { std::printf("ERR bad request\n"); std::fflush(stdout); continue; }
         std::vector<float> media;
         std::vector<int64_t> media_row(ids.size(), -1);
-        size_t first_media = ids.size();
+        std::vector<uint64_t> rows(ids.size(), 0);
         if (geni) {
             std::string err;
             if (!read_media(media_path, m.hp.n_embd, media, err)) { std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); continue; }
             int64_t k = 0;
             for (size_t i = 0; i < ids.size(); ++i)
-                if (is_media(ids[i])) { media_row[i] = k++; first_media = std::min(first_media, i); }
+                if (is_media(ids[i])) media_row[i] = k++;
             if ((size_t) k * m.hp.n_embd != media.size()) {
                 std::printf("ERR the prompt has %lld image tokens but the embeddings file %zu rows\n", (long long) k, media.size() / m.hp.n_embd);
                 std::fflush(stdout);
                 continue;
             }
+            for (size_t i = 0; i < ids.size(); ++i)
+                if (media_row[i] >= 0) rows[i] = row_hash(media.data() + (size_t) media_row[i] * m.hp.n_embd, m.hp.n_embd);
         }
         if ((long long) ids.size() + 1 > m.n_ctx) {
             std::printf("ERR the prompt (%zu tokens) does not fit the context (%lld)\n", ids.size(), (long long) m.n_ctx);
@@ -1895,9 +1908,7 @@ int main(int argc, char** argv) {
         size_t common = 0;
         {
             const size_t lim = std::min(fed.size(), ids.size());
-            while (common < lim && fed[common] == ids[common]) ++common;
-            common = std::min(common, first_media);
-            common = std::min(common, fed_media);
+            while (common < lim && fed[common] == ids[common] && (common < fed_rows.size() ? fed_rows[common] : 0) == rows[common]) ++common;
         }
         size_t resume = 0;
         try {
@@ -1936,7 +1947,7 @@ int main(int argc, char** argv) {
                 run(at + T / 2, T - T / 2);
             }
         };
-        fed_media = first_media < ids.size() ? first_media : SIZE_MAX;
+        fed_rows = std::move(rows);
         const auto t_prompt = Clock::now();
         bool failed = false;
         size_t p = resume;

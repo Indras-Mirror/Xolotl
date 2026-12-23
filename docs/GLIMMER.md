@@ -19,6 +19,7 @@ Any Muse Glimmer GGUF (llama.cpp arch `muse-glimmer`) with its own `mmproj` work
 | decode, six prompts, greedy, 16K context: plain / `--ngram 8` / drafter | 41 / 56 / 123 tok/s (harmonic mean) |
 | prefill, 19K-token prompt, `--ubatch` 512 / 1024 / 2048 | 2,617 / 3,133 / 3,259 tok/s |
 | a 104K / 403K-token prompt with its reply | 47 s / 3 min 56 s |
+| Gauntlet v3-small, with the uncensor switch / without it | 4.50 / 4.50 of 6, the same tasks; writing 142 tok/s, reading 2,480 tok/s (prompts of 1K to 15K tokens) |
 | next turn on a 403K-token conversation | 9.6 s, everything before it reused |
 
 **How a prompt is read**: every EXL3 matrix is decoded once per batch, then multiplied. The wide FFN matrices go through int8 products: an EXL3 (mul1) weight is
@@ -53,6 +54,7 @@ first window, 2.7e-3 after it wraps), so the ring is not the cause either.
   setting changes nothing for this model.
 - **Prefix reuse**: a request that extends the last one reads only the new tokens; a divergent turn resumes from the
   checkpoint taken one token before the end of the previous prompt (the sliding rings, ~100 MB).
+  Pictures and video are reused too: the engine keeps a fingerprint of every picture row, so an unchanged picture is not read again and a changed one is.
 - **Turn format**: Glimmer answers in messages to channels - `to=self` (its reasoning), `to=user` (the answer),
   `to=<tool>` (a tool call in ATEM markup, `<atem:invoke name="...">`). `serve/atem.py` reads them as the reasoning,
   answer and tool calls the rest of the server knows, as it streams. `reasoning_effort` becomes the template's

@@ -19,6 +19,7 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 - Glimmer reads prompts about twice as fast: EXL3 matrices go through int8 products (the wide FFN ones) or fp16 accumulation (attention) instead of
   fp16 with fp32 accumulation, and the attention mask is made on the card instead of being copied to it every batch. RTX 4090, 19K-token prompt:
   1,612 -> 3,133 tok/s. Against BF16 the KL is 0.1237, 0.1248 before. `XOLOTL_EXL3_PROMPT=exact` is the old way.
+- Glimmer keeps pictures and video between turns: before, a chat was read again from its first picture on at every turn. A changed picture is noticed.
 - New for Glimmer, tried on short runs only: `--lora FILE.gguf[:SCALE]`, and `--kv-host` (the global layers' K/V in RAM; same top token as without it on 99.5 % of 213 positions).
 - `xolotl opencode` keeps commas inside quoted text when it merges an existing OpenCode config: #233, Pybsama
 
