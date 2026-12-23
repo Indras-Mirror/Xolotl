@@ -191,9 +191,9 @@ Remove the `PATH` line/entry the installer added if you no longer want the folde
 - **Toolchain missing during setup** - setup prints each missing tool with its install hint and stops before
   downloading. Engines need CMake >= 3.24, Ninja, the CUDA Toolkit (nvcc >= 12.0; 13.0+ for RTX 50) and a C++20
   compiler (g++/clang++ or Visual Studio 2022 Build Tools on Windows).
-- **Not enough disk** - setup shows the download size and peak disk (parts are joined progressively; `requirements`
-  headroom included) and refuses to start if the models folder cannot hold it. Point `--models-dir` at a larger or
-  NVMe drive.
+- **Not enough disk** - the download total includes every requested file. The disk check skips files that still match
+  the installer's verification record, including completed joins. It budgets all parts of an unfinished join, space
+  to append its largest part and 2 GiB of headroom. Use `--models-dir` to choose a drive with more space.
 - **`xol-<id>` not found** - the launcher folder is `~/.local/bin`; add it to `PATH` with
   `export PATH="$HOME/.local/bin:$PATH"` (the installer prints the line if it is missing). On Windows open a new
   terminal so the user `PATH` change is picked up.
