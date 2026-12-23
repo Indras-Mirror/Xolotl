@@ -38,6 +38,8 @@ inline constexpr int64_t kRingMinNs = 200000;
 inline thread_local int64_t gpu_wait{0};      ///< this thread waiting for the GPU
 inline thread_local int64_t cpu_offload{0};   ///< this thread computing offloaded work
 inline thread_local int64_t launch{0};        ///< this thread launching graphs/kernels
+inline thread_local int64_t second_card{0};   ///< this thread waiting for a second card's experts (WaitSpan)
+inline thread_local int64_t drive{0};         ///< this thread waiting for experts read from the file (WaitSpan)
 // process-wide side totals in nanoseconds: work done outside any window's Owner scope - another thread's work, or a
 // thread's own between its windows; informational only, so they only ever grow
 inline std::atomic<int64_t> side_gpu_wait{0};  ///< waiting for the GPU outside any Owner scope
@@ -104,6 +106,30 @@ private:
     trace::Range range;
     trace::Clock::time_point t0;
 };
+
+/// one wait of the window's owner added to `total` (second_card or drive); nothing without an Owner open
+class WaitSpan {
+public:
+    explicit WaitSpan(int64_t& total) : total(total), t0(trace::Clock::now()) {}
+    WaitSpan(const WaitSpan&) = delete;
+    WaitSpan& operator=(const WaitSpan&) = delete;
+    ~WaitSpan() {
+        if (t_owner) total += (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(trace::Clock::now() - t0).count();
+    }
+
+private:
+    int64_t& total;
+    trace::Clock::time_point t0;
+};
+
+/// what the calling thread's windows have waited for so far, in ms: a reply's shares are the difference of two of these
+struct Waits {
+    double gpu = 0, cpu = 0, second = 0, drive = 0;
+    Waits since(const Waits& a) const { return {gpu - a.gpu, cpu - a.cpu, second - a.second, drive - a.drive}; }
+};
+inline Waits waits() {
+    return {(double) gpu_wait / 1e6, (double) cpu_offload / 1e6, (double) second_card / 1e6, (double) drive / 1e6};
+}
 
 struct Totals { int64_t gpu_wait, cpu_offload, launch, side_gpu_wait, side_cpu; };
 

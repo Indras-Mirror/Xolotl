@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 import time
 
-from serve.service_core import done_line, prompt_tokens_seen, request_timings
+from serve.service_core import done_line, prompt_tokens_seen, request_timings, wait_shares
 
 
 class ServiceFinish:
@@ -144,5 +144,6 @@ class ServiceFinish:
         now = time.time()
         rate = n / max(1e-6, now - ft) if ft else 0.0
         print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
-                        dl, hit_rate, pcie_share, ssd_share), flush=True)
+                        dl, hit_rate, pcie_share, ssd_share,
+                        wait_shares(last.get("waits"), last.get("decode_ms"))), flush=True)
         return timings

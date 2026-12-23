@@ -108,7 +108,7 @@ class EngineSlots:
         (optional trailing accepted, offered, windows; without them they are unknown, never an earlier run's)."""
         if len(f) < 5 or not isinstance(self.last, dict):
             return
-        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded", "file_reads")}
+        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded", "file_reads", "waits")}
         counts = {"drafts_accepted": int(f[5]), "drafts_offered": int(f[6])} \
             if len(f) >= 7 and f[5].isdigit() and f[6].isdigit() else {}
         if len(f) >= 8 and f[7].isdigit():
@@ -124,6 +124,8 @@ class EngineSlots:
                 pend_ms = 0.0
             if pend_ms > 0:
                 self.read_ms = getattr(self, "read_ms", 0.0) + pend_ms
+        if len(f) >= 17:                                         # what the decode windows waited for, in ms
+            counts["waits"] = [float(x) for x in f[13:17]]
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 

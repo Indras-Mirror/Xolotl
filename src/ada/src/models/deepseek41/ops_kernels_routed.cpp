@@ -286,13 +286,19 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the CPU's share ran while the GPU works; its rows land in their rows
     if (cpu) join.now();
     if (reading) {
-        if (!tier_->await_reads(err)) return false;
+        {
+            const core::window_clock::WaitSpan span(core::window_clock::drive);
+            if (!tier_->await_reads(err)) return false;
+        }
         tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_, /*reading=*/true);
         join.tier = tier_.get();
         join.now();
     }
     if (cpu || reading) tier_->promote(tl, lk);
-    if (peer && !peer->finish(nullptr, err)) return false;
+    if (peer) {
+        const core::window_clock::WaitSpan span(core::window_clock::second_card);
+        if (!peer->finish(nullptr, err)) return false;
+    }
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
@@ -582,13 +588,19 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // the CPU's share ran while the GPU works; its rows land in the router index's row
     if (cpu) join.now();
     if (reading) {
-        if (!tier_->await_reads(err)) return false;
+        {
+            const core::window_clock::WaitSpan span(core::window_clock::drive);
+            if (!tier_->await_reads(err)) return false;
+        }
         tier_->start_cpu(tl, h_x_, lk, h_rows_, /*reading=*/true);
         join.tier = tier_.get();
         join.now();
     }
     if (cpu || reading) tier_->promote(tl, lk);
-    if (peer && !peer->finish(nullptr, err)) return false;
+    if (peer) {
+        const core::window_clock::WaitSpan span(core::window_clock::second_card);
+        if (!peer->finish(nullptr, err)) return false;
+    }
     jw.raise();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);

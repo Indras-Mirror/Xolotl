@@ -36,6 +36,7 @@ Flow Request::decode_loop(B& b) {
     finish = "length";
     b.decode_state_begin();
     d0 = Clock::now();
+    waits0 = xolotl::core::window_clock::waits();
     if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(FirstTokenTiming::Setup, d0);
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";

@@ -88,6 +88,7 @@ Flow Request::complete() {
     //                    not in [lookups])
     //      [windows]   (the decode windows of this run; a window's tokens are the server's tokens per window)
     //      [read ms]   (the net prompt read: from the RESUME to the read's end, without the restore's time)
+    //      [main card ms] [CPU ms] [second card ms] [drive ms]   (what the decode windows waited for)
     std::string ram_msg;
     {
         std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
@@ -103,18 +104,20 @@ Flow Request::complete() {
         xolotl::log::error("xolotl", "%s", ram_msg.c_str());
         std::printf("ERR %s\n", ram_msg.c_str());
     }
+    const xolotl::core::window_clock::Waits waited = xolotl::core::window_clock::waits().since(waits0);
     runtime_.stats_tick(true);   // the request's last counts, ahead of its end
     for (const std::string& l : runtime_.gaps.take_lines()) xolotl::log::raw_text(l);   // the last gap warning lines first
     // a request that yields or goes on in a batch slot: its slot prints the summary when the slot ends
     if (yielded_at < 0 && runtime_.admit_slot < 0)
         if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) xolotl::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %.1f\n",
+    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %.1f %.1f %.1f %.1f %.1f\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                 (long long) resume, (long long) dc.hits, (long long) dc.lookups,
                 (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
-                (long long) dc.offloaded, (long long) windows, read_ms);
+                (long long) dc.offloaded, (long long) windows, read_ms,
+                waited.gpu, waited.cpu, waited.second, waited.drive);
     std::fflush(stdout);
     // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
     if (!tiers_settle()) {
@@ -174,6 +177,7 @@ Flow Request::complete() {
             sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
+            sl.waits0 = xolotl::core::window_clock::waits();
             if (xolotl::core::diagnostics().decode_timing) {
                 sl.decode_timing.emplace();
                 sl.decode_timing->adapt0 = runtime_.slot_session(runtime_.admit_slot).decode_adapt_stats();

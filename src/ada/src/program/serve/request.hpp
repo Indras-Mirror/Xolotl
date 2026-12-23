@@ -143,6 +143,7 @@ protected:
     }
     double decode_ms{};
     Clock::time_point d0{};
+    xolotl::core::window_clock::Waits waits0;   ///< the thread's waits at d0
     int64_t fresh{};
     int64_t read_n{};
     bool ram_out{};

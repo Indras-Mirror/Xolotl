@@ -32,7 +32,7 @@ Protocol (one line each):
     and the tokens it holds. A partial match marked `turn` keeps the slot's latest turn checkpoint.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it.
-  * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups> [<pend_read_ms>]]]]]`
+  * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups> [<pend_read_ms> [<main card ms> <CPU ms> <second card ms> <drive ms>]]]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
     `logprobs=K`, one `BP <slot> <id> <lp> [...]` line per kept pick ahead of its `BT` line;
@@ -691,6 +691,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.last.update(read_ms=read_ms, read_n=read_n)
             prior_ms, prior_n = self.net_read or (0.0, 0)
             self.net_read = prior_ms + read_ms, prior_n + read_n
+        if len(f) >= 22:                                  # what the decode windows waited for, in ms of decode_ms
+            self.last.update(waits=[float(x) for x in f[18:22]])
         if REQUEST_LINES:
             self._echo_request()
 

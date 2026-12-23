@@ -8,7 +8,7 @@ import sys
 LABEL_WIDTH = 8
 
 LEGEND = ("pp=prompt read  tg=generation  c=cached  acc=drafts accepted  dl=tokens per window  "
-          "hit=expert cache  pcie=routed experts over PCIe")
+          "hit=expert cache  pcie=routed experts over PCIe  time=what the reply waited for")
 
 RESET = "\x1b[0m"
 ANSI = {"secondary": "\x1b[90m", "value": "\x1b[39m", "accent": "\x1b[1;96m", "ok": "\x1b[1;92m", "warn": "\x1b[1;93m",

@@ -20,6 +20,7 @@
 #include "xolotl/core/model_file.hpp"
 #include "xolotl/core/progress.hpp"
 #include "xolotl/core/trace_recorder.hpp"
+#include "xolotl/core/window_clock.hpp"
 #include "xolotl/kernels/sampler.hpp"
 #include "xolotl/log.hpp"
 #include "xolotl/model/adapter.hpp"
@@ -521,6 +522,7 @@ public:
         std::vector<int32_t> pend;
         int64_t pend_check = -1;
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
+        xolotl::core::window_clock::Waits waits0;   ///< the thread's waits at t0
         double pend_read_ms = 0.0;   ///< ms spent reading deferred prompt tokens (w.reading), reported on BDONE
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged

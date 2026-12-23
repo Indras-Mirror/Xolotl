@@ -122,9 +122,20 @@ def spill_of(info: dict) -> dict | None:
     return words if isinstance(words["experts"], int) and words["experts"] > 0 else None
 
 
+def wait_shares(waits: list[float] | None, decode_ms: float | None) -> str | None:
+    """`time=` of the closing line: the shares of the reply's time the engine waited for the main card (with the copies
+    to it), then for the CPU, the second card and the drive, whichever is still not done after the ones before it."""
+    if not waits or not decode_ms or sum(waits) <= 0:
+        return None
+    parts = [(n, ms / decode_ms * 100) for n, ms in zip(("gpu", "cpu", "gpu2", "drive"), waits)]
+    parts.append(("other", max(0.0, 100 - sum(p for _, p in parts))))
+    return "time=" + ",".join(f"{n} {p:.0f}%" for n, p in parts if p >= 0.5)
+
+
 def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, cancelled: bool,
               timings: dict | None, ttft: float | None, wall_rate: float, dl: float | None = None,
-              hit: float | None = None, pcie: float | None = None, ssd: float | None = None) -> str:
+              hit: float | None = None, pcie: float | None = None, ssd: float | None = None,
+              waits: str | None = None) -> str:
     """The request's closing log line: slot, prompt (total, cached, read time, read rate), reply (count, rate,
     drafts accepted, tokens per window), time to the first token, end, expert cache hit and PCIe share.
     `timings` is request_timings(); None when the engine gave no clock."""
@@ -150,6 +161,8 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
         groups.append(f"pcie={pcie * 100:.1f}%")
     if ssd is not None:
         groups.append(f"ssd={ssd * 100:.1f}%")
+    if waits:
+        groups.append(waits)
     return f"[server] {slot_tag(slot)} done  " + "  ".join(groups)
 
 

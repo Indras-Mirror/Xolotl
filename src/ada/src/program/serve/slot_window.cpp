@@ -361,6 +361,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             const Clock::time_point now = Clock::now();
             sl.pend_read_ms = std::chrono::duration<double, std::milli>(now - sl.t0).count();
             sl.t0 = now;
+            sl.waits0 = xolotl::core::window_clock::waits();
         }
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
@@ -484,9 +485,11 @@ void Runtime::end_slot(int b, const char* fin) {
         sl.t0 = now;
     }
     const double ms = std::chrono::duration<double, std::milli>(now - sl.t0).count();
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld %.1f\n", b, (long long) sl.produced, fin, ms,
+    const xolotl::core::window_clock::Waits waited = xolotl::core::window_clock::waits().since(sl.waits0);
+    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld %.1f %.1f %.1f %.1f %.1f\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
-                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files, sl.pend_read_ms);
+                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files, sl.pend_read_ms,
+                waited.gpu, waited.cpu, waited.second, waited.drive);
     if (sl.decode_timing && sl.windows > 0) {
         const auto& timing = *sl.decode_timing;
         const auto adapt = slot_session(b).decode_adapt_stats();
