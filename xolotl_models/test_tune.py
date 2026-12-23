@@ -164,6 +164,10 @@ class TuneBase(unittest.TestCase):
             need = weights + kv_vram + t["vram_overhead_gb"] + add
             self.assertLessEqual(need, free_vram + 1e-6, msg)
             self.assertLessEqual(t["ram_base_gb"] + extras_ram + host, free_ram + 1e-6, msg)
+        elif engine == "glimmer":
+            kb = t["kv_bytes_per_token"][_arg(args, "--kv-type")]
+            need = weights + int(_arg(args, "--context")) * kb / GIB + t["vram_overhead_gb"] + extras_vram
+            self.assertLessEqual(need, free_vram + 1e-6, msg)
         elif engine == "lfm3":
             ctx = int(_arg(args, "--context"))
             kv = t["kv_default"]
@@ -741,10 +745,17 @@ class OtherEngineTuneTests(TuneBase):
         self.assertIsNone(cfg2)
         self.assertIn("64 GB RAM", lines2[0])
 
-    def test_glimmer_in_progress_no_variant(self):
+    def test_glimmer_full_context_with_drafter_switch_and_video(self):
         cfg, lines = self.run_cfg("glimmer-1.5", HW_4090)
+        self.assertIsNotNone(cfg, lines)
+        args = cfg["args"]
+        self.assertEqual(_arg(args, "--context"), "524288")
+        self.assertEqual(_arg(args, "--dflash-min-p"), "0.1")
+        self.assertTrue(_arg(args, "--abl-proj").endswith("uncensor-switch.abl2"))
+        self.assertEqual(cfg["video_pad"], "<|video|>")
+        self.assertEqual(cfg["vision"]["video_mode"], "native")
+        cfg, _ = self.run_cfg("glimmer-1.5", HW_3060)      # no offload path
         self.assertIsNone(cfg)
-        self.assertIn("no downloadable variant", lines[0])
 
 
 class BonsaiTuneTests(TuneBase):

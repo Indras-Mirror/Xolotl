@@ -1,24 +1,28 @@
 {
- "_comment": "Muse Glimmer 30B on xolotl-glimmer (docs/GLIMMER.md): 512K context with q8 K/V on a 24 GB card, pictures on the CPU encoder. Edit the paths.",
+ "_comment": "Muse Glimmer 1.5 30B on xolotl-glimmer (docs/GLIMMER.md): 512K context with q8 K/V, the DFlash 2 drafter and the uncensor switch on a 24 GB card. R = the folder of huggingface.co/IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored; leave out --abl-proj for the plain model.",
  "arch": "muse-glimmer",
  "exe": "build-xolotl/xolotl-glimmer",
  "args": [
   "--native",
-  "/path/to/Muse-Glimmer-30B-IQ4_NL.gguf",
+  "/path/to/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored/Muse-Glimmer-1.5-30B-XQ-EXL3-4.45.gguf",
   "--context",
   "524288",
   "--ubatch",
-  "512",
+  "1024",
   "--kv-type",
   "q8",
   "--ngram",
   "8",
   "--dflash",
-  "/media/Crucial1TB/models/dflash-Muse-Glimmer-30B-Q4_K_M.gguf"
+  "/path/to/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored/Muse-Glimmer-1.5-DFlash2-drafter-Q3.gguf",
+  "--dflash-min-p",
+  "0.1",
+  "--abl-proj",
+  "/path/to/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored/Muse-Glimmer-1.5-uncensor-switch.abl2"
  ],
  "cwd": ".",
- "tokenizer": "/path/to/muse-glimmer/tokenizer",
- "model_name": "muse-glimmer-30b",
+ "tokenizer": "/path/to/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored/tokenizer",
+ "model_name": "muse-glimmer-1.5-30b",
  "log": "xol-glimmer.log",
  "port": 8133,
  "gpu": 0,
@@ -27,14 +31,20 @@
   "top_p": 0.9,
   "top_k": 20
  },
+ "fit_max_tokens": true,
+ "reasoning_budget_tokens": 32000,
  "bos_token": "<|begin_of_text|>",
  "image_pad": "<|patch|>",
  "vision_start": "<|image_start|>",
+ "video_pad": "<|video|>",
  "vision": {
-  "exe": "build-xolotl/xolotl-glimmer-vision",
-  "mmproj": "/path/to/mmproj-Muse-Glimmer-30B-f16.gguf",
-  "model": "/path/to/Muse-Glimmer-30B-IQ4_NL.gguf",
-  "gpu": false
+  "exe": "build-vision15/bin/strata-vision",
+  "mmproj": "/path/to/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored/mmproj-Muse-Glimmer-1.5-30B-f16.gguf",
+  "model": "/path/to/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored/Muse-Glimmer-1.5-30B-XQ-EXL3-4.45.gguf",
+  "gpu": false,
+  "max_tokens": 4096,
+  "video_mode": "native",
+  "video_max_frames": 600
  },
- "_vision": "pictures on the CPU (~13 s each, 391 rows for 640x480): at 512K the engine + the f16 mmproj on the GPU (4.3 GB) leave no room for a long prefill (measured 13 Nov: 23.8 GB idle, 8K prefill failed). For a smaller --context set vision.gpu true."
+ "_vision": "pictures and video on the CPU. With a second card: \"gpu\": true and \"cuda_device\": its number (4.7 to 5.6 GB). On the engine's own card that only fits with a much smaller --context."
 }

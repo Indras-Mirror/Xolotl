@@ -400,15 +400,17 @@ EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None,
 _EFFORT_QWEN = dict(EFFORT)
 _NUMERIC_EFFORT = False
 _INKLING = False
+_GLIMMER = False
 
 
 def use_family(family: str | None) -> None:
     """Prompt settings for the model family this server runs (module state, like ENV_TO_USER)."""
-    global _NUMERIC_EFFORT, _INKLING
+    global _NUMERIC_EFFORT, _INKLING, _GLIMMER
     EFFORT.clear()
     EFFORT.update(EFFORT_DEEPSEEK if family in ("deepseek41", "hy4") else _EFFORT_QWEN)   # hy4: low / medium / high / max words
     _NUMERIC_EFFORT = family == "deepseek41"
     _INKLING = family in ("inkling2", "inkling2_loop")
+    _GLIMMER = family == "muse-glimmer"
 
 
 def effort_kwargs(value) -> dict:
@@ -875,9 +877,12 @@ def require_messages(messages: list) -> None:
         raise ValueError("messages must be a non-empty list: send at least one message")
 
 
-def _name_inkling_results(calls: list[dict], results: list[dict]) -> None:
-    """Inkling puts the function name in the result header. Resolve it before dropping the call IDs."""
-    if not _INKLING:
+def _name_tool_results(calls: list[dict], results: list[dict]) -> None:
+    """Inkling and Muse Glimmer put the function name in the result header. Resolve it before dropping the call IDs.
+
+    Glimmer 1.5's template refuses a result without a name, so there one that names no call (an unknown or repeated ID, or
+    a call that a compaction removed) takes the name of the call in its place, else "tool"."""
+    if not (_INKLING or _GLIMMER):
         return
     names = {}
     for call in calls:
@@ -885,9 +890,12 @@ def _name_inkling_results(calls: list[dict], results: list[dict]) -> None:
         if isinstance(cid, str) and cid:
             # A repeated ID cannot identify which call the result answers.
             names[cid] = None if cid in names else call["function"].get("name")
-    for result in results:
+    for n, result in enumerate(results):
         cid = result.get("_call_id")
         name = names.get(cid) if isinstance(cid, str) else None
+        if _GLIMMER and not (isinstance(name, str) and name):
+            name = calls[n]["function"].get("name") if len(calls) == len(results) else None
+            name = name if isinstance(name, str) and name else "tool"
         if isinstance(name, str) and name:
             result["name"] = name
 
@@ -908,7 +916,7 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
             j += 1
         prev = messages[i - 1] if i else {}
         turn = (prev.get("tool_calls") or []) if prev.get("role") == "assistant" else []
-        _name_inkling_results(turn, messages[i:j])
+        _name_tool_results(turn, messages[i:j])
         calls = [c.get("_call_id") for c in turn]
         results = [m.get("_call_id") for m in messages[i:j]]
         if len(calls) == len(results) and all(isinstance(cid, str) and cid for cid in calls + results):

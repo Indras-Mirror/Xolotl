@@ -304,5 +304,33 @@ class InklingToolResults(unittest.TestCase):
         self.assertNotIn("name", responses.input_messages({"input": items})[-1])
 
 
+class GlimmerToolResults(unittest.TestCase):
+    """Muse Glimmer 1.5's chat template raises on a tool result without a name, so every result gets one."""
+
+    def setUp(self):
+        frontend.use_family("muse-glimmer")
+        self.addCleanup(frontend.use_family, None)
+
+    def names(self, messages):
+        return [m.get("name") for m in messages if m["role"] == "tool"]
+
+    def test_names_follow_call_ids(self):
+        raw = history()
+        raw[1]["tool_calls"][1]["function"]["name"] = "stat"
+        self.assertEqual(self.names(normalized(raw)), ["read_file", "stat"])
+        raw = anthropic_history()
+        raw[1]["content"][1]["name"] = "stat"
+        self.assertEqual(self.names(anthropic_normalized(raw)), ["read_file", "stat"])
+
+    def test_a_result_without_its_call_still_gets_a_name(self):
+        raw = history()
+        raw[1]["tool_calls"][1]["function"]["name"] = "stat"
+        raw[2].pop("tool_call_id")
+        raw[3]["tool_call_id"] = "unknown"
+        self.assertEqual(self.names(normalized(raw)), ["read_file", "stat"])     # by position
+        orphan = [raw[0], raw[2]]
+        self.assertEqual(self.names(normalized(orphan)), ["tool"])               # its call was compacted away
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -107,7 +107,7 @@ Generated from `xolotl_models/catalog.json` by `python3 -m xolotl_models list --
 | Qwen3.8 Flash-Next Swift-1.5 XQ 45 GB | `qwen3.8-flash-next` | strata | 75.2 GB | 24 GB | ready | 125B MoE (6B active) as two GGUF shards + the pack-qfn45 engine pack: 256K native / 512K YaRN on one 24 GB card with ~50 GiB RAM; the 28.8 GB PLE table streams from NVMe. |
 | Qwen4-35B-A3B XQ | `qwen4` | strata | 36.3-51.2 GB | 24 GB, 12 GB, 24+12 GB | ready | 35B-A3B (qwen4exp) MoE: one 24 GB card at 512K-1M context, or a 12 GB card with the experts in RAM (hybrid: hot experts cached on the GPU; 32 GB RAM fits ~400-500K context), DFlash2 drafting, PLE table read from NVMe, --abl-proj uncensor sidecar. |
 | Qwen4-35B-A3B XQT EXP Rayn | `qwen4-rayn` | strata | 22.5 GB | 24 GB, 12 GB, 24+12 GB | experimental | EXPERIMENTAL research file (not the recommended Qwen4 quant): XQ+XQT TQP3 mix, ~10 GB core on the GPU + ~7 GB experts; runs on 24 GB or streams on 12 GB. |
-| Muse Glimmer 1.5 30B XQ-EXL3 | `glimmer-1.5` | glimmer | - | - | in_progress | Muse Glimmer 1.5 30B dense XQ-EXL3 for xolotl-glimmer: repo is empty (README only, 19 Dec 2026) - nothing to download yet. |
+| Muse Glimmer 1.5 30B XQ-EXL3 | `glimmer-1.5` | glimmer | 15.9 GB | 24 GB, 24+12 GB | ready | Muse Glimmer 1.5 30B dense, 4.45 bits a weight (XQ + EXL3 sidecar folder): agent and tool-use model, 512K context on one 24 GB card, pictures and video, 78-469 tok/s with its DFlash 2 drafter. xolotl-glimmer has no offload path, so there is no 12 GB path. |
 
 ## Launchers and self-tuning
 

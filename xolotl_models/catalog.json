@@ -2275,12 +2275,95 @@
    "id": "glimmer-1.5",
    "name": "Muse Glimmer 1.5 30B XQ-EXL3",
    "repo": "IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored",
-   "license": "TBD (repo empty)",
-   "status": "in_progress",
+   "license": "Apache-2.0",
+   "status": "ready",
    "engine": "glimmer",
-   "about": "Muse Glimmer 1.5 30B dense XQ-EXL3 for xolotl-glimmer: repo is empty (README only, 19 Dec 2026) - nothing to download yet. 16-18 GB files, 24 GB class (or 20 GB+) only: xolotl-glimmer has no offload path, so there is no 12 GB path.",
-   "variants": [],
-   "extras": [],
+   "about": "Muse Glimmer 1.5 30B dense, 4.45 bits a weight (XQ + EXL3 sidecar folder): agent and tool-use model, 512K context on one 24 GB card, pictures and video, 78-469 tok/s with its DFlash 2 drafter. xolotl-glimmer has no offload path, so there is no 12 GB path.",
+   "variants": [
+    {
+     "id": "xq-exl3-4.45",
+     "default": true,
+     "model_file": "Muse-Glimmer-1.5-30B-XQ-EXL3-4.45.gguf",
+     "files": [
+      "Muse-Glimmer-1.5-30B-XQ-EXL3-4.45.gguf",
+      "Muse-Glimmer-1.5-30B-XQ-EXL3-4.45.exl3/dense.exl3",
+      "Muse-Glimmer-1.5-30B-XQ-EXL3-4.45.exl3/dense_exl3.txt",
+      "tokenizer/vocab.json",
+      "tokenizer/merges.txt",
+      "tokenizer/token_type.json",
+      "tokenizer/tokenizer.json",
+      "tokenizer/chat_template.jinja"
+     ],
+     "size_gb": 15.9,
+     "weights_gb": 14.07,
+     "needs": {
+      "vram_gb": 20,
+      "ram_gb": 16,
+      "disk_gb": 23,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "Keep the .exl3/ directory next to the GGUF. llama.cpp cannot load it."
+    }
+   ],
+   "extras": [
+    {
+     "id": "dflash2-drafter",
+     "label": "DFlash 2",
+     "default": true,
+     "about": "The DFlash 2 drafter in mixed 2 and 3 bit (1.34 GB, 1.07 GB of it on the card): 123 tok/s against 41 without drafting (harmonic mean of six prompts, RTX 4090)",
+     "files": [
+      "Muse-Glimmer-1.5-DFlash2-drafter-Q3.gguf"
+     ],
+     "adds": {
+      "args": [
+       "--ngram",
+       "8",
+       "--dflash",
+       "{dir}/Muse-Glimmer-1.5-DFlash2-drafter-Q3.gguf",
+       "--dflash-min-p",
+       "0.1"
+      ]
+     },
+     "needs": {
+      "vram_gb": 1.1
+     }
+    },
+    {
+     "id": "uncensor-switch",
+     "label": "uncensor switch",
+     "default": true,
+     "about": "Runtime ablation with a probe (6 MB): comes on only for a conversation the model would refuse, every other request runs on the plain weights (docs/GLIMMER.md)",
+     "files": [
+      "Muse-Glimmer-1.5-uncensor-switch.abl2"
+     ],
+     "adds": {
+      "args": [
+       "--abl-proj",
+       "{dir}/Muse-Glimmer-1.5-uncensor-switch.abl2"
+      ]
+     }
+    },
+    {
+     "id": "vision-mmproj",
+     "label": "vision",
+     "default": true,
+     "about": "The 1.5 vision tower (3.85 GB), pictures and video on the CPU; the picture helper needs a llama.cpp checkout from 18 Dec 2026 or later",
+     "files": [
+      "mmproj-Muse-Glimmer-1.5-30B-f16.gguf"
+     ],
+     "adds": {
+      "vision": "sidecar",
+      "vision_mmproj": "mmproj-Muse-Glimmer-1.5-30B-f16.gguf"
+     },
+     "needs": {
+      "ram_gb": 5
+     }
+    }
+   ],
    "tuning": {
     "native_ctx": 524288,
     "max_ctx": 524288,
@@ -2291,17 +2374,17 @@
     ],
     "kv_default": "q8",
     "kv_bytes_per_token": {
-     "q8": 6600,
-     "f16": 13200
+     "q8": 7170,
+     "f16": 13480
     },
-    "kv_basis": "xol-glimmer config comment: q8 6.6 KB/token (13 global NoPE layers hold the context K/V + 39 sliding layers at 2560 cells each); f16 2x",
+    "kv_basis": "measured 23 Dec 2026: 3.50 GiB at 524288 tokens with q8 (13 global layers + the 39 sliding rings); f16 = 13 layers x 2 x 2 heads x 128 x 2 bytes + the rings",
     "port": 8133,
     "sampling": {
      "temperature": 0.6,
      "top_p": 0.9,
      "top_k": 20
     },
-    "vram_overhead_gb": 0.8,
+    "vram_overhead_gb": 2.0,
     "per_class": {
      "24": {
       "ctx": 524288,

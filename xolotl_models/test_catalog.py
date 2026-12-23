@@ -82,10 +82,9 @@ class CatalogSchemaTests(unittest.TestCase):
                      "inkling", "inkling-xqt", "qwen4", "qwen3.8-27b", "qwen3.8-flash-next",
                      "lfm3", "ernie", "ernie-xqt", "hy4", "glimmer-1.5"):
             self.assertIn(want, ids)
-        # Glimmer 1.5 is explicitly in progress
         g = catalog.model_by_id("glimmer-1.5", self.cat)
-        self.assertEqual(g["status"], "in_progress")
-        self.assertEqual(g["variants"], [])
+        self.assertEqual(g["status"], "ready")
+        self.assertIn("Muse-Glimmer-1.5-30B-XQ-EXL3-4.45.exl3/dense.exl3", catalog.default_variant(g)["files"])
         # Hy4 is manual (external companion shard)
         self.assertEqual(catalog.model_by_id("hy4", self.cat)["status"], "manual")
 

@@ -834,10 +834,12 @@ def _rule_glimmer(r, t, per, opts):
     args = ["--native", gguf, "--context", str(ctx), "--kv-type", kv] + r["args_extra"]
     env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
     env.update(r["env_extra"])
-    cfg: dict = {"arch": "muse-glimmer", "gpu": main["index"]}
+    cfg: dict = {"arch": "muse-glimmer", "gpu": main["index"], "bos_token": "<|begin_of_text|>"}
     if r["vision"] == "sidecar" and r["vision_mmproj_path"]:
         cfg["vision"] = {"exe": opts.get("vision_exe") or str(Path(r["engine_dir"]) / "xolotl-glimmer-vision"),
-                         "mmproj": r["vision_mmproj_path"], "model": gguf, "gpu": False}
+                         "mmproj": r["vision_mmproj_path"], "model": gguf, "gpu": False,
+                         "max_tokens": 4096, "video_mode": "native", "video_max_frames": 600}
+        cfg.update(image_pad="<|patch|>", vision_start="<|image_start|>", video_pad="<|video|>")
     return {"args": args, "env": env, "extra_config": cfg, "plan": {"ctx": ctx, "kv": kv},
             "lines": lines, "need_vram": need_vram(ctx, kv)}
 
