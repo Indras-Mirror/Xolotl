@@ -106,6 +106,16 @@ class OpenCodeTests(unittest.TestCase):
             data = json.loads(p.read_text())
             self.assertEqual(set(data["provider"]["xolotl"]["models"]), {"Qwen4-35B-A3B-Xolotl", "Other-Model"})
 
+    def test_merge_preserves_commas_in_prompt_strings(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "opencode.json"
+            prompt = 'Match "[0-9]{2,}" and keep the comma in [1, 2, ]'
+            p.write_text('{"agent": {"build": {"prompt": ' + json.dumps(prompt) + ', /* end */ }},\n}\n')
+            cli.write_opencode(p, "Demo", 8164, 8192)
+            data = json.loads(p.read_text())
+            self.assertEqual(data["agent"]["build"]["prompt"], prompt)
+            self.assertIn("Demo", data["provider"]["xolotl"]["models"])
+
     def test_config_path_env(self):
         self.assertEqual(cli.opencode_config_path({"OPENCODE_CONFIG": "/x/y.json"}), Path("/x/y.json"))
         if os.name != "nt":
