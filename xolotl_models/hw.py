@@ -9,13 +9,14 @@ Card numbers are nvidia-smi's (PCI bus order unless the driver orders otherwise)
 All sizes are GiB (1 unit = 2**30 bytes) rounded to 2 decimals; RAM GiB from MemTotal / `MemAvailable` on Linux,
 `GlobalMemoryStatusEx` on Windows.
 
-Hardware classes (v1): a card with >= 20 GiB VRAM is a "24" card, 10-16 GiB is a "12" card (the `--kv-vram` /
-12 GB edition paths).  `classify(hw)` names the machine: "24", "12", "24+12", "24+24", "cpu-only" or "small".
+Tuning classes: "24" = a card of 20 GB and up (24, 32, 48 ...), "12" = a smaller one, "24+12" = a big card with any second card.
+They choose settings; which card runs what is decided by memory and capability in cards.py.
 """
 from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from pathlib import Path
 
 GIB = 1 << 30
 CARD_24_GB = 20.0   # >= this total VRAM => "24" class
-CARD_12_GB = 10.0   # 10 .. <20 total VRAM => "12" class
+CARD_MIN_GB = 4.0   # smaller cards are left alone; up to 20 GB => "12" class
 
 
 # --- small helpers -----------------------------------------------------------------------------------------------------
@@ -112,6 +113,42 @@ def _cuda_driver(gpus: list[dict]) -> str | None:
         if first:
             return first
     return None
+
+
+# --- cards of other makes ----------------------------------------------------------------------------------------------
+
+_VENDORS = {"0x1002": "AMD", "0x8086": "Intel"}
+# the models here run on CUDA engines; other makes have a setup of their own in the same checkout
+OTHER_SETUP = {
+    "AMD": "AMD cards run Qwen3.8-Flash-Next with Xolotl's HIP engine: ./setup.sh --backend hip (docs/AMD_HIP.md)",
+    "Intel": "Intel Arc cards run Qwen3.8-Flash-Next with Xolotl's SYCL engine: ./setup.sh --backend sycl (docs/INTEL.md)",
+    "Apple": "Apple Silicon runs Qwen3.8-Flash-Next with Xolotl's Metal engine: ./setup.sh (docs/MAC.md)",
+}
+
+
+def _other_gpus() -> list[dict]:
+    """AMD, Intel and Apple graphics, as {"vendor", "name"}: only to say what they can run instead."""
+    system = platform.system().lower()
+    out: list[dict] = []
+    if system == "darwin":
+        if platform.machine() == "arm64":
+            out.append({"vendor": "Apple", "name": "Apple Silicon"})
+    elif system == "windows":
+        txt = _run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_VideoController).Name"], timeout=20) or ""
+        for line in (x.strip() for x in txt.splitlines()):
+            vendor = "AMD" if re.search(r"Radeon|AMD", line) else "Intel" if re.search(r"\bArc\b", line) else None
+            if vendor:
+                out.append({"vendor": vendor, "name": line})
+    else:
+        for dev in sorted(Path("/sys/class/drm").glob("card[0-9]*/device")):
+            try:
+                vendor = _VENDORS.get((dev / "vendor").read_text().strip())
+                vram = int((dev / "mem_info_vram_total").read_text()) / GIB if (dev / "mem_info_vram_total").exists() else None
+            except (OSError, ValueError):
+                continue
+            if vendor and dev.parent.name.count("-") == 0:
+                out.append({"vendor": vendor, "name": f"{vendor} graphics" + (f" {vram:.0f} GB" if vram and vram >= 1 else "")})
+    return out
 
 
 # --- RAM ---------------------------------------------------------------------------------------------------------------
@@ -425,20 +462,35 @@ def probe(path: str | os.PathLike | None = None) -> dict:
         "ram_total_gb": ram_total,
         "ram_free_gb": ram_free,
         "gpus": gpus,
+        "other_gpus": [] if gpus else _other_gpus(),
         "cuda_driver": _cuda_driver(gpus),
         "disk": disk_for(path),
+        "drives": drives() if path is None else [],      # no folder given: the installer may pick any of them
     }
 
 
 # --- classification ----------------------------------------------------------------------------------------------------
 
+def compute_cap(card: dict) -> str | None:
+    """The card's CUDA capability ("8.9" = RTX 40 / Ada), from nvidia-smi or, on drivers that do not say, from its name."""
+    cap = card.get("compute_cap")
+    if cap:
+        return str(cap)
+    name = str(card.get("name") or "")
+    for pat, c in ((r"RTX\s*50\d\d|RTX PRO \d{4} Blackwell", "12.0"), (r"RTX\s*40\d\d|Ada\b", "8.9"), (r"RTX\s*30\d\d|RTX\s*A\d{4}", "8.6"),
+                   (r"RTX\s*20\d\d|GTX\s*16\d\d|TITAN RTX", "7.5"), (r"GTX\s*10\d\d|TITAN X", "6.1")):
+        if re.search(pat, name):
+            return c
+    return None
+
+
 def card_class(vram_total_gb: float | None) -> str | None:
-    """'24' for >= 20 GiB, '12' for 10..<20 GiB, None below 10 GiB."""
+    """'24' for >= 20 GiB, '12' for a smaller card, None below 4 GiB."""
     if vram_total_gb is None:
         return None
     if vram_total_gb >= CARD_24_GB:
         return "24"
-    if vram_total_gb >= CARD_12_GB:
+    if vram_total_gb * 1.03 >= CARD_MIN_GB:
         return "12"
     return None
 
@@ -454,28 +506,26 @@ def card_classes(hw: dict) -> list[str]:
 
 
 def class_tokens(hw: dict) -> set[str]:
-    """Every hardware class this machine can serve: {'24'} / {'12'} / {'24', '12', '24+12'} / ..."""
+    """Every tuning class this machine can use: {'24'} / {'12'} / {'24', '12', '24+12'}; two big cards are '24+12' too."""
     classes = card_classes(hw)
     tokens: set[str] = set(classes)
-    if "24" in classes and "12" in classes:
+    if "24" in classes and len(classes) >= 2:
         tokens.add("24+12")
-    if classes.count("24") >= 2:
-        tokens.add("24+24")
     return tokens
 
 
 def classify(hw: dict) -> str:
-    """Name this machine's hardware class: '24', '12', '24+12', '24+24', 'cpu-only' or 'small'."""
-    classes = card_classes(hw)
-    if not classes:
+    """This machine's tuning class: '24', '12', '24+12', 'cpu-only' (no NVIDIA card) or 'small' (under 4 GB)."""
+    tokens = class_tokens(hw)
+    if not tokens:
         return "small" if hw.get("gpus") else "cpu-only"
-    if "24" in classes and "12" in classes:
-        return "24+12"
-    if classes.count("24") >= 2:
-        return "24+24"
-    if "24" in classes:
-        return "24"
-    return "12"
+    return next(c for c in ("24+12", "24", "12") if c in tokens)
+
+
+def describe(hw: dict) -> str:
+    """The cards in plain words: 'NVIDIA GeForce RTX 3060 12 GB + NVIDIA GeForce RTX 4090 24 GB'."""
+    cards = [f"{g.get('name')} {g.get('vram_total_gb'):g} GB" for g in hw.get("gpus") or []]
+    return " + ".join(cards) if cards else ", ".join(g["name"] for g in hw.get("other_gpus") or []) or "no graphics card found"
 
 
 def main() -> int:

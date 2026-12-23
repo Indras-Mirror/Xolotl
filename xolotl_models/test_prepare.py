@@ -66,7 +66,7 @@ class PrepareTests(unittest.TestCase):
 
     def test_catalog_qwen4_steps_point_at_real_tools(self):
         src = Path(__file__).resolve().parent.parent
-        for mid in ("qwen4", "qwen4-rayn"):
+        for mid in ("qwen4",):
             m = catalog.model_by_id(mid, catalog.load())
             for st in prepare.pending(m, catalog.default_variant(m), "/models/x", ["dflash2-drafter"], src_dir=src):
                 tool = next(c for c in st["cmd"] if c.endswith(".py"))

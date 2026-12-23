@@ -3,13 +3,121 @@
  "about": "Xolotl (IndrasMirror) model catalog: one entry per runnable Hugging Face repo, with variants, extras (default on) and tuning hints read by xolotl_models.tune. Sizes are decimal GB from the HF API; weights_gb is GiB. Pins are not stored here: xolotl_models.fetch pins the commit at download time.",
  "models": [
   {
+   "id": "deepseek-ada",
+   "name": "DeepSeek-V4.1-Flash 1214 XQ-EXL3 (Xolotl-Ada)",
+   "repo": "IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored",
+   "license": "MIT + Indras Mirror XQ License v1.2",
+   "status": "ready",
+   "engine": "ada",
+   "about": "552B MoE DeepSeek-V4.1-Flash 1214 as one 155 GB .xolotl file for an RTX 40 main card, alone or with any RTX 30 or 40 card as helper (a 3060, a 3090 ...): 512K context, vision, ~37 tok/s on a 4090 + 3060 with 110 GB RAM. No RTX 40 card: take `deepseek` (GGUF, same quant).",
+   "variants": [
+    {
+     "id": "xq-exl3-1214-xolotl",
+     "default": true,
+     "model_file": "DeepSeek-V4.1-Flash-1214-XQ-EXL3.xolotl",
+     "files": [
+      "DeepSeek-V4.1-Flash-1214-XQ-EXL3.xolotl",
+      "V41-1214-Engram-IQ4NL/engram-L1-iq4nl.gguf",
+      "V41-1214-Engram-IQ4NL/engram-L14-iq4nl.gguf"
+     ],
+     "size_gb": 266.0,
+     "weights_gb": 155.4,
+     "needs": {
+      "vram_gb": 20,
+      "helper_vram_gb": 6,
+      "ram_gb": 90,
+      "disk_gb": 280.0,
+      "nvme": true
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "Main card RTX 40 (Ada); any RTX 30 or 40 card beside it (a 3060, a 3090 ...) helps by holding more experts. Keep V41-1214-Engram-IQ4NL/ beside the .xolotl file. Measured on 4090 + 3060 and 4090 alone, 110 GB usable RAM."
+    }
+   ],
+   "extras": [
+    {
+     "id": "uncensor-switch",
+     "label": "uncensor",
+     "default": true,
+     "about": "Run-time ablation sidecar (1.6 MB); off = the stock model",
+     "files": [
+      "uncensor/ds41-1214.abl2"
+     ],
+     "adds": {
+      "args": [
+       "--ablate",
+       "{dir}/uncensor/ds41-1214.abl2"
+      ]
+     }
+    },
+    {
+     "id": "vision",
+     "label": "vision",
+     "default": true,
+     "about": "Pictures, read inside the engine (nothing to download, no VRAM at rest)",
+     "files": [],
+     "adds": {
+      "args": [
+       "--vision",
+       "dynamic"
+      ]
+     }
+    },
+    {
+     "id": "route-prior",
+     "label": "fast routing",
+     "default": true,
+     "about": "--route-prior 0.7: prefers experts a card already holds, about twice as fast (30 against 15 tok/s on long replies) and a little further from the original (same top token 90.1 % against 92.6 %, compared with DeepSeek's API)",
+     "files": [],
+     "adds": {
+      "args": [
+       "--route-prior",
+       "0.7"
+      ]
+     }
+    }
+   ],
+   "tuning": {
+    "native_ctx": 1048576,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "fp8",
+     "fp16"
+    ],
+    "kv_default": "fp8",
+    "kv_bytes_per_token": {
+     "fp8": 1042,
+     "fp16": 3200
+    },
+    "kv_basis": "src/ada/docs/models/deepseek41.md: about 0.97 GiB at 1M positions with fp8, 3,200 bytes a position with fp16. vram_base_gb and min_free_ram_gb are floors for a start that makes sense, not measured minimums: the engine fills what is free with experts",
+    "port": 8150,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 0.95
+    },
+    "vram_base_gb": 16.0,
+    "min_free_ram_gb": 60,
+    "per_class": {
+     "24": {
+      "ctx": 524288
+     },
+     "24+12": {
+      "ctx": 524288
+     }
+    }
+   }
+  },
+  {
    "id": "deepseek",
    "name": "DeepSeek-V4.1-Flash 1214 XQ-EXL3",
    "repo": "IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored",
    "license": "MIT + Indras Mirror XQ License v1.2",
    "status": "ready",
    "engine": "ds41",
-   "about": "552B MoE DeepSeek-V4.1-Flash 1214 (XQ with an EXL3 expert sidecar, uncensored): 512K context on a 24 GB card + 12 GB expert tier with ~90 GB RAM.",
+   "about": "552B MoE DeepSeek-V4.1-Flash 1214 as a GGUF (XQ with an EXL3 expert sidecar, uncensored) for any 24 GB card: 512K context, + 12 GB expert tier, ~90 GB RAM. With an RTX 40 card take `deepseek-ada`: same quant, faster.",
    "variants": [
     {
      "id": "xq-exl3-1214",
@@ -32,7 +140,7 @@
      "weights_gb": 38.98,
      "needs": {
       "vram_gb": 20,
-      "helper_vram_gb": 10,
+      "helper_vram_gb": 8,
       "ram_gb": 90,
       "disk_gb": 271.0,
       "nvme": true
@@ -48,7 +156,7 @@
        "vram_gb": 10,
        "ram_gb": 48,
        "offload": true,
-       "offload_note": "12 GB class: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
+       "offload_note": "card under 20 GB: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
        "helper_vram_gb": 0
       }
      }
@@ -187,7 +295,7 @@
      "weights_gb": 37.43,
      "needs": {
       "vram_gb": 20,
-      "helper_vram_gb": 10,
+      "helper_vram_gb": 8,
       "ram_gb": 90,
       "disk_gb": 159.0,
       "nvme": true
@@ -203,7 +311,7 @@
        "vram_gb": 10,
        "ram_gb": 48,
        "offload": true,
-       "offload_note": "12 GB class: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
+       "offload_note": "card under 20 GB: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
        "helper_vram_gb": 0
       }
      }
@@ -333,7 +441,7 @@
      "weights_gb": 151.76,
      "needs": {
       "vram_gb": 20,
-      "helper_vram_gb": 10,
+      "helper_vram_gb": 8,
       "ram_gb": 90,
       "disk_gb": 176.0,
       "nvme": true
@@ -349,7 +457,7 @@
        "vram_gb": 10,
        "ram_gb": 48,
        "offload": true,
-       "offload_note": "12 GB class: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
+       "offload_note": "card under 20 GB: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
        "helper_vram_gb": 0
       }
      }
@@ -509,7 +617,7 @@
      "weights_gb": 151.77,
      "needs": {
       "vram_gb": 20,
-      "helper_vram_gb": 10,
+      "helper_vram_gb": 8,
       "ram_gb": 90,
       "disk_gb": 176.0,
       "nvme": true
@@ -525,7 +633,7 @@
        "vram_gb": 10,
        "ram_gb": 48,
        "offload": true,
-       "offload_note": "12 GB class: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
+       "offload_note": "card under 20 GB: experts beyond the RAM arena stream from NVMe (single-digit tok/s; untested on 12 GB)",
        "helper_vram_gb": 0
       }
      }
@@ -653,7 +761,7 @@
      "weights_gb": 93.04,
      "needs": {
       "vram_gb": 20,
-      "helper_vram_gb": 10,
+      "helper_vram_gb": 8,
       "ram_gb": 96,
       "disk_gb": 113.0,
       "nvme": true
@@ -669,7 +777,7 @@
        "vram_gb": 10,
        "ram_gb": 64,
        "offload": true,
-       "offload_note": "12 GB class: most experts come from RAM/NVMe (slow; untested on 12 GB)",
+       "offload_note": "card under 20 GB: most experts come from RAM/NVMe (slow; untested on 12 GB)",
        "helper_vram_gb": 0
       }
      }
@@ -748,7 +856,7 @@
      "weights_gb": 86.53,
      "needs": {
       "vram_gb": 20,
-      "helper_vram_gb": 10,
+      "helper_vram_gb": 8,
       "ram_gb": 96,
       "disk_gb": 106.0,
       "nvme": true
@@ -764,7 +872,7 @@
        "vram_gb": 10,
        "ram_gb": 64,
        "offload": true,
-       "offload_note": "12 GB class: most experts come from RAM/NVMe (slow; untested on 12 GB)",
+       "offload_note": "card under 20 GB: most experts come from RAM/NVMe (slow; untested on 12 GB)",
        "helper_vram_gb": 0
       }
      }
@@ -844,7 +952,7 @@
      "weights_gb": 55.79,
      "needs": {
       "vram_gb": 20,
-      "helper_vram_gb": 10,
+      "helper_vram_gb": 8,
       "ram_gb": 64,
       "disk_gb": 129.0,
       "nvme": true
@@ -860,7 +968,7 @@
        "vram_gb": 10,
        "ram_gb": 64,
        "offload": true,
-       "offload_note": "12 GB class: experts in RAM (slow; untested on 12 GB)",
+       "offload_note": "card under 20 GB: experts in RAM (slow; untested on 12 GB)",
        "helper_vram_gb": 0
       }
      }
@@ -949,7 +1057,12 @@
        "vram_gb": 10,
        "ram_gb": 16,
        "offload": true,
-       "offload_note": "12 GB class: experts split hot in VRAM / rest in pinned RAM (budget mode when weights exceed free VRAM; untested on 12 GB)"
+       "offload_note": "card under 20 GB: experts split hot in VRAM / rest in pinned RAM (budget mode when weights exceed free VRAM; untested on 12 GB)",
+       "small_card": {
+        "vram_gb": 7,
+        "ram_gb": 20,
+        "offload_note": "8 GB card: most experts in pinned RAM (slower; not tested under 12 GB)"
+       }
       }
      }
     }
@@ -1080,7 +1193,12 @@
       "vram_gb": 10,
       "ram_gb": 8,
       "disk_gb": 15,
-      "nvme": false
+      "nvme": false,
+      "small_card": {
+       "vram_gb": 7,
+       "ram_gb": 16,
+       "offload_note": "8 GB card: part of the experts in pinned RAM (slower; not tested under 12 GB)"
+      }
      },
      "classes": [
       "24",
@@ -1625,7 +1743,12 @@
        "vram_gb": 10,
        "ram_gb": 56,
        "offload": true,
-       "offload_note": "12 GB class: hybrid - dense layers on the GPU, experts in RAM with the hot ones cached in VRAM (PCIe-bound decode)"
+       "offload_note": "card under 20 GB: hybrid - dense layers on the GPU, experts in RAM with the hot ones cached in VRAM (PCIe-bound decode)",
+       "small_card": {
+        "vram_gb": 7,
+        "ram_gb": 56,
+        "offload_note": "8 GB card: experts in RAM, few of them cached on the card (slower; not tested under 12 GB)"
+       }
       }
      }
     }
@@ -1724,7 +1847,12 @@
       "vram_gb": 10,
       "ram_gb": 30,
       "disk_gb": 37.0,
-      "nvme": true
+      "nvme": true,
+      "small_card": {
+       "vram_gb": 7,
+       "ram_gb": 32,
+       "offload_note": "8 GB card: experts in RAM, few of them cached on the card (slower; not tested under 12 GB)"
+      }
      },
      "classes": [
       "24",
@@ -1750,7 +1878,12 @@
       "vram_gb": 10,
       "ram_gb": 30,
       "disk_gb": 52.0,
-      "nvme": true
+      "nvme": true,
+      "small_card": {
+       "vram_gb": 7,
+       "ram_gb": 32,
+       "offload_note": "8 GB card: experts in RAM, few of them cached on the card (slower; not tested under 12 GB)"
+      }
      },
      "classes": [
       "24",
@@ -1957,181 +2090,6 @@
    ]
   },
   {
-   "id": "qwen4-rayn",
-   "name": "Qwen4-35B-A3B XQT EXP Rayn",
-   "repo": "IndrasMirror/Qwen4-35B-A3B-XQT-EXP-TrellisMix-1.6bit",
-   "license": "Apache-2.0",
-   "status": "experimental",
-   "engine": "strata",
-   "about": "EXPERIMENTAL research file (not the recommended Qwen4 quant): XQ+XQT TQP3 mix, ~10 GB core on the GPU + ~7 GB experts; runs on 24 GB or streams on 12 GB.",
-   "variants": [
-    {
-     "id": "xqt-rayn",
-     "default": true,
-     "model_file": "Qwen4-35B-A3B-XQT-Rayn-10GB.gguf",
-     "files": [
-      "Qwen4-35B-A3B-XQT-Rayn-10GB.gguf"
-     ],
-     "size_gb": 22.5,
-     "weights_gb": 10.3,
-     "needs": {
-      "vram_gb": 10,
-      "ram_gb": 24,
-      "disk_gb": 28,
-      "nvme": true
-     },
-     "classes": [
-      "24",
-      "12",
-      "24+12"
-     ],
-     "notes": "Experimental: take the 24/29 GB XQ files for normal use. Heal LoRA (Qwen4-35B-A3B-XQT-Rayn-heal-r16.lst) fits only this file. On a 12 GB card K/V past 32K streams from pinned RAM (~5 GiB at 512K)."
-    }
-   ],
-   "extras": [
-    {
-     "id": "heal-lora",
-     "label": "heal LoRA",
-     "default": true,
-     "about": "Heal LoRA stack (82 MB) that fits only the Rayn file, via XOLOTL_LORA_STACK",
-     "files": [
-      "Qwen4-35B-A3B-XQT-Rayn-heal-r16.lst"
-     ],
-     "adds": {
-      "env": {
-       "XOLOTL_LORA_STACK": "{dir}/Qwen4-35B-A3B-XQT-Rayn-heal-r16.lst"
-      }
-     }
-    },
-    {
-     "id": "dflash2-drafter",
-     "label": "DFlash2 drafter",
-     "default": true,
-     "about": "RadixArk's DFlash2 drafter for Qwen4 (Apache-2.0, ~0.8 GB download) packed once into the small drafter (~212 MB: Q4 matrices + draft-vocab codebooks; exact verify, up to 8 drafted tokens). Measured: RTX 3060 12 GB decode 48.9 -> 81.3 tok/s, RTX 4090 ~213 -> 228-259 tok/s. The MTP layer stays loaded only as the fallback.",
-     "downloads": [
-      {
-       "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
-       "subdir": "dflash2",
-       "files": [
-        "model.safetensors",
-        "config.json",
-        "LICENSE"
-       ]
-      },
-      {
-       "repo": "IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored",
-       "subdir": "dflash2",
-       "files": [
-        "mtp-rt/draft_vocab.bin"
-       ]
-      }
-     ],
-     "prepare": [
-      {
-       "id": "dflash2-pack",
-       "why": "pack the DFlash2 drafter (small form, ~1 min)",
-       "creates": "{dir}/dflash2/qwen4-dflash2-small.pack",
-       "cmd": [
-        "{python}",
-        "{src}/tools/dflash2_pack.py",
-        "{dir}/dflash2/model.safetensors",
-        "{dir}/dflash2/config.json",
-        "{dir}/dflash2/qwen4-dflash2-small.pack",
-        "--q4",
-        "--draft-vocab",
-        "{dir}/dflash2/mtp-rt/draft_vocab.bin"
-       ]
-      }
-     ],
-     "adds": {
-      "args": [
-       "--draft",
-       "dflash2",
-       "--draft-model",
-       "{dir}/dflash2/qwen4-dflash2-small.pack",
-       "--draft-q4",
-       "head",
-       "--draft-tap",
-       "block-input",
-       "--draft-conf",
-       "0.35"
-      ],
-      "env": {
-       "XOLOTL_DF2_RING": "2064"
-      }
-     },
-     "needs": {
-      "vram_gb": 0.35
-     }
-    }
-   ],
-   "tuning": {
-    "strata_layout": "qwen4",
-    "native_ctx": 524288,
-    "max_ctx": 524288,
-    "ctx_step": 1,
-    "kv_options": [
-     "int8",
-     "k8v4",
-     "q4_0"
-    ],
-    "kv_default": "int8",
-    "kv_bytes_per_token": {
-     "int8": 10500,
-     "k8v4": 8200,
-     "q4_0": 6500
-    },
-    "kv_basis": "docs/QWEN4.md: int8 K/V ~11 GB at 1M tokens for the qwen4exp geometry -> ~10.5 KB/token; k8v4/q4_0 scaled 0.78/0.62",
-    "port": 8166,
-    "sampling": {
-     "temperature": 1.0,
-     "top_p": 0.95,
-     "top_k": 20
-    },
-    "fit_max_tokens": true,
-    "reasoning_budget_tokens": 32000,
-    "ram_base_gb": 8.0,
-    "vram_overhead_gb": 0.7,
-    "conversation_cache_mib": 4096,
-    "per_class": {
-     "24": {
-      "ctx": 524288,
-      "kv": "int8",
-      "kv_resident": 32768
-     },
-     "12": {
-      "ctx": 524288,
-      "kv": "int8",
-      "kv_resident": 32768
-     },
-     "24+12": {
-      "ctx": 524288,
-      "kv": "int8",
-      "kv_resident": 32768
-     }
-    },
-    "tokenizer": "pack/tokenizer",
-    "spec": 8
-   },
-   "prepare": [
-    {
-     "id": "pack",
-     "why": "build the engine pack + tokenizer from the GGUF (one time, ~1-3 min)",
-     "creates": "{dir}/pack/tokenizer/chat_template.jinja",
-     "cmd": [
-      "{python}",
-      "{src}/tools/iq_pack.py",
-      "--gguf",
-      "{dir}/{model_file}",
-      "--out",
-      "{dir}/pack",
-      "--compat-bf16"
-     ]
-    }
-   ],
-   "hidden": true
-  },
-  {
    "id": "bonsai-2.5-27b",
    "name": "Ternary Bonsai 2.5 27B",
    "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
@@ -2150,7 +2108,7 @@
      "size_gb": 7.9,
      "weights_gb": 7.4,
      "needs": {
-      "vram_gb": 10,
+      "vram_gb": 9,
       "ram_gb": 16,
       "disk_gb": 10,
       "nvme": false
@@ -2297,7 +2255,7 @@
      "size_gb": 15.9,
      "weights_gb": 14.07,
      "needs": {
-      "vram_gb": 20,
+      "vram_gb": 18,
       "ram_gb": 16,
       "disk_gb": 23,
       "nvme": false
@@ -2392,6 +2350,107 @@
      }
     },
     "tokenizer": "tokenizer"
+   }
+  },
+  {
+   "id": "nemochonk",
+   "name": "NemoChonk Nano 95B-A7B XQ-EXL3 (Mistral 5 Nano)",
+   "repo": "IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored",
+   "license": "Mistral 5 Ecosystem Open-Weight License",
+   "status": "ready",
+   "engine": "ada",
+   "about": "Mistral 5 Nano, 95B MoE (7B active) at 3.0 bits a weight in one 44.6 GB file: 512K context, vision, MTP drafts, 130-152 tok/s on a 4090 + 3060, 76-106 tok/s on a 4090 alone. RTX 40 main card, any RTX 30 or 40 as helper, 64 GB RAM.",
+   "variants": [
+    {
+     "id": "xq-exl3-3.0",
+     "default": true,
+     "model_file": "NemoChonk-Nano-95B-A7B-XQ-EXL3-3bpw.xolotl",
+     "files": [
+      "NemoChonk-Nano-95B-A7B-XQ-EXL3-3bpw.xolotl"
+     ],
+     "size_gb": 44.6,
+     "weights_gb": 44.6,
+     "needs": {
+      "vram_gb": 20,
+      "helper_vram_gb": 6,
+      "ram_gb": 56,
+      "disk_gb": 47.0,
+      "nvme": false
+     },
+     "classes": [
+      "24",
+      "24+12"
+     ],
+     "notes": "Main card RTX 40 (Ada); any RTX 30 or 40 card beside it (a 3060, a 3090 ...) helps by holding more experts. Tokenizer, drafter and vision are in the file. A quant of a preview checkpoint; read the licence before commercial use.",
+     "needs_by_class": {
+      "12": {
+       "vram_gb": 15,
+       "offload": true,
+       "offload_note": "16 GB card: about 128K of context and more experts in RAM (not tested)"
+      }
+     }
+    }
+   ],
+   "extras": [
+    {
+     "id": "uncensor-switch",
+     "label": "uncensor",
+     "default": true,
+     "about": "Run-time ablation sidecar (1 MB); off = the stock model",
+     "files": [
+      "abl/n-6-36.abl2"
+     ],
+     "adds": {
+      "args": [
+       "--ablate",
+       "{dir}/abl/n-6-36.abl2"
+      ]
+     }
+    },
+    {
+     "id": "vision",
+     "label": "vision",
+     "default": true,
+     "about": "Pictures, read inside the engine (nothing to download, no VRAM at rest)",
+     "files": [],
+     "adds": {
+      "args": [
+       "--vision",
+       "dynamic"
+      ]
+     }
+    }
+   ],
+   "tuning": {
+    "native_ctx": 1048576,
+    "max_ctx": 524288,
+    "ctx_step": 256,
+    "kv_options": [
+     "int8",
+     "fp8"
+    ],
+    "kv_default": "int8",
+    "kv_bytes_per_token": {
+     "int8": 6800,
+     "fp8": 6800
+    },
+    "kv_basis": "src/ada/docs/models/mistral5.md: 106 MiB at 16,384 positions, 6.4 GiB at 1M, the same bytes for int8 and fp8. vram_base_gb and min_free_ram_gb are floors for a start that makes sense, not measured minimums: the engine fills what is free with experts",
+    "port": 8160,
+    "sampling": {
+     "temperature": 1.0,
+     "top_p": 1.0,
+     "min_p": 0.005
+    },
+    "vram_base_gb": 14.0,
+    "min_free_ram_gb": 40,
+    "per_class": {
+     "24": {
+      "ctx": 524288
+     },
+     "24+12": {
+      "ctx": 524288
+     }
+    }
    }
   }
  ],

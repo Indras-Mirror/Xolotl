@@ -24,6 +24,7 @@ Engine ids and what each builds:
     lfm3    xolotl-lfm3 + helpers                      LFM3-Omni (docs/LFM3.md)
     hy4     xolotl-hy4                                 Hy4-flash (src/hy4f/README.md)
     ernie   ernie_generate                             ERNIE-5.5-Flash preview (docs/ERNIE.md)
+    ada     xolotl-ada                                 Mistral 5 Nano and DeepSeek V4.1 packs, RTX 40 (or 50, untested) main card (src/ada/README.md)
 
 Honest support matrix (engine: Linux / Windows):
 
@@ -35,6 +36,7 @@ Honest support matrix (engine: Linux / Windows):
     lfm3     built+tested / builds untested (helpers have build-helpers-win.bat)
     hy4      unsupported  / unsupported
     ernie    built+tested / builds untested
+    ada      built+tested / builds untested
 
   built+tested     the README / AGENTS.md build (build-xolotl/) and the engine's docs show it built and run; the
                    installer gate rebuilt inkling from a scratch directory and ran its `--help`.
@@ -55,6 +57,9 @@ engines are CUDA-only builds (STRATA_ENABLE_CUDA=ON + STRATA_GGML_CUDA=ON).
 Defaults: source = this repository; build dir = ${XDG_DATA_HOME:-~/.local/share}/xolotl/engines/<id>/build on Linux,
 %LOCALAPPDATA%\\Xolotl\\engines\\<id>\\build on Windows.  Re-running build() is incremental (CMake + Ninja reuse the
 configured build dir); the log is <build-dir>/build.log.
+
+xolotl-ada is a CMake project of its own (src/ada): it needs CUDA 13.0+ and GCC 13+, no llama.cpp, and puts its binary in
+src/ada/bin beside the server it runs (src/ada/serve, with a Python environment the build makes in src/ada/.venv).
 """
 from __future__ import annotations
 
@@ -71,8 +76,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import cards
+
 CMAKE_MIN = (3, 24)
 CUDA_MIN = (12, 0)
+ARCH_MIN = 75              # RTX 20: the oldest CMakeLists.txt builds for without its experimental switch
 CUDA_MIN_SM120 = (13, 0)   # RTX 50 (sm_120): mirrors setup.py's need_cuda rule
 
 
@@ -104,6 +112,9 @@ class Engine:
     windows_status: str
     helper_kind: str = ""             # "", "lfm3" or "glimmer" (helper build script)
     arch_override_option: str = ""    # a per-target CUDA arch cache variable, e.g. HY4F_CUDA_ARCHITECTURES
+    source_subdir: str = ""           # a CMake project of its own in this folder of the checkout (xolotl-ada: src/ada)
+    cuda_min: tuple[int, int] | None = None   # newer than CUDA_MIN
+    gcc_min: int = 0                  # oldest g++ major version (0 = any with C++20)
 
 
 _ENGINE_LIST = (
@@ -167,6 +178,15 @@ _ENGINE_LIST = (
         options=(),
         extra_runtime=("the model GGUF (joined from parts)", "tokenizer pack (tools/strata_tokenizer.py)"),
         linux_status="built+tested", windows_status="builds untested",
+    ),
+    Engine(
+        id="ada", targets=("all",), binaries=("xolotl-ada",), helpers=(),
+        options=("-DPEER_AMPERE=ON",),      # RTX 30 cards can help; the main card's architecture is chosen in plan_build
+        extra_runtime=("the .xolotl pack (tokenizer, drafter and vision are inside it)",
+                       "src/ada/serve and src/ada/.venv of the checkout it was built from",
+                       "DeepSeek V4.1: the Engram tables folder beside the pack"),
+        linux_status="built+tested", windows_status="builds untested", source_subdir="src/ada",
+        cuda_min=(13, 0), gcc_min=13,
     ),
 )
 
@@ -361,8 +381,10 @@ def _detect_gpus() -> list[dict]:
 
 
 def detect_archs() -> list[int]:
-    """CUDA architecture numbers (86, 89, 120 ...) of the NVIDIA cards on this PC; empty when none are found."""
-    return sorted({g["arch"] for g in _detect_gpus()})
+    """CUDA architecture numbers (86, 89, 120 ...) of the NVIDIA cards on this PC; empty when none are found.  An old card
+    beside a newer one (a GTX 1050 for the screens) is left out: the build would stop at it."""
+    archs = sorted({g["arch"] for g in _detect_gpus()})
+    return [a for a in archs if a >= ARCH_MIN] or archs
 
 
 # --- requirements + install hints -------------------------------------------
@@ -511,12 +533,13 @@ def _missing(name: str, why: str, os_name: str) -> dict:
     return {"name": name, "why": why, "hint": _format_hints(hints, os_name), "hints": hints}
 
 
-def check_toolchain(os_name: str | None = None, env: dict | None = None) -> dict:
+def check_toolchain(os_name: str | None = None, env: dict | None = None, engine_id: str | None = None) -> dict:
     """Probe the build tools: cmake, ninja, nvcc (version), compiler (gcc/clang++ or MSVC via vswhere/vcvars), git,
     the NVIDIA cards' CUDA archs.  Returns {cmake, ninja, nvcc, compiler, git, gpus, archs, ok, missing, warnings};
     every `missing` entry carries install hints for the OS (per distro on Linux, winget ids on Windows)."""
     os_name = _norm_os(os_name)
     env = os.environ if env is None else env
+    e = _get(engine_id) if engine_id else None      # an engine with its own minimum versions (xolotl-ada)
     missing: list[dict] = []
     warnings: list[str] = []
 
@@ -553,9 +576,14 @@ def check_toolchain(os_name: str | None = None, env: dict | None = None) -> dict
     nvcc_path, nvcc_v = _find_nvcc(os_name, env)
     nvcc_ver = f"{nvcc_v[0]}.{nvcc_v[1]}" if nvcc_v else None
     need = CUDA_MIN_SM120 if any(a >= 120 for a in archs) else CUDA_MIN
+    engine_need = e is not None and e.cuda_min is not None and e.cuda_min > need
+    if engine_need:
+        need = e.cuda_min
     nvcc_ok = bool(nvcc_path and nvcc_v and nvcc_v >= need)
     if not nvcc_ok:
-        if nvcc_path and nvcc_v:
+        if nvcc_path and nvcc_v and engine_need:
+            why = f"CUDA {nvcc_ver} is older than {need[0]}.{need[1]}, which {e.binaries[0]} needs"
+        elif nvcc_path and nvcc_v:
             why = (f"CUDA {nvcc_ver} cannot build for RTX 50 (sm_120), which needs CUDA "
                    f"{need[0]}.{need[1]}+" if need == CUDA_MIN_SM120
                    else f"CUDA {nvcc_ver} is older than {need[0]}.{need[1]}")
@@ -602,6 +630,9 @@ def check_toolchain(os_name: str | None = None, env: dict | None = None) -> dict
         compiler = {"ok": comp_ok, "name": comp_name, "path": comp_path, "version": comp_ver}
         if not comp_ok:
             missing.append(_missing("compiler", "no C++ compiler (g++ / clang++) on PATH", os_name))
+        elif e is not None and e.gcc_min and comp_name == "g++" and comp_ver and _ver_tuple(comp_ver)[0] < e.gcc_min:
+            comp_ok = compiler["ok"] = False
+            missing.append(_missing("compiler", f"g++ {comp_ver} is older than {e.gcc_min}, which {e.binaries[0]} needs", os_name))
 
     # git
     git_path = _which("git")
@@ -696,6 +727,14 @@ def plan_build(engine_id: str, archs=None, src_dir=None, build_dir=None, *, os_n
     arch_str = _cuda_arch_string(archs)
     steps: list[list[str]] = []
 
+    if e.source_subdir:      # a project of its own: no llama.cpp, built for one kind of main card
+        arch = cards.main_arch(engine_id, _arch_list(archs))
+        steps.append(["cmake", "-G", "Ninja", "-S", str(src / e.source_subdir), "-B", str(bdir),
+                      "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_CUDA_ARCHITECTURES={arch}", *e.options,
+                      *(["-DPEER_ADA=ON"] if arch != "89" else [])])
+        steps.append(["cmake", "--build", str(bdir), "-j", str(int(jobs))])
+        return steps
+
     ggml_arg: str | None
     if llama_dir is not None:
         ggml_arg = str(Path(llama_dir))
@@ -764,8 +803,10 @@ def _exec_step(cmd: list[str], cwd: Path, log, progress, os_name: str = "linux",
     return proc.wait()
 
 
-def _binary_path(e: Engine, build_dir: Path, os_name: str) -> Path:
+def _binary_path(e: Engine, build_dir: Path, os_name: str, src_dir: Path | None = None) -> Path:
     suffix = ".exe" if os_name == "windows" else ""
+    if e.source_subdir:      # ships into <project>/bin, beside the server it starts
+        return Path(src_dir or default_src_dir()) / e.source_subdir / "bin" / (e.binaries[0] + suffix)
     return Path(build_dir) / (e.binaries[0] + suffix)
 
 
@@ -806,7 +847,7 @@ def build(engine_id: str, archs=None, src_dir=None, build_dir=None, *, os_name: 
             if rc != 0:
                 raise BuildError(f"step {i}/{len(steps)} failed (exit {rc}): {_fmt(cmd, os_name)} - see {log_file}")
 
-    binary = _binary_path(e, bdir, os_name)
+    binary = _binary_path(e, bdir, os_name, src)
     if not binary.is_file():
         raise BuildError(f"the build finished but {binary} is missing - see {log_file}")
     return binary
@@ -833,6 +874,8 @@ def locate(engine_id: str, dirs=None, *, os_name: str | None = None) -> Path | N
         src = default_src_dir()
         candidates += [default_build_dir(engine_id, os_name), src / "build-xolotl", src / "build-win",
                        src / "build", src / "engine", Path.cwd() / "build-xolotl"]
+        if e.source_subdir:
+            candidates.insert(0, src / e.source_subdir / "bin")
     else:
         if isinstance(dirs, (str, os.PathLike)):
             dirs = [dirs]
@@ -841,6 +884,8 @@ def locate(engine_id: str, dirs=None, *, os_name: str | None = None) -> Path | N
                 continue
             p = Path(d)
             candidates += [p, p / "build-xolotl", p / "build-win"]
+            if e.source_subdir:
+                candidates.append(p / e.source_subdir / "bin")
     for d in candidates:
         for n in names:
             p = d / n
@@ -899,6 +944,7 @@ def main(argv: list[str] | None = None) -> int:
     pc = sub.add_parser("check", help="probe the build toolchain")
     pc.add_argument("--os", dest="os_name", choices=("linux", "windows"), default=None)
     pc.add_argument("--json", action="store_true", dest="json_out")
+    pc.add_argument("--engine", choices=ENGINE_ORDER, default=None, help="check this engine's own minimum versions")
 
     def common_build_args(p: argparse.ArgumentParser) -> None:
         p.add_argument("engine", help=f"engine id: {', '.join(ENGINE_ORDER)}")
@@ -929,7 +975,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.cmd == "check":
-            res = check_toolchain(args.os_name)
+            res = check_toolchain(args.os_name, engine_id=args.engine)
             if args.json_out:
                 print(json.dumps(res, indent=2))
             else:

@@ -40,7 +40,7 @@ irm https://raw.githubusercontent.com/Indras-Mirror/Xolotl/main/install.ps1 | ie
 
 It sets up the `xolotl` command, walks you through picking a model for your PC, downloads it from Hugging Face, builds
 its engine and writes an `xol-<model>` launcher that re-tunes itself to your hardware on every start. Models, hardware
-classes, launchers, extras and uninstall: [docs/XOLOTL_INSTALL.md](docs/XOLOTL_INSTALL.md).
+needs, launchers, extras and uninstall: [docs/XOLOTL_INSTALL.md](docs/XOLOTL_INSTALL.md).
 
 ## Latest
 
@@ -152,23 +152,20 @@ served. Decode is the generation speed during those tasks.
 | **[DeepSeek-V4.1-Flash-1214 XQ-EXL3 126 GiB](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored)** (ours, uncensored via `--lora`; 4090 + 3060) | 552B MoE | **4.50** | 41.9 | 91-95 | 512K | 4.50 |
 | **DeepSeek-V4.1 V4, [fast mode](#fast-mode-deepseek-v41)**                                                        | 552B MoE  |     4.99     |      41.1      |     258-439     |   512K  |     -     |
 | **[Muse Glimmer 1.5 30B XQ-EXL3 15.9 GB](https://huggingface.co/IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored)** (ours, uncensored by a per-prompt switch, DFlash 2, [notes](docs/GLIMMER.md)) | 30B dense | **4.50** | 142 | 2,480 | 512K | - |
+| **[NemoChonk Nano 95B-A7B XQ-EXL3 44.6 GB](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored)** (Mistral 5 Nano; ours, uncensored, [Xolotl-Ada](src/ada/README.md); 4090 + 3060) | 95B MoE, 7B active | 6 of 7\* | 130-150 | 4,800-6,200 | 512K | - |
 | **[Ternary Bonsai 2.5 27B](docs/bonsai/README.md)** (PrismML Q2_0 + AtomicChat uncensor LoRA x1.25) | 27B dense | 4.50 | 107 | 2,050 | 262K | - |
 | **[Qwen3.8-Flash-Next XQ 45 GB](https://huggingface.co/IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored)** | 125B MoE  |     4.49     |      157       |   3,800-4,070   |   200K  |    3.90   |
 | **Ember-4-35B-A3B EXL3 16.6 GB** (Kryzern's encode, read natively with `--exl3`, Sparkle + Unbound + `--abl-proj`, [notes](docs/QWEN4.md#11-dec-2026-exl3-models-run-on-xolotl-ember-4-35b-a3b)) | 35B MoE, 3B active | 4.91\*\* | ~250 | 4,770 | 128K | - |
 | **[Qwen4-35B-A3B XQ 29 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) + [Sparkle-2.1](#opt-in-extras)** (ours, layers 0-11 at Q8, no Loop add-on, [notes](docs/QWEN4.md#10-dec-2026-the-29-gb-file-and-sparkle-21)) | 35B MoE, 3B active | 4.44 | 247 | 4,765 | 1M | - |
 | **[Inkling-2-Mini XQ Unbound 13.9 GB](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQ-Uncensored)** (ours, uncensored, [engine](docs/INKLING.md)) | 26B looped MoE, 3B active | 4.42 | 116.5 | 3,500-4,190 | 512K | - |
-| **[Qwen4-35B-A3B XQT EXP TrellisMix 1.6-bit ("Rayn", ~10 GB core)](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQT-EXP-TrellisMix-1.6bit) + heal LoRA** (ours, experimental: how far an 83 MB heal LoRA repairs a heavily quantised file, [notes](docs/QWEN4.md#11-dec-2026-sparkle--unbound-and-the-heal-lora)) | 35B MoE, 3B active | 3.82* | 346 | - | 128K | - |
 | **GLM-5.3-Flash**                                                                                                 | 320B MoE  |   to come    |     28.5-29    |     312-450     |   512K  |    5.87   |
 
 <sub>One greedy Gauntlet run per model (temperature 0, so a rerun repeats the same tokens). Score = each task's
 progress summed (1 per solve, partial credit from the hidden tests). API score = the model's own full-precision API
 through OpenRouter, same tasks and turns (8 Nov). ERNIE runs on two cards (4090 + 3060 expert tier; one 4090 decodes
 ~15 tok/s). Qwen4 rows: prefill of a fresh 32K prompt (inside the agent tasks, where each turn adds a few
-hundred tokens to a cached context, both Qwen4 files run ~1,000-1,350 tok/s). Qwen4-Max's API scores 5.50/6 on the same tasks, the bar a local Qwen 4 quant will be read against. \*Rayn row: the published heal LoRA (rank 16, ~6M tokens), mean of 2 sampled runs (3.43 / 4.21), not a greedy run; the same file without the heal scores 1.00 greedy at 846K tokens. Decode = Rayn + a rank-16 heal, greedy. \*\*Ember row: mean of 6 sampled runs (4.80 / 5.21 / 6.00 / 4.76 / 3.89 / 4.79), the 29 GB file with the same add-on and sampling 5.48 over 6. Per-model
+hundred tokens to a cached context, both Qwen4 files run ~1,000-1,350 tok/s). Qwen4-Max's API scores 5.50/6 on the same tasks, the bar a local Qwen 4 quant will be read against. \*NemoChonk row: another task set, the 7-task Gauntlet core set (DeepSeek-V4.1's own API solved 5 of the same 7), so it does not compare with the scores out of 6; its speeds are from the [engine's own table](src/ada/README.md#speed-nano). \*\*Ember row: mean of 6 sampled runs (4.80 / 5.21 / 6.00 / 4.76 / 3.89 / 4.79), the 29 GB file with the same add-on and sampling 5.48 over 6. Per-model
 notes, dates, token counts and the Q8_0 references: [docs/xolotl/BENCHMARKS.md](docs/xolotl/BENCHMARKS.md#gauntlet-v3-small-notes-the-readme-table).</sub>
-
-**Mistral 5 Nano** (4090 + 3060, 130-150 tok/s) is not in the table yet: it ran another task set, the 7-task Gauntlet core set, and solved 6 of 7. DeepSeek-V4.1's own API
-solved 5 of the same 7.
 
 **Smaller cards.** The engine fits the work to the card, and what doesn't fit lives in RAM and on the SSD, so RAM
 matters as much as VRAM. Community runs on 12 GB cards: DeepSeek-V4.1 at 8-10 tok/s (RTX 3060, 46 GB RAM),
@@ -192,10 +189,10 @@ ninja -C build-xolotl      # strata + its xolotl name, xolotl-dense, glm_generat
 Get a model:
 
 - **DeepSeek-V4.1-Flash-1214:** the **[XQ-EXL3 build](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored)** of the December checkpoint. With an RTX 40
-  card (Ada) take the one-file `.xolotl` pack + the Engram tables and run them on [Xolotl-Ada](src/ada/README.md). With any other main card, for example an RTX 30 (Ampere),
-  take the GGUF in `DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/` (same quant, slower) and run it on `ds41_generate`.
-- **Mistral 5 Nano:** the **[XQ-EXL3 3.0 bpw pack](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored)** (44.6 GB, RTX 40 card, a second card
-  helps). Build and serve: [src/ada](src/ada/README.md#build).
+  as the main card take the one-file `.xolotl` pack + the Engram tables and run them on [Xolotl-Ada](src/ada/README.md): on that card alone, or with any RTX 30 or 40 card
+  as a helper (3060, 3090 ...). Without an RTX 40 in the PC take the GGUF in `DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/` (same quant, slower) and run it on `ds41_generate`.
+- **Mistral 5 Nano:** the **[XQ-EXL3 3.0 bpw pack](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored)** (44.6 GB, RTX 40 as the main card, any
+  RTX 30 or 40 card can help). Build and serve: [src/ada](src/ada/README.md#build).
 - **DeepSeek-V4.1-Flash:** the **[1017 builds](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)**
   of the October checkpoint (V4 recommended, with `v4/rank-1017-v4.bin`), or the earlier
   [GSQ build](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-GSQ-Uncensored) (152 GiB, mixed ternary /

@@ -2,6 +2,17 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 24 Dec 2026: the installer knows the new models and any card
+
+- `xolotl setup` offers DeepSeek 1214 and Mistral 5 Nano (NemoChonk) on Xolotl-Ada: it checks for CUDA 13 and GCC 13 first, builds `src/ada` and starts its own server.
+- Cards are placed by memory and CUDA capability instead of "24 GB" and "12 GB" classes: a 4090 + 3090 now uses the second card (it did not before), 8, 16, 32 and 48 GB
+  cards get their own answer, any RTX 30 or 40 card can help an RTX 40 in Xolotl-Ada, and an old card for the screens no longer stops the build. Cards nobody has
+  run an engine on are marked "not tested".
+- New releases on our Hugging Face account show up by themselves once the repo holds a `xolotl.json`: [docs/XOLOTL_INSTALL.md](../XOLOTL_INSTALL.md#new-models-without-an-update).
+- `xolotl list` judges disk space by the fastest drive with room, as setup does, not by the folder it is started in.
+- Xolotl-Ada on Windows loads packs whose Engram tables are two files, which DeepSeek 1214 has: #235, reported and fixed by kelheor.
+- The Qwen4 "Rayn" test file is gone from the list and the README.
+
 ## 23 Dec 2026: faster EXL3 kernels, DFlash 2 and a per-prompt ablation switch for Glimmer
 
 - The EXL3 matrix kernels decode with fixed shifts and read two tile columns against one set of inputs, one launch takes up to 16 rows (8 before).

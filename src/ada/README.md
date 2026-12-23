@@ -1,7 +1,7 @@
 # Xolotl-Ada: one engine for Mistral 5 Nano and DeepSeek V4.1 on RTX 40 cards
 
-`xolotl-ada serve PACK.xolotl` reads the model from the pack. The main card is an RTX 40 series (`sm_89`); an RTX 30 card (`sm_86` / `sm_80`)
-can help by holding experts.
+`xolotl-ada serve PACK.xolotl` reads the model from the pack. The main card is an RTX 40 series (`sm_89`). It runs alone, or with a second
+card that helps by holding experts: any RTX 30 or RTX 40 card (`sm_80`, `sm_86`, `sm_89`; a 3060, a 3090 ...). Measured on a 4090 with a 3060 as the helper.
 
 | Model | State |
 | --- | --- |

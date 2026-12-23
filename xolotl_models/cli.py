@@ -29,6 +29,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import cards, hub
 from . import catalog, engines, fetch, hw, prepare, scan, tune, wrap
 
 APP = "Xolotl"
@@ -53,6 +54,16 @@ def state_dir(env: dict | None = None) -> Path:
 
 def state_path() -> Path:
     return state_dir() / "state.json"
+
+
+def _catalog(p=None, online: bool = False) -> dict:
+    """The built-in catalogue plus the models our Hugging Face account offers by itself (hub.py); online = look now."""
+    cat, cache = catalog.load(), state_dir() / "hub.json"
+    if online:
+        why = hub.refresh(cat, cache)
+        if why and p is not None:
+            p.say(f"(could not look for new models on Hugging Face: {why})")
+    return hub.merged(cat, cache)
 
 
 def default_models_dir(env: dict | None = None) -> Path:
@@ -183,7 +194,7 @@ def _human(n: float | int | None) -> str:
 
 
 def _all_extra_ids(cat: dict | None = None) -> set[str]:
-    cat = cat if cat is not None else catalog.load()
+    cat = cat if cat is not None else _catalog()
     ids: set[str] = set()
     for m in cat.get("models") or []:
         for e in m.get("extras") or []:
@@ -333,7 +344,19 @@ def _print_hw(p: _Prompt, hw_data: dict) -> None:
                   f"({g.get('vram_free_gb')} GB free)")
     else:
         p.say("  GPU: none detected (nvidia-smi found no NVIDIA card)")
-    p.say(f"Hardware class: {hw.classify(hw_data)}")
+        for g in hw_data.get("other_gpus") or []:
+            p.say(f"  Found {g['name']}. {hw.OTHER_SETUP[g['vendor']]}")
+
+
+def _archs(args, model: dict, hw_data: dict) -> str | None:
+    """--archs, or for an engine built for one kind of main card the card the tuner will pick (None = every card in the PC)."""
+    if args.archs or model.get("engine") not in cards.ENGINE_CARDS:
+        return args.archs
+    try:
+        main = cards.pick(model, catalog.default_variant(model), hw_data)["main"]
+    except cards.NoCards:
+        return None
+    return (hw.compute_cap(main) or "").replace(".", "") or None
 
 
 def _ask_choice(p: _Prompt, question: str, count: int, default: int) -> int:
@@ -428,7 +451,7 @@ def cmd_setup(args, p: _Prompt) -> int:
     p.say("that self-tunes to your hardware on every start.")
     p.say("")
 
-    cat = catalog.load()
+    cat = _catalog(p, online=not args.no_download)
     probe_dir = os.path.expanduser(args.models_dir) if args.models_dir else None
     hw_data = hw.probe(probe_dir)
     _print_hw(p, hw_data)
@@ -473,6 +496,11 @@ def cmd_setup(args, p: _Prompt) -> int:
 
     if model is None or variant is None:
         p.say(f"error: {args.model or 'model'} has no downloadable variant yet")
+        return 1
+
+    old = hub.too_old(model, engines.default_src_dir())
+    if old:
+        p.say(f"error: {old}")
         return 1
 
     extras = model.get("extras") or []
@@ -562,7 +590,7 @@ def cmd_setup(args, p: _Prompt) -> int:
             p.say(f"error: engine {eid} ({binary_name}) is {info.get('status')} on {info.get('os')}: {model.get('name')} "
                   f"cannot be built here.")
             return 1
-        tc = engines.check_toolchain(_osn())
+        tc = engines.check_toolchain(_osn(), engine_id=eid)
         if not tc.get("ok"):
             p.say("")
             p.say("The build toolchain is missing what this engine needs:")
@@ -614,7 +642,7 @@ def cmd_setup(args, p: _Prompt) -> int:
         p.say("")
         p.say(f"Building engine {eid} ({binary_name}) ...")
         try:
-            binary = engines.build(eid, archs=args.archs, src_dir=args.src_dir, build_dir=args.build_dir,
+            binary = engines.build(eid, archs=_archs(args, model, hw_data), src_dir=args.src_dir, build_dir=args.build_dir,
                                    jobs=args.jobs, os_name=_osn(), progress=lambda line: p.say(line))
         except (engines.EngineError, ValueError) as e:
             p.say(f"error: build failed: {e}")
@@ -691,10 +719,21 @@ def cmd_setup(args, p: _Prompt) -> int:
 
 # --- list -------------------------------------------------------------------------------------------------------------
 
-def _classes_label(classes) -> str:
-    order = ("24", "12", "24+12", "24+24")
-    seen = [c for c in order if c in set(classes or ())]
-    return ", ".join(f"{c} GB" for c in seen) if seen else "-"
+def _hardware_label(m: dict) -> str:
+    """'10 GB+ card, 48 GB RAM': the least any variant of this model runs on."""
+    least = []
+    for v in m.get("variants") or []:
+        for cls in (None, "12"):
+            n = cards.class_needs(v, cls)
+            small = n.get("small_card") or {}
+            gb = max(n.get("vram_gb") or 0, n.get("min_card_gb") or 0)
+            least.append((small.get("vram_gb") or gb, (small if small else n).get("ram_gb") or 0))
+    if not least:
+        return "-"
+    gb, ram = min(least)
+    size = next((c for c in (4, 6, 8, 10, 12, 16, 20, 24, 32) if c * cards.SIZE_SLACK >= gb), gb)
+    who = f", main card {cards.main_label(m['engine']).removeprefix('an ').removesuffix(' card')}" if m.get("engine") in cards.ENGINE_CARDS else ""
+    return f"{size:g} GB+ card, {ram:g} GB RAM{who}"
 
 
 def _list_markdown(p: _Prompt, cat: dict, include_hidden: bool = False) -> None:
@@ -711,31 +750,28 @@ def _list_markdown(p: _Prompt, cat: dict, include_hidden: bool = False) -> None:
             size = f"{lo:g} GB" if lo == hi else f"{lo:g}-{hi:g} GB"
         else:
             size = "-"
-        classes = sorted({c for v in variants for c in (v.get("classes") or [])})
         about = (m.get("about") or "").replace("|", "\\|").replace("\n", " ")
         status = m.get("status") or ""
         p.say(f"| {m.get('name', mid)} | `{mid}` | {m.get('engine', '')} | {size} | "
-              f"{_classes_label(classes)} | {status} | {about} |")
+              f"{_hardware_label(m)} | {status} | {about} |")
 
 
 def cmd_list(args, p: _Prompt) -> int:
-    cat = catalog.load()
-    show_hidden = bool(getattr(args, "all", False))
     if getattr(args, "markdown", False):
-        _list_markdown(p, cat, include_hidden=show_hidden)
+        _list_markdown(p, catalog.load(), include_hidden=bool(getattr(args, "all", False)))
         return 0
+    cat = _catalog(p, online=bool(getattr(args, "online", False)))
+    show_hidden = bool(getattr(args, "all", False))
     state = load_state()
     installed = set((state.get("models") or {}).keys())
     hw_data = hw.probe(os.path.expanduser(args.models_dir) if args.models_dir else None)
-    p.say(f"Hardware: class {hw.classify(hw_data)}, "
-          + (", ".join(f"{g.get('name')} {g.get('vram_total_gb')} GB" for g in hw_data.get("gpus") or [])
-             or "no NVIDIA GPU")
-          + f", {hw_data.get('ram_total_gb', '?')} GB RAM")
+    p.say(f"Hardware: {hw.describe(hw_data)}, {hw_data.get('ram_total_gb', '?')} GB RAM")
     rows = catalog.models_for(hw_data, cat, include_hidden=show_hidden)
     p.say(f"{'ID':<22} {'Fit':<6} {'Status':<13} {'Size':>7}  {'Installed':<9} Name")
     for r in rows:
         mark = "yes" if r["id"] in installed else ""
-        p.say(f"{r['id']:<22} {r['verdict']:<6} {str(r['status']):<13} {r['size_gb']:>5} GB  {mark:<9} {r['name']}")
+        new = "  (new on Hugging Face)" if (catalog.model_by_id(r["id"], cat) or {}).get("from_hub") else ""
+        p.say(f"{r['id']:<22} {r['verdict']:<6} {str(r['status']):<13} {r['size_gb']:>5} GB  {mark:<9} {r['name']}{new}")
         p.say(f"    {r['reason']}")
     return 0
 
@@ -759,7 +795,7 @@ def _resolve_model_variant(args, p: _Prompt, cat: dict):
 
 
 def cmd_get(args, p: _Prompt) -> int:
-    cat = catalog.load()
+    cat = _catalog()
     model, variant = _resolve_model_variant(args, p, cat)
     if model is None:
         return 1
@@ -788,16 +824,17 @@ def cmd_get(args, p: _Prompt) -> int:
 # --- build ------------------------------------------------------------------------------------------------------------
 
 def cmd_build(args, p: _Prompt) -> int:
-    cat = catalog.load()
+    cat = _catalog()
     model = catalog.model_by_id(args.id, cat)
     if model is None:
         p.say(f"error: unknown model id {args.id!r} (try: xolotl list)")
         return 1
     eid = model["engine"]
     osn = _osn()
+    archs = _archs(args, model, hw.probe()) if eid in cards.ENGINE_CARDS else args.archs
     if args.dry_run:
         try:
-            steps = engines.plan_build(eid, args.archs, args.src_dir, args.build_dir, os_name=osn, jobs=args.jobs)
+            steps = engines.plan_build(eid, archs, args.src_dir, args.build_dir, os_name=osn, jobs=args.jobs)
         except (engines.EngineError, ValueError) as e:
             p.say(f"error: {e}")
             return 1
@@ -805,7 +842,7 @@ def cmd_build(args, p: _Prompt) -> int:
             p.say(f"[{i}/{len(steps)}] {engines._fmt(cmd, osn)}")
         return 0
     try:
-        binary = engines.build(eid, archs=args.archs, src_dir=args.src_dir, build_dir=args.build_dir,
+        binary = engines.build(eid, archs=archs, src_dir=args.src_dir, build_dir=args.build_dir,
                                jobs=args.jobs, os_name=osn, progress=lambda line: p.say(line))
     except (engines.EngineError, ValueError) as e:
         p.say(f"error: build failed: {e}")
@@ -826,7 +863,7 @@ def _exec_serve(argv: list[str], env: dict) -> None:
 
 
 def cmd_run(args, p: _Prompt) -> int:
-    cat = catalog.load()
+    cat = _catalog()
     model = catalog.model_by_id(args.id, cat)
     if model is None:
         p.say(f"error: unknown model id {args.id!r} (try: xolotl list)")
@@ -954,8 +991,12 @@ def cmd_run(args, p: _Prompt) -> int:
     _pid_file(args.id).write_text(f"{os.getpid()}\n", encoding="utf-8")
 
     p.say(f"Starting {APP} server for {args.id} on port {port} (config {cfg_path}) ...")
-    argv = [sys.executable, "-m", "serve.server", "--engine", "xolotl", "--config", str(cfg_path), "--port", str(port)]
     env = dict(os.environ)
+    if cfg.get("direct"):          # the engine is its own server (xolotl-ada)
+        env.update(cfg.get("env") or {})
+        _exec_serve([cfg["exe"], *cfg["args"], "--port", str(port)], env)
+        return 0
+    argv = [sys.executable, "-m", "serve.server", "--engine", "xolotl", "--config", str(cfg_path), "--port", str(port)]
     src = str(engines.default_src_dir())
     env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     _exec_serve(argv, env)
@@ -1151,12 +1192,10 @@ def _read_pid(model_id: str) -> int | None:
 
 
 def cmd_status(args, p: _Prompt) -> int:
-    cat = catalog.load()
+    cat = _catalog()
     state = load_state()
     hw_data = hw.probe()
-    cards = ", ".join(f"{g.get('name')} {g.get('vram_total_gb')} GB" for g in hw_data.get("gpus") or [])
-    p.say(f"{APP}: hardware class {hw.classify(hw_data)} ({cards or 'no NVIDIA GPU'}, "
-          f"{hw_data.get('ram_total_gb', '?')} GB RAM)")
+    p.say(f"{APP}: {hw.describe(hw_data)}, {hw_data.get('ram_total_gb', '?')} GB RAM")
     p.say(f"State: {state_path()}")
     entries = state.get("models") or {}
     if not entries:
@@ -1227,6 +1266,7 @@ _ENGINE_PATHS = {
     "lfm3": ("src/", "include/", "CMakeLists.txt", "tools/lfm3/"),
     "hy4": ("src/", "include/", "CMakeLists.txt", "src/hy4f/"),
     "ernie": ("src/", "include/", "CMakeLists.txt"),
+    "ada": ("src/ada/",),
 }
 
 
@@ -1302,7 +1342,7 @@ def cmd_update(args, p: _Prompt) -> int:
 # --- wrap -------------------------------------------------------------------------------------------------------------
 
 def cmd_wrap(args, p: _Prompt) -> int:
-    cat = catalog.load()
+    cat = _catalog()
     model = catalog.model_by_id(args.id, cat)
     if model is None:
         p.say(f"error: unknown model id {args.id!r} (try: xolotl list)")
@@ -1383,6 +1423,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pl = sub.add_parser("list", help="models in the catalog with fit on this PC and installed marks")
     pl.add_argument("--markdown", action="store_true", help="print the catalog as a markdown table (for docs)")
+    pl.add_argument("--online", action="store_true", help="look for new models on our Hugging Face account first")
     pl.add_argument("--models-dir", help="disk/space probe path")
     pl.add_argument("--all", action="store_true", help="also list hidden models (still reachable by id with get/run)")
 

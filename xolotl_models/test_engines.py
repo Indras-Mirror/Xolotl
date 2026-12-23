@@ -13,10 +13,11 @@ from unittest import mock
 
 from xolotl_models import engines
 
-ALL_IDS = ["ds41", "strata", "dense", "inkling", "glimmer", "lfm3", "hy4", "ernie"]
+ALL_IDS = ["ds41", "strata", "dense", "inkling", "glimmer", "lfm3", "hy4", "ernie", "ada"]
 PRIMARY = {
     "ds41": "ds41_generate", "strata": "strata", "dense": "xolotl-dense", "inkling": "xolotl-inkling",
     "glimmer": "xolotl-glimmer", "lfm3": "xolotl-lfm3", "hy4": "xolotl-hy4", "ernie": "ernie_generate",
+    "ada": "xolotl-ada",
 }
 
 
@@ -40,6 +41,20 @@ class TestEngineIds(unittest.TestCase):
     def test_engine_ids_exact(self):
         self.assertEqual(engines.engine_ids(), ALL_IDS)
         self.assertEqual(list(engines.ENGINE_ORDER), ALL_IDS)
+
+    def test_ada_is_a_project_of_its_own(self):
+        steps = engines.plan_build("ada", [86, 89], Path("/src"), Path("/b"), os_name="linux", jobs=4)
+        self.assertEqual(len(steps), 2)                                        # no llama.cpp
+        self.assertEqual(steps[0][steps[0].index("-S") + 1], str(Path("/src/src/ada")))
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=89", steps[0])
+        self.assertIn("-DPEER_AMPERE=ON", steps[0])
+        self.assertEqual(steps[1], ["cmake", "--build", str(Path("/b")), "-j", "4"])
+        with tempfile.TemporaryDirectory() as d:
+            b = Path(d) / "src" / "ada" / "bin" / "xolotl-ada"
+            b.parent.mkdir(parents=True)
+            b.write_text("x")
+            b.chmod(0o755)
+            self.assertEqual(engines.locate("ada", [d], os_name="linux"), b)
 
     def test_unknown_engine(self):
         with self.assertRaises(engines.UnknownEngine):
@@ -105,7 +120,7 @@ class TestPlanBuild(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_plan_linux_every_id(self):
-        for eid in ALL_IDS:
+        for eid in [e for e in ALL_IDS if e != "ada"]:      # ada: a project of its own
             steps = engines.plan_build(eid, [86, 89], self.src, self.bdir, os_name="linux")
             self.assertTrue(steps, eid)
             # llama.cpp fetch first (POSIX), then configure, then build
@@ -127,7 +142,7 @@ class TestPlanBuild(unittest.TestCase):
 
     def test_plan_windows_every_id_mocked_os(self):
         with mock.patch.object(engines, "_os_name", return_value="windows"):
-            for eid in ALL_IDS:
+            for eid in [e for e in ALL_IDS if e != "ada"]:      # ada: a project of its own
                 steps = engines.plan_build(eid, [89], self.src, self.bdir)
                 self.assertTrue(steps, eid)
                 # no bash fetch step on Windows; CMake fetches the pinned llama.cpp itself when STRATA_GGML_DIR is unset

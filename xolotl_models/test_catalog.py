@@ -43,7 +43,7 @@ ALL_REPOS = {
     "IndrasMirror/Qwen3.8-27B-Swift-1.5-XQ-Uncensored",
     "IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored",
     "IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored",
-    "IndrasMirror/Qwen4-35B-A3B-XQT-EXP-TrellisMix-1.6bit",
+    "IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored",
     "IndrasMirror/QuetzaCOaTl-3B-Instruct-Q8",
     "IndrasMirror/Swift-Qwen3.8-27B-Uncensored-W4A16",
     "IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored",
@@ -80,7 +80,7 @@ class CatalogSchemaTests(unittest.TestCase):
         ids = {m["id"] for m in self.cat["models"]}
         for want in ("deepseek", "deepseek-1017-exl3", "deepseek-1017", "deepseek-gsq",
                      "inkling", "inkling-xqt", "qwen4", "qwen3.8-27b", "qwen3.8-flash-next",
-                     "lfm3", "ernie", "ernie-xqt", "hy4", "glimmer-1.5"):
+                     "lfm3", "ernie", "ernie-xqt", "hy4", "glimmer-1.5", "deepseek-ada", "nemochonk"):
             self.assertIn(want, ids)
         g = catalog.model_by_id("glimmer-1.5", self.cat)
         self.assertEqual(g["status"], "ready")
@@ -205,7 +205,7 @@ class CatalogFitTests(unittest.TestCase):
         self.assertEqual(rows["qwen4"]["verdict"], "fits")
         self.assertEqual(rows["inkling"]["verdict"], "fits")
         pick = catalog.default_pick(HW_4090, self.cat)
-        self.assertEqual(pick["id"], "deepseek")
+        self.assertEqual(pick["id"], "deepseek-ada")
         self.assertEqual(pick["verdict"], "fits")
 
     def test_3060_alone(self):
@@ -214,7 +214,7 @@ class CatalogFitTests(unittest.TestCase):
         self.assertEqual(rows["lfm3"]["verdict"], "fits")
         # 20 Dec: every model is selectable on the 12 GB class; RAM/NVMe-offload models are tight with a note
         self.assertEqual(rows["deepseek"]["verdict"], "tight")
-        self.assertIn("12 GB class", rows["deepseek"]["reason"])
+        self.assertIn("card under 20 GB", rows["deepseek"]["reason"])
         self.assertIn("NVMe", rows["deepseek"]["reason"])
         self.assertEqual(rows["inkling"]["verdict"], "tight")
         self.assertIn("budget mode", rows["inkling"]["reason"])
@@ -234,7 +234,33 @@ class CatalogFitTests(unittest.TestCase):
         self.assertEqual(rows["qwen3.8-flash-next"]["verdict"], "fits")
         for mid in ("deepseek", "inkling", "inkling-xqt", "qwen4", "qwen3.8-27b", "ernie", "lfm3"):
             self.assertEqual(rows[mid]["verdict"], "fits", f"{mid}: {rows[mid]['reason']}")
-        self.assertEqual(catalog.default_pick(HW_BOTH, self.cat)["id"], "deepseek")
+        self.assertEqual(catalog.default_pick(HW_BOTH, self.cat)["id"], "deepseek-ada")
+
+    def test_ada_packs_need_an_rtx_40_or_50_main_card(self):
+        def card(i, name, gb, cap):
+            return {**_card(i, name, gb), "compute_cap": cap}
+        r3090, r5090 = card(0, "NVIDIA GeForce RTX 3090", 24.0, "8.6"), card(0, "NVIDIA GeForce RTX 5090", 32.0, "12.0")
+        for c in (r3090, {**r3090, "compute_cap": None}):        # None: an old driver, told by the card's name
+            rows = self.rows(make_hw([c]))
+            for mid in ("deepseek-ada", "nemochonk"):
+                self.assertEqual(rows[mid]["verdict"], "no", f"{mid} on {c['name']}")
+                self.assertIn("RTX 40", rows[mid]["reason"])
+            self.assertEqual(rows["deepseek"]["verdict"], "fits")
+            self.assertEqual(catalog.default_pick(make_hw([c]), self.cat)["id"], "deepseek")
+        rows = self.rows(make_hw([r5090]))
+        self.assertEqual(rows["nemochonk"]["verdict"], "fits")
+        self.assertIn("not tested on NVIDIA GeForce RTX 5090 yet", rows["nemochonk"]["reason"])
+        self.assertEqual(catalog.default_pick(make_hw([r5090]), self.cat)["id"], "deepseek")      # what somebody has run comes first
+        both = self.rows(make_hw([r3090, card(1, "NVIDIA GeForce RTX 4090", 24.0, "8.9")]))
+        self.assertEqual(both["nemochonk"]["verdict"], "fits")
+        self.assertEqual(hw.compute_cap({"name": "NVIDIA RTX 6000 Ada Generation"}), "8.9")
+        self.assertEqual(hw.compute_cap({"name": "NVIDIA GeForce GTX 1080 Ti"}), "6.1")
+        self.assertIsNone(hw.compute_cap({"name": "Some card"}))
+
+    def test_one_repo_for_two_engines_but_not_twice_for_one(self):
+        cat = copy.deepcopy(self.cat)
+        next(m for m in cat["models"] if m["id"] == "deepseek-ada")["engine"] = "ds41"
+        self.assertTrue(any("duplicate repo" in e for e in catalog.validate(cat)))
 
     def test_16gb_card(self):
         rows = self.rows(HW_16GB)
@@ -287,12 +313,12 @@ class CatalogFitTests(unittest.TestCase):
         self.assertIn("VRAM free", rows["deepseek"]["reason"])
 
     def test_hidden_models_skipped_unless_requested(self):
-        rows = self.rows(HW_4090)
-        self.assertNotIn("qwen4-rayn", rows)
-        all_rows = {r["id"]: r for r in catalog.models_for(HW_4090, self.cat, include_hidden=True)}
-        self.assertIn("qwen4-rayn", all_rows)
-        self.assertEqual(catalog.default_pick(HW_4090, self.cat)["id"], "deepseek")
-        self.assertIsNotNone(catalog.model_by_id("qwen4-rayn", self.cat))   # still reachable by id
+        cat = copy.deepcopy(self.cat)
+        cat["models"].insert(0, {**catalog.model_by_id("lfm3", cat), "id": "secret", "hidden": True})
+        self.assertNotIn("secret", {r["id"] for r in catalog.models_for(HW_4090, cat)})
+        self.assertIn("secret", {r["id"] for r in catalog.models_for(HW_4090, cat, include_hidden=True)})
+        self.assertNotEqual(catalog.default_pick(HW_4090, cat)["id"], "secret")
+        self.assertIsNotNone(catalog.model_by_id("secret", cat))   # still reachable by id
 
     def test_hw_classify_and_tokens(self):
         self.assertEqual(hw.classify(HW_4090), "24")

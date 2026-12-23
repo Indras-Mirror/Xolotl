@@ -18,11 +18,13 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import cards as cardsmod
 from . import hw as hwmod
+from .cards import class_needs
 
 DEFAULT_PATH = Path(__file__).with_name("catalog.json")
 SCHEMA = 1
-ENGINES = ("ds41", "strata", "dense", "inkling", "glimmer", "lfm3", "hy4", "ernie")
+ENGINES = ("ds41", "strata", "dense", "inkling", "glimmer", "lfm3", "hy4", "ernie", "ada")
 STATUSES = ("ready", "experimental", "manual", "in_progress")
 CLASS_TOKENS = ("24", "12", "24+12", "24+24")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
@@ -95,6 +97,7 @@ def validate(cat: dict | None = None, online: bool = False, token: str | None = 
 
     seen_ids: set[str] = set()
     seen_repos: set[str] = set()
+    repo_engines: set[tuple] = set()
     for i, m in enumerate(models):
         where = f"models[{i}]"
         if not isinstance(m, dict):
@@ -115,9 +118,10 @@ def validate(cat: dict | None = None, online: bool = False, token: str | None = 
         if isinstance(repo, str):
             if "/" not in repo:
                 errors.append(f"{where}: repo {repo!r} is not owner/name")
-            if repo in seen_repos:
+            if (repo, m.get("engine")) in repo_engines:      # one repo may hold a file for each of two engines
                 errors.append(f"{where}: duplicate repo {repo!r}")
             seen_repos.add(repo)
+            repo_engines.add((repo, m.get("engine")))
         status = m.get("status")
         if status not in STATUSES:
             errors.append(f"{where}: bad status {status!r} (want one of {STATUSES})")
@@ -176,6 +180,9 @@ def validate(cat: dict | None = None, online: bool = False, token: str | None = 
                         errors.append(f"{vw}: needs.{k} must be a non-negative number")
                 if not isinstance(needs.get("nvme"), bool):
                     errors.append(f"{vw}: needs.nvme must be true/false")
+                small = needs.get("small_card")
+                if small is not None and (not isinstance(small, dict) or not _is_num(small.get("vram_gb")) or not isinstance(small.get("offload_note"), str)):
+                    errors.append(f"{vw}: needs.small_card needs vram_gb and offload_note")
                 if "helper_vram_gb" in needs and (not _is_num(needs["helper_vram_gb"]) or needs["helper_vram_gb"] < 0):
                     errors.append(f"{vw}: needs.helper_vram_gb must be a non-negative number")
             needs_by_class = v.get("needs_by_class")
@@ -386,29 +393,8 @@ def _validate_online(models: list[dict], token: str | None = None) -> list[str]:
 
 # --- fit verdicts ------------------------------------------------------------------------------------------------------
 
-CLASS_PREFERENCE = ("24+12", "24", "12", "24+24")
-
-
-def class_needs(variant: dict, cls: str | None) -> dict:
-    """The variant's needs on one hardware class: ``needs`` overlaid with ``needs_by_class[cls]``.
-
-    ``needs`` is the 24 GB class (or only) requirement; a 12 GB class run with the experts or K/V in RAM can need
-    less VRAM and a different amount of RAM, so it carries its own entry."""
-    out = dict(variant.get("needs") or {})
-    if cls:
-        out.update((variant.get("needs_by_class") or {}).get(cls) or {})
-    return out
-
-
-def _usable_cards(hw: dict) -> list[dict]:
-    cards = [g for g in (hw.get("gpus") or []) if hwmod.card_class(g.get("vram_total_gb")) is not None]
-    return sorted(cards, key=lambda c: c.get("index", 0))
-
-
 def _fmt_num(x: float | None) -> str:
-    if x is None:
-        return "?"
-    return f"{x:g}"
+    return "?" if x is None else f"{x:g}"
 
 
 def evaluate(model: dict, hw: dict, variant: dict | None = None) -> tuple[str, str]:
@@ -416,57 +402,16 @@ def evaluate(model: dict, hw: dict, variant: dict | None = None) -> tuple[str, s
     v = variant or default_variant(model)
     if v is None:
         return NO, "no: no downloadable variant yet"
-    classes = set(v.get("classes") or [])
-    tokens = hwmod.class_tokens(hw)
-    cls = next((c for c in CLASS_PREFERENCE if c in classes and c in tokens), None)
-    needs = class_needs(v, cls)
-    cards = _usable_cards(hw)
-    ram_total = hw.get("ram_total_gb")
-    ram_free = hw.get("ram_free_gb")
+    try:
+        got = cardsmod.pick(model, v, hw)
+    except cardsmod.NoCards as e:
+        return NO, str(e)
+    needs, main, helper = got["needs"], got["main"], got["helper"]
+    ram_total, ram_free = hw.get("ram_total_gb"), hw.get("ram_free_gb")
     disk = hw.get("disk") if isinstance(hw.get("disk"), dict) else None
-
-    if not cards:
-        if hw.get("gpus"):
-            return NO, "no: no card with 10 GB+ VRAM (engine needs a 12 or 24 class NVIDIA card)"
-        return NO, f"no: needs a {_fmt_num(needs.get('vram_gb'))} GB+ NVIDIA card (no GPU found)"
-
-    if not (classes & tokens):
-        biggest = max(card.get("vram_total_gb", 0) for card in cards)
-        need = needs.get("vram_gb", 0)
-        if "24" not in tokens:
-            return NO, f"no: needs a 24 GB class card (largest is {_fmt_num(biggest)} GB)"
-        return NO, f"no: needs a {_fmt_num(need)} GB+ card (largest is {_fmt_num(biggest)} GB)"
-
-    min_card = needs.get("min_card_gb")
-    if min_card is not None:
-        biggest = max(card.get("vram_total_gb", 0) for card in cards)
-        if biggest < float(min_card):
-            msg = f"no: needs a {_fmt_num(min_card)} GB+ card (largest is {_fmt_num(biggest)} GB)"
-            hint = (model.get("tuning") or {}).get("no_fit_hint")
-            if hint:
-                msg += f" - {hint}"
-            return NO, msg
-
-    candidates = [card for card in cards if card.get("vram_total_gb", 0) >= needs.get("vram_gb", 0)]
-    if not candidates:
-        biggest = max(card.get("vram_total_gb", 0) for card in cards)
-        return NO, f"no: needs {_fmt_num(needs.get('vram_gb'))} GB VRAM (largest card is {_fmt_num(biggest)} GB)"
-    # main card: prefer one that is actually free enough, then the freer / larger card
-    need_vram = needs.get("vram_gb", 0)
-    main = max(candidates, key=lambda c: (c.get("vram_free_gb", 0) >= need_vram,
-                                         c.get("vram_free_gb", 0), c.get("vram_total_gb", 0)))
-    helper = None
-    hneed = needs.get("helper_vram_gb")
-    if hneed:
-        rest = [c for c in candidates if c is not main]
-        helpers = [c for c in rest if c.get("vram_total_gb", 0) >= hneed]
-        if helpers:
-            helper = max(helpers, key=lambda c: c.get("vram_total_gb", 0))
-        elif "24" not in classes:
-            return NO, f"no: needs a second {_fmt_num(hneed)} GB card for the expert tier"
-
-    if ram_total is not None and ram_total < needs.get("ram_gb", 0):
-        return NO, f"no: needs ~{_fmt_num(needs.get('ram_gb'))} GB RAM (has {_fmt_num(ram_total)} GB)"
+    room = next((d for d in hw.get("drives") or [] if (d.get("free_gb") or 0) >= needs.get("disk_gb", 0) and d.get("kind") != "usb"), None)
+    if room is not None:       # drives are listed fastest first: where setup would put this model
+        disk = {"path": room["root"], "free_gb": room["free_gb"], "is_nvme": {"nvme": True, "unknown": None}.get(room["kind"], False)}
 
     tight: list[str] = []
     if disk is not None and isinstance(disk.get("free_gb"), (int, float)):
@@ -477,24 +422,21 @@ def evaluate(model: dict, hw: dict, variant: dict | None = None) -> tuple[str, s
     if ram_free is not None and ram_free < needs.get("ram_gb", 0):
         tight.append(f"needs ~{_fmt_num(needs.get('ram_gb'))} GB RAM free ({_fmt_num(ram_free)} GB free)")
     main_free = main.get("vram_free_gb")
-    if isinstance(main_free, (int, float)) and main_free < needs.get("vram_gb", 0):
+    if isinstance(main_free, (int, float)) and main_free * cardsmod.SIZE_SLACK < needs.get("vram_gb", 0):
         tight.append(f"{main.get('name', 'GPU ' + str(main.get('index')))} has {_fmt_num(main_free)} GB VRAM free (needs {_fmt_num(needs.get('vram_gb'))} GB)")
     offload_note = needs.get("offload_note") or ("this class offloads to RAM/NVMe (slower)" if needs.get("offload") else None)
     if offload_note:
         tight.append(offload_note)
-
+    untested = "" if cardsmod.tested(str(model.get("engine")), main) else f"; not tested on {main.get('name', 'this card')} yet"
     if tight:
-        return TIGHT, "tight: " + "; ".join(tight)
+        return TIGHT, "tight: " + "; ".join(tight) + untested
 
-    card_str = f"{_fmt_num(main.get('vram_total_gb'))} GB card"
-    if helper is not None:
-        card_str += f" + {_fmt_num(helper.get('vram_total_gb'))} GB card"
-    parts = [card_str]
+    parts = [f"{_fmt_num(main.get('vram_total_gb'))} GB card" + (f" + {_fmt_num(helper.get('vram_total_gb'))} GB card" if helper else "")]
     if ram_total is not None:
         parts.append(f"{_fmt_num(ram_total)} GB RAM")
     if needs.get("nvme"):
         parts.append("NVMe")
-    return FITS, "fits: " + ", ".join(parts) + f" (needs {_fmt_num(needs.get('vram_gb'))} GB VRAM, ~{_fmt_num(needs.get('ram_gb'))} GB RAM)"
+    return FITS, "fits: " + ", ".join(parts) + f" (needs {_fmt_num(needs.get('vram_gb'))} GB VRAM, ~{_fmt_num(needs.get('ram_gb'))} GB RAM)" + untested
 
 
 def models_for(hw: dict, cat: dict | None = None, include_hidden: bool = False) -> list[dict]:
@@ -523,7 +465,7 @@ def models_for(hw: dict, cat: dict | None = None, include_hidden: bool = False) 
             "reason": reason,
             "classes": list(v.get("classes") or []),
             "size_gb": v.get("size_gb"),
-            "_order": idx,
+            "_order": ("not tested on" in reason, idx),
         })
     rows.sort(key=lambda r: (_VERDICT_ORDER.get(r["verdict"], 9), _STATUS_ORDER.get(r["status"], 9), r["_order"]))
     for r in rows:

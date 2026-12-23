@@ -46,7 +46,7 @@ shim in `%LOCALAPPDATA%\Xolotl\bin` added to the user `PATH`, then `xolotl setup
 | --- | --- |
 | `xolotl setup` | The terminal walkthrough: hardware summary, model menu (fit verdict, size, one line), variant menu, extras checklist, models folder, plan summary (download size, disk peak, engine + toolchain check), confirm, download, build, write launcher. |
 | `xolotl setup --model <id> [--variant v] [--no-<extra>...] [--models-dir D] --yes` | Non-interactive setup (accepts defaults). `--skip-build` and `--no-download` are available too. |
-| `xolotl list` | The catalog with fit verdicts for this PC and installed marks. `--markdown` prints the table below. |
+| `xolotl list` | The catalog with fit verdicts for this PC and installed marks. `--online` looks for new models on Hugging Face first, `--markdown` prints the table below. |
 | `xolotl get <id>` | Download the model's files only. |
 | `xolotl build <id>` | Build the model's engine only. |
 | `xolotl run <id> [--ctx N --kv T --card N --port P --no-<extra>] [--dry-run]` | Tune a run config for the current hardware, write it to the state folder and start `serve.server`. `--dry-run` prints the tuned config and the one-line explanation. Overrides are saved per model. |
@@ -61,18 +61,33 @@ State (installed models, chosen variant, extras, overrides) lives in `~/.config/
 
 ## Hardware
 
-Xolotl v1 targets NVIDIA cards in three classes: one 24 GB card, one 12 GB card, or a 24 GB card with a 12 GB card as
-an expert tier. The probe reads `nvidia-smi`, RAM and the target disk, and shows a verdict per model (`fits`, `tight`,
-`no` with the reason). Linux is first-class; Windows is supported where the engines build.
+The installer reads the cards (`nvidia-smi`), RAM and the drives, and shows a verdict per model: `fits`, `tight` or `no`, with the reason.
+No card is known by name. What counts is its memory and its CUDA capability, so a card we never had is treated by the same rules; when nobody has
+run a model's engine on that kind of card yet, the list says "not tested on ... yet". Reports are welcome.
 
-| Class | Cards | Models that fit |
-| --- | --- | --- |
-| `24` | one 20 GiB+ card (e.g. RTX 4090 24 GB) | Inkling, Inkling XQT, Qwen3.8-27B, Qwen3.8 Flash-Next, Qwen4, Qwen4 Rayn, LFM3, ERNIE, DeepSeek (with enough RAM) |
-| `12` | one 10-20 GiB card (e.g. RTX 3060 / 4070 12 GB) | LFM3, Inkling XQT, Qwen4 XQ (hybrid, see below), Qwen4 Rayn |
-| `24+12` | a 24 GB card plus a 12 GB expert-tier card | DeepSeek-V4.1 (all variants), ERNIE, plus everything a single 24 GB card runs |
+| Your main card | What runs |
+| --- | --- |
+| 4 GB and up | LFM3 |
+| 8 GB | also Qwen4, Inkling and Qwen3.8 Flash-Next with most experts in RAM (not tested under 12 GB) |
+| 10 to 12 GB | also Bonsai, and DeepSeek-V4.1 (GGUF), ERNIE and Hy4 with the experts in RAM and on NVMe (slow) |
+| 16 GB | also Qwen3.8-27B; Mistral 5 Nano on an RTX 40 (not tested on 16 GB) |
+| 20 GB and up | also Glimmer, and DeepSeek 1214 on [Xolotl-Ada](../src/ada/README.md) with an RTX 40 |
 
-DeepSeek-V4.1 and ERNIE keep the 12 GB card as an expert tier; models that want NVMe (DeepSeek, ERNIE, Qwen4,
-Qwen3.8 Flash-Next, Hy4) stream a table from SSD and warn if the models folder is not on an NVMe drive.
+The RAM each model needs is in the table further down.
+
+**Which generation.** Every engine but one builds for RTX 20, 30, 40 and 50 (compute capability 7.5 and newer), also for a mix of them in one PC. An
+older card beside a newer one is left out of the build. Xolotl-Ada (`deepseek-ada`, `nemochonk`) is built for one kind of main card: an RTX 40, which is
+what we run, or an RTX 50, which nobody has run yet. Older cards on their own: [OLDER_GPUS.md](OLDER_GPUS.md).
+
+**A second card** holds experts for a main card of 20 GB or more in DeepSeek-V4.1, ERNIE and Hy4: any card of 8 GB or more with 6 GB free. In Xolotl-Ada
+any RTX 30 or 40 card with 6 GB free helps, whatever its size (with an RTX 50 as the main card also another RTX 50). The installer takes the one with the
+most free memory. We measure with a 4090 + 3060.
+
+**AMD, Intel Arc, Apple Silicon.** The models in this list run on NVIDIA cards only. On other cards the installer names the setup that does work there:
+Qwen3.8-Flash-Next through [HIP](AMD_HIP.md), [SYCL](INTEL.md) or [Metal](MAC.md).
+
+Linux is first-class; Windows is supported where the engines build. Models that want NVMe (DeepSeek, ERNIE, Qwen4, Qwen3.8 Flash-Next, Hy4) stream a
+table from the SSD, and setup warns if the models folder is not on an NVMe drive.
 
 **Models folder = the fastest drive.** Unless you pass `--models-dir` (or set `XOLOTL_MODELS_DIR`), setup and
 `xolotl get` put the models on the fastest local drive with room for them: NVMe first, then SATA SSD, then a hard disk
@@ -93,21 +108,39 @@ Generated from `xolotl_models/catalog.json` by `python3 -m xolotl_models list --
 
 | Model | ID | Engine | Download | Hardware | Status | About |
 | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek-V4.1-Flash 1214 XQ-EXL3 | `deepseek` | ds41 | 258.1 GB | 24 GB, 24+12 GB | ready | 552B MoE DeepSeek-V4.1-Flash 1214 (XQ with an EXL3 expert sidecar, uncensored): 512K context on a 24 GB card + 12 GB expert tier with ~90 GB RAM. |
-| DeepSeek-V4.1-Flash 1017 XQ-EXL3 | `deepseek-1017-exl3` | ds41 | 146.5 GB | 24 GB, 24+12 GB | ready | 552B MoE DeepSeek-V4.1-Flash 1017 (XQ + EXL3 expert sidecar, uncensored): the 152 GB release; ~30 tok/s decode on a 4090 + 3060 + 90 GB RAM. |
-| DeepSeek-V4.1-Flash 1017 XQ (v4) | `deepseek-1017` | ds41 | 163 GB | 24 GB, 24+12 GB | ready | 552B MoE DeepSeek-V4.1-Flash 1017 XQ (uncensored), the recommended v4 build; older v2/v3 builds in the repo are not offered. |
-| DeepSeek-V4.1-Flash GSQ | `deepseek-gsq` | ds41 | 163 GB | 24 GB, 24+12 GB | ready | 552B MoE DeepSeek-V4.1-Flash GSQ (152 GiB mixed ternary/2-/3-bit experts, uncensored): ~250 tok/s prefill, 17-30 tok/s DSpark decode on 4090 + 90 GB RAM + NVMe. |
-| ERNIE-5.5-Flash XQ | `ernie` | ernie | 99.9 GB | 24 GB, 24+12 GB | ready | 280B latent MoE (ERNIE-5.5-Flash), XQ 100 GB, uncensored; 1M-token context; ~80 GiB RAM arena holds every expert. |
-| ERNIE-5.5-Flash XQT | `ernie-xqt` | ernie | 92.9 GB | 24 GB, 24+12 GB | ready | 280B latent MoE ERNIE-5.5-Flash in the XQT trellis build (TQP5-7, GGUF types 147-149; Xolotl only): 7 GB smaller than XQ. |
-| Hy4-flash XQ 60 | `hy4` | hy4 | 59.9 GB | 24 GB, 24+12 GB | manual | Tencent Hy4-flash (~220B latent MoE: 512 experts top-16, MLA, 4 Engram tables), XQ 60 GB, abliteration baked. Needs a 63 GB companion shard hosted outside this repo. |
-| Inkling-2-Mini XQ | `inkling` | inkling | 13.9 GB | 24 GB, 24+12 GB | ready | 26B-A3B looped MoE with in-engine vision and DSpark drafter (13.9 GB XQ): 512K context on one 24 GB card (--kv-vram spills past 32K cells to pinned RAM on any card when VRAM is short); ~127 tok/s decode (140 with DSpark). |
-| Inkling-2-Mini XQT | `inkling-xqt` | inkling | 10.9 GB | 24 GB, 12 GB, 24+12 GB | ready | 26B-A3B looped MoE, trellis-coded 12 GB edition (10.94 GB): whole model + 32K context fit an RTX 3060; --kv-vram keeps 512K available by streaming past 32K cells from pinned RAM on any card. |
-| LFM3-Omni-2B XQ | `lfm3` | lfm3 | 0.9-1.8 GB | 24 GB, 12 GB, 24+12 GB | ready | 2B omni model (text + vision + audio + speech) with Q8_0 projector: tiny voice/ears helper and fast small chat; runs on any CUDA card (~3 GB VRAM at 128K, k8v4). |
-| Qwen3.8-27B Swift-1.5 XQ | `qwen3.8-27b` | dense | 14.2 GB | 24 GB, 24+12 GB | ready | Dense 27B (qwen35 hybrid attention, 3.82 bpw, MTP included, uncensored, 14.18 GB): 256K context + MTP + vision on one 24 GB card (--kv-resident spills K/V to pinned RAM before any ctx cut). |
-| Qwen3.8 Flash-Next Swift-1.5 XQ 45 GB | `qwen3.8-flash-next` | strata | 75.2 GB | 24 GB | ready | 125B MoE (6B active) as two GGUF shards + the pack-qfn45 engine pack: 256K native / 512K YaRN on one 24 GB card with ~50 GiB RAM; the 28.8 GB PLE table streams from NVMe. |
-| Qwen4-35B-A3B XQ | `qwen4` | strata | 36.3-51.2 GB | 24 GB, 12 GB, 24+12 GB | ready | 35B-A3B (qwen4exp) MoE: one 24 GB card at 512K-1M context, or a 12 GB card with the experts in RAM (hybrid: hot experts cached on the GPU; 32 GB RAM fits ~400-500K context), DFlash2 drafting, PLE table read from NVMe, --abl-proj uncensor sidecar. |
-| Qwen4-35B-A3B XQT EXP Rayn | `qwen4-rayn` | strata | 22.5 GB | 24 GB, 12 GB, 24+12 GB | experimental | EXPERIMENTAL research file (not the recommended Qwen4 quant): XQ+XQT TQP3 mix, ~10 GB core on the GPU + ~7 GB experts; runs on 24 GB or streams on 12 GB. |
-| Muse Glimmer 1.5 30B XQ-EXL3 | `glimmer-1.5` | glimmer | 15.9 GB | 24 GB, 24+12 GB | ready | Muse Glimmer 1.5 30B dense, 4.45 bits a weight (XQ + EXL3 sidecar folder): agent and tool-use model, 512K context on one 24 GB card, pictures and video, 78-469 tok/s with its DFlash 2 drafter. xolotl-glimmer has no offload path, so there is no 12 GB path. |
+| DeepSeek-V4.1-Flash 1214 XQ-EXL3 (Xolotl-Ada) | `deepseek-ada` | ada | 266 GB | 20 GB+ card, 90 GB RAM, main card RTX 40 or RTX 50 | ready | 552B MoE DeepSeek-V4.1-Flash 1214 as one 155 GB .xolotl file for an RTX 40 main card, alone or with any RTX 30 or 40 card as helper (a 3060, a 3090 ...): 512K context, vision, ~37 tok/s on a 4090 + 3060 with 110 GB RAM. No RTX 40 card: take `deepseek` (GGUF, same quant). |
+| DeepSeek-V4.1-Flash 1214 XQ-EXL3 | `deepseek` | ds41 | 258.1 GB | 10 GB+ card, 48 GB RAM | ready | 552B MoE DeepSeek-V4.1-Flash 1214 as a GGUF (XQ with an EXL3 expert sidecar, uncensored) for any 24 GB card: 512K context, + 12 GB expert tier, ~90 GB RAM. With an RTX 40 card take `deepseek-ada`: same quant, faster. |
+| DeepSeek-V4.1-Flash 1017 XQ-EXL3 | `deepseek-1017-exl3` | ds41 | 146.5 GB | 10 GB+ card, 48 GB RAM | ready | 552B MoE DeepSeek-V4.1-Flash 1017 (XQ + EXL3 expert sidecar, uncensored): the 152 GB release; ~30 tok/s decode on a 4090 + 3060 + 90 GB RAM. |
+| DeepSeek-V4.1-Flash 1017 XQ (v4) | `deepseek-1017` | ds41 | 163 GB | 10 GB+ card, 48 GB RAM | ready | 552B MoE DeepSeek-V4.1-Flash 1017 XQ (uncensored), the recommended v4 build; older v2/v3 builds in the repo are not offered. |
+| DeepSeek-V4.1-Flash GSQ | `deepseek-gsq` | ds41 | 163 GB | 10 GB+ card, 48 GB RAM | ready | 552B MoE DeepSeek-V4.1-Flash GSQ (152 GiB mixed ternary/2-/3-bit experts, uncensored): ~250 tok/s prefill, 17-30 tok/s DSpark decode on 4090 + 90 GB RAM + NVMe. |
+| ERNIE-5.5-Flash XQ | `ernie` | ernie | 99.9 GB | 10 GB+ card, 64 GB RAM | ready | 280B latent MoE (ERNIE-5.5-Flash), XQ 100 GB, uncensored; 1M-token context; ~80 GiB RAM arena holds every expert. |
+| ERNIE-5.5-Flash XQT | `ernie-xqt` | ernie | 92.9 GB | 10 GB+ card, 64 GB RAM | ready | 280B latent MoE ERNIE-5.5-Flash in the XQT trellis build (TQP5-7, GGUF types 147-149; Xolotl only): 7 GB smaller than XQ. |
+| Hy4-flash XQ 60 | `hy4` | hy4 | 59.9 GB | 10 GB+ card, 64 GB RAM | manual | Tencent Hy4-flash (~220B latent MoE: 512 experts top-16, MLA, 4 Engram tables), XQ 60 GB, abliteration baked. Needs a 63 GB companion shard hosted outside this repo. |
+| Inkling-2-Mini XQ | `inkling` | inkling | 13.9 GB | 8 GB+ card, 20 GB RAM | ready | 26B-A3B looped MoE with in-engine vision and DSpark drafter (13.9 GB XQ): 512K context on one 24 GB card (--kv-vram spills past 32K cells to pinned RAM on any card when VRAM is short); ~127 tok/s decode (140 with DSpark). |
+| Inkling-2-Mini XQT | `inkling-xqt` | inkling | 10.9 GB | 8 GB+ card, 16 GB RAM | ready | 26B-A3B looped MoE, trellis-coded 12 GB edition (10.94 GB): whole model + 32K context fit an RTX 3060; --kv-vram keeps 512K available by streaming past 32K cells from pinned RAM on any card. |
+| LFM3-Omni-2B XQ | `lfm3` | lfm3 | 0.9-1.8 GB | 4 GB+ card, 8 GB RAM | ready | 2B omni model (text + vision + audio + speech) with Q8_0 projector: tiny voice/ears helper and fast small chat; runs on any CUDA card (~3 GB VRAM at 128K, k8v4). |
+| Qwen3.8-27B Swift-1.5 XQ | `qwen3.8-27b` | dense | 14.2 GB | 16 GB+ card, 24 GB RAM | ready | Dense 27B (qwen35 hybrid attention, 3.82 bpw, MTP included, uncensored, 14.18 GB): 256K context + MTP + vision on one 24 GB card (--kv-resident spills K/V to pinned RAM before any ctx cut). |
+| Qwen3.8 Flash-Next Swift-1.5 XQ 45 GB | `qwen3.8-flash-next` | strata | 75.2 GB | 8 GB+ card, 56 GB RAM | ready | 125B MoE (6B active) as two GGUF shards + the pack-qfn45 engine pack: 256K native / 512K YaRN on one 24 GB card with ~50 GiB RAM; the 28.8 GB PLE table streams from NVMe. |
+| Qwen4-35B-A3B XQ | `qwen4` | strata | 36.3-51.2 GB | 8 GB+ card, 32 GB RAM | ready | 35B-A3B (qwen4exp) MoE: one 24 GB card at 512K-1M context, or a 12 GB card with the experts in RAM (hybrid: hot experts cached on the GPU; 32 GB RAM fits ~400-500K context), DFlash2 drafting, PLE table read from NVMe, --abl-proj uncensor sidecar. |
+| Ternary Bonsai 2.5 27B | `bonsai-2.5-27b` | dense | 7.9 GB | 10 GB+ card, 16 GB RAM | ready | Ternary (Q2_0) 27B dense (qwen35 hybrid attention, MTP inside, 7.9 GB): 90K context k8v4 + MTP ~37 tok/s on an RTX 3060 12 GB, 256K k8v4 + MTP ~150 tok/s on a 4090 (Gauntlet v3-small 4.50); vision projector + uncensor LoRA extras. |
+| Muse Glimmer 1.5 30B XQ-EXL3 | `glimmer-1.5` | glimmer | 15.9 GB | 20 GB+ card, 16 GB RAM | ready | Muse Glimmer 1.5 30B dense, 4.45 bits a weight (XQ + EXL3 sidecar folder): agent and tool-use model, 512K context on one 24 GB card, pictures and video, 78-469 tok/s with its DFlash 2 drafter. xolotl-glimmer has no offload path, so there is no 12 GB path. |
+| NemoChonk Nano 95B-A7B XQ-EXL3 (Mistral 5 Nano) | `nemochonk` | ada | 44.6 GB | 16 GB+ card, 56 GB RAM, main card RTX 40 or RTX 50 | ready | Mistral 5 Nano, 95B MoE (7B active) at 3.0 bits a weight in one 44.6 GB file: 512K context, vision, MTP drafts, 130-152 tok/s on a 4090 + 3060, 76-106 tok/s on a 4090 alone. RTX 40 main card, any RTX 30 or 40 as helper, 64 GB RAM. |
+
+### New models without an update
+
+`xolotl setup` and `xolotl list --online` also look at [our Hugging Face account](https://huggingface.co/IndrasMirror). A model repo there can hold a
+file `xolotl.json`, its entry for this list; models found that way are marked "new on Hugging Face" and stay in the list afterwards. The file can only
+name engines, options and settings this Xolotl already knows and files in our own repos. It cannot bring commands or programs. A model that needs a newer
+engine says so and asks for `xolotl update`. `XOLOTL_HUB=0` turns the look-up off.
+
+For a new release (maintainer):
+
+```sh
+python3 -m xolotl_models.hub draft IndrasMirror/NEW-REPO > xolotl.json   # a first entry from the repo's files and the closest known model
+python3 -m xolotl_models.hub test xolotl.json IndrasMirror/NEW-REPO      # the same checks the installer runs
+hf upload IndrasMirror/NEW-REPO xolotl.json
+python3 -m xolotl_models.hub check                                       # every repo of the account: listed, offered, refused or missing
+```
 
 ## Launchers and self-tuning
 
@@ -189,7 +222,7 @@ Remove the `PATH` line/entry the installer added if you no longer want the folde
 - **`python3 -m venv` fails (Linux)** - `sudo apt install python3-venv python3-pip` (Debian/Ubuntu), `sudo dnf install
   python3-pip` (Fedora), `sudo pacman -S python-pip` (Arch).
 - **Toolchain missing during setup** - setup prints each missing tool with its install hint and stops before
-  downloading. Engines need CMake >= 3.24, Ninja, the CUDA Toolkit (nvcc >= 12.0; 13.0+ for RTX 50) and a C++20
+  downloading. Engines need CMake >= 3.24, Ninja, the CUDA Toolkit (nvcc >= 12.0; 13.0+ for RTX 50 and for Xolotl-Ada, which also wants GCC 13+) and a C++20
   compiler (g++/clang++ or Visual Studio 2022 Build Tools on Windows).
 - **Not enough disk** - the download total includes every requested file. The disk check skips files that still match
   the installer's verification record, including completed joins. It budgets all parts of an unfinished join, space

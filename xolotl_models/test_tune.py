@@ -9,7 +9,7 @@ GIB = 1 << 30
 ENGINE_DIR = "/opt/xolotl/bin"
 ENGINE_BIN = {"ds41": "ds41_generate", "strata": "strata", "dense": "xolotl-dense",
               "inkling": "xolotl-inkling", "glimmer": "xolotl-glimmer", "lfm3": "xolotl-lfm3",
-              "hy4": "xolotl-hy4", "ernie": "ernie_generate"}
+              "hy4": "xolotl-hy4", "ernie": "ernie_generate", "ada": "xolotl-ada"}
 
 
 def _card(index: int, name: str, total: float, free: float | None = None) -> dict:
@@ -187,6 +187,11 @@ class TuneBase(unittest.TestCase):
             host = (ctx - resident) * kb / GIB
             arena = float(variant.get("arena_gib") or 0.0)
             self.assertLessEqual(t["ram_base_gb"] + arena + extras_ram + host, free_ram + 1e-6, msg)
+        elif engine == "ada":
+            ctx, kv = int(_arg(args, "--max-context")), _arg(args, "--kv")
+            need = t["vram_base_gb"] + ctx * t["kv_bytes_per_token"][kv] / GIB + extras_vram
+            self.assertLessEqual(need, free_vram + 1e-6, msg)
+            self.assertLessEqual(t["min_free_ram_gb"], free_ram + 1e-6, msg)
         else:
             self.fail(f"unhandled engine {engine}")
 
@@ -298,6 +303,55 @@ class DeepSeekTuneTests(TuneBase):
             cfg, _ = self.run_cfg(mid, HW_BOTH)
             self.assertIsNotNone(cfg, mid)
             self.assertTrue(_arg(cfg["args"], "--rank", "").endswith(rank), mid)
+
+
+class AdaTuneTests(TuneBase):
+    """Xolotl-Ada: RTX 40 main card, any RTX 30 / 40 as helper, the engine is its own server."""
+    R4090 = {**_card(1, "NVIDIA GeForce RTX 4090", 24.0, free=23.3), "compute_cap": "8.9"}
+
+    def helper(self, name, gb, cap, free=None):
+        return {**_card(0, name, gb, free=free), "compute_cap": cap}
+
+    def test_any_rtx_30_or_40_helps(self):
+        for name, gb, cap in (("RTX 3060", 12.0, "8.6"), ("RTX 3090", 24.0, "8.6"), ("RTX 3070", 8.0, "8.6"),
+                              ("RTX 4060 Ti", 16.0, "8.9"), ("RTX A6000", 48.0, "8.6")):
+            for mid in ("nemochonk", "deepseek-ada"):
+                cfg, lines = self.run_cfg(mid, make_hw([self.helper(name, gb, cap), self.R4090]))
+                self.assertIsNotNone(cfg, lines)
+                self.assertEqual(_arg(cfg["args"], "--gpu"), "1,0", name)          # the 4090 stays the main card
+                self.assertEqual(_arg(cfg["args"], "--gpu-mode"), "peer")
+                self.assertTrue(any("helper card: " + name in l for l in lines), lines)
+
+    def test_no_helper_when_busy_or_another_kind(self):
+        for h in (self.helper("RTX 3060", 12.0, "8.6", free=3.0), self.helper("RTX 5070", 12.0, "12.0"),
+                  self.helper("RTX 2080 Ti", 11.0, "7.5")):
+            cfg, lines = self.run_cfg("nemochonk", make_hw([h, self.R4090]))
+            self.assertEqual(_arg(cfg["args"], "--gpu"), "1", h["name"])
+            self.assertNotIn("--gpu-mode", cfg["args"])
+            self.assertTrue(any("one card used" in l for l in lines), lines)
+
+    def test_main_card_must_be_rtx_40(self):
+        cfg, lines = self.run_cfg("deepseek-ada", make_hw([self.helper("RTX 3090", 24.0, "8.6")]))
+        self.assertIsNone(cfg)
+        self.assertIn("RTX 40", lines[0])
+        cfg, lines = self.run_cfg("nemochonk", make_hw([self.helper("RTX 3090", 24.0, "8.6"), self.R4090]), {"card": 0})
+        self.assertIsNone(cfg)
+        self.assertIn("cannot be the main card", lines[0])
+
+    def test_args_extras_and_memory(self):
+        cfg, _ = self.run_cfg("deepseek-ada", HW_4090)
+        a = cfg["args"]
+        self.assertTrue(cfg["direct"])
+        self.assertEqual(a[:2], ["serve", "/models/deepseek-ada/DeepSeek-V4.1-Flash-1214-XQ-EXL3.xolotl"])
+        self.assertEqual((_arg(a, "--max-context"), _arg(a, "--kv"), _arg(a, "--route-prior"), _arg(a, "--vision")),
+                         ("524288", "fp8", "0.7", "dynamic"))
+        self.assertEqual(_arg(a, "--ablate"), "/models/deepseek-ada/uncensor/ds41-1214.abl2")
+        cfg, _ = self.run_cfg("deepseek-ada", HW_4090, {"extras_off": ["route-prior", "uncensor-switch", "vision"]})
+        for flag in ("--route-prior", "--ablate", "--vision"):
+            self.assertNotIn(flag, cfg["args"])
+        cfg, lines = self.run_cfg("nemochonk", make_hw([self.R4090], ram_free=20.0))
+        self.assertIsNone(cfg)
+        self.assertIn("RAM free", lines[0])
 
 
 class InklingTuneTests(TuneBase):
@@ -581,15 +635,6 @@ class StrataTuneTests(TuneBase):
         self.assertEqual(_arg(cfg["args"], "--max-context"), "131072")
         self.assertEqual(_arg(cfg["args"], "--kv"), "q4_0")
 
-    def test_qwen4_rayn_on_3060(self):
-        v = catalog.default_variant(self.model("qwen4-rayn"))
-        cfg, _ = self.run_cfg("qwen4-rayn", HW_3060)
-        self.assertIsNotNone(cfg)
-        self.assertEqual(cfg["gpu"], 0)
-        self.assertEqual(cfg["env"]["XOLOTL_LORA_STACK"],
-                         "/models/qwen4-rayn/Qwen4-35B-A3B-XQT-Rayn-heal-r16.lst")
-        self.assert_within_memory("qwen4-rayn", v, HW_3060, cfg)
-
     def test_qfn_pack_config(self):
         v = catalog.default_variant(self.model("qwen3.8-flash-next"))
         cfg, lines = self.run_cfg("qwen3.8-flash-next", HW_4090, {"data_dir": "/opt/xolotl/data"})
@@ -800,7 +845,7 @@ class TuneInvariantTests(TuneBase):
     def ctx_of(self, engine, args):
         flag = {"ds41": "--ctx", "ernie": "--ctx", "strata": "--max-context", "dense": "--context",
                 "inkling": "--context", "glimmer": "--context", "lfm3": "--context",
-                "hy4": "--max-context"}[engine]
+                "hy4": "--max-context", "ada": "--max-context"}[engine]
         return int(_arg(args, flag))
 
     def test_all_models_all_fixtures_never_exceed_free_memory(self):
@@ -925,7 +970,9 @@ class HardwareProbeTests(unittest.TestCase):
         self.assertEqual(hw.card_class(16.0), "12")
         self.assertEqual(hw.card_class(12.0), "12")
         self.assertEqual(hw.card_class(10.0), "12")
-        self.assertIsNone(hw.card_class(8.0))
+        self.assertEqual(hw.card_class(8.0), "12")
+        self.assertEqual(hw.card_class(48.0), "24")
+        self.assertIsNone(hw.card_class(2.0))
         self.assertIsNone(hw.card_class(None))
 
     def test_disk_for_temp_dir(self):

@@ -42,6 +42,7 @@ import os
 import socket
 from pathlib import Path
 
+from . import cards as cardsmod
 from . import catalog as catalog_mod
 from . import hw as hwmod
 
@@ -55,6 +56,7 @@ ENGINE_EXE = {
     "lfm3": "xolotl-lfm3",
     "hy4": "xolotl-hy4",
     "ernie": "ernie_generate",
+    "ada": "xolotl-ada",
 }
 MIN_CTX = 65536
 
@@ -287,7 +289,7 @@ def _rule_ds41(r, t, per, opts):
     if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
     if r["class"] == "12" and arena < 80:
-        lines.append("12 GB class: the arena is smaller than 80 GiB, so decode reads missing experts from NVMe "
+        lines.append("card under 20 GB: the arena is smaller than 80 GiB, so decode reads missing experts from NVMe "
                      "(expect single-digit tok/s; community: RTX 3060 + 46 GB RAM 8-10 tok/s, RTX 5070 + 64 GB "
                      "4.7 tok/s on upstream builds); untested on 12 GB with ds41_generate")
 
@@ -397,7 +399,7 @@ def _rule_ernie(r, t, per, opts):
     if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
     if r["class"] == "12":
-        lines.append("12 GB class: untested on 12 GB; slow (most experts from RAM/NVMe)")
+        lines.append("card under 20 GB: untested on 12 GB; slow (most experts from RAM/NVMe)")
 
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
     args = ["-m", gguf, "--experts", "gpu", "--cuda",
@@ -453,7 +455,7 @@ def _rule_hy4(r, t, per, opts):
     ctx, kv, _ = got
     lines: list[str] = ["manual: Hy4 needs the external companion shard Hy4-flash-Q3_K-00002-of-00002.gguf (alesha-pro/Hy4-flash-Uncensored-GGUF; pass opts['companion'])"]
     if r["class"] == "12":
-        lines.append("12 GB class: untested on 12 GB")
+        lines.append("card under 20 GB: untested on 12 GB")
     if ctx < target:
         lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
     gguf = _p(r["files_dir"], r["variant"]["model_file"])
@@ -975,6 +977,51 @@ def _rule_strata(r, t, per, opts):
             "lines": lines, "need_vram": need_vram}
 
 
+def _rule_ada(r, t, per, opts):
+    """Xolotl-Ada (RTX 40 or 50 main card, .xolotl packs).  The engine places the experts itself: main card, helper card, RAM, then
+    the file.  Here: what has to be free for that to work, the context and the cards.  It is its own server ("direct")."""
+    main = r["main"]
+    free_vram = float(main.get("vram_free_gb", 0))
+    ctx_max, step = t["max_ctx"], t.get("ctx_step", 256)
+    desired = opts.get("ctx") or per.get("ctx") or ctx_max
+    kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
+    base = float(t.get("vram_base_gb", 14.0))
+    floor = _min_ctx(opts, _round_ctx(min(ctx_max, int(desired)), step))
+
+    def need_vram(ctx: int, kv: str) -> float:
+        return base + ctx * t["kv_bytes_per_token"][kv] / GIB + r["extras_vram"]
+
+    got = _fit_ctx(desired, ctx_max, step, opts, _preference(kv0, t, opts.get("kv") is not None),
+                   lambda c, k: need_vram(c, k) <= free_vram)
+    if got is None:
+        need = need_vram(floor, kv0)
+        raise _NoFit(f"no: {main.get('name', 'GPU')} has {free_vram:.1f} GB VRAM free; {r['model'].get('name')} needs "
+                     f"~{need:.1f} GB at the {_fmt_ctx(floor)} minimum context; free ~{max(0.0, need - free_vram):.1f} GB")
+    ctx, kv, _ = got
+    want_ram, free_ram = float(t.get("min_free_ram_gb", 0)), r["free_ram"]
+    if free_ram is not None and free_ram < want_ram:
+        raise _NoFit(f"no: {free_ram:.0f} GB RAM free; {r['model'].get('name')} keeps experts in RAM and needs ~{want_ram:.0f} GB "
+                     f"free; close programs to free ~{want_ram - free_ram:.0f} GB")
+    lines: list[str] = []
+    if ctx < _round_ctx(min(ctx_max, int(desired)), step):
+        lines.append(f"context reduced to {_fmt_ctx(ctx)} to fit {free_vram:.1f} GB free VRAM")
+    helper = r["helper"]
+    others = [c for c in r["hw"].get("gpus") or [] if c.get("index") != main.get("index")]
+    if helper is not None:
+        lines.append(f"helper card: {helper.get('name')} holds experts for the {main.get('name')}")
+    elif others and opts.get("card") is None:
+        lines.append(f"one card used: a helper has to be {cardsmod.helper_label('ada', main)} with {cardsmod.HELPER_FREE_GB:g} GB+ free "
+                     f"(found {', '.join(str(c.get('name')) + ', ' + format(float(c.get('vram_free_gb', 0)), '.0f') + ' GB free' for c in others)})")
+    args = ["serve", _p(r["files_dir"], r["variant"]["model_file"]), "--alias", r["model"].get("name", r["model"]["id"]),
+            "--max-context", str(ctx), "--kv", kv]
+    args += ["--gpu", f"{main['index']},{helper['index']}", "--gpu-mode", "peer"] if helper else ["--gpu", str(main["index"])]
+    for flag, key in (("--temperature", "temperature"), ("--top-p", "top_p"), ("--min-p", "min_p")):
+        if (t.get("sampling") or {}).get(key) is not None:
+            args += [flag, str(t["sampling"][key])]
+    return {"args": args + r["args_extra"], "env": dict(r["env_extra"]), "extra_config": {"gpu": main["index"], "direct": True},
+            "plan": {"ctx": ctx, "kv": kv}, "lines": lines, "need_vram": need_vram(ctx, kv)}
+
+
 _RULES = {
     "ds41": _rule_ds41,
     "strata": _rule_strata,
@@ -984,6 +1031,7 @@ _RULES = {
     "lfm3": _rule_lfm3,
     "hy4": _rule_hy4,
     "ernie": _rule_ernie,
+    "ada": _rule_ada,
 }
 
 
@@ -993,100 +1041,6 @@ def engine_exe(engine_id: str, engine_dir: str | os.PathLike) -> str:
     if engine_id not in ENGINE_EXE:
         raise TuneError(f"unknown engine id {engine_id!r} (known: {', '.join(ENGINE_EXE)})")
     return os.path.join(str(engine_dir), ENGINE_EXE[engine_id])
-
-
-def _choose_card_and_class(model: dict, variant: dict, hw: dict, tuning: dict, opts: dict) -> dict:
-    """Resolve the hardware class, main card and helper card for this variant/opts (or raise _NoFit)."""
-    cards = sorted([g for g in (hw.get("gpus") or []) if hwmod.card_class(g.get("vram_total_gb")) is not None],
-                   key=lambda c: c.get("index", 0))
-    tokens = hwmod.class_tokens(hw)
-    classes = list(variant.get("classes") or [])
-    per_class = tuning.get("per_class") or {}
-    if not cards:
-        raise _NoFit("no: no NVIDIA card with 10 GB+ VRAM was found (gpus: []); these engines need a CUDA card")
-    vclasses = set(classes)
-    if not (vclasses & tokens):
-        needs = catalog_mod.class_needs(variant, None)
-        biggest = max((c.get("vram_total_gb", 0) for c in cards), default=0)
-        need = float(needs.get("vram_gb", 0))
-        want = "a 24 GB class card" if need >= hwmod.CARD_24_GB else f"a {need:g} GB+ card"
-        raise _NoFit(f"no: {model.get('name', model.get('id'))} needs {want} (classes {classes}); "
-                     f"this machine is {hwmod.classify(hw)} (largest card {biggest:g} GB)")
-    ram_total = hw.get("ram_total_gb")
-
-    def ram_short(cls: str) -> str | None:
-        need = float(catalog_mod.class_needs(variant, cls).get("ram_gb", 0))
-        if ram_total is not None and ram_total < need:
-            return f"no: needs ~{need:g} GB RAM on a {cls} class card (this machine has {ram_total:g} GB)"
-        return None
-
-    override = opts.get("card")
-    if override is not None:
-        match = [c for c in cards if c.get("index") == int(override)]
-        if not match:
-            raise _NoFit(f"no: card {override} not found (cards: {[c.get('index') for c in cards]})")
-        main = match[0]
-        card_cls = hwmod.card_class(main.get("vram_total_gb"))
-        if card_cls not in vclasses or card_cls not in per_class:
-            raise _NoFit(f"no: card {override} ({main.get('vram_total_gb')} GB) is a {card_cls} class card; "
-                         f"{model.get('id')} supports {classes}")
-        cls = card_cls
-        needs = catalog_mod.class_needs(variant, cls)
-        if main.get("vram_total_gb", 0) < float(needs.get("vram_gb", 0)):
-            raise _NoFit(f"no: card {override} has {main.get('vram_total_gb')} GB; needs {float(needs.get('vram_gb', 0)):g} GB")
-        short = ram_short(cls)
-        if short:
-            raise _NoFit(short)
-        rest = [c for c in cards if c is not main]
-        helper = None
-        if opts.get("dual") and needs.get("helper_vram_gb"):
-            hs = [c for c in rest if c.get("vram_total_gb", 0) >= float(needs["helper_vram_gb"])]
-            helper = hs[0] if hs else None
-            if helper is None:
-                raise _NoFit(f"no: no second card with {needs['helper_vram_gb']} GB+ for the expert tier")
-        return {"class": cls, "main": main, "helper": helper}
-
-    # enumerate every supported (class, main card, helper card) option, then pick the freest main card
-    options: list[tuple[tuple, str, dict, dict | None]] = []
-    shorts: list[str] = []
-    pref_rank = {"24+12": 0, "24": 1, "12": 2, "24+24": 3}
-    n24 = catalog_mod.class_needs(variant, "24+12")
-    hneed = n24.get("helper_vram_gb")
-    if "24+12" in vclasses and "24+12" in tokens and "24+12" in per_class and hneed:
-        short = ram_short("24+12")
-        if short:
-            shorts.append(short)
-        else:
-            for main in cards:
-                if hwmod.card_class(main.get("vram_total_gb")) != "24" or main.get("vram_total_gb", 0) < float(n24.get("vram_gb", 0)):
-                    continue
-                hs = [c for c in cards if c is not main and hwmod.card_class(c.get("vram_total_gb")) == "12"
-                      and c.get("vram_total_gb", 0) >= float(hneed)]
-                if hs:
-                    helper = max(hs, key=lambda c: c.get("vram_total_gb", 0))
-                    options.append(((float(main.get("vram_free_gb", 0)), -pref_rank["24+12"]), "24+12", main, helper))
-    for tok in ("24", "12"):
-        if tok not in vclasses or tok not in tokens or tok not in per_class:
-            continue
-        short = ram_short(tok)
-        if short:
-            shorts.append(short)
-            continue
-        need_vram = float(catalog_mod.class_needs(variant, tok).get("vram_gb", 0))
-        for main in cards:
-            if hwmod.card_class(main.get("vram_total_gb")) != tok or main.get("vram_total_gb", 0) < need_vram:
-                continue
-            options.append(((float(main.get("vram_free_gb", 0)), -pref_rank[tok]), tok, main, None))
-    if not options:
-        if shorts:
-            raise _NoFit(shorts[0])
-        needs = catalog_mod.class_needs(variant, None)
-        biggest = max(c.get("vram_total_gb", 0) for c in cards)
-        raise _NoFit(f"no: no card can hold {model.get('name', model.get('id'))} (needs {float(needs.get('vram_gb', 0)):g} GB VRAM; "
-                     f"classes {classes}; this machine is {hwmod.classify(hw)}, largest card {biggest:g} GB)")
-    options.sort(key=lambda o: o[0], reverse=True)
-    _, cls, main, helper = options[0]
-    return {"class": cls, "main": main, "helper": helper}
 
 
 def run_config(model: dict, variant: dict | None, files_dir: str | os.PathLike, hw: dict,
@@ -1119,7 +1073,10 @@ def _run_config(model: dict, variant: dict | None, files_dir: str | os.PathLike,
     if opts.get("kv") is not None and opts["kv"] not in kv_options:
         raise TuneError(f"kv {opts['kv']!r} is not one of {kv_options} for {model.get('id')}")
 
-    chosen = _choose_card_and_class(model, variant, hw, tuning, opts)
+    try:
+        chosen = cardsmod.pick(model, variant, hw, card=opts.get("card"), dual=bool(opts.get("dual")))
+    except cardsmod.NoCards as e:
+        raise _NoFit(str(e)) from None
     cls, main, helper = chosen["class"], chosen["main"], chosen["helper"]
     per_class = tuning.get("per_class") or {}
     per = per_class.get(cls) or per_class.get("24") or {}
@@ -1266,6 +1223,8 @@ def _run_config(model: dict, variant: dict | None, files_dir: str | os.PathLike,
         summary.append("engram: external tables required - see the repo README / tune opts['engram']=(l1, l14)")
     summary.append(f"fit: ~{result['need_vram']:.1f} GiB VRAM needed of {main.get('vram_free_gb')} GB free on "
                    f"{main.get('name')} (card {main.get('index')})")
+    if not cardsmod.tested(engine, main):
+        summary.append(f"note: {engine_exe(engine, '').lstrip('/')} has not been tested on {main.get('name')} yet - reports are welcome")
     if helper is not None:
         summary.append(f"pair: {main.get('name')} (card {main.get('index')}) + {helper.get('name')} (card {helper.get('index')})")
     return cfg, summary

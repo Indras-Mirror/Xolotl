@@ -88,6 +88,7 @@ class CliBase(unittest.TestCase):
             "HOME": str(self.root / "home"),
             "XDG_CONFIG_HOME": str(self.root / "home" / ".config"),
             "XDG_DATA_HOME": str(self.root / "home" / ".local" / "share"),
+            "XOLOTL_HUB": "0",                                         # never ask Hugging Face
             "XOLOTL_NO_SCAN": "1",                                     # never look at the real machine's drives
             "OPENCODE_CONFIG": str(self.root / "home" / ".config" / "opencode" / "opencode.json"),
             "XOLOTL_STATE_DIR": str(self.root / "state"),
@@ -190,7 +191,7 @@ class TestSetup(CliBase):
         rc, out = self.run_cli(["setup"], inp=script, hw_data=HW_3060)
         self.assertEqual(rc, 0, out)
         self.assertIn("Welcome to Xolotl", out)
-        self.assertIn("Hardware class: 12", out)
+        self.assertIn("GPU 0: NVIDIA GeForce RTX 3060 - 12.0 GB", out)
         self.assertIn("[recommended]", out)
         self.assertIn("Variants of LFM3-Omni-2B XQ:", out)
         self.assertIn("All extras are on by default - untick any you don't want", out)
@@ -305,31 +306,41 @@ class TestList(CliBase):
     def test_list_fit_marks(self):
         rc, out = self.run_cli(["list"], hw_data=HW_3060)
         self.assertEqual(rc, 0)
-        self.assertIn("Hardware: class 12", out)
+        self.assertIn("Hardware: NVIDIA GeForce RTX 3060 12 GB, 64.0 GB RAM", out)
         lf = next(l for l in out.splitlines() if l.startswith("lfm3"))
         self.assertIn("fits", lf)
 
+    def with_hidden(self):
+        """The catalogue with one more model that is marked hidden."""
+        cat = catalog.load()
+        cat["models"].append({**catalog.model_by_id("lfm3", cat), "id": "secret", "name": "Secret", "hidden": True})
+        p = mock.patch.object(cli.catalog, "load", return_value=cat)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_list_hides_hidden_unless_all(self):
+        self.with_hidden()
         rc, out = self.run_cli(["list"], hw_data=HW_4090)
         self.assertEqual(rc, 0)
-        self.assertNotIn("qwen4-rayn", out)
+        self.assertNotIn("secret", out)
         rc, out_all = self.run_cli(["list", "--all"], hw_data=HW_4090)
         self.assertEqual(rc, 0)
-        self.assertIn("qwen4-rayn", out_all)
+        self.assertIn("secret", out_all)
         rc, md = self.run_cli(["list", "--markdown"], hw_data=HW_4090)
-        self.assertNotIn("qwen4-rayn", md)
+        self.assertNotIn("secret", md)
         rc, md_all = self.run_cli(["list", "--markdown", "--all"], hw_data=HW_4090)
-        self.assertIn("qwen4-rayn", md_all)
+        self.assertIn("secret", md_all)
 
     def test_setup_menu_hides_hidden_but_explicit_id_works(self):
+        self.with_hidden()
         rc, out = self.run_cli(["setup"], inp=io.StringIO(""), hw_data=HW_4090)
-        self.assertNotIn("Rayn (qwen4-rayn)", out)
+        self.assertNotIn("Secret (secret)", out)
         rc, out_all = self.run_cli(["setup", "--all"], inp=io.StringIO(""), hw_data=HW_4090)
-        self.assertIn("Rayn (qwen4-rayn)", out_all)
-        rc, out = self.run_cli(["setup", "--model", "qwen4-rayn", "--yes", "--no-download", "--skip-build",
+        self.assertIn("Secret (secret)", out_all)
+        rc, out = self.run_cli(["setup", "--model", "secret", "--yes", "--no-download", "--skip-build",
                                 "--models-dir", str(self.root / "models")], hw_data=HW_4090)
         self.assertEqual(rc, 0, out)
-        self.assertIn("xol-qwen4-rayn", out)
+        self.assertIn("xol-secret", out)
 
 
 class TestGet(CliBase):
@@ -351,7 +362,8 @@ class TestGet(CliBase):
         self.assertEqual(self.state(), {})
 
     def test_get_hidden_model_by_id_still_works(self):
-        rc, out = self.run_cli(["get", "qwen4-rayn", "--models-dir", str(self.root / "models"), "--dry-run"])
+        TestList.with_hidden(self)
+        rc, out = self.run_cli(["get", "secret", "--models-dir", str(self.root / "models"), "--dry-run"])
         self.assertEqual(rc, 0, out)
         self.assertIn("file(s)", out)
 
@@ -397,6 +409,19 @@ class TestRun(CliBase):
         self.assertEqual(cfg["args"][i + 1], "65536")
         self.assertNotIn("--speech-mmproj", cfg["args"])
         self.assertIn("vision + speech off", out.splitlines()[0])
+
+    def test_run_ada_starts_the_engine_itself(self):
+        calls = []
+        files = self.root / "models" / "nemochonk"
+        with mock.patch.object(cli, "_exec_serve", side_effect=lambda argv, env: calls.append((argv, env))), \
+                mock.patch.object(cli, "_missing_groups", return_value={}):
+            rc, out = self.run_cli(["run", "nemochonk", "--port", "9002", "--models-dir", str(self.root / "models")], hw_data=HW_BOTH)
+        self.assertEqual(rc, 0, out)
+        argv, _ = calls[0]
+        self.assertEqual(Path(argv[0]).name, "xolotl-ada")
+        self.assertEqual(argv[1:3], ["serve", str(files / "NemoChonk-Nano-95B-A7B-XQ-EXL3-3bpw.xolotl")])
+        self.assertEqual(argv[-2:], ["--port", "9002"])
+        self.assertNotIn("serve.server", argv)
 
     def test_run_persists_overrides_and_execs_server(self):
         calls = []
