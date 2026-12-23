@@ -72,6 +72,7 @@ void mm_cuda(ggml_tensor * dst, void * stream, void *) {
     const int k = param<int>(dst, 0), n = param<int>(dst, 1), k2 = param<int>(dst, 2), cb = param<int>(dst, 3);
     const int G = param<int>(dst, 4);
     const size_t rec_bytes = param<size_t>(dst, 5);
+    const bool paired = param<int>(dst, 7) != 0;
     const int64_t T = x->ne[1];
     const float * xd = (const float *) x->data;
     float * yd = (float *) dst->data;
@@ -81,18 +82,18 @@ void mm_cuda(ggml_tensor * dst, void * stream, void *) {
     Dev & D = g_dev[dev];
     if (!D.ok) { std::fprintf(stderr, "ds41_exl3_dense: device %d has no EXL3 scratch (init)\n", dev); std::abort(); }
     if (T <= gemv_max()) {
-        // grouped GEMV: up to 8 jobs (groups) x 8 rows a launch
+        // grouped GEMV: up to 8 jobs (groups) x kMaxRows rows a launch
         for (int g0 = 0; g0 < G; g0 += gk::kMaxJobsByValue) {
             const int nj = std::min(G - g0, gk::kMaxJobsByValue);
-            for (int64_t t0 = 0; t0 < T; t0 += 8) {
-                const int rows = (int) std::min<int64_t>(8, T - t0);
+            for (int64_t t0 = 0; t0 < T; t0 += gk::kMaxRows) {
+                const int rows = (int) std::min<int64_t>(gk::kMaxRows, T - t0);
                 gk::Job jobs[gk::kMaxJobsByValue];
                 for (int j = 0; j < nj; ++j) {
                     const int g = g0 + j;
                     const Rec r = rec_at(base, rec_bytes, g, k, n);
                     gk::Job & J = jobs[j];
                     J.trellis = r.tr; J.suh = r.suh; J.svh = r.svh;
-                    J.k = k; J.n = n; J.k2 = k2; J.cb = cb;
+                    J.k = k; J.n = n; J.k2 = k2; J.cb = cb; J.paired = paired;
                     J.xf = xd + ((size_t) g * T + t0) * k;  J.x_stride = k;
                     J.yf = yd + ((size_t) g * T + t0) * n;  J.y_stride = n;
                 }
@@ -112,7 +113,7 @@ void mm_cuda(ggml_tensor * dst, void * stream, void *) {
     const gk::HeadMap id;
     for (int g = 0; g < G; ++g) {
         const Rec r = rec_at(base, rec_bytes, g, k, n);
-        cudaError_t e = gk::decode_matrix(r.tr, k, n, k2, cb, D.w, s, true);   // [n][k]
+        cudaError_t e = gk::decode_matrix(r.tr, k, n, k2, cb, D.w, s, true, paired);   // [n][k]
         if (e != cudaSuccess) fail("decode_matrix", e);
         const float * xg = xd + (size_t) g * T * k;
         float * yg = yd + (size_t) g * T * n;
@@ -202,17 +203,33 @@ bool Ds41Exl3Dense::parse(const std::string & d, std::string & err) {
     return true;
 }
 
-bool Ds41Exl3Dense::upload(std::string & err) const {
+bool Ds41Exl3Dense::upload(std::string & err) {
     std::ifstream blob(dir + "/dense.exl3", std::ios::binary);
     std::vector<char> buf;
-    for (const auto & kv : mats) {
-        const Ds41Exl3Mat & m = kv.second;
+    // tiles in reading order on the card (the file keeps exllamav3's order): the same results, 10-40 % faster products.
+    // STRATA_DENSE_EXL3_PAIR=0 keeps the file's order.
+    static const bool pair = [] { const char * e = std::getenv("STRATA_DENSE_EXL3_PAIR"); return !e || std::atoi(e) != 0; }();
+    size_t tmp_bytes = 0;
+    for (const auto & kv : mats) tmp_bytes = std::max(tmp_bytes, kv.second.rec_bytes);
+    void * tmp = nullptr;
+    for (auto & kv : mats) {
+        Ds41Exl3Mat & m = kv.second;
+        m.paired = false;
         if (!m.blob) { err = "STRATA_DENSE_EXL3: " + kv.first + " has no tensor"; return false; }
         buf.resize(m.bytes);
         blob.seekg((std::streamoff) m.file_off);
         if (!blob.read(buf.data(), (std::streamsize) m.bytes)) { err = "STRATA_DENSE_EXL3: short read for " + kv.first; return false; }
         ggml_backend_tensor_set(m.blob, buf.data(), 0, m.bytes);
+        if (!pair || m.k2 > 13 || ggml_backend_buffer_is_host(m.blob->buffer)) continue;
+        if (!tmp && cudaMalloc(&tmp, tmp_bytes) != cudaSuccess) { cudaGetLastError(); tmp = nullptr; continue; }   // no room: the file's order
+        cudaError_t e = cudaSuccess;
+        for (int g = 0; g < m.groups && e == cudaSuccess; ++g)
+            e = gk::pair_tiles(const_cast<uint16_t *>(rec_at((const uint8_t *) m.blob->data, m.rec_bytes, g, m.k, m.n).tr), m.k, m.n, m.k2, tmp, nullptr);
+        if (e == cudaSuccess) e = cudaDeviceSynchronize();
+        if (e != cudaSuccess) { err = "STRATA_DENSE_EXL3: pair_tiles " + kv.first + ": " + cudaGetErrorString(e); cudaFree(tmp); return false; }
+        m.paired = true;
     }
+    if (tmp) cudaFree(tmp);
     return true;
 }
 
@@ -226,7 +243,7 @@ bool ds41_exl3_dense_init(const Ds41Exl3Dense & x3, int cuda_device, std::string
         gk::Job jobs[gk::kMaxJobsByValue];
         const int nj = std::min(m.groups, gk::kMaxJobsByValue);
         for (int j = 0; j < nj; ++j) { jobs[j].k = m.k; jobs[j].n = m.n; jobs[j].k2 = m.k2; jobs[j].cb = m.cb; }
-        gemv = std::max(gemv, gk::assign_scratch(jobs, nj, 8));
+        gemv = std::max(gemv, gk::assign_scratch(jobs, nj, gk::kMaxRows));
         w = std::max(w, (size_t) m.k * m.n);
         xr = std::max(xr, (size_t) kRows * m.k);
         z = std::max(z, (size_t) kRows * m.n);
@@ -265,5 +282,6 @@ ggml_tensor * ds41_exl3_mm(ggml_context * c, const Ds41Exl3Mat & m, ggml_tensor 
     set_param<int>(y, 3, m.cb);
     set_param<int>(y, 4, m.groups);
     set_param<size_t>(y, 5, m.rec_bytes);
+    set_param<int>(y, 7, m.paired ? 1 : 0);
     return y;
 }

@@ -21,6 +21,7 @@
 struct Ds41Exl3Mat {
     ggml_tensor * blob = nullptr;   ///< I8 [bytes]: the G records, on the dense backend (set by the loader)
     int k = 0, n = 0, k2 = 0, cb = 2, groups = 1;
+    bool paired = false;            ///< tiles reordered on the card (strata::kernels::exl3::pair_tiles)
     size_t rec_bytes = 0;           ///< one record's padded size
     size_t file_off = 0, bytes = 0; ///< in dense.exl3
 };
@@ -32,7 +33,7 @@ struct Ds41Exl3Dense {
     /// reads dense_exl3.txt and every record header (shapes, k2, cb; validated)
     bool parse(const std::string & dir, std::string & err);
     /// copies every record from dense.exl3 into its blob tensor (after the backend buffer is allocated)
-    bool upload(std::string & err) const;
+    bool upload(std::string & err);
     const Ds41Exl3Mat * find(const std::string & name) const {
         const auto it = mats.find(name);
         return it == mats.end() ? nullptr : &it->second;

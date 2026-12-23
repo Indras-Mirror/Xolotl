@@ -27,7 +27,10 @@ struct HeadMap {
     }
 };
 
-/// One linear application: rows (1..8) input vectors x[rows][k] -> y[rows][n].
+/// The most rows one grouped linear takes: the weights are decoded once per launch whatever the rows.
+inline constexpr int kMaxRows = 16;
+
+/// One linear application: rows (1..kMaxRows) input vectors x[rows][k] -> y[rows][n].
 struct Job {
     const uint16_t* trellis = nullptr;
     const __half* suh = nullptr;
@@ -41,6 +44,7 @@ struct Job {
     const float* xf = nullptr;   // fp32 input instead of x (same stride rule), when set
     float* yf = nullptr;         // fp32 output instead of y, when set
     long long scratch_off = 0;   // set by assign_scratch()
+    bool paired = false;         // the tiles are stored [column pair][k tile][2] (pair_tiles), k2 <= 13
     HeadMap in_map, out_map;     // x is read / y is written through these (identity unless off >= 0)
 };
 
@@ -53,7 +57,7 @@ size_t assign_scratch(Job* jobs_host, int n_jobs, int rows);
 
 /// Grouped linear: every job is independent (no ordering between them).  jobs_dev = a device copy of the jobs
 /// (n_jobs entries; the caller keeps it alive until the stream reaches the end), jobs_host = the same on the host
-/// (for the grid shape).  rows 1..8.  scratch: scratch_floats() floats.
+/// (for the grid shape).  rows 1..kMaxRows.  scratch: scratch_floats() floats.
 cudaError_t grouped_linear(const Job* jobs_host, const Job* jobs_dev, int n_jobs, int rows, float* scratch,
                            cudaStream_t stream);
 
@@ -68,8 +72,14 @@ cudaError_t swiglu(const float* g, long long g_stride, const float* u, long long
 
 /// Decode a whole matrix to fp16 W_hat (no Hadamard, no scales): row-major [k][n], or [n][k] when `transposed`
 /// (output-major, what an fp16 GEMM y = W x over many rows wants).
+/// paired: the tiles are in pair_tiles' order.
 cudaError_t decode_matrix(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, cudaStream_t stream,
-                          bool transposed = false);
+                          bool transposed = false, bool paired = false);
+
+/// Reorders a record's tiles in place from [k tile][column] to [column pair][k tile][2]: a block of the grouped linear then reads one
+/// contiguous run (set Job::paired; decode_matrix takes it too).  For matrices that stay on the card; tmp = k * n * k2 / 16 bytes.
+/// The same matrix, the same results.  k2 <= 13 for the grouped linear.
+cudaError_t pair_tiles(uint16_t* trellis, int k, int n, int k2, void* tmp, cudaStream_t stream);
 
 /// Prefill (many rows, a dense fp16 GEMM over decode_matrix's W_hat in between):
 ///   rows_in : xr[t][i] = H128(x[t][in_map(i)] * suh[i])  x_kind 0 fp16, 1 bf16 bits, 2 fp32 (+ an optional bf16 lo part

@@ -12,6 +12,7 @@
 // tile rows 2(t%4) + {0,1,8,9} (reconstruct.cu:66-77), so a lane keeps 2 column sums per batch row and the 4
 // lanes sharing columns reduce with two shuffles.
 #include "strata/kernels/exl3.hpp"
+#include "strata/kernels/exl3_lane.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -183,7 +184,7 @@ __device__ __forceinline__ void had128_warp(float (&v)[4], int lane) {
 
 // grid ((max_k/128 + 3)/4, n_jobs, rows), block 128 (4 warps, 1 chunk/warp)
 template <class P>
-__global__ void pre_kernel(const __grid_constant__ P jobs, int rows, float* scratch) {
+__global__ void pre_kernel(const __grid_constant__ P jobs, int rows, float* scratch, bool interleaved) {
     const Job j = jobs[blockIdx.y];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int kb = (blockIdx.x * 4 + warp) * 128, r = blockIdx.z;
@@ -198,7 +199,14 @@ __global__ void pre_kernel(const __grid_constant__ P jobs, int rows, float* scra
         v[q] = xv * __half2float(j.suh[i]);
     }
     had128_warp(v, lane);
-    __half2* dst = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(scratch + j.scratch_off) + (size_t) r * j.k + base);
+    __half2* dst = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(scratch + j.scratch_off));
+    if (interleaved) {   // pair_kernel's x: [k-tile][row][c = 0..3][halves 2c, 2c + 1, 2c + 8, 2c + 9]
+        dst += ((size_t) (base >> 4) * rows + r) * 8 + (base & 7) + ((base >> 3) & 1);
+        dst[0] = __floats2half2_rn(v[0], v[1]);
+        dst[2] = __floats2half2_rn(v[2], v[3]);
+        return;
+    }
+    dst += ((size_t) r * j.k + base) / 2;
     dst[0] = __floats2half2_rn(v[0], v[1]);
     dst[1] = __floats2half2_rn(v[2], v[3]);
 }
@@ -208,7 +216,8 @@ __global__ void pre_kernel(const __grid_constant__ P jobs, int rows, float* scra
 // v3: one m16n8k16 MMA per tile.  A lane's 8 decoded ring positions are exactly its A fragment of W_hat^T (m = tile column
 // lane/4 (+8), k = tile row 2(lane%4) + {0,1} (+8); reconstruct.cu's tensor-core order), B = 16 k x 8 batch rows of fp16 xr
 // (lane loads row lane/4), so rows 1..8 cost one MMA instead of 16 FMAs + 4 loads per row.
-template <class P>
+// NB = B operands (8 rows each) fed by one decode of the weights: 1 for rows 1..8, 2 for 9..16.
+template <class P, int NB>
 __global__ __launch_bounds__(32 * kWarpsMain) void main_kernel_t(const __grid_constant__ P jobs, int rows, float* scratch, int S) {
     __shared__ float red[kWarpsMain][8][16];
     const Job j = jobs[blockIdx.z];
@@ -219,20 +228,30 @@ __global__ __launch_bounds__(32 * kWarpsMain) void main_kernel_t(const __grid_co
     const int tks = j.k >> 4, tns = j.n >> 4, tw = tile_u16(j.k2);
     const int ts = (tks + S - 1) / S, tk_lo = s * ts, tk_hi = min(tks, tk_lo + ts);
     const __half* xh = reinterpret_cast<const __half*>(scratch + j.scratch_off);
-    const bool live = g < rows;
-    const uint32_t* xg = reinterpret_cast<const uint32_t*>(xh + (size_t) (live ? g : 0) * j.k + 2 * c);   // (x[2c], x[2c+1])
+    bool live[NB];
+    const uint32_t* xg[NB];   // (x[2c], x[2c+1]) of this lane's row
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        live[b] = 8 * b + g < rows;
+        xg[b] = reinterpret_cast<const uint32_t*>(xh + (size_t) (live[b] ? 8 * b + g : 0) * j.k + 2 * c);
+    }
     const LaneWin L = lane_win(lane, j.k2);
-    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float d[NB][4];
+#pragma unroll
+    for (int b = 0; b < NB; ++b) d[b][0] = d[b][1] = d[b][2] = d[b][3] = 0.0f;
     for (int tk0 = tk_lo + warp; tk0 < tk_hi; tk0 += kWarpsMain * kUnroll) {
         LaneWords W[kUnroll];
-        uint32_t B[kUnroll][2];   // issued with the weights (k 2c.. and 2c+8..; u32 = 2 halfs)
+        uint32_t B[kUnroll][NB][2];   // issued with the weights (k 2c.. and 2c+8..; u32 = 2 halfs)
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             const int tk = tk0 + u * kWarpsMain;
             if (tk < tk_hi) W[u] = lane_load(j.trellis + ((size_t) tk * tns + tn) * tw, L, j.k2, lane);
-            const bool ok = live && tk < tk_hi;
-            B[u][0] = ok ? __ldg(xg + tk * 8) : 0u;
-            B[u][1] = ok ? __ldg(xg + tk * 8 + 4) : 0u;
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                const bool ok = live[b] && tk < tk_hi;
+                B[u][b][0] = ok ? __ldg(xg[b] + tk * 8) : 0u;
+                B[u][b][1] = ok ? __ldg(xg[b] + tk * 8 + 4) : 0u;
+            }
         }
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
@@ -242,23 +261,117 @@ __global__ __launch_bounds__(32 * kWarpsMain) void main_kernel_t(const __grid_co
             lane_decode_words_f(W[u], L, j.k2, lane, j.cb, f);
             // q: bit0 -> k+1, bit1 -> k+8, bit2 -> m+8.  A regs: (m g, k 2c..) (m g+8, k 2c..) (m g, k 2c+8..) (m g+8, k 2c+8..)
             const uint32_t A[4] = {f[0], f[2], f[1], f[3]};
-            mma_16816(d, A, B[u][0], B[u][1]);
+#pragma unroll
+            for (int b = 0; b < NB; ++b) mma_16816(d[b], A, B[u][b][0], B[u][b][1]);
         }
     }
-    // C: d0,d1 = (m g, batch rows 2c, 2c+1), d2,d3 = (m g+8, rows 2c, 2c+1)
-    red[warp][2 * c][g] = d[0];
-    red[warp][2 * c + 1][g] = d[1];
-    red[warp][2 * c][g + 8] = d[2];
-    red[warp][2 * c + 1][g + 8] = d[3];
-    __syncthreads();
-    if (threadIdx.x < 16 * rows) {
-        const int r = threadIdx.x >> 4, cc = threadIdx.x & 15;
-        float v = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWarpsMain; ++w) v += red[w][r][cc];
-        // partial s follows xr (rows*k floats reserved): z_s = scratch_off + rows*k + (s*rows + r)*n
-        scratch[j.scratch_off + (size_t) rows * j.k + ((size_t) s * rows + r) * j.n + tn * 16 + cc] = v;
+    for (int b = 0; b < NB; ++b) {
+        if (b > 0) __syncthreads();   // the reduce before has read red
+        // C: d0,d1 = (m g, batch rows 2c, 2c+1), d2,d3 = (m g+8, rows 2c, 2c+1)
+        red[warp][2 * c][g] = d[b][0];
+        red[warp][2 * c + 1][g] = d[b][1];
+        red[warp][2 * c][g + 8] = d[b][2];
+        red[warp][2 * c + 1][g + 8] = d[b][3];
+        __syncthreads();
+        if (threadIdx.x < 16 * min(8, rows - 8 * b)) {
+            const int r = threadIdx.x >> 4, cc = threadIdx.x & 15;
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarpsMain; ++w) v += red[w][r][cc];
+            // partial s follows xr (rows*k floats reserved): z_s = scratch_off + rows*k + (s*rows + r)*n
+            scratch[j.scratch_off + (size_t) rows * j.k + ((size_t) s * rows + 8 * b + r) * j.n + tn * 16 + cc] = v;
+        }
     }
+}
+
+// The faster main kernel (23 Dec 2026): bitwise main_kernel_t's result (same tiles per warp, same order of sums), K <= 6.5, one rate per launch.
+//  - lean decode: 3 words a lane and constant shifts (exl3_lane.cuh) instead of 4 words and 8 run-time 128-bit shifts;
+//  - a block takes TWO tile columns against one set of x loads, and x is interleaved (pre_kernel) so that a tile's rows are one read:
+//    with 16 rows x was 4 x the weights' traffic;
+//  - Job::paired: the tiles stored [column pair][k tile][2] (pair_tiles), so a block reads one contiguous run.
+// RTX 4090, 6656 x 19968, us for 1 / 16 rows, before -> after: K 3 106 / 121 -> 62 / 72, K 3.5 101 / 123 -> 67 / 73, K 4 80 / 109 -> 74 / 75,
+// K 5 104 / 129 -> 93 / 95.   grid (max_n/32, S, n_jobs), block 32 * kWarpsMain
+template <class P, int NB, int K2, int UN>
+__global__ __launch_bounds__(32 * kWarpsMain) void pair_kernel(const __grid_constant__ P jobs, int rows, float* scratch, int S) {
+    __shared__ float red[kWarpsMain][8][32];
+    const Job j = jobs[blockIdx.z];
+    const int tg = blockIdx.x, s = blockIdx.y;
+    if (tg * 32 >= j.n) return;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
+    const int tks = j.k >> 4, tw = 4 * K2;   // u32 per tile
+    const int ts = (tks + S - 1) / S, tk_lo = s * ts, tk_hi = min(tks, tk_lo + ts);
+    bool live[NB];
+    const uint2* xg[NB];
+    const uint2* x0 = reinterpret_cast<const uint2*>(scratch + j.scratch_off);
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        live[b] = 8 * b + g < rows;
+        xg[b] = x0 + (live[b] ? 8 * b + g : 0) * 4 + c;
+    }
+    const LaneWin3 L = lane_win3<K2>(lane);
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(j.trellis) + (j.paired ? (size_t) tg * tks : (size_t) tg) * 2 * tw;
+    const size_t step = (size_t) (j.paired ? 2 : j.n >> 4) * tw;   // from one k tile's column pair to the next
+    float d[2][NB][4];
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int b = 0; b < NB; ++b) d[m][b][0] = d[m][b][1] = d[m][b][2] = d[m][b][3] = 0.0f;
+    for (int tk0 = tk_lo + warp; tk0 < tk_hi; tk0 += kWarpsMain * UN) {
+        uint32_t W[UN][2][3];
+        uint2 B[UN][NB];
+#pragma unroll
+        for (int u = 0; u < UN; ++u) {
+            const int tk = tk0 + u * kWarpsMain;
+#pragma unroll
+            for (int m = 0; m < 2; ++m)
+                if (tk < tk_hi) lane_load3<K2>(tr + tk * step + m * tw, L, lane, W[u][m]);
+#pragma unroll
+            for (int b = 0; b < NB; ++b) B[u][b] = live[b] && tk < tk_hi ? __ldg(xg[b] + (size_t) tk * rows * 4) : make_uint2(0u, 0u);
+        }
+#pragma unroll
+        for (int u = 0; u < UN; ++u) {
+            const int tk = tk0 + u * kWarpsMain;
+            if (tk >= tk_hi) break;
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                uint32_t st[8], f[4];
+                lane_codes3<K2>(W[u][m], L, lane, st);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) f[i] = decode_code2_u32(st[2 * i], st[2 * i + 1], j.cb);
+                const uint32_t A[4] = {f[0], f[2], f[1], f[3]};
+#pragma unroll
+                for (int b = 0; b < NB; ++b) mma_16816(d[m][b], A, B[u][b].x, B[u][b].y);
+            }
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < NB; ++b) {
+        if (b > 0) __syncthreads();   // the reduce before has read red
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            red[warp][2 * c][16 * m + g] = d[m][b][0];
+            red[warp][2 * c + 1][16 * m + g] = d[m][b][1];
+            red[warp][2 * c][16 * m + g + 8] = d[m][b][2];
+            red[warp][2 * c + 1][16 * m + g + 8] = d[m][b][3];
+        }
+        __syncthreads();
+        const int nr = min(8, rows - 8 * b);
+        for (int i = threadIdx.x; i < 32 * nr; i += 32 * kWarpsMain) {
+            const int r = i >> 5, cc = i & 31;
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarpsMain; ++w) v += red[w][r][cc];
+            scratch[j.scratch_off + (size_t) rows * j.k + ((size_t) s * rows + 8 * b + r) * j.n + tg * 32 + cc] = v;
+        }
+    }
+}
+
+// tiles [k tile][column] -> [column pair][k tile][2] into out.  grid (n/32, k/16), block 128: a thread copies one u32 of the pair
+__global__ void pair_tiles_kernel(const uint32_t* __restrict__ in, uint32_t* __restrict__ out, int k, int n, int k2) {
+    const int tw = 4 * k2, tg = blockIdx.x, tk = blockIdx.y;
+    if ((int) threadIdx.x >= 2 * tw) return;
+    out[((size_t) tg * (k >> 4) + tk) * 2 * tw + threadIdx.x] = in[((size_t) tk * (n >> 5) + tg) * 2 * tw + threadIdx.x];
 }
 
 // grid ((max_n/128 + 3)/4, n_jobs, rows), block 128 (4 warps, 1 chunk/warp)
@@ -380,8 +493,13 @@ __global__ void rows_q8_0_kernel(const __half* w, long long n_blocks, uint8_t* o
 
 // Transposed 128x128 decode via padded shared memory + coalesced uint2 stores (matches vendor/exl3.cu:inner_rows_kernel).
 // grid (rows/128, k/128), block 256 (8 warps).
+// tile (tk, tn)'s index in the record: row major, or [column pair][k tile][2] (pair_tiles)
+__device__ __forceinline__ size_t tile_at(int tk, int tn, int tks, int tns, bool paired) {
+    return paired ? ((size_t) (tn >> 1) * tks + tk) * 2 + (tn & 1) : (size_t) tk * tns + tn;
+}
+
 __global__ __launch_bounds__(256) void decode_kernel_tr_smem(const uint16_t* __restrict__ trellis, int k, int n, int k2,
-                                                             int cb, __half* __restrict__ w, int tn0) {
+                                                             int cb, __half* __restrict__ w, int tn0, bool paired) {
     constexpr int P = 136;   // padded row (halves; 16-byte stride, bank-conflict-free)
     __shared__ __align__(16) __half tile[128 * P];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
@@ -392,7 +510,7 @@ __global__ __launch_bounds__(256) void decode_kernel_tr_smem(const uint16_t* __r
     const LaneWin L = lane_win(lane, k2);
 #pragma unroll
     for (int tc = 0; tc < 8; ++tc) {
-        const uint16_t* src = trellis + ((size_t) ks * tns + tn0 + nb * 8 + tc) * tw;
+        const uint16_t* src = trellis + tile_at(ks, tn0 + nb * 8 + tc, k >> 4, tns, paired) * tw;
         const LaneWords W = lane_load(src, L, k2, lane);
         uint32_t f[4];
         lane_decode_words_f(W, L, k2, lane, cb, f);
@@ -409,10 +527,10 @@ __global__ __launch_bounds__(256) void decode_kernel_tr_smem(const uint16_t* __r
     }
 }
 
-__global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, bool tr, int tn0 = 0) {
+__global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, bool tr, int tn0, bool paired) {
     const int tk = blockIdx.y, tn = blockIdx.x + tn0, lane = threadIdx.x;
     const int tns = n >> 4, tw = tile_u16(k2);
-    const uint16_t* src = trellis + ((size_t) tk * tns + tn) * tw;
+    const uint16_t* src = trellis + tile_at(tk, tn, k >> 4, tns, paired) * tw;
     const LaneWin L = lane_win(lane, k2);
     const LaneWords W = lane_load(src, L, k2, lane);
     uint32_t f[4];
@@ -618,6 +736,104 @@ __device__ __forceinline__ void tile_col_grp(const Rec& r, int tn, const ExpArgs
     }
 }
 
+// The faster form (23 Dec 2026), bitwise tile_col_grp's result: the lean decode with the rate K2 at compile time (exl3_lane.cuh) and TWO tile
+// columns (32 outputs from tc * 32) against one set of x loads.  red [warps][8][32].
+template <int kGrpB, int kUn, int K2>
+__device__ __forceinline__ void tile_pair_grp(const Rec& r, int tc, const ExpArgs& a, int e0, int e1, size_t x_off, size_t z_off,
+                                              float (*red)[8][32]) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
+    const int tks = r.k >> 4, tw = 4 * K2;   // u32 per tile
+    const LaneWin3 L = lane_win3<K2>(lane);
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(r.tr) + (size_t) tc * 2 * tw;
+    const size_t step = (size_t) (r.n >> 4) * tw;
+    bool first = true;
+    for (int p0 = e0; p0 < e1; p0 += 8 * kGrpB) {
+        const int nb = min(kGrpB, (e1 - p0 + 7) / 8);
+        const uint32_t* xg[kGrpB];
+        bool live[kGrpB];
+#pragma unroll
+        for (int b = 0; b < kGrpB; ++b) {
+            const int e = p0 + 8 * b + g;
+            live[b] = b < nb && e < e1;
+            xg[b] = reinterpret_cast<const uint32_t*>(reinterpret_cast<const __half*>(ent_scratch(a, live[b] ? e : e0) + x_off) + 2 * c);
+        }
+        float d[2][kGrpB][4];
+#pragma unroll
+        for (int m = 0; m < 2; ++m)
+#pragma unroll
+            for (int b = 0; b < kGrpB; ++b) d[m][b][0] = d[m][b][1] = d[m][b][2] = d[m][b][3] = 0.0f;
+        for (int tk0 = warp; tk0 < tks; tk0 += kWarpsMain * kUn) {
+            uint32_t W[kUn][2][3], B[kUn][kGrpB][2];
+#pragma unroll
+            for (int u = 0; u < kUn; ++u) {
+                const int tk = tk0 + u * kWarpsMain;
+#pragma unroll
+                for (int m = 0; m < 2; ++m)
+                    if (tk < tks) lane_load3<K2>(tr + tk * step + m * tw, L, lane, W[u][m]);
+#pragma unroll
+                for (int b = 0; b < kGrpB; ++b) {
+                    const bool ok = tk < tks && live[b];
+                    B[u][b][0] = ok ? __ldg(xg[b] + tk * 8) : 0u;
+                    B[u][b][1] = ok ? __ldg(xg[b] + tk * 8 + 4) : 0u;
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < kUn; ++u) {
+                if (tk0 + u * kWarpsMain >= tks) break;
+#pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    uint32_t st[8], f[4];
+                    lane_codes3<K2>(W[u][m], L, lane, st);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) f[i] = decode_code2_u32(st[2 * i], st[2 * i + 1], r.cb);
+                    const uint32_t A[4] = {f[0], f[2], f[1], f[3]};
+#pragma unroll
+                    for (int b = 0; b < kGrpB; ++b)
+                        if (b < nb) mma_16816(d[m][b], A, B[u][b][0], B[u][b][1]);
+                }
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < kGrpB; ++b) {
+            if (b >= nb) break;
+            const int c0 = p0 + 8 * b, nrow = min(8, e1 - c0);
+            if (!first) __syncthreads();   // the previous reduce has read red
+            first = false;
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                red[warp][2 * c][16 * m + g] = d[m][b][0];
+                red[warp][2 * c + 1][16 * m + g] = d[m][b][1];
+                red[warp][2 * c][16 * m + g + 8] = d[m][b][2];
+                red[warp][2 * c + 1][16 * m + g + 8] = d[m][b][3];
+            }
+            __syncthreads();
+            for (int i = threadIdx.x; i < 32 * nrow; i += 32 * kWarpsMain) {
+                const int rr = i >> 5, cc = i & 31;
+                float v = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarpsMain; ++w) v += red[w][rr][cc];
+                (ent_scratch(a, c0 + rr) + z_off)[tc * 32 + cc] = v;
+            }
+        }
+    }
+}
+
+// the record's rate is only known on the card (an expert's matrices may differ): one uniform switch a block, K 2 .. 6 lean, the rest as before
+template <int GB, int UN, int UL>
+__device__ __forceinline__ void tile_pair(const Rec& r, int tc, const ExpArgs& a, int e0, int e1, size_t x_off, size_t z_off,
+                                          float (*red)[8][32]) {
+    switch (r.k2) {
+#define STRATA_LEAN(K) case K: tile_pair_grp<GB, UL, K>(r, tc, a, e0, e1, x_off, z_off, red); break;
+        STRATA_LEAN(4) STRATA_LEAN(5) STRATA_LEAN(6) STRATA_LEAN(7) STRATA_LEAN(8) STRATA_LEAN(9) STRATA_LEAN(10) STRATA_LEAN(12)
+#undef STRATA_LEAN
+        default:
+            for (int m = 0; m < 2; ++m) {
+                if (m) __syncthreads();
+                tile_col_grp<GB, UN>(r, 2 * tc + m, a, e0, e1, x_off, z_off, reinterpret_cast<float (*)[8][16]>(red));
+            }
+    }
+}
+
 // group g of the launch: false when g is past the device group count
 __device__ __forceinline__ bool group_range(const ExpArgs& a, int g, int* e0, int* e1) {
     if (a.rg_n >= 0) {
@@ -642,6 +858,17 @@ __global__ __launch_bounds__(32 * kWarpsMain) void exp_main_gu(ExpArgs a) {
     if (!group_range(a, g, &e0, &e1)) return;
     const Rec r = blob_rec(grp_blob(a, g), role);
     tile_col_grp<GB, UN>(r, blockIdx.x, a, e0, e1, (size_t) role * a.n_embd, 2 * (size_t) a.n_embd + (size_t) role * a.n_ff, red);
+}
+
+// the same with two tile columns a block.  grid (n_ff/32, cap_groups, 2)
+template <int GB, int UN, int UL>
+__global__ __launch_bounds__(32 * kWarpsMain) void exp_pair_gu(ExpArgs a) {
+    __shared__ float red[kWarpsMain][8][32];
+    const int g = blockIdx.y, role = blockIdx.z;
+    int e0, e1;
+    if (!group_range(a, g, &e0, &e1)) return;
+    const Rec r = blob_rec(grp_blob(a, g), role);
+    tile_pair<GB, UN, UL>(r, blockIdx.x, a, e0, e1, (size_t) role * a.n_embd, 2 * (size_t) a.n_embd + (size_t) role * a.n_ff, red);
 }
 
 // 3: g = H128(zg)*svh_g, u = H128(zu)*svh_u, h = silu(g)*u, xd = H128(h * suh_d).  grid ((n_ff/128 + 3)/4, cap_entries), block 128
@@ -695,6 +922,16 @@ __global__ __launch_bounds__(32 * kWarpsMain) void exp_main_d(ExpArgs a) {
     tile_col_grp<GB, UN>(r, blockIdx.x, a, e0, e1, 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff, 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff, red);
 }
 
+// grid (n_embd/32, cap_groups)
+template <int GB, int UN, int UL>
+__global__ __launch_bounds__(32 * kWarpsMain) void exp_pair_d(ExpArgs a) {
+    __shared__ float red[kWarpsMain][8][32];
+    int e0, e1;
+    if (!group_range(a, blockIdx.y, &e0, &e1)) return;
+    const Rec r = blob_rec(grp_blob(a, blockIdx.y), 2);
+    tile_pair<GB, UN, UL>(r, blockIdx.x, a, e0, e1, 2 * (size_t) a.n_embd + 2 * (size_t) a.n_ff, 2 * (size_t) a.n_embd + 3 * (size_t) a.n_ff, red);
+}
+
 // 5: out[dst] = H128(zd) * svh_d.  grid ((n_embd/128 + 3)/4, cap_entries), block 128
 __global__ void exp_post_d(ExpArgs a) {
     const int e = blockIdx.y;
@@ -714,6 +951,8 @@ __global__ void exp_post_d(ExpArgs a) {
         make_float4(v[0] * s0.x, v[1] * s0.y, v[2] * s1.x, v[3] * s1.y);
 }
 
+// XOLOTL_EXL3_PAIR=0: the kernels from before 23 Dec 2026 (bench3 sets it by hand)
+bool exp_lean = [] { const char* e = std::getenv("XOLOTL_EXL3_PAIR"); return e == nullptr || std::atoi(e) != 0; }();
 }  // namespace
 
 cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
@@ -735,10 +974,14 @@ cudaError_t expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp
     const unsigned ff_blk = (unsigned) ((n_ff / 128 + 3) / 4);
     exp_pre_gu<<<dim3(emb_blk, ce, 2), 128, 0, stream>>>(a);
     const unsigned cg = (unsigned) cap_groups;
-    if (grp_b >= 8) exp_main_gu<8, 2><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    if (exp_lean && grp_b >= 8) exp_pair_gu<8, 2, 1><<<dim3(n_ff / 32, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    else if (exp_lean) exp_pair_gu<1, kUnroll, 2><<<dim3(n_ff / 32, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    else if (grp_b >= 8) exp_main_gu<8, 2><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
     else exp_main_gu<1><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
     exp_mid<<<dim3(ff_blk, ce), 128, 0, stream>>>(a);
-    if (grp_b >= 8) exp_main_d<8, 2><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
+    if (exp_lean && grp_b >= 8) exp_pair_d<8, 2, 1><<<dim3(n_embd / 32, cg), 32 * kWarpsMain, 0, stream>>>(a);
+    else if (exp_lean) exp_pair_d<1, kUnroll, 2><<<dim3(n_embd / 32, cg), 32 * kWarpsMain, 0, stream>>>(a);
+    else if (grp_b >= 8) exp_main_d<8, 2><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
     else exp_main_d<1><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
     exp_post_d<<<dim3(emb_blk, ce), 128, 0, stream>>>(a);
     return cudaGetLastError();
@@ -763,10 +1006,12 @@ cudaError_t expert_rows(const RowGroups& rg, const __half* x, long long x_stride
     const unsigned ff_blk = (unsigned) ((n_ff / 128 + 3) / 4);
     exp_pre_gu<<<dim3(emb_blk, ce, 2), 128, 0, stream>>>(a);
     static const int pf_gb = [] { const char* v = std::getenv("XOLOTL_EXL3_PF_GB"); return v != nullptr ? std::atoi(v) : 8; }();   // 8: 4K random-token prompt 1,355 -> 1,317 ms vs 4
-    if (pf_gb == 8) exp_main_gu<8, 2><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    if (exp_lean && pf_gb == 8) exp_pair_gu<8, 2, 1><<<dim3(n_ff / 32, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
+    else if (pf_gb == 8) exp_main_gu<8, 2><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
     else exp_main_gu<4><<<dim3(n_ff / 16, cg, 2), 32 * kWarpsMain, 0, stream>>>(a);
     exp_mid<<<dim3(ff_blk, ce), 128, 0, stream>>>(a);
-    if (pf_gb == 8) exp_main_d<8, 2><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
+    if (exp_lean && pf_gb == 8) exp_pair_d<8, 2, 1><<<dim3(n_embd / 32, cg), 32 * kWarpsMain, 0, stream>>>(a);
+    else if (pf_gb == 8) exp_main_d<8, 2><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
     else exp_main_d<4><<<dim3(n_embd / 16, cg), 32 * kWarpsMain, 0, stream>>>(a);
     exp_post_d<<<dim3(emb_blk, ce), 128, 0, stream>>>(a);
     return cudaGetLastError();
@@ -801,13 +1046,38 @@ size_t assign_scratch(Job* jobs, int n_jobs, int rows) {
 }
 
 namespace {
+// the rate pair_kernel runs this launch at (every job the same k2, 2..13), 0 = main_kernel_t.  XOLOTL_EXL3_PAIR=0 turns it off
+// (only for records that are not paired).
+int pair_rate(const Job* jobs, int n_jobs) {
+    static const bool on = [] { const char* e = std::getenv("XOLOTL_EXL3_PAIR"); return e == nullptr || std::atoi(e) != 0; }();
+    const int k2 = jobs[0].k2;
+    bool paired = false;
+    for (int i = 0; i < n_jobs; ++i) {
+        if (jobs[i].k2 != k2) return 0;
+        paired = paired || jobs[i].paired;
+    }
+    return k2 <= 13 && (on || paired) ? k2 : 0;
+}
+template <class P>
+void launch_pair(int k2, const P& src, int rows, float* scratch, int S, dim3 g, dim3 b, cudaStream_t stream) {
+    switch (k2) {
+#define STRATA_PAIR(K)                                                                                     \
+    case K:                                                                                                \
+        if (rows <= 8) pair_kernel<P, 1, K, 2><<<g, b, 0, stream>>>(src, rows, scratch, S);                \
+        else pair_kernel<P, 2, K, 2><<<g, b, 0, stream>>>(src, rows, scratch, S);                          \
+        break;
+        STRATA_PAIR(2) STRATA_PAIR(3) STRATA_PAIR(4) STRATA_PAIR(5) STRATA_PAIR(6) STRATA_PAIR(7) STRATA_PAIR(8)
+        STRATA_PAIR(9) STRATA_PAIR(10) STRATA_PAIR(11) STRATA_PAIR(12) STRATA_PAIR(13)
+#undef STRATA_PAIR
+    }
+}
 template <class P>
 cudaError_t launch_linear(const Job* jobs_host, const P& src, int n_jobs, int rows, float* scratch, cudaStream_t stream) {
 #if defined(__HIPCC__)
     return cudaErrorNotSupported;   // EXL3 needs NVIDIA's tensor cores (mma_16816)
 #endif
     if (n_jobs <= 0) return cudaSuccess;
-    if (rows < 1 || rows > 8) return cudaErrorInvalidValue;
+    if (rows < 1 || rows > kMaxRows) return cudaErrorInvalidValue;
     int max_k = 0, max_n = 0;
     for (int i = 0; i < n_jobs; ++i) {
         const Job& j = jobs_host[i];
@@ -816,9 +1086,14 @@ cudaError_t launch_linear(const Job* jobs_host, const P& src, int n_jobs, int ro
         max_n = std::max(max_n, j.n);
     }
     const int S = split_k(jobs_host, n_jobs);
-    pre_kernel<P><<<dim3((max_k / 128 + 3) / 4, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch);
-    const dim3 g(max_n / 16, S, n_jobs), b(32 * kWarpsMain);
-    main_kernel_t<P><<<g, b, 0, stream>>>(src, rows, scratch, S);
+    const dim3 b(32 * kWarpsMain);
+    const int fast = pair_rate(jobs_host, n_jobs);
+    if (fast == 0)
+        for (int i = 0; i < n_jobs; ++i) if (jobs_host[i].paired) return cudaErrorInvalidValue;   // main_kernel_t reads row-major tiles only
+    pre_kernel<P><<<dim3((max_k / 128 + 3) / 4, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch, fast != 0);
+    if (fast != 0) launch_pair<P>(fast, src, rows, scratch, S, dim3(max_n / 32, S, n_jobs), b, stream);
+    else if (rows <= 8) main_kernel_t<P, 1><<<dim3(max_n / 16, S, n_jobs), b, 0, stream>>>(src, rows, scratch, S);
+    else main_kernel_t<P, 2><<<dim3(max_n / 16, S, n_jobs), b, 0, stream>>>(src, rows, scratch, S);
     post_kernel<P><<<dim3((max_n / 128 + 3) / 4, n_jobs, rows), 128, 0, stream>>>(src, rows, scratch, S);
     return cudaGetLastError();
 }
@@ -863,7 +1138,7 @@ cudaError_t effective_rows_q8_0(const uint16_t* trellis, const __half* suh, cons
                                 int n0, int n1, __half* scratch, uint8_t* q8_out, cudaStream_t stream) {
     if (k % 128 || n % 128 || n0 % 128 || n1 % 128 || n0 < 0 || n1 > n || n1 <= n0 || (n1 - n0) > 65535) return cudaErrorInvalidValue;
     const int rows = n1 - n0;
-    decode_kernel_tr_smem<<<dim3(rows / 128, k / 128), 256, 0, stream>>>(trellis, k, n, k2, cb, scratch, n0 / 16);
+    decode_kernel_tr_smem<<<dim3(rows / 128, k / 128), 256, 0, stream>>>(trellis, k, n, k2, cb, scratch, n0 / 16, false);
     eff_rows_kernel<<<dim3((k / 128 + 3) / 4, rows), 128, 0, stream>>>(scratch, k, suh);
     eff_cols_kernel<<<dim3(k / 32, rows / 128), 128, 0, stream>>>(scratch, k, svh, n0);
     const long long nb = (long long) rows * k / 32;
@@ -872,13 +1147,21 @@ cudaError_t effective_rows_q8_0(const uint16_t* trellis, const __half* suh, cons
 }
 
 cudaError_t decode_matrix(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, cudaStream_t stream,
-                          bool transposed) {
+                          bool transposed, bool paired) {
     if (k % 16 || n % 16 || k2 < 2 || k2 > 16) return cudaErrorInvalidValue;
     if (transposed && (k % 128 == 0) && (n % 128 == 0))
-        decode_kernel_tr_smem<<<dim3(n / 128, k / 128), 256, 0, stream>>>(trellis, k, n, k2, cb, w, 0);
+        decode_kernel_tr_smem<<<dim3(n / 128, k / 128), 256, 0, stream>>>(trellis, k, n, k2, cb, w, 0, paired);
     else
-        decode_kernel<<<dim3(n / 16, k / 16), 32, 0, stream>>>(trellis, k, n, k2, cb, w, transposed);
+        decode_kernel<<<dim3(n / 16, k / 16), 32, 0, stream>>>(trellis, k, n, k2, cb, w, transposed, 0, paired);
     return cudaGetLastError();
+}
+
+cudaError_t pair_tiles(uint16_t* trellis, int k, int n, int k2, void* tmp, cudaStream_t stream) {
+    if (k % 128 || n % 128 || k2 < 2 || k2 > 16 || k / 16 > 65535) return cudaErrorInvalidValue;
+    const size_t bytes = (size_t) k * n / 16 * k2;   // k2 / 2 bits a weight
+    pair_tiles_kernel<<<dim3(n / 32, k / 16), 128, 0, stream>>>((const uint32_t*) trellis, (uint32_t*) tmp, k, n, k2);
+    const cudaError_t e = cudaGetLastError();
+    return e != cudaSuccess ? e : cudaMemcpyAsync(trellis, tmp, bytes, cudaMemcpyDeviceToDevice, stream);
 }
 
 }  // namespace strata::kernels::exl3

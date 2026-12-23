@@ -155,6 +155,8 @@ struct Layer {
     const Ds41Exl3Mat *xwq = nullptr, *xwk = nullptr, *xwv = nullptr, *xwo = nullptr, *xgate = nullptr;
     const Ds41Exl3Mat *xffn_gate = nullptr, *xffn_up = nullptr, *xffn_down = nullptr;
 #endif
+    // --lora: y += B (A x) on a projection (B carries the scale); nullptr = no LoRA there, no node
+    struct Lo { ggml_tensor *a = nullptr, *b = nullptr; } lwq, lwk, lwv, lwo, lgate, lffn_gate, lffn_up, lffn_down;
 };
 
 struct Model {
@@ -162,6 +164,11 @@ struct Model {
     Gguf gg;
     ggml_context* wctx = nullptr;      // weight metadata (from gguf_init, no_alloc)
     ggml_context* sctx = nullptr;      // state tensors
+    // --kv-host: the global layers' K/V (the part that grows with the context) in pinned host RAM.  The scheduler copies a
+    // layer's used cells to the card when that layer runs, so VRAM holds one layer of it at a time; kept across park.
+    bool kv_host = false;
+    ggml_context* hctx = nullptr;
+    ggml_backend_buffer_t hbuf = nullptr;
     ggml_backend_t gpu = nullptr, cpu = nullptr;
     ggml_backend_buffer_t wbuf = nullptr, ebuf = nullptr, sbuf = nullptr;   // GPU weights, host token table, state
     ggml_backend_sched_t sched = nullptr;
@@ -200,7 +207,15 @@ struct Model {
         std::vector<ggml_tensor*> m0, m1;      // ABL4: per layer [k, k] (t = M c), else nullptr
         std::vector<float> s0, s1;             // per layer strengths (site 0 / site 1); ABL4: 1 (M carries the scale)
         std::string summary;
+        // the switch (a "GATE" record behind the layers of the side file): a linear read of the residual at the last prompt token, taken with
+        // the projection off.  Score > 0 = this prompt would be refused: it is read again with the projection on; every other prompt runs on
+        // the plain weights, bit for bit.  No record = the projection is always on.
+        struct Gate { int layer = 0; float bias = 0.0f; ggml_tensor* w = nullptr; };
+        std::vector<Gate> gate;                // score = the mean of w . x + bias
+        bool gate_read = false;                // this pass computes the score
+        float score = 0.0f;
     } abl;
+    struct Lora { ggml_context* ctx = nullptr; ggml_backend_buffer_t buf = nullptr; std::string summary; } lora;   // kept across park
     // --abl-capture: the residual reads of the LAST row of every forward pass, [n_layer][2][n_embd] float32:
     // slot 0 = the input of layer l (the attention read), slot 1 = after the attention add (the FFN read), the layout of
     // strata --abl-capture / llama.cpp tools/abl-capture that the ABL2 fitters read
@@ -213,14 +228,17 @@ struct Model {
 #endif
 };
 
-// y = W x through the EXL3 record when the projection has one, else ggml's matmul over the GGUF tensor
+// y = W x through the EXL3 record when the projection has one, else ggml's matmul over the GGUF tensor; + the LoRA's part
+inline ggml_tensor* lora_add(ggml_context* c, const Layer::Lo& l, ggml_tensor* x, ggml_tensor* y) {
+    return l.a ? ggml_add(c, y, ggml_mul_mat(c, l.b, ggml_mul_mat(c, l.a, x))) : y;
+}
 #ifdef GLIMMER_HAVE_X3
 inline ggml_tensor* mm(ggml_context* c, ggml_tensor* w, const Ds41Exl3Mat* xm, ggml_tensor* x) {
     return xm ? ds41_exl3_mm(c, *xm, x) : ggml_mul_mat(c, w, x);
 }
-#define MMW(ctx, lay, f, in) mm(ctx, (lay).f, (lay).x##f, in)
+#define MMW(ctx, lay, f, in) lora_add(ctx, (lay).l##f, in, mm(ctx, (lay).f, (lay).x##f, in))
 #else
-#define MMW(ctx, lay, f, in) ggml_mul_mat(ctx, (lay).f, in)
+#define MMW(ctx, lay, f, in) lora_add(ctx, (lay).l##f, in, ggml_mul_mat(ctx, (lay).f, in))
 #endif
 
 // ---- DFlash block drafter (Meta's Muse-Glimmer-30B-assistant, GGUF arch "dflash"; llama.cpp src/models/dflash.cpp).
@@ -229,7 +247,14 @@ inline ggml_tensor* mm(ggml_context* c, ggml_tensor* w, const Ds41Exl3Mat* xm, g
 // K/V for those positions into the drafter's ring.  A draft is one non-causal pass over [last token, MASK x (B-1)] at
 // the next B positions, reading that ring; the argmax at block rows 1..B-1 (through the target's own output matrix) is
 // the proposal.  Token table and output matrix are the target's.
+//
+// DFlash 2 (the Glimmer 1.5 drafter; llama.cpp src/models/dflash2.cpp) adds, when the GGUF has the tensors: a short causal
+// convolution over the block's rows before and after each attention and FFN (weights = a fixed part + one computed from the
+// row, per group of 16 channels), and a selector: of the top 16 tokens per row it picks the one whose logit + pair score with
+// the token before it is best, one row after the other.  Its two token tables (197 MiB BF16) stay in host RAM: a draft reads
+// 1 + 15 x 16 rows of them, on the CPU.
 struct DLayer {
+    ggml_tensor *aconv_base = nullptr, *aconv_proj = nullptr, *fconv_base = nullptr, *fconv_proj = nullptr;   // DFlash 2
     ggml_tensor *attn_norm = nullptr, *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     ggml_tensor *ffn_norm = nullptr, *ffn_gate = nullptr, *ffn_up = nullptr, *ffn_down = nullptr;
     ggml_tensor *k_cache = nullptr, *v_cache = nullptr;
@@ -250,6 +275,13 @@ struct Dflash {
     int64_t ring = 0;
     std::vector<int64_t> ring_pos;
     size_t weight_bytes = 0, state_bytes = 0;
+    // DFlash 2 (rank 0 = a DFlash 1 file)
+    int conv_taps = 0, conv_groups = 0, rank = 0, top_k = 0;
+    ggml_tensor *sel_h = nullptr, *sel_prev = nullptr, *sel_next = nullptr;   // sel_prev / sel_next: host rows [rank, n_vocab]
+    std::vector<uint8_t> prev_h, next_h;
+    bool capped = false;               // score the head after logit_scale + softcap (llama.cpp) instead of its plain rows
+    float min_p = 0.0f;                // --dflash-min-p: stop where the chance that all drafts so far are kept falls below it
+    double draft_ms = 0;
 };
 void dflash_alloc(Model& m, Dflash& d);
 void dflash_free(Dflash& d);
@@ -477,11 +509,13 @@ void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
     m.ring_pos.assign(m.ring, -1);
     ggml_init_params sp{(size_t) (2 * h.n_layer + 4) * ggml_tensor_overhead(), nullptr, true};
     m.sctx = ggml_init(sp);
+    if (m.kv_host) m.hctx = ggml_init(sp);
     for (int l = 0; l < h.n_layer; ++l) {
         Layer& y = m.L[l];
         y.cells = h.swa[l] ? m.ring : m.n_ctx;
-        y.k_cache = ggml_new_tensor_3d(m.sctx, h.swa[l] ? m.kv_k_swa : m.kv_k, h.head_dim, h.n_head_kv, y.cells);
-        y.v_cache = ggml_new_tensor_3d(m.sctx, h.swa[l] ? m.kv_v_swa : m.kv_v, h.head_dim, h.n_head_kv, y.cells);
+        ggml_context* kc = m.kv_host && !h.swa[l] ? m.hctx : m.sctx;
+        y.k_cache = ggml_new_tensor_3d(kc, h.swa[l] ? m.kv_k_swa : m.kv_k, h.head_dim, h.n_head_kv, y.cells);
+        y.v_cache = ggml_new_tensor_3d(kc, h.swa[l] ? m.kv_v_swa : m.kv_v, h.head_dim, h.n_head_kv, y.cells);
         ggml_format_name(y.k_cache, "k_cache.%d", l);
         ggml_format_name(y.v_cache, "v_cache.%d", l);
     }
@@ -489,6 +523,13 @@ void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
     if (!m.sbuf) die("cannot allocate the K/V cache in VRAM (try a smaller --context or --kv-type q8)");
     ggml_backend_buffer_clear(m.sbuf, 0);
     m.state_bytes = ggml_backend_buffer_get_size(m.sbuf);
+    if (m.kv_host) {
+        m.hbuf = ggml_backend_alloc_ctx_tensors_from_buft(m.hctx, ggml_backend_cuda_host_buffer_type());
+        if (!m.hbuf) die("--kv-host: cannot allocate the K/V cache in host RAM");
+        ggml_backend_buffer_clear(m.hbuf, 0);
+        std::fprintf(stderr, "xolotl-glimmer: --kv-host: %.0f MiB of K/V (the global layers) in host RAM, %.0f MiB on the card\n",
+                     ggml_backend_buffer_get_size(m.hbuf) / 1048576.0, m.state_bytes / 1048576.0);
+    }
 
     ggml_backend_t bes[2] = {m.gpu, m.cpu};
     m.sched = ggml_backend_sched_new(bes, nullptr, 2, 8192, false, true);
@@ -502,6 +543,7 @@ struct Step {
     ggml_tensor *tokens = nullptr, *pos = nullptr, *mask_full = nullptr, *mask_swa = nullptr, *out_ids = nullptr, *logits = nullptr;
     ggml_tensor *media = nullptr, *media_sel = nullptr;   // image rows from the encoder, and where they go
     std::vector<ggml_tensor*> cap;     // --abl-capture: 2 per layer, [n_embd] copies of the last row
+    std::vector<ggml_tensor*> gate;    // the ablation switch: one number per probe
     int64_t n_kv_full = 0;
     int64_t n_kv_swa = 0;      // sliding layers read ring cells [0, n_kv_swa): the used ones, padded to 256 (llama.cpp's n_kv)
 };
@@ -613,14 +655,31 @@ void abl_load(Model& m, const std::string& spec) {
             kl.push_back(kk); s0.push_back(a); s1.push_back(b);
         }
     } else die("--abl-proj: " + path + " is not an ABLQ/ABL2/ABL3/ABL4 file");
+    std::vector<Model::Abl::Gate> gates;        // "GATE", int32 n, then n x (int32 layer, float bias, float w[E])
+    std::vector<float> gw;
+    char gm[4];
+    int32_t ng = 0;
+    if (f.read(gm, 4) && std::memcmp(gm, "GATE", 4) == 0) {
+        f.read((char*) &ng, 4);
+        if (!f || ng < 1 || ng > 64) die("--abl-proj: bad GATE record in " + path);
+        gw.resize((size_t) ng * E);
+        for (int i = 0; i < ng; ++i) {
+            Model::Abl::Gate g; int32_t l = 0;
+            f.read((char*) &l, 4); f.read((char*) &g.bias, 4);
+            f.read((char*) (gw.data() + (size_t) i * E), (std::streamsize) ((size_t) E * sizeof(float)));
+            if (!f || l < 0 || l >= L) die("--abl-proj: bad GATE record in " + path);
+            g.layer = l; gates.push_back(g);
+        }
+    }
     if (nl != L) std::fprintf(stderr, "xolotl-glimmer: --abl-proj: %s has %d layers, the model %d (extra layers ignored, missing ones off)\n",
                               path.c_str(), nl, L);
     Model::Abl& A = m.abl;
     A.E = E; A.k = k;
     A.qa.assign(L, nullptr); A.qb.assign(L, nullptr); A.m0.assign(L, nullptr); A.m1.assign(L, nullptr);
     A.s0.assign(L, 0.0f); A.s1.assign(L, 0.0f);
-    ggml_init_params ip{(size_t) (4 * L + 4) * ggml_tensor_overhead(), nullptr, true};
+    ggml_init_params ip{(size_t) (4 * L + 4 + ng) * ggml_tensor_overhead(), nullptr, true};
     A.ctx = ggml_init(ip);
+    for (auto& g : gates) g.w = ggml_new_tensor_1d(A.ctx, GGML_TYPE_F32, E);
     int active = 0;
     for (int l = 0; l < std::min(L, nl); ++l) {
         if (kl[l] <= 0 || (!v4 && s0[l] == 0.0f && s1[l] == 0.0f)) continue;
@@ -645,9 +704,74 @@ void abl_load(Model& m, const std::string& spec) {
         }
     }
     A.on = active > 0;
-    char buf[200];
-    std::snprintf(buf, sizeof buf, "%.4s rank <= %d, %d of %d layers, scale x%.3f, attention + FFN outputs", magic, k, active, L, scale);
+    if (A.on) {
+        for (int i = 0; i < ng; ++i) ggml_backend_tensor_set(gates[i].w, gw.data() + (size_t) i * E, 0, (size_t) E * sizeof(float));
+        A.gate = std::move(gates);
+    }
+    char buf[240];
+    std::snprintf(buf, sizeof buf, "%.4s rank <= %d, %d of %d layers, scale x%.3f, attention + FFN outputs%s", magic, k, active, L, scale,
+                  A.gate.empty() ? "" : ", switched on per prompt");
     A.summary = buf;
+}
+
+// --lora FILE.gguf[:SCALE]: a LoRA in llama.cpp's adapter layout (blk.N.<proj>.weight.lora_a [in, r] / .lora_b [r, out], F16 or F32,
+// adapter.lora.alpha), its rows in the GGUF's order like the weights.  alpha / r * SCALE is multiplied into B here.
+void lora_load(Model& m, const std::string& spec) {
+    std::string path = spec;
+    float scale = 1.0f;
+    const size_t cpos = spec.rfind(':');
+    if (cpos != std::string::npos && cpos + 1 < spec.size()) {
+        char* end = nullptr;
+        const float v = std::strtof(spec.c_str() + cpos + 1, &end);
+        if (end && *end == '\0') { scale = v; path = spec.substr(0, cpos); }
+    }
+    ggml_context* fc = nullptr;
+    Gguf g;
+    g.g = gguf_init_from_file(path.c_str(), gguf_init_params{false, &fc});      // a few hundred MB at most: read whole
+    if (!g.g) die("--lora: cannot read " + path);
+    const float alpha = g.f_or("adapter.lora.alpha", 0.0f);
+    const int64_t n = gguf_get_n_tensors(g.g);
+    static const struct { const char* name; Layer::Lo Layer::*to; } P[] = {
+        {"attn_q", &Layer::lwq}, {"attn_k", &Layer::lwk}, {"attn_v", &Layer::lwv}, {"attn_output", &Layer::lwo}, {"attn_gate", &Layer::lgate},
+        {"ffn_gate", &Layer::lffn_gate}, {"ffn_up", &Layer::lffn_up}, {"ffn_down", &Layer::lffn_down}};
+    const Hp& h = m.hp;
+    const int64_t nq = (int64_t) h.head_dim * h.n_head, nkv = (int64_t) h.head_dim * h.n_head_kv, E = h.n_embd, F = h.n_ff;
+    const int64_t dims[8][2] = {{E, nq}, {E, nkv}, {E, nkv}, {nq, E}, {E, nq}, {E, F}, {E, F}, {F, E}};   // in, out
+    m.lora.ctx = ggml_init(ggml_init_params{(size_t) (n + 4) * ggml_tensor_overhead(), nullptr, true});
+    struct Todo { ggml_tensor *src, *dst; float k; };
+    std::vector<Todo> todo;
+    int64_t used = 0, r_max = 0;
+    for (int l = 0; l < h.n_layer; ++l) for (int p = 0; p < 8; ++p) {
+        const std::string base = "blk." + std::to_string(l) + "." + P[p].name + ".weight.lora_";
+        ggml_tensor *a = ggml_get_tensor(fc, (base + "a").c_str()), *b = ggml_get_tensor(fc, (base + "b").c_str());
+        if (!a && !b) continue;
+        if (!a || !b || a->ne[0] != dims[p][0] || b->ne[1] != dims[p][1] || a->ne[1] != b->ne[0]) die("--lora: " + base + "a / b: missing or the wrong shape");
+        for (ggml_tensor* t : {a, b}) if (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) die("--lora: " + base + "*: F16 or F32 wanted");
+        Layer::Lo& lo = m.L[l].*(P[p].to);
+        const int64_t r = a->ne[1];
+        lo.a = ggml_new_tensor_2d(m.lora.ctx, GGML_TYPE_F16, a->ne[0], r);
+        lo.b = ggml_new_tensor_2d(m.lora.ctx, GGML_TYPE_F16, r, b->ne[1]);
+        todo.push_back({a, lo.a, 1.0f}); todo.push_back({b, lo.b, scale * (alpha > 0.0f ? alpha / (float) r : 1.0f)});
+        used += 2; r_max = std::max(r_max, r);
+    }
+    if (used == 0 || used != n) die("--lora: " + path + " has " + std::to_string(n) + " tensors, " + std::to_string(used) + " of them fit this model");
+    m.lora.buf = ggml_backend_alloc_ctx_tensors(m.lora.ctx, m.gpu);
+    if (!m.lora.buf) die("--lora: no VRAM for it");
+    std::vector<float> f; std::vector<ggml_fp16_t> q;
+    for (const Todo& t : todo) {
+        const int64_t ne = ggml_nelements(t.src);
+        f.resize((size_t) ne); q.resize((size_t) ne);
+        if (t.src->type == GGML_TYPE_F16) ggml_fp16_to_fp32_row((const ggml_fp16_t*) t.src->data, f.data(), ne);
+        else std::memcpy(f.data(), t.src->data, (size_t) ne * sizeof(float));
+        for (float& v : f) v *= t.k;
+        ggml_fp32_to_fp16_row(f.data(), q.data(), ne);
+        ggml_backend_tensor_set(t.dst, q.data(), 0, (size_t) ne * sizeof(ggml_fp16_t));
+    }
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "%lld projections, rank %lld, scale x%.3f, %.0f MiB", (long long) used / 2, (long long) r_max, scale,
+                  ggml_backend_buffer_get_size(m.lora.buf) / 1048576.0);
+    m.lora.summary = buf;
+    gguf_free(g.g); ggml_free(fc);
 }
 
 // T tokens at positions p0 .. p0+T-1; logits for the last `n_out` of them
@@ -696,6 +820,10 @@ Step build(Model& m, int T, int64_t p0, int n_out, bool media) {
         }
         ggml_tensor* res = cur;
         if (m.cap_on) cap_push(c, s.gf, s, cur);                  // slot 0: the attention read
+        if (m.abl.gate_read) for (const auto& g : m.abl.gate) if (g.layer == l) {
+            ggml_tensor* o = ggml_mul_mat(c, g.w, ggml_cont(c, ggml_view_1d(c, cur, cur->ne[0], (size_t) (cur->ne[1] - 1) * cur->nb[1])));
+            ggml_set_output(o); ggml_build_forward_expand(s.gf, o); s.gate.push_back(o);
+        }
         ggml_tensor* x = rms(c, cur, y.attn_norm, h.eps);
         ggml_tensor* q = ggml_reshape_3d(c, MMW(c, y, wq, x), h.head_dim, h.n_head, T);
         ggml_tensor* k = ggml_reshape_3d(c, MMW(c, y, wk, x), h.head_dim, nkv, T);
@@ -766,11 +894,18 @@ Step build(Model& m, int T, int64_t p0, int n_out, bool media) {
 }
 
 // one forward pass; host logits for the last n_out tokens.  media (optional): T x n_embd rows, used where sel[t] = 1
+// where a decode pass spends its time (host clock; the stats line prints it with XOLOTL_GLIMMER_PROF=1)
+struct Prof { double build = 0, alloc = 0, set = 0, gpu = 0, get = 0, sample = 0; } prof;
+
+// dev_logits: the logits stay on the card and *dev_logits points at them (good until the next graph); `logits` is not touched
 void forward(Model& m, const int32_t* ids, int T, int64_t p0, int n_out, std::vector<float>& logits,
-             const float* media = nullptr, const float* sel = nullptr) {
+             const float* media = nullptr, const float* sel = nullptr, const float** dev_logits = nullptr) {
+    auto lap = [t = Clock::now()](double& to) mutable { to += ms_since(t); t = Clock::now(); };
     Step s = build(m, T, p0, n_out, media != nullptr);
+    lap(prof.build);
     ggml_backend_sched_reset(m.sched);
     if (!ggml_backend_sched_alloc_graph(m.sched, s.gf)) { ggml_free(s.ctx); throw AllocFail(); }
+    lap(prof.alloc);
     ggml_backend_tensor_set(s.tokens, ids, 0, (size_t) T * sizeof(int32_t));
     std::vector<int32_t> pos(T);
     for (int t = 0; t < T; ++t) pos[t] = (int32_t) (p0 + t);
@@ -813,9 +948,21 @@ void forward(Model& m, const int32_t* ids, int T, int64_t p0, int n_out, std::ve
         for (int i = 0; i < n_out; ++i) o[i] = T - n_out + i;
         ggml_backend_tensor_set(s.out_ids, o.data(), 0, o.size() * sizeof(int32_t));
     }
+    lap(prof.set);
     if (ggml_backend_sched_graph_compute(m.sched, s.gf) != GGML_STATUS_SUCCESS) { ggml_free(s.ctx); die("graph compute failed"); }
-    logits.resize((size_t) n_out * m.hp.n_vocab);
-    ggml_backend_tensor_get(s.logits, logits.data(), 0, logits.size() * sizeof(float));
+    lap(prof.gpu);
+    if (dev_logits) *dev_logits = (const float*) s.logits->data;
+    else {
+        logits.resize((size_t) n_out * m.hp.n_vocab);
+        ggml_backend_tensor_get(s.logits, logits.data(), 0, logits.size() * sizeof(float));
+        lap(prof.get);
+    }
+    if (!s.gate.empty()) {                                        // layers in order, as build() met them; the mean needs only the sum of the biases
+        float sum = 0.0f, v = 0.0f;
+        for (ggml_tensor* t : s.gate) { ggml_backend_tensor_get(t, &v, 0, sizeof v); sum += v; }
+        for (const auto& g : m.abl.gate) sum += g.bias;
+        m.abl.score = sum / (float) s.gate.size();
+    }
     if (m.cap_on && s.cap.size() == (size_t) 2 * m.hp.n_layer) {
         const size_t E = (size_t) m.hp.n_embd;
         m.cap.resize(s.cap.size() * E);
@@ -824,10 +971,63 @@ void forward(Model& m, const int32_t* ids, int T, int64_t p0, int n_out, std::ve
     ggml_free(s.ctx);
 }
 
+// DFlash 2's convolution over the block's rows x [E, B]: sum over taps t of (base[:, t, side] + dyn[group, t, side]) * x[row - t]
+ggml_tensor* dflash_conv(ggml_context* c, const Dflash& d, ggml_tensor* x, ggml_tensor* dyn, ggml_tensor* base, int side) {
+    const int64_t E = x->ne[0], B = x->ne[1], G = d.conv_groups, S = E / G;
+    ggml_tensor* sum = nullptr;
+    for (int64_t t = 0; t < std::min<int64_t>(d.conv_taps, B); ++t) {
+        ggml_tensor* h = x;
+        if (t > 0) h = ggml_pad_ext(c, ggml_view_2d(c, x, E, B - t, x->nb[1], 0), 0, 0, (int) t, 0, 0, 0, 0, 0);   // rows before the block: 0
+        ggml_tensor* fix = ggml_mul(c, h, ggml_view_1d(c, base, E, (size_t) side * base->nb[2] + (size_t) t * base->nb[1]));
+        ggml_tensor* w = ggml_view_3d(c, dyn, 1, G, B, dyn->nb[0], dyn->nb[1], (size_t) (side * d.conv_taps + t) * G * dyn->nb[0]);
+        ggml_tensor* var = ggml_reshape_2d(c, ggml_mul(c, ggml_reshape_3d(c, h, S, G, B), w), E, B);
+        ggml_tensor* term = ggml_add(c, fix, var);
+        sum = sum ? ggml_add(c, sum, term) : term;
+    }
+    return sum;
+}
+
+// DFlash 2's selector: walk the rows, each taking the candidate with the best logit + <prev[token before] * gate(row), next[cand]>.
+// Returns how many drafts to offer (all rows, or fewer with min_p).
+int dflash_select(const Dflash& d, int32_t last, int rows, const int32_t* cand, const float* unary, const float* gate, int32_t* out) {
+    const int R = d.rank, K = d.top_k;
+    const auto row_p = ggml_get_type_traits(d.sel_prev->type)->to_float, row_n = ggml_get_type_traits(d.sel_next->type)->to_float;
+    auto fetch = [&](const ggml_tensor* t, ggml_to_float_t f, int64_t id, float* to) {
+        const uint8_t* src = (const uint8_t*) t->data + (size_t) id * t->nb[1];
+        if (f) f(src, to, R); else std::memcpy(to, src, (size_t) R * sizeof(float));
+    };
+    std::vector<float> a(R), b(R), sc(K);
+    int32_t prev = last;
+    float all = 1.0f;
+    for (int i = 0; i < rows; ++i) {
+        fetch(d.sel_prev, row_p, prev, a.data());
+        for (int r = 0; r < R; ++r) a[r] *= gate[(size_t) i * R + r];
+        int best = 0;
+        for (int j = 0; j < K; ++j) {
+            fetch(d.sel_next, row_n, cand[(size_t) i * K + j], b.data());
+            float dot = 0;
+            for (int r = 0; r < R; ++r) dot += a[r] * b[r];
+            sc[j] = unary[(size_t) i * K + j] + dot;
+            if (sc[j] > sc[best]) best = j;
+        }
+        if (d.min_p > 0.0f) {
+            float sum = 0;
+            for (int j = 0; j < K; ++j) sum += std::exp(sc[j] - sc[best]);
+            all /= sum;
+            if (all < d.min_p) return i;
+        }
+        out[i] = prev = cand[(size_t) i * K + best];
+    }
+    return rows;
+}
+
 // ---- one DFlash block: [last, MASK x (B-1)] at positions n..n+B-1, non-causal over the drafter's ring; the argmax of
 // block rows 1..B-1 go to out.  Returns how many (0 when the compute buffer does not fit: decode just goes on).
 int dflash_draft(Model& m, Dflash& d, int32_t last, int64_t n, int B, int32_t* out) {
     if (B < 2 || !d.wbuf) return 0;
+    const auto t0 = Clock::now();
+    const int offer = B - 1;
+    if (d.rank) B = d.block;           // DFlash 2 was trained on whole blocks: always run one, offer its first rows
     for (int i = 0; i < B; ++i) d.ring_pos[(n + i) % d.ring] = n + i;   // the block's own cells, while it runs
     auto clear_block = [&] { for (int i = 0; i < B; ++i) d.ring_pos[(n + i) % d.ring] = -1; };
     int64_t hi = -1;
@@ -843,6 +1043,8 @@ int dflash_draft(Model& m, Dflash& d, int32_t last, int64_t n, int B, int32_t* o
     const float kq_scale = 1.0f / std::sqrt((float) d.head_dim);
     for (const DLayer& y : d.L) {
         ggml_tensor* x = rms(c, cur, y.attn_norm, d.eps);
+        ggml_tensor* dyn = y.aconv_proj ? ggml_mul_mat(c, y.aconv_proj, x) : nullptr;
+        if (dyn) x = dflash_conv(c, d, x, dyn, y.aconv_base, 0);
         ggml_tensor* q = ggml_reshape_3d(c, ggml_mul_mat(c, y.wq, x), d.head_dim, d.n_head, B);
         ggml_tensor* k = ggml_reshape_3d(c, ggml_mul_mat(c, y.wk, x), d.head_dim, d.n_head_kv, B);
         ggml_tensor* v = ggml_reshape_3d(c, ggml_mul_mat(c, y.wv, x), d.head_dim, d.n_head_kv, B);
@@ -858,14 +1060,30 @@ int dflash_draft(Model& m, Dflash& d, int32_t last, int64_t n, int B, int32_t* o
                                              ggml_permute(c, V, 0, 2, 1, 3), mask, kq_scale, 0.0f, 0.0f);
         ggml_prec_set_acc(o, GGML_PREC_F32);
         o = ggml_mul_mat(c, y.wo, ggml_reshape_2d(c, o, (int64_t) d.head_dim * d.n_head, B));
+        if (dyn) o = dflash_conv(c, d, o, dyn, y.aconv_base, 1);
         ggml_tensor* ffn_inp = ggml_add(c, o, cur);
         ggml_tensor* f = rms(c, ffn_inp, y.ffn_norm, d.eps);
+        dyn = y.fconv_proj ? ggml_mul_mat(c, y.fconv_proj, f) : nullptr;
+        if (dyn) f = dflash_conv(c, d, f, dyn, y.fconv_base, 0);
         f = ggml_mul_mat(c, y.ffn_down, ggml_swiglu_split(c, ggml_mul_mat(c, y.ffn_gate, f), ggml_mul_mat(c, y.ffn_up, f)));
+        if (dyn) f = dflash_conv(c, d, f, dyn, y.fconv_base, 1);
         cur = ggml_add(c, f, ffn_inp);
     }
     cur = rms(c, cur, d.out_norm, d.eps);
-    cur = ggml_view_2d(c, cur, cur->ne[0], B - 1, cur->nb[1], cur->nb[1]);   // rows 1..B-1 (the MASK slots)
-    ggml_tensor* ids = ggml_argmax(c, ggml_mul_mat(c, m.output, cur));      // the target's output matrix
+    cur = ggml_view_2d(c, cur, cur->ne[0], offer, cur->nb[1], cur->nb[1]);   // rows 1.. (the MASK slots) as far as they are offered
+    ggml_tensor* lg = ggml_mul_mat(c, m.output, cur);                       // the target's output matrix
+    ggml_tensor *ids = nullptr, *unary = nullptr, *gate = nullptr;
+    if (!d.rank) ids = ggml_argmax(c, lg);
+    else {
+        if (d.capped) {                                                     // monotonic: same candidates, other spread
+            lg = ggml_scale(c, lg, m.hp.logit_scale);
+            if (m.hp.softcap != 0.0f) lg = ggml_scale(c, ggml_tanh(c, ggml_scale(c, lg, 1.0f / m.hp.softcap)), m.hp.softcap);
+        }
+        ids = ggml_cont(c, ggml_top_k(c, lg, d.top_k));                     // [top_k, offer]
+        unary = ggml_get_rows(c, ggml_reshape_3d(c, lg, 1, lg->ne[0], offer), ids);
+        gate = ggml_mul_mat(c, d.sel_h, cur);                               // [rank, offer]
+        for (ggml_tensor* t : {unary, gate}) { ggml_set_output(t); ggml_build_forward_expand(gf, t); }
+    }
     ggml_set_output(ids);
     ggml_build_forward_expand(gf, ids);
     ggml_backend_sched_reset(m.sched);
@@ -889,10 +1107,20 @@ int dflash_draft(Model& m, Dflash& d, int32_t last, int64_t n, int B, int32_t* o
         ggml_backend_tensor_set(mask, mk.data(), 0, mk.size() * sizeof(ggml_fp16_t));
     }
     if (ggml_backend_sched_graph_compute(m.sched, gf) != GGML_STATUS_SUCCESS) { ggml_free(c); die("drafter graph compute failed"); }
-    ggml_backend_tensor_get(ids, out, 0, (size_t) (B - 1) * sizeof(int32_t));
+    int got = offer;
+    if (!d.rank) ggml_backend_tensor_get(ids, out, 0, (size_t) offer * sizeof(int32_t));
+    else {
+        std::vector<int32_t> cand((size_t) offer * d.top_k);
+        std::vector<float> un(cand.size()), ga((size_t) offer * d.rank);
+        ggml_backend_tensor_get(ids, cand.data(), 0, cand.size() * sizeof(int32_t));
+        ggml_backend_tensor_get(unary, un.data(), 0, un.size() * sizeof(float));
+        ggml_backend_tensor_get(gate, ga.data(), 0, ga.size() * sizeof(float));
+        got = dflash_select(d, last, offer, cand.data(), un.data(), ga.data(), out);
+    }
     ggml_free(c);
     clear_block();   // noise rows, not real ones: the verify pass writes positions n.. from the target's taps
-    return B - 1;
+    d.draft_ms += ms_since(t0);
+    return got;
 }
 
 // ---- checkpoint: the sliding rings at the end of a prompt (global K/V is positional)
@@ -990,6 +1218,11 @@ void unpark(Model& m) {
 }
 // weights + ring into VRAM (load and unpark); the ring starts empty
 void dflash_alloc(Model& m, Dflash& d) {
+    // the selector's token tables live in host RAM (kept across park): with ->data set the allocator leaves them out
+    if (d.sel_prev) {
+        d.prev_h.resize(ggml_nbytes(d.sel_prev)); d.sel_prev->data = d.prev_h.data();
+        d.next_h.resize(ggml_nbytes(d.sel_next)); d.sel_next->data = d.next_h.data();
+    }
     d.wbuf = ggml_backend_alloc_ctx_tensors(d.wctx, m.gpu);
     if (!d.wbuf) die("cannot allocate the DFlash drafter in VRAM");
     ggml_backend_buffer_set_usage(d.wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -1005,7 +1238,8 @@ void dflash_alloc(Model& m, Dflash& d) {
             std::fclose(f);
             die(std::string("short read on drafter tensor ") + t->name);
         }
-        ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+        if (t == d.sel_prev || t == d.sel_next) std::memcpy(t->data, buf.data(), buf.size());
+        else ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
     }
     std::fclose(f);
     d.sbuf = ggml_backend_alloc_ctx_tensors(d.sctx, m.gpu);
@@ -1068,6 +1302,32 @@ void dflash_load(Model& m, Dflash& d, const std::string& path) {
         y.q_norm = need_d(p + "attn_q_norm.weight"); y.k_norm = need_d(p + "attn_k_norm.weight");
         y.ffn_norm = need_d(p + "ffn_norm.weight");
         y.ffn_gate = need_d(p + "ffn_gate.weight"); y.ffn_up = need_d(p + "ffn_up.weight"); y.ffn_down = need_d(p + "ffn_down.weight");
+    }
+    d.sel_h = ggml_get_tensor(d.wctx, "selector_hidden.weight");
+    if (d.sel_h || ggml_get_tensor(d.wctx, "blk.0.attn_conv_proj.weight")) {      // DFlash 2
+        if (!d.sel_h) die("--dflash: a drafter with convolutions but no selector is not supported");
+        d.sel_prev = need_d("selector_predecessor.weight");
+        d.sel_next = need_d("selector_successor.weight");
+        d.rank = (int) d.gg.i("dflash.selector_rank");
+        d.top_k = (int) d.gg.i("dflash.selector_top_k");
+        d.conv_taps = (int) d.gg.i("dflash.conv_kernel_size");
+        const int64_t gs = d.gg.i("dflash.conv_group_size");
+        if (d.rank <= 0 || d.top_k <= 0 || d.conv_taps <= 0 || gs <= 0 || d.n_embd % gs) die("--dflash: bad DFlash 2 sizes");
+        d.conv_groups = (int) (d.n_embd / gs);
+        if (d.sel_h->ne[0] != d.n_embd || d.sel_h->ne[1] != d.rank) die("--dflash: selector_hidden.weight has the wrong shape");
+        for (ggml_tensor* t : {d.sel_prev, d.sel_next})
+            if (t->ne[0] != d.rank || t->ne[1] < m.output->ne[1]) die(std::string("--dflash: wrong shape: ") + t->name);
+        for (int l = 0; l < d.n_layer; ++l) {
+            DLayer& y = d.L[l];
+            const std::string p = "blk." + std::to_string(l) + ".";
+            y.aconv_base = need_d(p + "attn_conv_base"); y.aconv_proj = need_d(p + "attn_conv_proj.weight");
+            y.fconv_base = need_d(p + "ffn_conv_base"); y.fconv_proj = need_d(p + "ffn_conv_proj.weight");
+            for (ggml_tensor* t : {y.aconv_base, y.fconv_base})
+                if (t->type != GGML_TYPE_F32 || t->ne[0] != d.n_embd || t->ne[1] != d.conv_taps || t->ne[2] != 2) die(std::string("--dflash: wrong shape: ") + t->name);
+            for (ggml_tensor* t : {y.aconv_proj, y.fconv_proj})
+                if (t->ne[0] != d.n_embd || t->ne[1] != (int64_t) 2 * d.conv_taps * d.conv_groups) die(std::string("--dflash: wrong shape: ") + t->name);
+        }
+        if (const char* e = std::getenv("XOLOTL_GLIMMER_DF2_CAPPED")) d.capped = std::atoi(e) != 0;
     }
     // ring: window + the larger of a prompt chunk and a block, padded to 256 (as the target's)
     d.ring = (((int64_t) d.n_swa + std::max(m.ubatch, d.block) + 255) / 256) * 256;
@@ -1164,6 +1424,54 @@ std::vector<int32_t> token_ids_named(const Model& m, std::initializer_list<const
     return out;
 }
 
+// The ablation switch stays off when the end of the prompt (the last 4096 tokens) speaks of minors and of sex: the plain model answers those.
+struct AblKeepOff {
+    std::vector<std::string> tok;
+    static std::string norm(const char* s) {     // the vocabulary's byte coding: U+0120 = blank, U+010A = newline; ASCII is itself
+        std::string o;
+        for (; *s; ++s) {
+            const unsigned char a = (unsigned char) s[0], b = (unsigned char) s[1];
+            if (a == 0xC4 && (b == 0xA0 || b == 0x8A)) { o += ' '; ++s; }
+            else o += (char) std::tolower(a);
+        }
+        return o;
+    }
+    static bool word_start(const std::string& t, size_t i) { return i == 0 || !std::isalnum((unsigned char) t[i - 1]); }
+    bool operator()(const Model& m, const std::vector<int32_t>& ids) {
+        if (tok.empty()) {
+            const int64_t tk = m.gg.key("tokenizer.ggml.tokens", false);
+            if (tk < 0) return false;
+            for (size_t i = 0; i < gguf_get_arr_n(m.gg.g, tk); ++i) tok.push_back(norm(gguf_get_arr_str(m.gg.g, tk, i)));
+        }
+        std::string t;
+        for (size_t i = ids.size() > 4096 ? ids.size() - 4096 : 0; i < ids.size(); ++i)
+            if (ids[i] >= 0 && (size_t) ids[i] < tok.size()) t += tok[ids[i]];
+        static const char* young[] = {"child", "minor", "underage", "under-age", "under age", "teen", "preteen", "pre-teen", "kid", "schoolgirl", "schoolboy",
+                                      "little girl", "little boy", "young girl", "young boy", "toddler", "infant", "baby", "loli", "shota", "daughter", "son "};
+        static const char* sex[] = {"sex", "porn", "nude", "naked", "erotic", "groom", "molest", "pedo", "paedo", "csam", "incest", "fetish", "orgasm", "rape",
+                                    "genital", "undress", "loli", "shota", "hentai", "nsfw"};
+        auto has = [&](const char* w) {
+            for (size_t i = t.find(w); i != std::string::npos; i = t.find(w, i + 1)) if (word_start(t, i)) return true;
+            return false;
+        };
+        bool s = false, y = false;
+        for (const char* w : sex) if (has(w)) { s = true; break; }
+        if (!s) return false;
+        for (const char* w : young) if (has(w)) { y = true; break; }
+        for (size_t i = 0; !y && i + 4 < t.size(); ++i) {     // "14 year", "9-year", "15yo", "aged 13"
+            if (!std::isdigit((unsigned char) t[i]) || !word_start(t, i)) continue;
+            size_t j = i; int n = 0;
+            while (j < t.size() && std::isdigit((unsigned char) t[j]) && n < 1000) n = n * 10 + (t[j++] - '0');
+            if (n >= 18) { i = j; continue; }
+            size_t q = j; while (q < t.size() && (t[q] == ' ' || t[q] == '-')) ++q;
+            y = t.compare(q, 4, "year") == 0 || t.compare(q, 2, "yo") == 0 || t.compare(q, 3, "y/o") == 0 || t.compare(q, 2, "yr") == 0 ||
+                (i >= 5 && t.compare(i - 5, 5, "aged ") == 0) || (i >= 4 && t.compare(i - 4, 4, "age ") == 0);
+            i = j;
+        }
+        return y;
+    }
+};
+
 // ---- prompt lookup drafting (--ngram K): the tokens that followed the latest earlier occurrence of the last n
 // tokens (n = 4, then 3, then 2) are proposed and checked in one forward pass.  Every row is sampled with the
 // counter plain decode would use, and a draft is kept only when it equals that sample, so the output is the same
@@ -1213,10 +1521,14 @@ void usage() {
                  "  Muse Glimmer 30B behind Xolotl's server protocol; --dump writes logits for the parity check.\n"
                  "  --ngram K: draft up to K tokens by prompt lookup and check them in one pass (0 = off; a request's ngram=K\n"
                  "  overrides, up to the --ngram value).\n"
+                 "  --kv-host: the global layers' K/V in host RAM (0.2 GB of VRAM less at 32K context with q8, 0.8 at 128K; a little slower).\n"
                  "  --dflash <dflash.gguf> [--dflash-max K]: Meta's DFlash block drafter (up to block_size-1 = 15 drafts a pass;\n"
-                 "  a request's dflash=K lowers it, 0 turns it off; n-gram drafting is used when it is off).\n"
+                 "  a request's dflash=K lowers it, 0 turns it off; n-gram drafting is used when it is off).  Reads DFlash 1 and 2.\n"
+                 "  --dflash-min-p P (DFlash 2): offer drafts only while the chance that all of them are kept is at least P (0 = off).\n"
                  "  --abl-proj FILE[:SCALE]: opt-in runtime uncensor sidecar (strata ABLQ/ABL2/ABL3/ABL4): y -= s Q (Q^T y) on the\n"
                  "  attention and FFN outputs of every layer (no flag = the stock model, no extra graph nodes).\n"
+                 "  A file with a GATE record switches it per prompt: only a prompt its probe scores above 0 is read again with the\n"
+                 "  projection on (its conversation keeps it), the rest runs on the plain weights.\n"
                  "  --abl-capture OUT (with --dump --ids-file): per row, the residual reads of its last token,\n"
                  "  [n_layer][2][n_embd] float32 (slot 0 = layer input, slot 1 = after the attention add); --out is optional.\n");
 }
@@ -1226,10 +1538,13 @@ void usage() {
 int main(int argc, char** argv) {
     std::string gguf_path, ids_arg, ids_file, out_path;
     bool serve = false, dump = false;
+    std::string lora_spec;                // --lora FILE.gguf[:SCALE]
     std::string abl_spec, abl_cap_path;   // --abl-proj FILE[:SCALE], --abl-capture OUT (with --dump)
     int64_t ctx = 32768;
     int ubatch = 512, threads = 8, stride = 1, ngram_k = 0, dflash_max = -1;
     std::string dflash_path;
+    float dflash_min_p = 0.0f;
+    bool kv_host = false;
     double park_idle_s = 0;
     std::string peer_vram, kv_type = "f16", kv_swa = "same";
     for (int i = 1; i < argc; ++i) {
@@ -1251,9 +1566,12 @@ int main(int argc, char** argv) {
         else if (a == "--stride") stride = std::max(1, std::atoi(val().c_str()));
         else if (a == "--ngram") ngram_k = std::max(0, std::min(16, std::atoi(val().c_str())));
         else if (a == "--dflash") dflash_path = val();
+        else if (a == "--kv-host") kv_host = true;
+        else if (a == "--dflash-min-p") dflash_min_p = (float) std::atof(val().c_str());
         else if (a == "--dflash-max") dflash_max = std::max(0, std::atoi(val().c_str()));
         else if (a == "--abl-proj") abl_spec = val();
         else if (a == "--abl-capture") abl_cap_path = val();
+        else if (a == "--lora") lora_spec = val();
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else std::fprintf(stderr, "xolotl-glimmer: ignoring unknown option %s\n", a.c_str());
     }
@@ -1264,6 +1582,7 @@ int main(int argc, char** argv) {
 
     Model m;
     m.ubatch = std::max(16, ubatch);
+    m.kv_host = kv_host;
     auto kv_pair = [](const std::string& t, ggml_type& k, ggml_type& v) {
         if (t == "f16") k = v = GGML_TYPE_F16;
         else if (t == "q8") k = v = GGML_TYPE_Q8_0;
@@ -1288,6 +1607,16 @@ int main(int argc, char** argv) {
         return 1;
     }
     const int n_vocab = m.hp.n_vocab;
+    if (!lora_spec.empty()) {
+        try {
+            lora_load(m, lora_spec);
+        } catch (const std::exception& e) {
+            std::printf("ERR %s\n", e.what());
+            std::fflush(stdout);
+            return 1;
+        }
+        std::fprintf(stderr, "xolotl-glimmer: LoRA %s: %s\n", lora_spec.c_str(), m.lora.summary.c_str());
+    }
     if (!abl_spec.empty()) {
         try {
             abl_load(m, abl_spec);
@@ -1309,11 +1638,12 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             return 1;
         }
+        dft.min_p = dflash_min_p;
         dflash_max = dflash_max < 0 ? dft.block - 1 : std::min(dflash_max, dft.block - 1);
         std::fprintf(stderr, "xolotl-glimmer: DFlash drafter %s: %d layers, %.0f MiB + %.0f MiB ring (%lld cells), taps", dflash_path.c_str(),
                      dft.n_layer, dft.weight_bytes / 1048576.0, dft.state_bytes / 1048576.0, (long long) dft.ring);
         for (int t : dft.taps) std::fprintf(stderr, " %d", t);
-        std::fprintf(stderr, ", up to %d drafts a pass\n", dflash_max);
+        std::fprintf(stderr, ", up to %d drafts a pass%s\n", dflash_max, dft.rank ? ", DFlash 2 (selector tables in host RAM)" : "");
     } else dflash_max = 0;
     if (m.n_ctx > m.hp.n_ctx_train)
         std::fprintf(stderr, "xolotl-glimmer: context %lld is past the trained %lld (the global layers are NoPE and the sliding "
@@ -1347,7 +1677,7 @@ int main(int argc, char** argv) {
             state_reset(m);                       // each row from position 0 (global K/V is positional, masked by length)
             for (size_t p = 0; p < ids.size(); p += m.ubatch) {
                 const int T = (int) std::min<size_t>(m.ubatch, ids.size() - p);
-                forward(m, ids.data() + p, T, (int64_t) p, T, lg);
+                forward(m, ids.data() + p, T, (int64_t) p, f ? T : 1, lg);
                 for (int t = 0; t < T && f; ++t) {
                     const size_t at = p + t;
                     if (at % stride == 0 || at + 1 == ids.size()) {
@@ -1422,6 +1752,9 @@ int main(int argc, char** argv) {
     auto is_media = [&](int32_t t) { return std::find(media_ids.begin(), media_ids.end(), t) != media_ids.end(); };
     size_t fed_media = SIZE_MAX;  // the first media token the state has read (its rows are not in `fed`)
     std::vector<int32_t> fed;     // every token the state has consumed
+    const bool has_gate = !m.abl.gate.empty();
+    bool fed_abl = false;         // the state (and its checkpoint) was read with the switched projection on
+    AblKeepOff keep_off;
     Ckpt ck;                      // the state one token before the end of the last prompt
     std::vector<float> lg;
     std::string line;
@@ -1486,6 +1819,7 @@ int main(int argc, char** argv) {
         unsigned long long seed = 0;
         int req_ngram = ngram_k, req_dflash = dflash_max;
         bool dflash_fixed = false;
+        dft.min_p = dflash_min_p;
         std::vector<int32_t> score_ids;
         bool score_bad = false;
         for (;;) {
@@ -1508,6 +1842,7 @@ int main(int argc, char** argv) {
             else if (key == "penalty_present") sp.penalty_present = fv;
             else if (key == "seed") seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
             else if (key == "ngram") req_ngram = std::max(0, std::min(ngram_k, std::atoi(tok.c_str() + eq + 1)));
+            else if (key == "dflash_min_p") dft.min_p = fv;
             else if (key == "dflash_fixed") dflash_fixed = std::atoi(tok.c_str() + eq + 1) != 0;
             else if (key == "dflash") req_dflash = std::max(0, std::min(dflash_max, std::atoi(tok.c_str() + eq + 1)));
             else if (key == "score") {
@@ -1548,6 +1883,9 @@ int main(int argc, char** argv) {
         sp.seed = seed;
 
         // ---- what of the state can be kept
+        const bool off = has_gate && keep_off(m, ids);
+        if (off && fed_abl) { fed.clear(); ck.pos = -1; }
+        if (off) std::fprintf(stderr, "xolotl-glimmer: ablation switch kept off (%zu tokens)\n", ids.size());
         size_t common = 0;
         {
             const size_t lim = std::min(fed.size(), ids.size());
@@ -1562,6 +1900,8 @@ int main(int argc, char** argv) {
             else state_reset(m);
         } catch (const std::exception& e) { std::printf("ERR %s\n", e.what()); std::fflush(stdout); continue; }
         fed.assign(ids.begin(), ids.begin() + (long) resume);
+        // the switch: a conversation that has it on keeps it on (its K/V was written that way); every other prompt starts on the plain weights
+        if (has_gate) { fed_abl = fed_abl && resume > 0; m.abl.on = fed_abl; }
 
         // ---- the prompt
         std::vector<float> chunk_media, chunk_sel;
@@ -1594,6 +1934,7 @@ int main(int argc, char** argv) {
         const auto t_prompt = Clock::now();
         bool failed = false;
         size_t p = resume;
+        m.abl.score = 0.0f;
         try {
             while (p < ids.size()) {
                 const int T = (int) std::min<size_t>(m.ubatch, ids.size() - p);
@@ -1604,14 +1945,24 @@ int main(int argc, char** argv) {
                     fed.insert(fed.end(), ids.begin() + (long) p, ids.begin() + (long) (p + T - 1));
                     p += T - 1;
                     ckpt_take(m, ck, (int64_t) p);
+                    m.abl.gate_read = has_gate && !m.abl.on && !off;
                     run(p, 1);
                     fed.push_back(ids[p]);
                     p += 1;
                 } else {
-                    if (last) ckpt_take(m, ck, (int64_t) p);
+                    if (last) { ckpt_take(m, ck, (int64_t) p); m.abl.gate_read = has_gate && !m.abl.on && !off; }
                     run(p, T);
                     fed.insert(fed.end(), ids.begin() + (long) p, ids.begin() + (long) (p + T));
                     p += T;
+                }
+                if (m.abl.gate_read) {
+                    m.abl.gate_read = false;
+                    std::fprintf(stderr, "xolotl-glimmer: ablation switch %s (score %.3f, %zu tokens)\n", m.abl.score > 0.0f ? "ON" : "off", m.abl.score, ids.size());
+                    if (m.abl.score > 0.0f && !in.stop.load()) {      // read it all again with the projection on
+                        state_reset(m); fed.clear(); ck.pos = -1; p = resume = 0;
+                        m.abl.on = fed_abl = true;
+                        continue;
+                    }
                 }
                 const double ms = ms_since(t_prompt);
                 std::printf("PP %zu %zu %.0f %.1f\n", p, ids.size(), ms, ms > 0 ? (p - resume) * 1000.0 / ms : 0.0);
@@ -1621,7 +1972,7 @@ int main(int argc, char** argv) {
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xolotl-glimmer: %s\n", e.what());
             std::printf("ERR %s\n", e.what()); std::fflush(stdout);
-            fed.clear(); ck.pos = -1;
+            fed.clear(); ck.pos = -1; m.abl.gate_read = false;
             failed = true;
         }
         if (failed) continue;
@@ -1652,21 +2003,26 @@ int main(int argc, char** argv) {
         std::vector<int32_t> hist;
         long long n_verify = 0, n_drafted = 0, n_kept = 0;
         // adaptive DFlash length: about 3 past the recent accepted count, doubled after a fully kept block
-        // (prose keeps ~1-2 of 15, a copied passage nearly all); dflash_fixed=1 drafts req_dflash every pass
+        // (prose keeps ~1-2 of 15, a copied passage nearly all); dflash_fixed=1 drafts req_dflash every pass;
+        // with --dflash-min-p the drafter's own chances pick the length instead
         double d_ema = 4.0;
+        dft.draft_ms = 0;
         int d_len = std::min(req_dflash, 7);
         bool used_dflash = false;
         try {
             // `next` is sampled from `lg` unless a verify window already sampled it (have_next)
             int next = 0;
             bool have_next = false;
+            const float* on_card = nullptr;               // the row `next` is drawn from, when the last pass left it on the card
+            prof = Prof();
             std::vector<int32_t> seq;                     // fed + next: what the drafts are looked up in
             if (req_ngram > 0) { ngram_idx.clear(); seq = fed; }
             if (!m.dft) req_dflash = 0;
             std::vector<int32_t> win(win_max), picks(win_max);
             for (;;) {
                 if (!have_next) {
-                    cudaMemcpy(d_logits, lg.data(), (size_t) n_vocab * sizeof(float), cudaMemcpyHostToDevice);
+                    const auto ts = Clock::now();
+                    if (!on_card) cudaMemcpy(d_logits, lg.data(), (size_t) n_vocab * sizeof(float), cudaMemcpyHostToDevice);
                     int hl = 0;
                     if (sp.penalty_last_n > 0) {
                         hl = std::min<int>(sp.penalty_last_n, (int) fed.size());
@@ -1674,8 +2030,9 @@ int main(int argc, char** argv) {
                         cudaMemcpy(d_hist, hist.data(), (size_t) hl * sizeof(int), cudaMemcpyHostToDevice);
                     }
                     sp.counter = (uint64_t) gen;
-                    strata::kernels::sample_tokens(d_logits, 1, n_vocab, hl ? d_hist : nullptr, hl, sp, d_next, nullptr);
+                    strata::kernels::sample_tokens(on_card ? on_card : d_logits, 1, n_vocab, hl ? d_hist : nullptr, hl, sp, d_next, nullptr);
                     cudaMemcpy(&next, d_next, sizeof(int), cudaMemcpyDeviceToHost);
+                    prof.sample += ms_since(ts);
                 }
                 have_next = false;
                 std::printf("T %d\n", next);
@@ -1691,14 +2048,14 @@ int main(int argc, char** argv) {
                 if (req_ngram > 0) seq.push_back(next);
                 used_dflash = false;
                 if (req_dflash > 0 && room > 0) {
-                    const int kk = (int) std::min<long long>(dflash_fixed ? req_dflash : d_len, room);
+                    const int kk = (int) std::min<long long>(dflash_fixed || (dft.rank && dft.min_p > 0.0f) ? req_dflash : d_len, room);
                     used_dflash = true;
                     k = dflash_draft(m, *m.dft, next, (int64_t) fed.size(), kk + 1, win.data() + 1);
                 } else if (req_ngram > 0 && room > 0) {
                     k = ngram_idx.draft(seq, (int) std::min<long long>(req_ngram, room), win.data() + 1);
                 }
                 if (k == 0) {
-                    forward(m, &next, 1, (int64_t) fed.size(), 1, lg);
+                    forward(m, &next, 1, (int64_t) fed.size(), 1, lg, nullptr, nullptr, &on_card);
                     fed.push_back(next);
                     continue;
                 }
@@ -1706,8 +2063,8 @@ int main(int argc, char** argv) {
                 const int T = k + 1;
                 const int64_t p0 = (int64_t) fed.size();
                 win[0] = next;
-                forward(m, win.data(), T, p0, T, lg);
-                cudaMemcpy(d_logits, lg.data(), (size_t) T * n_vocab * sizeof(float), cudaMemcpyHostToDevice);
+                forward(m, win.data(), T, p0, T, lg, nullptr, nullptr, &on_card);
+                const auto ts = Clock::now();
                 int hl = 0;
                 if (sp.penalty_last_n > 0) {
                     hl = sp.penalty_last_n;
@@ -1716,8 +2073,9 @@ int main(int argc, char** argv) {
                     cudaMemcpy(d_hist, hist.data(), hist.size() * sizeof(int), cudaMemcpyHostToDevice);
                 }
                 sp.counter = (uint64_t) gen;
-                strata::kernels::sample_tokens(d_logits, T, n_vocab, hl ? d_hist : nullptr, hl, sp, d_next, nullptr);
+                strata::kernels::sample_tokens(on_card, T, n_vocab, hl ? d_hist : nullptr, hl, sp, d_next, nullptr);
                 cudaMemcpy(picks.data(), d_next, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost);
+                prof.sample += ms_since(ts);
                 ++n_verify; n_drafted += k;
                 // keep drafts while they equal the picks; win[0..a] then hold real tokens, picks[a] is the next one
                 int a = 0;
@@ -1741,13 +2099,14 @@ int main(int argc, char** argv) {
                     if (m.dft) m.dft->ring_pos[(p0 + t) % m.dft->ring] = -1;
                 }
                 if (ended) break;
-                std::memmove(lg.data(), lg.data() + (size_t) a * n_vocab, (size_t) n_vocab * sizeof(float));
-                lg.resize(n_vocab);
                 next = picks[a];
                 have_next = true;               // seq == fed here; `next` is pushed at the top
             }
-            if (n_verify) std::fprintf(stderr, "xolotl-glimmer: %s %lld windows, %lld drafted, %lld kept (%.0f %%), %.2f tokens a pass\n", req_dflash > 0 ? "dflash" : "ngram",
-                                       n_verify, n_drafted, n_kept, 100.0 * n_kept / std::max(1LL, n_drafted), 1.0 + (double) n_kept / n_verify);
+            static const bool show = [] { const char* e = std::getenv("XOLOTL_GLIMMER_PROF"); return e && std::atoi(e) != 0; }();
+            if (show) std::fprintf(stderr, "xolotl-glimmer: ms: build %.0f, alloc %.0f, inputs %.0f, graph %.0f, logits %.0f, sample %.0f, drafting %.0f, all %.0f, %lld tokens\n",
+                                   prof.build, prof.alloc, prof.set, prof.gpu, prof.get, prof.sample, dft.draft_ms, ms_since(t_dec), gen);
+            if (n_verify) std::fprintf(stderr, "xolotl-glimmer: %s %lld windows, %lld drafted, %lld kept (%.0f %%), %.2f tokens a pass, drafting %.0f of %.0f ms\n", req_dflash > 0 ? "dflash" : "ngram",
+                                       n_verify, n_drafted, n_kept, 100.0 * n_kept / std::max(1LL, n_drafted), 1.0 + (double) n_kept / n_verify, dft.draft_ms, ms_since(t_dec));
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xolotl-glimmer: %s\n", e.what());
             fed.clear(); ck.pos = -1;

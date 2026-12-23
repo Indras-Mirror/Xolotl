@@ -2,6 +2,23 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 23 Dec 2026: faster EXL3 kernels, DFlash 2 and a per-prompt ablation switch for Glimmer
+
+- The EXL3 matrix kernels decode with fixed shifts and read two tile columns against one set of inputs, one launch takes up to 16 rows (8 before).
+  Same output bit for bit; `XOLOTL_EXL3_PAIR=0` runs the old ones. Kernel time a call, 4096 x 2048 at 2.5 to 5 bits, 1 row: RTX 4090 13 -> 10 us,
+  RTX 3060 about 50 -> 29 us. 6656 x 19968 on the 4090, 3 bits, 16 rows: 121 -> 72 us. Routed experts: 4090 20 to 37 % less time below 4 bits and none at 4,
+  prompts 17 to 38 % less. Xolotl-Ada has its own EXL3 kernels: the same change made no measurable difference there (DeepSeek 1214, Mistral 5 Nano), so it is not in.
+- `xolotl-glimmer --dflash` reads DFlash 2 drafters; `--dflash-min-p P` drafts only while the chance that all drafts are kept is at least P.
+  Glimmer 1.5 XQ-EXL3 4.45 bpw on the 4090, greedy, harmonic mean of six prompts: 41 tok/s plain, 56 with `--ngram 8`, 123 with the drafter.
+- `--abl-proj` files can hold a switch (a GATE record): the projection comes on only for a prompt the model would refuse, every other request runs on
+  the plain weights: [docs/GLIMMER.md](../GLIMMER.md).
+- The same kernels in the Qwen4 engine (Ember 35B, EXL3): writing 227 -> 231 tok/s, reading 2,464 -> 2,545 (means of two runs each).
+- Muse Glimmer 1.5: tool results carry the function's name. The 1.5 chat template refused them without it, so every turn after a tool call failed with a 400.
+- [docs/GLIMMER.md](../GLIMMER.md) and the example config are for 1.5 now, and `xolotl get glimmer-1.5` downloads
+  [the release](https://huggingface.co/IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored). `--ubatch 1024` reads 13 % faster than 512 there.
+- New for Glimmer, tried on short runs only: `--lora FILE.gguf[:SCALE]`, and `--kv-host` (the global layers' K/V in RAM; same top token as without it on 99.5 % of 213 positions).
+- `xolotl opencode` keeps commas inside quoted text when it merges an existing OpenCode config: #233, Pybsama
+
 ## 22 Dec 2026: Muse Glimmer 1.5 pictures and native video
 
 - The server writes Glimmer's own video layout (`"video_pad": "<|video|>"`, `"video_mode": "native"`): 2 frames a second, two frames a chunk with
