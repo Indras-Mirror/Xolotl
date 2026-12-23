@@ -94,46 +94,35 @@ commands by itself. Linux, any model served by Xolotl. **[Setup and details](too
 
 ## Opt-in extras
 
-Nothing here changes a model unless you pass it. Each is measured on our files; the doc has every number.
+Off unless you pass them. Measured on our files; the linked page has every number.
 
-| What | Models | What it does (measured) | How |
+| What | Model | Measured | How |
 |---|---|---|---|
-| [Sparkle + Unbound LoRA](docs/QWEN4.md#11-dec-2026-sparkle--unbound-and-the-heal-lora) (Egzakta AI Lab Kvark-Sparkle-2.1 + Qwen4-35B-A3B-Unbound v1.2 by [nokeep](https://nokeep.ai), Apache-2.0) | Qwen4-35B-A3B | one rank-64 LoRA, loaded in situ (no merge, no requant): shorter thinking, Gauntlet v3-small sampled on the 29 GB file 5.51 over 3 seeds at 101K tokens (none 5.27 / 111K, Sparkle alone 5.09 / 143K); replaces the Sparkle-only file | `XOLOTL_LORA_STACK=Qwen4-35B-A3B-Sparkle-Unbound-r64.lst` |
-| [Swift-Qwen4 attention override](docs/QWEN4.md#12-dec-2026-swift-qwen4) ([Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) by ukisai, Apache-2.0) | Qwen4-35B-A3B | its attention-only fine-tune as a run-time tensor override, no merge, no requant (exact: same logits as a patched full copy); on the 29 GB file with Sparkle + Unbound, paired n=100: MATH 89 % -> 92 % at -18 % tokens, MMLU 85 % -> 83 % at -6 % (both within noise), three.js 6/8 vs 6/8 at -24 % tokens | `XOLOTL_TENSOR_OVERRIDE=Qwen4-35B-A3B-Swift-attn.override.gguf` |
-| [Concept think-less edit](docs/WSP.md) | Qwen3.8-27B | 0.8 MB LoRA: AIME first 12, 11/12 -> 12/12 at 35 % fewer tokens | `xolotl-dense --lora qwen38-27b-concept-r1-lora.gguf` |
-| [Think-less vectors](docs/WSP.md#inkling-2-mini-and-qwen38-flash-next-ports) (our fits) | Inkling-2-Mini, Qwen3.8-Flash-Next | Inkling AIME 24 -> 26 of 30, -28 % tokens; QFN 27/30 both, -18 % tokens | `XOLOTL_INKLING_OVERRIDE` / `--control-vector-scaled` |
-| [Looped-Qwen3.8-27B](docs/WSP.md#looped-qwen38-27b) | Qwen3.8-27B | layers 24-39 run 3 times; stacks with Concept (12/12, 3708 tokens) | `xolotl-dense --looped looped-v31-T3.gguf` |
-| [Looped adapters](docs/LOOPED_ADAPTERS.md) | DeepSeek-V4.1, Qwen3.8-Flash-Next | the middle layers run twice with tiny per-pass LoRAs: DS4.1 hard coding 4/9 -> 6/9 (first 9 of 13), fewer tokens, ~2x wall | `--loop-adapter <file> --loop-passes 2` |
-| [Fast mode](docs/XOLOTL_FAST.md) | DeepSeek-V4.1 V4 | a 2-bit copy of the biggest experts: +26 % decode, same Gauntlet score | `XOLOTL_SHADOW=$(cat V4.fast.x41s.list)` |
-| [Fast mode, 1214](docs/XOLOTL_FAST.md#1214-on-xolotl-ada) | DeepSeek-V4.1-Flash-1214 on Xolotl-Ada | the router leans harder on experts already in VRAM, no extra file: +24 % on long replies, +43 % on short ones over our 0.7 setting; same top token as the API 90.1 -> 85.4 % | `--route-prior 1.0` |
+| **[Fast mode, 1214](docs/XOLOTL_FAST.md#1214-on-xolotl-ada)** | DeepSeek 1214 (Xolotl-Ada) | +24 % decode on long replies, +43 % on short ones; less exact (below) | `--route-prior 1.0` |
+| [Fast mode, V4](docs/XOLOTL_FAST.md) | DeepSeek-V4.1 V4 | +26 % decode, same Gauntlet score | `XOLOTL_SHADOW=$(cat V4.fast.x41s.list)` |
+| [Looped adapters](docs/LOOPED_ADAPTERS.md) | DeepSeek-V4.1, Qwen3.8-Flash-Next | DeepSeek hard coding 4/9 -> 6/9, about 2x the time | `--loop-adapter <file> --loop-passes 2` |
+| [Sparkle + Unbound LoRA](docs/QWEN4.md#11-dec-2026-sparkle--unbound-and-the-heal-lora) | Qwen4-35B-A3B | Gauntlet 5.27 -> 5.51, -9 % tokens | `XOLOTL_LORA_STACK=Qwen4-35B-A3B-Sparkle-Unbound-r64.lst` |
+| [Swift attention](docs/QWEN4.md#12-dec-2026-swift-qwen4) | Qwen4-35B-A3B | same scores within noise, -6 to -24 % tokens | `XOLOTL_TENSOR_OVERRIDE=Qwen4-35B-A3B-Swift-attn.override.gguf` |
+| [Concept think-less edit](docs/WSP.md) | Qwen3.8-27B | AIME 11/12 -> 12/12, -35 % tokens | `xolotl-dense --lora qwen38-27b-concept-r1-lora.gguf` |
+| [Looped 27B](docs/WSP.md#looped-qwen38-27b) | Qwen3.8-27B | AIME 12/12 together with Concept | `xolotl-dense --looped looped-v31-T3.gguf` |
+| [Think-less vectors](docs/WSP.md#inkling-2-mini-and-qwen38-flash-next-ports) | Inkling-2-Mini, Qwen3.8-Flash-Next | -28 % and -18 % tokens, AIME no worse | `XOLOTL_INKLING_OVERRIDE` / `--control-vector-scaled` |
+
+Made by others, all Apache-2.0: Sparkle-2.1 (Egzakta AI Lab) and Unbound v1.2 ([nokeep](https://nokeep.ai)); [Swift-Qwen4](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (ukisai).
 
 ### Fast mode (DeepSeek-V4.1)
 
-Decode speed is set by how many expert bytes cross the RAM bus and the NVMe drive per token. Fast mode keeps a 2-bit
-(Q2_K) copy of the two biggest expert formats in a ~40 GB sidecar and reads that instead; the model file is unchanged.
+| | Setting | Decode (tok/s) | Same next token as the original | Gauntlet |
+|---|---|---:|:---:|:---:|
+| **1214**, RTX 4090 + 3060 | `--route-prior 0.7` (ours) | 29.7 long, 62.9 short replies | 90.1 % | |
+| | **fast: `--route-prior 1.0`** | **36.7 long, 89.8 short** | **85.4 %** | 4.50 (previous engine) |
+| **V4**, RTX 4090 | normal | 32.6 agent, 26.1 after an 8K prompt | 87.0 % | 4.99 |
+| | **fast: `XOLOTL_SHADOW`** | **41.1 agent, 33.0 after 8K** | **86.2 %** | 4.99 |
 
-| DeepSeek-V4.1 V4, RTX 4090 | Decode, agent tasks (tok/s) | Decode, 8K prompt (tok/s) | Gauntlet score | Next-token agreement |
-| -------------------------- | --------------------------: | ------------------------: | :------------: | :------------------: |
-| normal                     |                        32.6 |                      26.1 |      4.99      |        87.0 %        |
-| **fast mode**              |            **41.1 (+26 %)** |          **33.0 (+27 %)** |    **4.99**    |      **86.2 %**      |
+- **1214** on [Xolotl-Ada](src/ada/README.md): the router prefers experts a card already holds. No extra file. It costs more accuracy than V4's.
+- **V4**: reads a 2-bit copy of the two biggest expert formats (~40 GB). Download it from `v4-fast/`, or build it once in about 30 minutes on the CPU:
+  `build-xolotl/ds41_generate -m V41-XQ-1017-v4.gguf --build-shadow /nvme/V4.fast.x41s`
 
-```bash
-build-xolotl/ds41_generate -m V41-XQ-1017-v4.gguf --build-shadow /nvme/V4.fast.x41s   # once, ~30 min CPU (or download v4-fast/)
-XOLOTL_SHADOW=$(cat /nvme/V4.fast.x41s.list)  <your usual serve command>
-```
-
-It changes about one token in a hundred, so it is opt-in. The idea is compress-then-correct from
-[PROMETHEVS](https://github.com/Magnvs7/Promethevs) (Ryan Flavell). Details: [docs/XOLOTL_FAST.md](docs/XOLOTL_FAST.md).
-
-**DeepSeek-V4.1-Flash-1214** gets its fast mode from the router instead, on [Xolotl-Ada](src/ada/README.md), with no second copy to build:
-
-| 1214 XQ-EXL3, RTX 4090 + 3060 | Decode, long replies (tok/s) | Decode, short chat replies (tok/s) | Same top token as DeepSeek's API |
-| ----------------------------- | ---------------------------: | ---------------------------------: | :------------------------------: |
-| `--route-prior 0.7` (our setting) | 29.7 | 62.9 | 90.1 % |
-| **fast: `--route-prior 1.0`** | **36.7 (+24 %)** | **89.8 (+43 %)** | **85.4 %** |
-
-It costs more agreement than the V4 fast mode does. The 4.50 Gauntlet score of the 1214, the same as the API's, was measured at 1.0 on our previous engine; Xolotl-Ada
-has not run the Gauntlet yet.
+Details: [docs/XOLOTL_FAST.md](docs/XOLOTL_FAST.md). V4's idea is compress-then-correct from [PROMETHEVS](https://github.com/Magnvs7/Promethevs) (Ryan Flavell).
 
 ## What one PC can do
 
