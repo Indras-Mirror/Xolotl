@@ -497,6 +497,7 @@ void load(Model& m, const std::string& path, int64_t want_ctx, int threads) {
     if (m.x3) {
         x3_alloc(m);
         std::string err;
+        ds41_exl3_prompt_fast(true);
         if (!ds41_exl3_dense_init(*m.x3, 0, err)) die(err);
     }
 #endif
@@ -904,6 +905,7 @@ void forward(Model& m, const int32_t* ids, int T, int64_t p0, int n_out, std::ve
     Step s = build(m, T, p0, n_out, media != nullptr);
     lap(prof.build);
     ggml_backend_sched_reset(m.sched);
+    if (!m.hbuf) ggml_backend_sched_set_tensor_backend(m.sched, s.mask_full, m.gpu);   // an input lands in host memory otherwise: copied every batch
     if (!ggml_backend_sched_alloc_graph(m.sched, s.gf)) { ggml_free(s.ctx); throw AllocFail(); }
     lap(prof.alloc);
     ggml_backend_tensor_set(s.tokens, ids, 0, (size_t) T * sizeof(int32_t));
@@ -915,16 +917,20 @@ void forward(Model& m, const int32_t* ids, int T, int64_t p0, int n_out, std::ve
     if (m.dft && m.dft->wbuf)
         for (int t = 0; t < T; ++t) m.dft->ring_pos[(p0 + t) % m.dft->ring] = p0 + t;
     const ggml_fp16_t z = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
-    {   // causal: cell j visible to token t when j <= p0 + t (row-wise fills: at 512K this is the big host write)
+    {   // causal: cell j visible to token t when j <= p0 + t.  Every cell before p0 is visible to all: the card clears the mask itself (0.8 GB a
+        // 1024-token batch at 400K) and only the corner from p0 on is written from here
         thread_local std::vector<ggml_fp16_t> mk;
-        mk.resize((size_t) s.n_kv_full * T);
+        const int64_t w = s.n_kv_full - p0;
+        mk.resize((size_t) w * T);
         for (int t = 0; t < T; ++t) {
-            ggml_fp16_t* r = mk.data() + (size_t) t * s.n_kv_full;
-            const int64_t vis = std::min<int64_t>(s.n_kv_full, p0 + t + 1);
+            ggml_fp16_t* r = mk.data() + (size_t) t * w;
+            const int64_t vis = std::min<int64_t>(w, t + 1);
             std::fill(r, r + vis, z);
-            std::fill(r + vis, r + s.n_kv_full, ninf);
+            std::fill(r + vis, r + w, ninf);
         }
-        ggml_backend_tensor_set(s.mask_full, mk.data(), 0, mk.size() * sizeof(ggml_fp16_t));
+        if (p0 > 0) ggml_backend_tensor_memset(s.mask_full, 0, 0, ggml_nbytes(s.mask_full));
+        ggml_backend_tensor_set_2d(s.mask_full, mk.data(), (size_t) p0 * sizeof(ggml_fp16_t), (size_t) w * sizeof(ggml_fp16_t), (size_t) T,
+                                   s.mask_full->nb[1], (size_t) w * sizeof(ggml_fp16_t));
     }
     {
         std::vector<ggml_fp16_t> mk((size_t) s.n_kv_swa * T);

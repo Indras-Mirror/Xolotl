@@ -15,7 +15,10 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 - The same kernels in the Qwen4 engine (Ember 35B, EXL3): writing 227 -> 231 tok/s, reading 2,464 -> 2,545 (means of two runs each).
 - Muse Glimmer 1.5: tool results carry the function's name. The 1.5 chat template refused them without it, so every turn after a tool call failed with a 400.
 - [docs/GLIMMER.md](../GLIMMER.md) and the example config are for 1.5 now, and `xolotl get glimmer-1.5` downloads
-  [the release](https://huggingface.co/IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored). `--ubatch 1024` reads 13 % faster than 512 there.
+  [the release](https://huggingface.co/IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored). The example config reads in batches of 1024.
+- Glimmer reads prompts about twice as fast: EXL3 matrices go through int8 products (the wide FFN ones) or fp16 accumulation (attention) instead of
+  fp16 with fp32 accumulation, and the attention mask is made on the card instead of being copied to it every batch. RTX 4090, 19K-token prompt:
+  1,612 -> 3,133 tok/s. Against BF16 the KL is 0.1237, 0.1248 before. `XOLOTL_EXL3_PROMPT=exact` is the old way.
 - New for Glimmer, tried on short runs only: `--lora FILE.gguf[:SCALE]`, and `--kv-host` (the global layers' K/V in RAM; same top token as without it on 99.5 % of 213 positions).
 - `xolotl opencode` keeps commas inside quoted text when it merges an existing OpenCode config: #233, Pybsama
 

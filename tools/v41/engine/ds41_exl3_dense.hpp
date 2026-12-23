@@ -40,6 +40,11 @@ struct Ds41Exl3Dense {
     }
 };
 
+/// The prompt path (more rows than STRATA_DENSE_EXL3_GEMV_MAX) 2 to 3 times faster: int8 products for the wide FFN matrices, fp16 accumulation
+/// for the others.  Glimmer 1.5 against BF16: KL 0.1237, exact path 0.1248 (0.1273 with another batch size).  Off by default; call it before
+/// ds41_exl3_dense_init.  XOLOTL_EXL3_PROMPT = exact | fp16 | int8 | mixed overrides.
+void ds41_exl3_prompt_fast(bool on);
+
 /// Device scratch + cuBLAS handle for `cuda_device` sized for every matrix of `x3` (call once per device at load,
 /// outside any CUDA graph capture).  false + err when CUDA is not available.
 bool ds41_exl3_dense_init(const Ds41Exl3Dense & x3, int cuda_device, std::string & err);

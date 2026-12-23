@@ -57,6 +57,19 @@ static bool one(const std::string& dir) {
     CK(cudaMalloc(&d_w, (size_t) k * n * 2));
     CK(cudaMemcpy(d_tr, tr.data(), tr.size() * 2, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_suh, suh.data(), k * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(d_svh, svh.data(), n * 2, cudaMemcpyHostToDevice));
+    if (gk::i8_ok(k, n, k2, cb)) {   // the int8 form: every value within 2.2 codebook steps of W_hat, next to no bias (Glimmer's prompt path)
+        int8_t* d_w8; CK(cudaMalloc(&d_w8, (size_t) k * n));
+        CK(gk::decode_matrix_i8(d_tr, k, n, k2, d_w8, 0, false)); CK(gk::decode_matrix(d_tr, k, n, k2, cb, d_w, 0, true));
+        std::vector<int8_t> w8((size_t) k * n); std::vector<uint16_t> wt((size_t) k * n);
+        CK(cudaMemcpy(w8.data(), d_w8, w8.size(), cudaMemcpyDeviceToHost)); CK(cudaMemcpy(wt.data(), d_w, wt.size() * 2, cudaMemcpyDeviceToHost));
+        cudaFree(d_w8);
+        double worst = 0, sum = 0;
+        for (size_t i = 0; i < w8.size(); ++i) { const double d = w8[i] * (double) gk::kI8Weight - ref::f16_to_double(wt[i]); worst = std::max(worst, std::fabs(d)); sum += d; }
+        const double step = gk::kI8Weight / 4;
+        const bool ok8 = worst < 2.2 * step && std::fabs(sum / w8.size()) < 0.35 * step;
+        std::printf("  int8 weights: worst %.2f steps, mean %.3f steps%s\n", worst / step, sum / w8.size() / step, ok8 ? "" : "  FAIL");
+        if (!ok8) return false;
+    }
     CK(gk::decode_matrix(d_tr, k, n, k2, cb, d_w, 0));
     std::vector<uint16_t> w((size_t) k * n);
     CK(cudaMemcpy(w.data(), d_w, w.size() * 2, cudaMemcpyDeviceToHost));

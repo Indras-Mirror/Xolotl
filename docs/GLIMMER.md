@@ -17,12 +17,14 @@ Any Muse Glimmer GGUF (llama.cpp arch `muse-glimmer`) with its own `mmproj` work
 | start | 16 s with the files cached |
 | served chat, thinking on / off, tool call, tool round trips, picture, video, Anthropic route, streaming | all correct |
 | decode, six prompts, greedy, 16K context: plain / `--ngram 8` / drafter | 41 / 56 / 123 tok/s (harmonic mean) |
-| prefill, 19K-token prompt, `--ubatch` 512 / 1024 / 2048 | 1,425 / 1,612 / 1,708 tok/s |
-| a 403K-token prompt | about 10 minutes with the reply (with another job on the card); the next turn 10.8 s |
-| next turn on a 104K-token conversation | 3.6 s, everything before it reused |
+| prefill, 19K-token prompt, `--ubatch` 512 / 1024 / 2048 | 2,617 / 3,133 / 3,259 tok/s |
+| a 104K / 403K-token prompt with its reply | 47 s / 3 min 56 s |
+| next turn on a 403K-token conversation | 9.6 s, everything before it reused |
 
-EXL3 matrices are decoded once per batch and multiplied in fp16, which reads about half as fast as a 4-bit GGUF (3,110 tok/s with an IQ4_NL
-file of the 1.0 model).
+**How a prompt is read**: every EXL3 matrix is decoded once per batch, then multiplied. The wide FFN matrices go through int8 products: an EXL3 (mul1) weight is
+a sum of four bytes, so a quarter of that sum is an int8 value 0.8 % off the original, and each rotated input row gets its own int8 scale. Attention uses
+fp16 with fp16 accumulation. On 16 texts of 8,192 tokens against BF16: KL 0.1237 / top-1 93.2 %, the exact path 0.1248 / 93.3 % (0.1273 / 93.4 % with
+another batch size), int8 for everything 0.1322 / 93.0 %. Replies are written with the exact kernels. `XOLOTL_EXL3_PROMPT=exact` reads the old way (1,612 tok/s).
 
 **Parity of the graph**, measured on the 1.0 model (`tools/glimmer/parity.py` against `glimmer_ref_dump`, llama.cpp with Muse Glimmer support, same GGUF,
 every 8th of 4,096 positions). Batch size alone changes llama.cpp's own output by about as much as the two engines differ,

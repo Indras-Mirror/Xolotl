@@ -90,6 +90,23 @@ cudaError_t rows_in(const void* x, int x_kind, const uint16_t* x_lo, long long l
 cudaError_t rows_out(const float* z, long long ldz, const __half* svh, HeadMap m, int n, int rows, float* y, long long ldy,
                      cudaStream_t stream);
 
+/// The same prefill with an int8 x int8 -> int32 GEMM (about 3.5 times the fp16 one's speed on an RTX 4090):
+///   decode_matrix_i8 : W8 [n][k], W_hat ~ kI8Weight * W8.  A mul1 weight is a sum of four bytes; W8 is that sum / 4, rounded with next to no bias
+///                      (rms error 0.8 % of the weights' spread).  cb 2, k2 <= 13, k and n multiples of 128.
+///   rows_quant_i8    : x8[t][i] = round(xr[t][i] / scale[t]), scale[t] = the row's largest value / 127, from rows_in's fp16 rows
+///   rows_out_i8      : rows_out for the int32 product, z * scale[t] * kI8Weight
+inline constexpr float kI8Weight = 4.0f * 0.0067672729f;   // 4 x the codebook's step (fp16 0x1eee)
+inline bool i8_ok(int k, int n, int k2, int cb) { return cb == 2 && k2 >= 2 && k2 <= 13 && k % 128 == 0 && n % 128 == 0; }
+cudaError_t decode_matrix_i8(const uint16_t* trellis, int k, int n, int k2, int8_t* w8, cudaStream_t stream, bool paired);
+cudaError_t rows_quant_i8(const __half* xr, long long ldr, int k, int rows, int8_t* x8, long long ldx8, float* scale, cudaStream_t stream);
+/// The same with fp16 accumulation (1.5 times the fp32 one's speed, a result within fp16 rounding): rows_norm_f16 scales the fp16 rows in place to
+/// a largest value of 4 so that no sum leaves fp16's range (scale[t] undoes it), rows_out_f16 is rows_out for the fp16 product, z * scale[t].
+cudaError_t rows_norm_f16(__half* xr, long long ldr, int k, int rows, float* scale, cudaStream_t stream);
+cudaError_t rows_out_f16(const __half* z, long long ldz, const float* scale, const __half* svh, HeadMap m, int n, int rows, float* y,
+                         long long ldy, cudaStream_t stream);
+cudaError_t rows_out_i8(const int32_t* z, long long ldz, const float* scale, const __half* svh, HeadMap m, int n, int rows, float* y,
+                        long long ldy, cudaStream_t stream);
+
 /// The record's EFFECTIVE weight rows n0..n1 (multiples of 128) as GGUF Q8_0 blocks: W_eff[o][i] with y = W_eff x exactly the
 /// linear's map (Hadamards and scales folded in), written to q8_out at row n0 (row = k/32 blocks of 34 bytes).  scratch: (n1-n0)*k
 /// halfs.  For a draft head that needs GGUF rows (DFlash2) from an EXL3 lm_head.

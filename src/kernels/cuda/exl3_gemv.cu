@@ -527,6 +527,93 @@ __global__ __launch_bounds__(256) void decode_kernel_tr_smem(const uint16_t* __r
     }
 }
 
+// W8 [n][k] of a mul1 record: the codeword's byte sum / 4 as int8.  sum + 3 rounds with the smallest mean error, a quarter of a step: value =
+// (sum - 510.4) * step, W8 = ((sum + 3) >> 2) - 128.  grid (n/128, k/128), block 256: a warp takes one k tile, 8 column tiles in turn.
+template <int K2>
+__global__ __launch_bounds__(256) void decode_i8_kernel(const uint16_t* __restrict__ trellis, int k, int n, int8_t* __restrict__ w, bool paired) {
+    constexpr int P = 136;   // padded row, bank-conflict-free
+    __shared__ __align__(8) uint8_t tile[128 * P];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int nb = blockIdx.x, kb = blockIdx.y, ks = kb * 8 + warp, r = warp * 16 + 2 * t;
+    const LaneWin3 L = lane_win3<K2>(lane);
+#pragma unroll
+    for (int tc = 0; tc < 8; ++tc) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(trellis + tile_at(ks, nb * 8 + tc, k >> 4, n >> 4, paired) * (8 * K2));
+        uint32_t wd[3], s[8];
+        lane_load3<K2>(src, L, lane, wd);
+        lane_codes3<K2>(wd, L, lane, s);
+        const int c = tc * 16 + g;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t a = __dp4a(s[2 * i] * 0x83DCD12Du, 0x01010101u, 3u) >> 2, b = __dp4a(s[2 * i + 1] * 0x83DCD12Du, 0x01010101u, 3u) >> 2;
+            *reinterpret_cast<uint16_t*>(&tile[(c + (i & 2) * 4) * P + r + (i & 1) * 8]) = (uint16_t) ((a | (b << 8)) ^ 0x8080u);
+        }
+    }
+    __syncthreads();
+    for (int c = warp; c < 128; c += 8)
+        *reinterpret_cast<uint32_t*>(w + (size_t) (nb * 128 + c) * k + kb * 128 + lane * 4) = *reinterpret_cast<const uint32_t*>(&tile[c * P + lane * 4]);
+}
+
+// grid (rows), block 256
+template <bool I8>   // false: fp16 rows scaled in place (x8 unused)
+__global__ void rows_quant_kernel(__half* xr, long long ldr, int k, int8_t* x8, long long ldx8, float* scale) {
+    __shared__ float wm[8];
+    const int t = blockIdx.x, id = threadIdx.x, lane = id & 31, warp = id >> 5;
+    uint2* src = reinterpret_cast<uint2*>(xr + (size_t) t * ldr);
+    float m = 0.0f;
+    for (int i = id; i < k / 4; i += 256) {
+        const uint2 h = src[i];
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+        m = fmaxf(m, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y))));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
+    if (lane == 0) wm[warp] = m;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, wm[i]);
+    constexpr float top = I8 ? 127.0f : 4.0f;
+    if (id == 0) scale[t] = m / top;
+    const float inv = m > 0.0f ? top / m : 0.0f;
+    uint32_t* dst = reinterpret_cast<uint32_t*>(x8 + (size_t) t * ldx8);
+    for (int i = id; i < k / 4; i += 256) {
+        const uint2 h = src[i];
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+        if constexpr (!I8) {
+            __half2 o[2] = {__floats2half2_rn(a.x * inv, a.y * inv), __floats2half2_rn(b.x * inv, b.y * inv)};
+            src[i] = *reinterpret_cast<const uint2*>(o);
+        } else dst[i] = ((uint32_t) __float2int_rn(a.x * inv) & 0xFFu) | (((uint32_t) __float2int_rn(a.y * inv) & 0xFFu) << 8) |
+                 (((uint32_t) __float2int_rn(b.x * inv) & 0xFFu) << 16) | ((uint32_t) __float2int_rn(b.y * inv) << 24);
+    }
+}
+
+// rows_out_kernel for an int32 or fp16 product with a scale a row.  grid ((n/128 + 3)/4, rows), block 128
+template <class Z>
+__global__ void rows_out_scaled_kernel(const Z* z, long long ldz, const float* scale, const __half* svh, HeadMap m, int n, float* y, long long ldy) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nb = (blockIdx.x * 4 + warp) * 128, t = blockIdx.y;
+    if (nb >= n) return;
+    const int base = nb + lane * 4;
+    const Z* zp = z + (size_t) t * ldz + base;
+    float v[4];
+    if constexpr (sizeof(Z) == 4) {
+        const int4 zs = *reinterpret_cast<const int4*>(zp);
+        const float f = scale[t] * kI8Weight;
+        v[0] = (float) zs.x * f; v[1] = (float) zs.y * f; v[2] = (float) zs.z * f; v[3] = (float) zs.w * f;
+    } else {
+        const uint2 zs = *reinterpret_cast<const uint2*>(zp);
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&zs.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&zs.y));
+        const float f = scale[t];
+        v[0] = a.x * f; v[1] = a.y * f; v[2] = b.x * f; v[3] = b.y * f;
+    }
+    had128_warp(v, lane);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int i = base + q;
+        y[(size_t) t * ldy + m(i)] = v[q] * __half2float(svh[i]);
+    }
+}
+
 __global__ void decode_kernel(const uint16_t* trellis, int k, int n, int k2, int cb, __half* w, bool tr, int tn0, bool paired) {
     const int tk = blockIdx.y, tn = blockIdx.x + tn0, lane = threadIdx.x;
     const int tns = n >> 4, tw = tile_u16(k2);
@@ -1131,6 +1218,52 @@ cudaError_t rows_out(const float* z, long long ldz, const __half* svh, HeadMap m
     if (rows <= 0) return cudaSuccess;
     if (n % 128 || rows > 65535) return cudaErrorInvalidValue;
     rows_out_kernel<<<dim3((n / 128 + 3) / 4, rows), 128, 0, stream>>>(z, ldz, svh, m, n, y, ldy);
+    return cudaGetLastError();
+}
+
+cudaError_t decode_matrix_i8(const uint16_t* trellis, int k, int n, int k2, int8_t* w8, cudaStream_t stream, bool paired) {
+#if defined(__HIPCC__)
+    return cudaErrorNotSupported;
+#else
+    if (!i8_ok(k, n, k2, 2)) return cudaErrorInvalidValue;
+    const dim3 g(n / 128, k / 128);
+    switch (k2) {
+#define STRATA_I8(K) case K: decode_i8_kernel<K><<<g, 256, 0, stream>>>(trellis, k, n, w8, paired); break;
+        STRATA_I8(2) STRATA_I8(3) STRATA_I8(4) STRATA_I8(5) STRATA_I8(6) STRATA_I8(7) STRATA_I8(8) STRATA_I8(9) STRATA_I8(10)
+        STRATA_I8(11) STRATA_I8(12) STRATA_I8(13)
+#undef STRATA_I8
+    }
+    return cudaGetLastError();
+#endif
+}
+
+cudaError_t rows_quant_i8(const __half* xr, long long ldr, int k, int rows, int8_t* x8, long long ldx8, float* scale, cudaStream_t stream) {
+    if (rows <= 0) return cudaSuccess;
+    if (k % 128 || ldx8 % 4 || ldr % 4) return cudaErrorInvalidValue;
+    rows_quant_kernel<true><<<rows, 256, 0, stream>>>(const_cast<__half*>(xr), ldr, k, x8, ldx8, scale);
+    return cudaGetLastError();
+}
+
+cudaError_t rows_norm_f16(__half* xr, long long ldr, int k, int rows, float* scale, cudaStream_t stream) {
+    if (rows <= 0) return cudaSuccess;
+    if (k % 128 || ldr % 4) return cudaErrorInvalidValue;
+    rows_quant_kernel<false><<<rows, 256, 0, stream>>>(xr, ldr, k, nullptr, 0, scale);
+    return cudaGetLastError();
+}
+
+cudaError_t rows_out_f16(const __half* z, long long ldz, const float* scale, const __half* svh, HeadMap m, int n, int rows, float* y,
+                         long long ldy, cudaStream_t stream) {
+    if (rows <= 0) return cudaSuccess;
+    if (n % 128 || rows > 65535) return cudaErrorInvalidValue;
+    rows_out_scaled_kernel<__half><<<dim3((n / 128 + 3) / 4, rows), 128, 0, stream>>>(z, ldz, scale, svh, m, n, y, ldy);
+    return cudaGetLastError();
+}
+
+cudaError_t rows_out_i8(const int32_t* z, long long ldz, const float* scale, const __half* svh, HeadMap m, int n, int rows, float* y,
+                        long long ldy, cudaStream_t stream) {
+    if (rows <= 0) return cudaSuccess;
+    if (n % 128 || rows > 65535) return cudaErrorInvalidValue;
+    rows_out_scaled_kernel<int32_t><<<dim3((n / 128 + 3) / 4, rows), 128, 0, stream>>>(z, ldz, scale, svh, m, n, y, ldy);
     return cudaGetLastError();
 }
 
