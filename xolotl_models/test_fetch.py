@@ -15,6 +15,7 @@ import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from xolotl_models import fetch
 
@@ -451,6 +452,39 @@ class TestFetch(FetchTestBase):
         for part in parts:
             self.assertEqual(len(self.fake.requests_for(part)), 2)
             self.assertFalse((self.dest / part).exists())
+
+    def test_disk_for_verified_download_and_new_file(self):
+        self.fake.add("model.bin", b"m" * 1000)
+        self.fake.add("extra.bin", b"e" * 40)
+        fetch.fetch(fetch.plan(self.fake.repo, ["model.bin"], self.dest))
+        pl = fetch.plan(self.fake.repo, ["model.bin", "extra.bin"], self.dest)
+        self.assertEqual(pl.total_bytes, 1040)
+        with patch.object(fetch, "_disk_free", return_value=fetch.DISK_HEADROOM + 40):
+            pl.check_disk()
+        with patch.object(fetch, "_disk_free", return_value=fetch.DISK_HEADROOM + 39):
+            with self.assertRaises(fetch.DiskError):
+                pl.check_disk()
+
+        # A changed remote digest must reserve space even if the local size still matches.
+        pl.downloads[0].sha256 = _sha(b"x" * 1000)
+        self.assertEqual(pl.disk_needed, 1040)
+        self.assertEqual((self.dest / "model.bin").read_bytes(), b"m" * 1000)
+
+    def test_disk_for_verified_join(self):
+        self.fake.add("m.gguf.part-01-of-02", b"a" * 100)
+        self.fake.add("m.gguf.part-02-of-02", b"b" * 50)
+        pl = fetch.plan(self.fake.repo, ["m.gguf"], self.dest)
+        self.assertEqual(pl.disk_needed, 250)
+        fetch.fetch(pl)
+        self.assertEqual(pl.disk_needed, 0)
+
+        # An out-of-date record still needs the full join budget. Planning is read-only.
+        model = self.dest / "m.gguf"
+        st = model.stat()
+        os.utime(model, (st.st_atime, st.st_mtime + 100))
+        with patch.object(fetch, "_sha256_file", side_effect=AssertionError("hashed during disk check")):
+            self.assertEqual(pl.disk_needed, 250)
+        self.assertEqual(model.stat().st_size, 150)
 
     def test_dry_run_disk_check_failure(self):
         self.fake.add("big.bin", b"x" * 10_000)

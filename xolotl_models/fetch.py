@@ -186,15 +186,21 @@ class Plan:
 
     @property
     def disk_needed(self) -> int:
-        """Peak disk while downloading + progressively joining: all bytes plus the largest part of each join (the join
-        appends a part and only deletes it afterwards, so one part's worth is transiently duplicated)."""
-        need = self.total_bytes
-        by_path = {d.path: d.size or 0 for d in self.downloads}
+        """Additional space to fetch the files not already verified at the destination."""
+        sess = _Session(Path(self.dest) / SESSION_NAME)
+        # Count all parts of an unfinished join, even if some are already on disk.
+        parts = {p for j in self.joins for p in j.parts}
+        sizes = {d.path: d.size or 0 for d in self.downloads
+                 if d.path in parts or not sess.matches(d.path, d.size, d.sha256)}
+        extra = 0
         for j in self.joins:
-            sizes = [by_path.get(p, 0) for p in j.parts]
-            if sizes:
-                need += max(sizes)
-        return need
+            if sess.matches(j.path, j.size, j.sha256):
+                for p in j.parts:
+                    sizes.pop(p, None)
+            else:
+                # Each part is appended before it is deleted.
+                extra += max((sizes.get(p, 0) for p in j.parts), default=0)
+        return sum(sizes.values()) + extra
 
     def check_disk(self, headroom: int = DISK_HEADROOM) -> int:
         """Raise DiskError when free space at dest is below disk_needed + headroom.  Returns free bytes."""
@@ -203,10 +209,11 @@ class Plan:
         while not probe.exists() and probe != probe.parent:
             probe = probe.parent
         free = _disk_free(probe)
-        need = self.disk_needed + headroom
+        peak = self.disk_needed
+        need = peak + headroom
         if free < need:
             raise DiskError(
-                f"not enough disk space at {dest}: need {_human(need)} ({_human(self.disk_needed)} download peak "
+                f"not enough disk space at {dest}: need {_human(need)} ({_human(peak)} download peak "
                 f"+ {_human(headroom)} headroom), free {_human(free)}")
         return free
 
@@ -353,9 +360,19 @@ class _Session:
             except (ValueError, OSError):
                 self.data = {}
 
-    def get(self, path: str) -> dict | None:
+    def matches(self, path: str, size: int | None, sha256: str | None) -> bool:
+        """Check the session record without hashing, updating or deleting any files."""
         with self.lock:
-            return self.data.get(path)
+            rec = self.data.get(path)
+        if not isinstance(rec, dict):
+            return False
+        try:
+            st = (self.path.parent / path).stat()
+        except OSError:
+            return False
+        return (rec.get("size") == st.st_size and rec.get("mtime_ns") == st.st_mtime_ns
+                and (size is None or st.st_size == size)
+                and (sha256 is None or rec.get("sha256") == sha256))
 
     def set(self, path: str, size: int, sha256: str, mtime_ns: int) -> None:
         with self.lock:
@@ -387,14 +404,12 @@ def _sha256_file(path: Path) -> str:
 def _skip_or_clean(dest: Path, sess: _Session, path: str, size: int | None, sha256: str | None) -> bool:
     """True when the final file is already present and verified (from the session record without re-hashing, or by
     hashing it when the record is missing/stale).  A bad existing file is deleted."""
+    if sess.matches(path, size, sha256):
+        return True
     final = dest / path
     if not final.exists():
         return False
     st = final.stat()
-    rec = sess.get(path)
-    if rec and rec.get("size") == st.st_size and rec.get("mtime_ns") == st.st_mtime_ns:
-        if (size is None or st.st_size == size) and (sha256 is None or rec.get("sha256") == sha256):
-            return True
     if size is None or st.st_size == size:
         got = _sha256_file(final)
         if sha256 is None or got == sha256:
@@ -847,7 +862,8 @@ def _print_plan(pl: Plan) -> None:
         for j in pl.joins:
             print(f"  {j.path} = {' + '.join(j.parts)}  ({_human(j.size)})")
     print(f"total: {pl.total_bytes} bytes ({_human(pl.total_bytes)})")
-    print(f"peak disk needed: {pl.disk_needed} bytes ({_human(pl.disk_needed)}) + {_human(DISK_HEADROOM)} headroom")
+    peak = pl.disk_needed
+    print(f"peak disk needed: {peak} bytes ({_human(peak)}) + {_human(DISK_HEADROOM)} headroom")
 
 
 class _CliProgress:
