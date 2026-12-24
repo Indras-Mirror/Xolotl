@@ -20,7 +20,9 @@ def until(f,s=20):
 go=lambda *a: subprocess.Popen([X,'--url',A,*a],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
 try:
     p=go('--what','t','--about','600','--','bash','-c','for i in $(seq 14); do echo $i; sleep 1; done'); ok('light job: beside is known',until(lambda:(lease() or {}).get('beside') is True),lease()); L=lease(); ok('stage and guess in the record',L['phase']=='off' and L['about']==600 and L['what']=='t',L)
-    subprocess.run([X,'back'],capture_output=True); ok('back: the model is there, the job still runs',until(lambda:st()==(True,False) and lease() is None) and p.poll() is None,(st(),lease(),p.poll()))
+    r=subprocess.run([X,'back'],capture_output=True,text=True)
+    ok('back: the request succeeded',r.returncode==0,r.stderr)
+    ok('back: the model is there, the job still runs',until(lambda:st()==(True,False) and lease() is None) and p.poll() is None,(st(),lease(),p.poll()))
     o,e=p.communicate(timeout=40); ok('the job ran to its end, the model stayed',p.returncode==0 and o.split()[-1]=='14' and 'goes on beside' in e and st()==(True,False),(p.returncode,o,e))
     p=go('--','python3','-c','import time; x=bytearray(400<<20); time.sleep(60)'); until(lambda:(lease() or {}).get('beside') is True)
     subprocess.run([X,'back'],capture_output=True); until(lambda:lease() is None); os.killpg(p.pid,9); p.wait(); time.sleep(1); n=subprocess.run(['pgrep','-f','bytearray.400<<20'],capture_output=True,text=True).stdout.split(); ok('SIGKILL after coming back: no job left',not n and st()==(True,False),n); [os.kill(int(x),9) for x in n]

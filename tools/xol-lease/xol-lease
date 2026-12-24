@@ -885,8 +885,9 @@ def main():
             with open(path(L['id'])[:-5] + '.say', 'a') as f:
                 f.write('back\n')
             say('asked for the model back:', L['what'])
-        if not live:
-            sys.argv[1:] = ['release']
+        if live:
+            return 0
+        sys.argv[1:] = ['release']
     if sys.argv[1:2] == ['tell']:
         return tell(sys.argv[2:])
     o = parse(sys.argv[1:])
