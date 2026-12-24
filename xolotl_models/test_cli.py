@@ -183,6 +183,20 @@ class TestSetup(CliBase):
         self.assertEqual(self.fake_fetch.fetched, [])
         self.assertEqual(self.builds, [])
 
+    def test_yes_keeps_explicit_variant_when_only_a_different_copy_exists(self):
+        other = "LFM3-Omni-2B-XQ-6.0-Uncensored.gguf"
+        (self.root / other).touch()
+        hit = {"model": "lfm3", "variant": "xq-6.0", "size_gb": 1.4,
+               "path": str(self.root / other), "dir": str(self.root)}
+        with mock.patch.dict(os.environ, XOLOTL_NO_SCAN=""), \
+                mock.patch.object(cli.scan, "find_existing", return_value=[hit]):
+            rc, out = self.run_cli(["setup", "--model", "lfm3", "--variant", "xq-5.0", "--yes", "--skip-build"])
+        self.assertEqual(rc, 0, out)
+        entry = self.state()["models"]["lfm3"]
+        self.assertEqual(entry["variant"], "xq-5.0")
+        self.assertEqual(entry["files_dir"], str(self.root / "models" / "lfm3"))
+        self.assertIn("LFM3-Omni-2B-XQ-5.0-Uncensored.gguf", [f for _, files, _ in self.fake_fetch.plans for f in files])
+
     def test_interactive_walkthrough_toggle_extra_download_and_build(self):
         rows = catalog.models_for(HW_3060)
         model_idx = next(i for i, r in enumerate(rows, 1) if r["id"] == "lfm3")
