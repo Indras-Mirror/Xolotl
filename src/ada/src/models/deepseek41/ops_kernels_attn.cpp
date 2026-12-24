@@ -242,6 +242,7 @@ bool KernelOps::ensure_staging(std::string& err) {
         // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
         // each layer orders their reuse; the other plans travel in a kernel's parameters
         if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
+            !c.host((void**) &c.h_guess, kLookupK * 4, kMapped) || cudaHostGetDevicePointer((void**) &c.d_guess_host, c.h_guess, 0) != cudaSuccess ||
             !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
             cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {

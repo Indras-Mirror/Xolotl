@@ -185,9 +185,28 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     ops_->stage_ids(T, ids_, st);
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+    // the next layer's experts, guessed from this layer's input beside the shared expert: what the host copies ahead
+    const bool guess = guess_after(il);
+    if (guess) {
+        DS_CUDA(cudaStreamWaitEvent(mix_st_, row_ev_[0], 0));
+        guess_experts(il + 1, T, ra, mix_st_);
+        DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+    }
     // it needs no routing: it runs while the host finds the routed experts' places
-    if (!fused_) return true;
-    return T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
+    if (fused_ && !(T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_)))
+        return false;
+    if (guess) DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+    return true;
+}
+
+// The router of layer `il` over the collapsed streams the layer before computes its experts from: which experts `il` will
+// want, about two thirds of the ones the cards lack. A guess moves copies and nothing else.
+void Session::guess_experts(int il, int T, const RouterArgs& of, void* st) {
+    RouterArgs ra = of;
+    if (lossy_) ra.held = lossy_->held_tabs(il);
+    rms_norm(cur_, wf(il, "ffn_norm.weight"), T, (int) g_.n_embd, g_.rms_eps, gnormed_, st);
+    router(gnormed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, glogits_, gids_, gw_, st);
+    ops_->stage_guess(T, gids_, st);
 }
 
 // Shared expert and its sum with the routed result (unless the head and the experts' call already did both), expansion into
@@ -206,6 +225,7 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
 }
 
 bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T) {
+    if (guess_after(il)) ops_->clear_guess(T);
     const size_t lossy = lossy_ ? (size_t) g_.n_layers * 2 * kMaxWindow : 0;
     return run_graph(head_g_[lossy + (((size_t) graph_row(T) * g_.n_layers) + il) * 2 + (with_prev_tail ? 1 : 0)],
                      [&]() { return enqueue_head(il, pos, token, stream_, with_prev_tail, T); });

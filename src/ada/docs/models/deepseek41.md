@@ -85,7 +85,12 @@ bin/xolotl serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.xolotl --gpu 0,1 -
   reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
-- **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
+- **Slots follow routing:** every look-up adds to an expert's score, and scores fade to a half every 8 decode windows. An expert the main card lacks takes the slot of
+  the lowest score when its own is 1.25 times that, or 1.5 times when it still has to cross the link for it. `XOLOTL_KEEP_WINDOWS=N` changes the 8, 0 goes back to counts
+  halved every 256 tokens; `XOLOTL_KEEP_MARGIN` changes the 1.25. With experts in the file, the second card keeps the ones it started with.
+- **Copies a layer ahead:** while a layer's experts run, the next layer's router runs on this layer's input. Of the experts it picks that no card holds, the best two go
+  over the link early (107 MiB of the main card, taken from what is free above the reserve; without that room it is off). About 85 % of them are used. With Xolotl Direct
+  the best one that only the file holds is read a layer ahead too. A wrong guess costs link time and changes nothing. `XOLOTL_AHEAD=0` turns it off, 1 to 3 is the number of copies.
 - **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it. A decode step that routes to a file
   expert reads it whole into the place of the layer's pinned expert used longest ago, around the OS file cache, while the CPU
   computes the experts already in RAM; the CPU then computes the ones read. A pinned expert the CPU keeps computing takes a VRAM
@@ -226,6 +231,16 @@ Off by default. `--route-prior` and `--route-tail-skip` change output, and each 
 every MoE model: [quality](../precision/quality.md#lossy-routing-flags); what they cost and gain here:
 [precision](../precision/deepseek41.md#lossy-routing-flags). Without them, output still depends on which experts are resident, so a
 different RAM tier size can change the text ([precision](../precision/deepseek41.md#experts-and-placement)).
+
+`XOLOTL_PROMPT_PRIOR=LAMBDA` (off by default, named in a warning at the first prompt) is the same idea for reading, for packs whose last experts stay on the drive: a prompt's rows
+choose as if every expert on a card or in RAM had LAMBDA more, so fewer are read from the drive. RTX 4090 + RTX 3060, 94 of 384 experts a layer only on the drive. The
+KL is that of the 900 tokens after a 4.5K prompt, against the same run without it:
+
+| `XOLOTL_PROMPT_PRIOR` | From the drive, 7 messages | First message, 9.7K tokens | Six next messages, 0.5K to 3.2K tokens | KL | Same top token |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| off | 99 GiB | 7.8 s | 23.6 s | | |
+| 0.2 | 38 GiB | 7.2 s | 21.2 s | 0.006 | 96.9 % |
+| 0.5 | 20 GiB | 7.0 s | 20.3 s | 0.007 | 97.8 % |
 
 ## Limits
 

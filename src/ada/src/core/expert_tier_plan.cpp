@@ -705,6 +705,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     blobs_.clear();
     drive_n_ = 0;
     if (!drive_.ok(err)) return false;
+    const int ahead = drive_ahead_layer_ == layer ? drive_ahead_e_ : -1;   // its reads are the batch the drive holds: no other joins it
+    drive_ahead_layer_ = -1;
+    const bool taken = ahead >= 0 && std::find(ids, ids + k, ahead) != ids + k;
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         drive_at_[i] = nullptr;
@@ -714,7 +717,13 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             continue;
         }
         const uint64_t need = blob_bytes_at(layer, e);
-        if (drive_.is_open() && !core::policy::repeat_miss(last_miss_[base + e], token_, core::policy::kPromoteWindow) &&
+        if (e == ahead) {
+            drive_at_[i] = drive_ahead_at_;
+            ++drive_n_;
+            ++drive_ahead_hits_;
+            continue;
+        }
+        if (drive_.is_open() && !taken && !core::policy::repeat_miss(last_miss_[base + e], token_, core::policy::kPromoteWindow) &&
             (drive_at_[i] = drive_.take(blob_off_at(layer, e), need)) != nullptr) {
             ++drive_n_;
             continue;
@@ -759,13 +768,18 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
 void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
 
 void ExpertTier::report(const char* tag) const {
-    const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_;
+    const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_ + ahead_hits_;
     if (n == 0) return;
     xolotl::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%", tag,
                  (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
                  100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
                  100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
                  100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
+    if (drive_ahead_made_ > 0)
+        xolotl::log::info(s_.area.c_str(), "TIER %s: %lld experts read from the drive a layer ahead, %.1f%% of them used", tag, (long long) drive_ahead_made_,
+                          100.0 * (double) drive_ahead_hits_ / (double) drive_ahead_made_);
+    if (ahead_made_ > 0)
+        xolotl::log::info(s_.area.c_str(), "TIER %s: %lld experts copied a layer ahead, %.1f%% of them used", tag, (long long) ahead_made_, 100.0 * (double) ahead_hits_ / (double) ahead_made_);
     if (const kernels::cpu::ExpertPool* pl = pool(); pl && pl->multi_bytes > 0) {
         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
         xolotl::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,

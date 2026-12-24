@@ -43,6 +43,8 @@ public:
     bool is_open() const { return !readers_.empty(); }
     /// Where the card finds `bytes` of the file at `off` once the batch being put together has landed; null: no room left in it.
     const uint8_t* take(uint64_t off, uint64_t bytes);
+    /// Nothing under way and nothing on the card still reads the last batch: `take` starts a new one without a wait.
+    bool idle();
     /// Starts the batch's reads.
     void start();
     /// What `st` runs next waits for them.

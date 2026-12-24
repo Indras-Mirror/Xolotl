@@ -120,6 +120,8 @@ struct CardScratch {
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
+    int32_t *h_guess = nullptr, *d_guess_host = nullptr;   // the next layer's experts, guessed (mapped)
+    int guess_rows = 0;                              // the rows a launch is writing there, 0 once they were read
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
@@ -265,6 +267,13 @@ public:
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
+    bool guesses() const override { return tier_ && tier_->guesses(); }
+    void stage_guess(int T, const int32_t* ids, void* stream) override { copy_words(ids, sc_->d_guess_host, T * g_.n_used, stream); }
+    void clear_guess(int T) override {
+        for (int k = 0; k < T * g_.n_used; ++k) sc_->h_guess[k] = kIdPending;
+        sc_->guess_rows = T;
+    }
+    void copy_ahead(int tl, int T);
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
     bool routed_experts_staged(int il, const float*, const int32_t*, const float* w, float* out, void* stream,

@@ -55,6 +55,18 @@ speeds below are from before that. The same chats before / after, 300 to 350 tok
 | 4,150 | 7.26 | 6.89 |
 | 6,087 and 8,174, first request | 8.39, 9.87 | 7.99, 10.06 |
 
+**24 Dec, writing about 7 % faster:** the 4090 keeps the experts the text used in the last few dozen tokens (before: counts over hundreds of tokens), and the
+best guesses for the next layer cross the link while the layer before still computes. The same two chats of seven answers through the server, greedy, 1,813 tokens each:
+
+| | Before | After |
+| --- | ---: | ---: |
+| Chat 1 | 54.3 tok/s | 59.2 tok/s |
+| Chat 2 | 57.7 tok/s | 60.3 tok/s |
+| 900 given tokens in windows of 4 | 58.2 ms a window | 48.9 ms a window |
+
+The answers do not drift further from the model for it: on those 900 tokens, KL against the same quant without `--route-prior` is 0.071 (0.075 before), the
+same top token in 91.9 % of the places (91.7 % before).
+
 **24 Dec, long prompts 1.4x faster:** with a helper card in a slow slot (here a 3060 on PCIe 3.0 x4) the 4090 was idle for almost half of a long prompt, waiting
 for the rows the 3060 computes. Now the helper's experts of the next layer are copied to RAM while the layer before runs, and the 4090 computes them itself.
 Pictures no longer cut a prompt into pieces either.

@@ -2,6 +2,16 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 24 Dec 2026: DeepSeek writes about 7 % faster
+
+- Xolotl-Ada, RTX 4090 + RTX 3060, two chats through the server: 54.3 -> 59.2 and 57.7 -> 60.3 tok/s, no more drift from the model than before: [numbers](../../src/ada/README.md#speed-deepseek-v41-flash-1214).
+- The main card's expert slots follow the last few dozen tokens: look-ups fade to a half every 8 decode windows instead of being halved every 256 tokens (`XOLOTL_KEEP_WINDOWS`, `XOLOTL_KEEP_MARGIN`).
+- The next layer's experts are guessed while a layer computes, and the best two that no card holds are copied, or read from the drive, before they are asked for
+  (`XOLOTL_AHEAD`, `XOLOTL_DRIVE_AHEAD`): [how](../../src/ada/docs/models/deepseek41.md#memory).
+- `XOLOTL_PROMPT_PRIOR=0.5` (off by default, changes the output slightly): prompts lean away from experts that only the drive holds, messages of 0.5K to 3.2K tokens
+  are read in 14 % less time: [numbers](../../src/ada/docs/models/deepseek41.md#lossy-flags).
+- `XOLOTL_WINDOW_TAIL=N` times the last N tokens of a one-shot prompt as decode windows, `XOLOTL_WINDOW_LOGITS=FILE` writes their logits: two builds compared on the same text.
+
 ## 24 Dec 2026: DeepSeek reads long prompts 1.4x faster on a card with a helper in a slow slot
 
 - Xolotl-Ada, RTX 4090 + RTX 3060 on PCIe 3.0 x4: 40,000 tokens in 18.9 s, 27.6 s before, same tokens out: [numbers](../../src/ada/README.md#speed-deepseek-v41-flash-1214).

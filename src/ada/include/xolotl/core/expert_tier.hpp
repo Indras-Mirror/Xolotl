@@ -118,6 +118,11 @@ struct ExpertTierSpec {
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
     /// over hundreds of tokens keeps its slot through a run of experts that come once.
     int victim_half_life = 0;
+    /// Above 0 (with victim_half_life): the counts fade instead, to a half every this many windows, and an expert takes a slot
+    /// when its score is more than keep_margin times the one it replaces (one the CPU computed, whose copy costs the link: twice
+    /// that much more). Slots then follow the text within tens of tokens.
+    float keep_windows = 0;
+    float keep_margin = 1.25f;
     /// The main card's copies per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
     /// ran them. Main card homes are always the same in every layer.
@@ -145,6 +150,8 @@ struct ExpertTierSpec {
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
     int fetch_scratch = 0;
+    /// The model guesses the next layer's experts and calls fetch_ahead: room for those copies beside the scratch.
+    bool guessed = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -196,6 +203,7 @@ public:
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
+        bool ahead[kMaxK] = {};            ///< `dev` is a place fetch_ahead filled for this layer
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
     };
 
@@ -340,6 +348,14 @@ public:
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
+    /// The experts `ids` ([rows][k], best first in a row) that `layer`, the next one, will probably want: the best of them
+    /// that no card holds go over the link behind this layer's own copies, into places the layer after next reuses. A guess
+    /// that was right is found by the lookup (`ahead`), one that was wrong costs link time only.
+    void fetch_ahead(int layer, const int32_t* ids, int rows, int k);
+    bool copies_ahead() const { return ahead_buf_ != nullptr; }
+    /// Whether the model should guess at all (ExpertTierSpec::guessed, XOLOTL_AHEAD=0 turns it off): fixed for the run, so recorded launches hold it.
+    bool guesses() const;
+    int layers() const { return n_layers_; }
     void await_fetch(cudaStream_t main);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
@@ -433,6 +449,14 @@ public:
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).
     int route_tail_skip() const { return route_tail_skip_; }
     float route_prior() const { return route_prior_; }
+    /// The experts a prompt reads without the drive (every one but the file's): published on `stream` ahead of a chunk, for a
+    /// prompt that leans to them (XOLOTL_PROMPT_PRIOR). False when the file holds none or the tables do not fit.
+    bool publish_near(cudaStream_t stream);
+    kernels::ResidentTabs near_tabs(int layer) const {
+        kernels::ResidentTabs t;
+        if (near_dev_ != nullptr) t.add(near_dev_ + (size_t) layer * n_expert_);
+        return t;
+    }
     bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f; }
     /// A decode window starts: the device table of the experts the GPUs hold now (a main card or second card slot) goes
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during
@@ -557,7 +581,8 @@ private:
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
-                  bool later = false);
+                  bool later = false, bool on_card = false);   // on_card: `src` lies on the main card
+    bool earns(int layer, int e) const;
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
@@ -626,7 +651,13 @@ private:
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
-    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
+    std::vector<float> looks_;              ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0) or fading (keep_windows)
+    float keep_windows_ = 0, keep_margin_ = 1.25f;   ///< the spec's, or XOLOTL_KEEP_WINDOWS (0: the counts) and XOLOTL_KEEP_MARGIN
+    float look_gain_ = 1.0f;                ///< what a lookup adds: it grows by the window where the scores should fade
+    bool outranks(float looks, float victim, bool over_link = false) const {
+        if (keep_windows_ > 0) return looks > victim * (over_link ? 2 * keep_margin_ - 1 : keep_margin_);
+        return looks >= victim + (float) s_.admit_margin;
+    }
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending {
@@ -671,6 +702,20 @@ private:
     int fetch_scratch_bank_ = 0;            ///< active bank for current fetch() -> release_fetch()
     bool fetch_scratch_used_ = false;
     bool fetch_scratch_released_[2] = {false, false};
+    /// Copies made ahead (fetch_ahead): two halves, for a layer and the one after it, of kMaxAhead experts each.
+    static constexpr int kMaxAhead = 3;
+    struct Ahead {
+        int layer = -1, n = 0;
+        int32_t e[kMaxAhead] = {};
+        uint8_t* at[kMaxAhead] = {};
+        cudaEvent_t ev = nullptr;           ///< behind the last copy
+    } ahead_[2];
+    static const uint8_t* ahead_at(const Ahead& a, int e);
+    uint8_t* ahead_buf_ = nullptr;
+    bool ahead_told_ = false;
+    int ahead_wait_ = 0;                    ///< the last lookup's finds whose copies were still under way
+    uint64_t fetch_bytes_ = 0;              ///< what the last fetch sent over the link
+    int64_t ahead_made_ = 0, ahead_hits_ = 0;
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
@@ -707,6 +752,9 @@ private:
     core::DriveReads drive_;                      ///< open with ExpertTierSpec::drive: the file's experts into the main card
     const uint8_t* drive_at_[kMaxK] = {};         ///< the lookup's experts on their way there
     int drive_n_ = 0;
+    int drive_ahead_layer_ = -1, drive_ahead_e_ = -1;   ///< the file's expert read a layer ahead (fetch_ahead), and where it goes
+    const uint8_t* drive_ahead_at_ = nullptr;
+    int64_t drive_ahead_made_ = 0, drive_ahead_hits_ = 0;
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
@@ -737,12 +785,16 @@ private:
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
+    void open_ahead();
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
+    int32_t* near_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a card or the RAM tier holds it, -1 when only the file does (device)
+    int32_t* near_pin_ = nullptr;            ///< its staging (pinned host)
+    cudaEvent_t near_ev_ = nullptr;          ///< behind the last publish_near's copy
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 

@@ -1,9 +1,65 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
 namespace xolotl::models::deepseek41 {
 
+// XOLOTL_WINDOW_TAIL=N (a measurement): the last N tokens of a one-shot prompt run as decode windows of 4, routed as an answer's
+// are, and timed. The text is given, so two builds or settings do the same work, which two answers never do.
+// XOLOTL_WINDOW_LOGITS=FILE writes every row's logits (floats) instead: what two settings answer, row by row.
+static int window_tail() {
+    static const int n = [] { const char* e = std::getenv("XOLOTL_WINDOW_TAIL"); return e ? std::atoi(e) : 0; }();
+    return n;
+}
+
+model::Result Session::timed_windows(const model::PrefillRequest& r) {
+    const int tail = window_tail();
+    model::PrefillRequest head = r;
+    head.n_tokens = head.total_tokens = r.n_tokens - tail;
+    head.rows_after = 0;
+    if (model::Result h = prefill_chunk(head); h.status != model::Status::Ok) return h;
+    release_short_prompt();
+    close_prompt_path();
+    LossyWindow lossy(*this);   // routed as an answer's windows are
+    const char* const lp = std::getenv("XOLOTL_WINDOW_LOGITS");
+    const std::unique_ptr<FILE, int (*)(FILE*)> lfile(lp ? std::fopen(lp, "wb") : nullptr, [](FILE* f) { return f ? std::fclose(f) : 0; });
+    FILE* const lf = lfile.get();
+    std::vector<float> rows(lf ? (size_t) 4 * (size_t) g_.n_vocab : 0);
+    std::string err, line;
+    auto t0 = std::chrono::steady_clock::now();
+    double all = 0;
+    int windows = 0, part = 0;
+    for (int i = 0; i < tail; i += 4) {
+        const int w = std::min(4, tail - i);
+        if (lf) {   // every row's logits for a comparison of what two settings answer (not timed)
+            int32_t next[4];
+            if (!step(r.tokens + head.n_tokens + i, w, head.n_tokens + i, true, next, rows.data(), err)) return {model::Status::Error, err};
+            std::fwrite(rows.data(), 4, (size_t) w * (size_t) g_.n_vocab, lf);
+        } else if (!step(r.tokens + head.n_tokens + i, w, head.n_tokens + i, false, nullptr, nullptr, err)) {
+            return {model::Status::Error, err};
+        }
+        ++windows, ++part;
+        if (part < 25 && i + 4 < tail) continue;
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "the timed windows failed"};
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+        line += " " + std::to_string((int) (ms / part * 10) / 10.0).substr(0, 4);
+        all += ms;
+        part = 0;
+        t0 = now;
+    }
+    xolotl::log::info("xolotl deepseek41", "WINDOW TAIL: %d windows, %.2f ms each; by 25:%s", windows, all / windows, line.c_str());
+    return {};
+}
+
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    if (static bool timed = false; !timed && window_tail() > 0 && !r.more && r.pos == 0 && r.n_images == 0 && r.n_tokens > window_tail() + 256) {
+        timed = true;
+        return timed_windows(r);
+    }
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();

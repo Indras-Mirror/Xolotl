@@ -72,6 +72,12 @@ ExpertTier::~ExpertTier() {
     }
     cudaFree(held_dev_);
     cudaFreeHost(held_pin_);
+    if (near_ev_) {
+        cudaEventSynchronize(near_ev_);
+        cudaEventDestroy(near_ev_);
+    }
+    cudaFree(near_dev_);
+    cudaFreeHost(near_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
 }
@@ -476,7 +482,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
-    if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0.0f);
+    keep_windows_ = s_.keep_windows;
+    keep_margin_ = s_.keep_margin;
+    if (const char* e = std::getenv("XOLOTL_KEEP_WINDOWS"); e && keep_windows_ > 0) keep_windows_ = (float) std::atof(e);
+    if (const char* e = std::getenv("XOLOTL_KEEP_MARGIN")) keep_margin_ = (float) std::atof(e);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
     int lo_prio = 0, hi_prio = 0;

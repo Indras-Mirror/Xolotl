@@ -65,6 +65,14 @@ const uint8_t* DriveReads::take(uint64_t off, uint64_t bytes) {
     return w_.dev + at + skip;
 }
 
+bool DriveReads::idle() {
+    {
+        const std::lock_guard<std::mutex> g(mu_);
+        if (left_ != 0) return false;
+    }
+    return !filling_ && (!waits_ || cudaEventQuery(freed_) == cudaSuccess);
+}
+
 void DriveReads::start() {
     if (!filling_) return;
     filling_ = false;

@@ -260,6 +260,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             tier_->release_fetch(st);
         }
     }
+    copy_ahead(tl, T);
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
@@ -305,6 +306,23 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
     return overlap_ok;
+}
+
+// The next layer's guessed experts that no card holds start over the link now, behind what this layer waits for. The guess
+// lands about when the ids do; one that is late is left out.
+void KernelOps::copy_ahead(int tl, int T) {
+    const int n = T * g_.n_used;
+    if (sc_->guess_rows != T || !tier_->copies_ahead() || tl + 1 >= tier_->layers()) return;
+    sc_->guess_rows = 0;
+    const volatile int32_t* g = sc_->h_guess;
+    int k = 0;
+    for (int s = 0; s < 2000 && k < n; ++s) {
+        while (k < n && g[k] != kIdPending) ++k;
+        if (k < n) platform::cpu_relax();
+    }
+    if (k < n) return;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    tier_->fetch_ahead(tl + 1, sc_->h_guess, T, g_.n_used);
 }
 
 // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
@@ -563,6 +581,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
             tier_->release_fetch(st);
         }
     }
+    copy_ahead(tl, 1);
     // the second card's fetched experts run once their copies land, long after these launches
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its

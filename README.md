@@ -2,7 +2,7 @@
 
 <h1 align="center">Xolotl</h1>
 
-<p align="center"><b>DeepSeek-V4.1-Flash 1214, all 552 billion parameters, on one gaming PC at about 55 tok/s</b> (RTX 4090 + 3060, DSpark; the quant has the same Gauntlet score as DeepSeek's own API), Mistral 5 Nano (95B) at 130-150 tok/s on the same two cards, and Qwen4-35B-A3B at 214-264 tok/s with the full 1M context on one 4090, alongside ERNIE-5.5-Flash, GLM-5.3-Flash, Hy4-flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B, LFM3-Omni and EXL3 models, all behind one OpenAI- and Anthropic-compatible server. One-line install that tunes itself to your PC. Linux · NVIDIA · MIT.</p>
+<p align="center"><b>DeepSeek-V4.1-Flash 1214, all 552 billion parameters, on one gaming PC at about 60 tok/s</b> (RTX 4090 + 3060, DSpark; the quant has the same Gauntlet score as DeepSeek's own API), Mistral 5 Nano (95B) at 130-150 tok/s on the same two cards, and Qwen4-35B-A3B at 214-264 tok/s with the full 1M context on one 4090, alongside ERNIE-5.5-Flash, GLM-5.3-Flash, Hy4-flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B, LFM3-Omni and EXL3 models, all behind one OpenAI- and Anthropic-compatible server. One-line install that tunes itself to your PC. Linux · NVIDIA · MIT.</p>
 
 > **Built from [Strata](https://github.com/Niko1221/Strata), and grown a long way past it.** Niko1221's engine, server
 > and core kernels are still at the heart of it; Xolotl adds more than 150,000 lines on top: its own engines for
@@ -11,8 +11,8 @@
 > XQ / XQ-EXL3 quantisation, Kintsugi healing, expert tiering, run-time LoRAs and serving behind every model here.
 
 > **New this week**
-> - **[Xolotl-Ada](src/ada/README.md), a new engine for RTX 40 cards**: Mistral 5 Nano at 130-150 tok/s, and DeepSeek-V4.1-Flash-1214 at 56 to 57 tok/s on average in
->   real sessions, up to 95K of context (24 Dec). It reads a 40K prompt at 2,115 tok/s. Both on a 4090 + 3060 at 512K context, with drafting and vision.
+> - **[Xolotl-Ada](src/ada/README.md), a new engine for RTX 40 cards**: Mistral 5 Nano at 130-150 tok/s, and DeepSeek-V4.1-Flash-1214 at about 60 tok/s in
+>   chats up to 20K of context (24 Dec). It reads a 40K prompt at 2,115 tok/s. Both on a 4090 + 3060 at 512K context, with drafting and vision.
 > - **[xol-release](#xol-release-a-local-model-that-can-use-its-own-gpu)**: the model steps off the cards for a job (pictures, training, a build, another model as
 >   its worker) and comes back with its conversation still warm.
 > - **[Xolotl Direct](docs/XOLOTL_DIRECT.md) for both cards** (opt-in, Linux): the drive writes experts straight into VRAM and the two cards reach each other's

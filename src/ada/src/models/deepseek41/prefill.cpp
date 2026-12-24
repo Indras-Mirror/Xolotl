@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -826,6 +827,18 @@ private:
         ra.k = g_.n_used;
         ra.weight_scale = g_.weight_scale;
         const int K = g_.n_used;
+        // XOLOTL_PROMPT_PRIOR=LAMBDA (changes the output; off): the rows choose their experts as if every one that needs no drive
+        // read had LAMBDA more, as --route-prior does for the cards' while writing
+        static const float near_prior = [] { const char* e = std::getenv("XOLOTL_PROMPT_PRIOR"); return e ? std::clamp((float) std::atof(e), 0.0f, 16.0f) : 0.0f; }();
+        core::ExpertTier* lean = nullptr;
+        if (near_prior > 0 && nc_ == 1) {
+            std::string ne;
+            lean = op_[0]->expert_tier(ne);
+            if (lean && !lean->publish_near(st_[0])) lean = nullptr;
+            static bool told = false;
+            if (lean && !told) xolotl::log::warn("xolotl deepseek41", "XOLOTL_PROMPT_PRIOR=%g: prompts lean away from the experts only the drive has; this changes the output slightly", near_prior);
+            told = true;
+        }
 
         // GPU-timeline marks around the attention and FFN of every layer, summed into the split line at the end; each
         // event belongs to the card whose layer it brackets, and card 1's span starts at the hand-off
@@ -912,6 +925,10 @@ private:
                                 cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
                 const float* nx = cd.normed + (size_t) r1 * n;
                 const bool wide = Tf >= 256 && n % 32 == 0;
+                if (lean) {
+                    ra.prior = near_prior;
+                    ra.held = lean->near_tabs(il);
+                }
                 if (wide) kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
                 for (const RowRun& q : runs) {
                     const int a = std::max(q.at, r1) - r1, nq = q.at + q.n - r1 - a;

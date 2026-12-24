@@ -182,7 +182,8 @@ bool Session::init_card(int card, std::string& err) {
                   w->buf(w->attn_out, n * B) && w->buf(w->moe_out, n * B) && w->buf(w->sh_out, n * B) &&
                   w->buf(w->ffn_sum, n * B) && w->buf(w->coef_a, kHcCoef * B) && w->buf(w->coef_f[0], kHcCoef * B) &&
                   w->buf(w->coef_f[1], kHcCoef * B) && w->buf(w->hc_ws, hc_mixes_workspace_floats(B)) &&
-                  w->buf(w->rlogits, (size_t) g_.n_expert * B) && w->buf(w->rw, (size_t) 8 * B) && w->buf(w->ids, (size_t) 8 * B);
+                  w->buf(w->rlogits, (size_t) g_.n_expert * B) && w->buf(w->rw, (size_t) 8 * B) && w->buf(w->ids, (size_t) 8 * B) &&
+                  w->buf(w->gnormed, n * B) && w->buf(w->glogits, (size_t) g_.n_expert * B) && w->buf(w->gw, (size_t) 8 * B) && w->buf(w->gids, (size_t) 8 * B);
         if (card == head_) {   // the head and its draws stand on the card that runs the last layer
             ok = ok && w->buf(w->blogits, (size_t) g_.n_vocab * B) &&
                  w->buf(w->lp_buf, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1)) &&
@@ -224,6 +225,10 @@ bool Session::init_card(int card, std::string& err) {
     rlogits_ = wr.rlogits;
     rw_ = wr.rw;
     ids_ = wr.ids;
+    gnormed_ = wr.gnormed;
+    glogits_ = wr.glogits;
+    gw_ = wr.gw;
+    gids_ = wr.gids;
     q8_ = wr.q8;
     bool ok = true;
     if (card == head_) {
@@ -309,7 +314,7 @@ void Session::set_card(int to) {
     for (int q = 0; q < 2; ++q) { std::swap(row_ev_[q], k.row_ev[q]); std::swap(row_ev_[q], g.row_ev[q]); }
     for (int q = 0; q < 2; ++q) { std::swap(coef_f_[q], k.coef_f[q]); std::swap(coef_f_[q], g.coef_f[q]); }
     CARRY(x); CARRY(x2); CARRY(cur); CARRY(normed); CARRY(attn_out); CARRY(moe_out); CARRY(sh_out);
-    CARRY(ffn_sum); CARRY(coef_a); CARRY(hc_ws); CARRY(rlogits); CARRY(rw); CARRY(ids); CARRY(q8);
+    CARRY(ffn_sum); CARRY(coef_a); CARRY(hc_ws); CARRY(rlogits); CARRY(rw); CARRY(ids); CARRY(gnormed); CARRY(glogits); CARRY(gw); CARRY(gids); CARRY(q8);
     CARRY(dfeat); CARRY(lossy); CARRY(ops);
     CARRY(eng_ev); CARRY(allocs); CARRY(erow_d); CARRY(ekv); CARRY(eq8); CARRY(head_g); CARRY(tail_g);
 #undef CARRY

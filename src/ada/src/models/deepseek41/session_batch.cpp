@@ -331,7 +331,15 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+        const bool guess = guess_after(il);   // as a solo window's head does
+        if (guess) {
+            ops_->clear_guess(R);
+            DS_CUDA(cudaStreamWaitEvent(mix_st_, row_ev_[0], 0));
+            guess_experts(il + 1, R, ra, mix_st_);
+            DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+        }
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
+        if (guess) DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
         if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
         if (drafter_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it

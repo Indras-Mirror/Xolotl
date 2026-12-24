@@ -212,6 +212,7 @@ bool ExpertTier::attach(std::string& err) {
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
+    open_ahead();
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;
@@ -264,8 +265,42 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     }
 }
 
+// The places of the copies made ahead, for a tier whose misses may go either way (--expert-cache's copies need the slots).
+bool ExpertTier::guesses() const {
+    static const bool on = [] { const char* e = std::getenv("XOLOTL_AHEAD"); return e == nullptr || *e != '0'; }();
+    return on && s_.guessed && !s_.diag_tier_frozen;
+}
+
+void ExpertTier::open_ahead() {
+    if (!guesses() || ahead_buf_ || fetch_scratch_max_blob_ == 0) return;
+    const size_t bytes = (size_t) 2 * kMaxAhead * (size_t) fetch_scratch_max_blob_;
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    const bool room = core::device_memory(-1, free_b, total_b, why) && free_b >= free_floor_ + bytes + (64ull << 20);
+    if (!room) {
+        if (!ahead_told_) xolotl::log::info(s_.area.c_str(), "no room for copies a layer ahead: %llu MiB free on the card, %llu wanted beside the reserve",
+                                            (unsigned long long) (free_b >> 20), (unsigned long long) (bytes >> 20));
+        ahead_told_ = true;
+        return;
+    }
+    for (Ahead& a : ahead_)
+        if (!a.ev && cudaEventCreateWithFlags(&a.ev, cudaEventDisableTiming) != cudaSuccess) return;
+    if (cudaMalloc(&ahead_buf_, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ahead_buf_ = nullptr;
+    }
+}
+
 void ExpertTier::close_fetch_scratch() {
     if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
+    if (ahead_buf_) cudaFree(ahead_buf_);
+    ahead_buf_ = nullptr;
+    for (Ahead& a : ahead_) {
+        if (a.ev) cudaEventDestroy(a.ev);
+        a.ev = nullptr;
+        a.layer = -1;
+        a.n = 0;
+    }
     for (int i = 0; i < 2; ++i) {
         if (fetch_done_ev_[i]) {
             if (fetch_scratch_released_[i]) cudaEventSynchronize(fetch_done_ev_[i]);
@@ -341,6 +376,23 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         l = hi + 1;   // layer hi was checked (and is unchanged, or past the end)
     }
     cudaEventRecord(held_ev_, stream);
+}
+
+bool ExpertTier::publish_near(cudaStream_t stream) {
+    if (homes_.file <= 0) return false;
+    const size_t n = (size_t) n_layers_ * n_expert_;
+    if (!near_ev_) {
+        if (cudaMalloc((void**) &near_dev_, n * 4) != cudaSuccess || cudaHostAlloc((void**) &near_pin_, n * 4, cudaHostAllocPortable) != cudaSuccess ||
+            cudaEventCreateWithFlags(&near_ev_, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            near_ev_ = nullptr;
+            return false;
+        }
+    }
+    cudaEventSynchronize(near_ev_);
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) near_pin_[(size_t) l * n_expert_ + e] = held(l, e) || pinned(l, e) ? 0 : -1;
+    return cudaMemcpyAsync(near_dev_, near_pin_, n * 4, cudaMemcpyHostToDevice, stream) == cudaSuccess && cudaEventRecord(near_ev_, stream) == cudaSuccess;
 }
 
 kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {

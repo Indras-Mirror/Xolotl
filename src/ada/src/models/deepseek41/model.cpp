@@ -51,6 +51,9 @@ constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 // how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
 constexpr int kAdmitMargin = 2;
+// windows after which a lookup counts half (core::ExpertTierSpec::keep_windows): recorded texts miss a tenth to a fifth less than with the
+// counts above
+constexpr float kKeepWindows = 8;
 // The 40 MoE layers' decode routing demand: damped 0.5 + 0.5 * ratio and mean-normalized to 1.000. Early layers (0-2),
 // the midpoint layers (19, 23), and the final layers (37-39) receive more main-card copies than quiet valleys (6-10, 24-29).
 constexpr float kLayerSlotWeights[40] = {
@@ -317,6 +320,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     }
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
+    s.keep_windows = kKeepWindows;
     s.admit_margin = kAdmitMargin;
     s.lend_segment = 128ull << 20;
     s.least_homes = g.n_used;
@@ -332,6 +336,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced).
     uint64_t max_layer_blob = 0;
     for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
+    s.guessed = true;
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;

@@ -74,8 +74,8 @@ struct WindowRows {
     std::vector<void*> dev_allocs, host_allocs;
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
-          *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
-    int32_t *ids = nullptr, *am_dev = nullptr;
+          *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr, *gnormed = nullptr, *glogits = nullptr, *gw = nullptr;
+    int32_t *ids = nullptr, *am_dev = nullptr, *gids = nullptr;
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
@@ -156,6 +156,7 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override;
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    model::Result timed_windows(const model::PrefillRequest& r);
     model::Result prepare() override;
     size_t running_bytes() const override;
     // session_state.cpp
@@ -294,6 +295,8 @@ private:
     void drop_row0();
     bool enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T = 1);
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
+    void guess_experts(int il, int T, const RouterArgs& of, void* st);
+    bool guess_after(int il) const { return il + 1 < g_.n_layers && m_.card_of(il + 1) == m_.card_of(il) && ops_->guesses(); }
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
@@ -346,8 +349,8 @@ private:
         std::vector<cudaEvent_t> eng_ev;
         float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
               *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr},
-              *hc_ws = nullptr, *rlogits = nullptr, *rw = nullptr;
-        int32_t* ids = nullptr;
+              *hc_ws = nullptr, *rlogits = nullptr, *rw = nullptr, *gnormed = nullptr, *glogits = nullptr, *gw = nullptr;
+        int32_t *ids = nullptr, *gids = nullptr;
         void* q8 = nullptr;
         std::vector<float*> erow_d, ekv;
         std::vector<void*> eq8;
@@ -433,6 +436,7 @@ private:
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
+    float *gnormed_ = nullptr, *glogits_ = nullptr, *gw_ = nullptr;   // the next layer's router, run ahead (guess_experts)
     float* blogits_ = nullptr;  // a batch window's logits (the card's WindowRows), which each segment's take copies out
     std::shared_ptr<WindowRows> rows_[2];   // [card] the window rows every session shares there
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
@@ -456,6 +460,7 @@ private:
     int64_t row0_pos_ = 0;
     int32_t row0_prev_[8] = {};
     int32_t* ids_ = nullptr;
+    int32_t* gids_ = nullptr;
     int32_t *am_dev_ = nullptr, *h_next_ = nullptr;
     void *am_ws_ = nullptr, *head_q8_ = nullptr;
     VheadLazyState head_vstate_{};
