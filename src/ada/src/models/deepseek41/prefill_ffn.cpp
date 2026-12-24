@@ -502,8 +502,8 @@ void PrefillFfnImpl::set_split_stq(StqPeerPrefill* peer, const prefill::ShareRat
 }
 
 bool PrefillFfnImpl::dense_rows_bf16(const uint16_t* w, int rows, int cols, const float* x, int T, float* out, void* stream) {
-    // XOLOTL_ENGRAM_CUBLAS=1: one BF16 product, its input rounded to BF16 (faster; off: the answers move a little more than between two runs)
-    static const bool on = [] { const char* e = std::getenv("XOLOTL_ENGRAM_CUBLAS"); return e && std::atoi(e) != 0; }();
+    // one BF16 product, its input rounded to BF16: faster, the answers move a little more than between two runs. XOLOTL_ENGRAM_CUBLAS=0: without the rounding
+    static const bool on = [] { const char* e = std::getenv("XOLOTL_ENGRAM_CUBLAS"); return !e || std::atoi(e) != 0; }();
     if (!on || !blas_ || !gu_) return false;
     core::OnDevice here(device_);
     const cudaStream_t st = (cudaStream_t) stream;

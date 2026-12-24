@@ -2,13 +2,14 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
-## 24 Dec 2026: DeepSeek: a freeze is fixed, two switches for long prompts
+## 24 Dec 2026: DeepSeek: a freeze is fixed, long prompts read faster
 
 - Fixed: with drafting off (`--spec 0`) a one-shot run could hang after a long prompt, before the first token. CUDA loads a kernel at its first launch and may wait for the card, and the
   card was waiting for the program. It froze 3 times out of 3 before and ran 4 times out of 4 after.
-- Xolotl-Ada, RTX 4090 + RTX 3060: a 19.7K prompt reads at 1,573 tok/s and 37.2K at 1,948, replies come at 58 to 59 tok/s: [numbers](../../src/ada/README.md#speed-deepseek-v41-flash-1214).
-- New, off by default: `XOLOTL_PROMPT_CHUNK=24576` reads an all-EXL3 pack's prompts in wider chunks, `XOLOTL_ENGRAM_CUBLAS=1` computes the Engram layer's keys and values in one BF16
-  product. With both, 37.2K tokens read at 2,267 tok/s. The answers move slightly more than between two runs of the same thing: [table](../../src/ada/docs/models/deepseek41.md#long-prompts).
+- Xolotl-Ada, RTX 4090 + RTX 3060: a 19.7K prompt reads at 1,959 tok/s and 37.2K at 2,267, replies come at 56 to 65 tok/s: [numbers](../../src/ada/README.md#speed-deepseek-v41-flash-1214).
+- **Changes the answers a little, on by default:** prompts of an all-EXL3 pack are read up to 24,576 tokens at a time (16,384 before), and the Engram layer's keys and values come from one BF16 product.
+  KL to the older way 0.013, where two runs of the older way differ by 0.0105; the loss is the same: [table](../../src/ada/docs/models/deepseek41.md#long-prompts).
+  Off: `XOLOTL_PROMPT_CHUNK=16384 XOLOTL_ENGRAM_CUBLAS=0`, then 19.7K reads at 1,573 tok/s and 37.2K at 1,948.
 - `XOLOTL_PROMPT_PRIOR` (off by default) changes the output more than the one text we had measured said: on six texts the same top token in 92.4 % of the places at 0.5, 87.6 % on the worst.
   `XOLOTL_PROMPT_PRIOR_CARDS=N` is new and costs more still: [table](../../src/ada/docs/models/deepseek41.md#lossy-flags).
 

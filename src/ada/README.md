@@ -29,13 +29,16 @@ x4), 22 Dec 2026, one run each, 300 tokens generated:
 
 | Prompt | Prompt / decode | Next turn (~190 to 220 new tokens) | 22 Dec 2026 | Our engine before it (`ds41_generate`) |
 | ---: | ---: | ---: | ---: | ---: |
-| 7.3K, first request | 1,072 / 58 tok/s | about 2 s | 806 / 29.9 tok/s, 2.6 s | 248 / 15.2 tok/s, 4.5 s |
-| 19.7K | 1,573 / 59 tok/s | about 2 s | 1,226 / 37.4 tok/s, 2.4 s | 728 / 27.2 tok/s, 4.4 s |
-| 37.2K | 1,948 / 58 tok/s | about 2 s | | |
+| 7.3K, first request | 1,066 / 56 tok/s | about 2 s | 806 / 29.9 tok/s, 2.6 s | 248 / 15.2 tok/s, 4.5 s |
+| 19.7K | 1,959 / 65 tok/s | about 2 s | 1,226 / 37.4 tok/s, 2.4 s | 728 / 27.2 tok/s, 4.4 s |
+| 37.2K | 2,267 / 62 tok/s | about 2 s | | |
 
-Mean of two runs, 300 tokens written in each; writing differs from run to run (56 to 61 tok/s here). The replies are code; a short story, measured earlier on 24 Dec, came at 44 tok/s. With `XOLOTL_PROMPT_CHUNK=24576 XOLOTL_ENGRAM_CUBLAS=1` in front of the
-command the same prompts are read at 1,066, 1,959 and 2,267 tok/s. Both switches are off by default, because the answers move slightly more than between two runs of the same thing:
-[numbers](https://github.com/Indras-Mirror/Xolotl/blob/main/src/ada/docs/models/deepseek41.md#long-prompts).
+Reading: mean of two runs. Writing: 300 tokens a run, mean of three runs for the first two rows and two for the last; it differs from run to run (54 to 59, 59 to 72 and 61 to 63 tok/s). The replies
+are code; a short story, measured earlier on 24 Dec, came at 44 tok/s.
+
+**Long prompts are read a faster way that changes the answers a little.** They are read up to 24,576 tokens at a time, and the Engram layer's product is rounded to BF16. On a text that is hard to
+predict the KL to the older way is 0.013, two runs of the older way differ by 0.0105 from each other, and the loss on the text is the same. `XOLOTL_PROMPT_CHUNK=16384 XOLOTL_ENGRAM_CUBLAS=0` in front of
+the command turns both off: the same prompts then read at 1,072, 1,573 and 1,948 tok/s. [Numbers](https://github.com/Indras-Mirror/Xolotl/blob/main/src/ada/docs/models/deepseek41.md#long-prompts).
 
 ### What changed on 24 Dec
 
@@ -44,8 +47,8 @@ Each step was measured against the build before it, so the numbers in this secti
 **Fixed: a freeze with drafting off.** With `--spec 0` a one-shot run could hang after a long prompt, before the first token, with the main card at 100 %. CUDA loads a kernel at its first launch
 and may wait for the card to finish first; the card was waiting for the program. The first launch now goes out with nothing to wait for. The same 40K prompt froze 3 times out of 3 before and ran 4 times out of 4 after.
 
-**Two switches for long prompts, off by default:** nearly all experts cross the link once per chunk, so fewer chunks are faster. `XOLOTL_PROMPT_CHUNK=24576` reads up to 24,576 tokens at a
-time instead of 16,384 when the pack is all EXL3 and one card computes it, and `XOLOTL_ENGRAM_CUBLAS=1` computes the Engram layer's keys and values in one BF16 product. What they do to the answers:
+**Long prompts in wider chunks:** nearly all experts cross the link once per chunk, so fewer chunks are faster. When the pack is all EXL3 and one card computes it, a prompt is read up to 24,576
+tokens at a time instead of 16,384, and the Engram layer's keys and values come from one BF16 product. What this does to the answers, and how to turn it off:
 [numbers](docs/models/deepseek41.md#long-prompts).
 
 **24 Dec, about 1.3x faster decode:** the bus now takes a share of the RAM experts the CPU used to compute alone. The `--route-prior`

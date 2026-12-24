@@ -425,10 +425,10 @@ prefillp::Dims DsModel::prompt_dims() const {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
     }
-    // XOLOTL_PROMPT_CHUNK=24576: one card reads an EXL3 / STQ pack in wider chunks. Each chunk brings nearly all the experts over the link again,
-    // whatever its length, so fewer are faster; the answers move a little more than between two runs, so it is asked for.
+    // One card reads an EXL3 / STQ pack in the widest chunks: each brings nearly all the experts over the link again, whatever its length, so fewer
+    // are faster. The answers move a little more than between two runs; XOLOTL_PROMPT_CHUNK=16384 is the narrower chunk.
     if (std::all_of(pack_.experts.begin(), pack_.experts.end(), [](const ExpertLayer& e) { return layer_is_exl3(e); }) && cards() == 1 && g.n_embd % 4 == 0) {
-        static const int most = [] { const char* e = std::getenv("XOLOTL_PROMPT_CHUNK"); return e && *e ? std::atoi(e) : prefillp::kTierChunk; }();
+        static const int most = [] { const char* e = std::getenv("XOLOTL_PROMPT_CHUNK"); return e && *e ? std::atoi(e) : prefillp::kMaxChunk; }();
         d.max_chunk = prefillp::kMaxChunk;
         while (d.max_chunk > most && prefillp::smaller_chunk(d.max_chunk) >= prefillp::kGridChunk) d.max_chunk = prefillp::smaller_chunk(d.max_chunk);
     }

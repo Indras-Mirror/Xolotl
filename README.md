@@ -12,7 +12,7 @@
 
 > **New this week**
 > - **[Xolotl-Ada](src/ada/README.md), a new engine for RTX 40 cards**: Mistral 5 Nano at 130-150 tok/s, and DeepSeek-V4.1-Flash-1214 at about 60 tok/s in
->   chats up to 20K of context (24 Dec). It reads a 37K prompt at 1,948 tok/s. Both on a 4090 + 3060 at 512K context, with drafting and vision.
+>   chats up to 20K of context (24 Dec). It reads a 37K prompt at 2,267 tok/s. Both on a 4090 + 3060 at 512K context, with drafting and vision.
 > - **[xol-release](#xol-release-a-local-model-that-can-use-its-own-gpu)**: the model steps off the cards for a job (pictures, training, a build, another model as
 >   its worker) and comes back with its conversation still warm.
 > - **[Xolotl Direct](docs/XOLOTL_DIRECT.md) for both cards** (opt-in, Linux): the drive writes experts straight into VRAM and the two cards reach each other's
@@ -49,7 +49,7 @@ Short version; full numbers, PR links and credits in the [changelog](docs/xolotl
 
 | | |
 | --- | --- |
-| **24 Dec** | **DeepSeek-V4.1-Flash-1214 on Xolotl-Ada, two days on**: a 20K prompt is read at 1,573 tok/s (22 Dec: 1,226) and answered at 59 tok/s (37.4), a short next message starts after 2 s. Also fixed: a freeze after long prompts with drafting off. [Numbers](src/ada/README.md#speed-deepseek-v41-flash-1214) |
+| **24 Dec** | **DeepSeek-V4.1-Flash-1214 on Xolotl-Ada, two days on**: a 20K prompt is read at 1,959 tok/s (22 Dec: 1,226) and answered at 65 tok/s (37.4), a short next message starts after 2 s. The faster reading changes the answers a little and can be turned off. Also fixed: a freeze after long prompts with drafting off. [Numbers](src/ada/README.md#speed-deepseek-v41-flash-1214) |
 | **24 Dec** | **A better drafter for DeepSeek-V4.1-Flash-1214 in the same room**: 192 experts at 2 bits (1.6 GB) guess as well as all 384 at 4 bits (6.8 GB); tokens a pass on agent work 2.98 -> 3.60 with five guesses. In the server so far 53.0 -> 54.4 tok/s on the same chats, and 56 tok/s in a real session at 86K to 95K of context. [Numbers](src/ada/README.md#speed-deepseek-v41-flash-1214), [how it is made](tools/draft_train/README.md) |
 | **24 Dec** | **DeepSeek-V4.1-Flash-1214 writes about 1.3x faster on Xolotl-Ada**: the bus now helps the CPU with the experts in RAM. A real session on a 4090 + 3060: 57 tok/s on average over 11 answers (47 to 75), a turn that adds 0.5K to 6K tokens is read in 3 to 7.5 s. Also fixed: with NVMe direct on, an expert could be partly wiped after a prompt, which made some answers loop. [Numbers](src/ada/README.md#speed-deepseek-v41-flash-1214) |
 | **22 Dec** | **[xol-release](#xol-release-a-local-model-that-can-use-its-own-gpu)**: a local model lends its cards to a job and comes back when the job is done, stuck or off course. [Tool, skill and hook](tools/xol-lease/README.md) |

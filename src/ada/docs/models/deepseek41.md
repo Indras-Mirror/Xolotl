@@ -134,20 +134,20 @@ modes it runs.
 
 ## Long prompts
 
-- Chunks are 16,384 tokens, halved down to 256 to fit memory.
-- Two switches read long prompts faster and move the answers slightly more than running the same thing twice does, so both are off by default:
-  - `XOLOTL_PROMPT_CHUNK=24576`: an EXL3 pack on one card, alone or with a peer in a slow slot, reads a prompt in chunks of up to 24,576 tokens. Every chunk brings nearly all the experts over
-    the link again, so fewer chunks are faster. Its large experts add their rows straight to the output instead of keeping them, so it needs 0.5 GiB more than 16,384 tokens do, not 3.
-  - `XOLOTL_ENGRAM_CUBLAS=1`: the Engram layer's keys and values come from one cuBLAS BF16 product, its input rounded to BF16.
+- Chunks are 16,384 tokens, halved down to 256 to fit memory. An EXL3 pack on one card, alone or with a peer in a slow slot, reads a longer prompt in chunks of up to 24,576 tokens.
+- Two things read long prompts faster and move the answers slightly more than running the same thing twice does. Both are on by default, and each can be turned off:
+  - The wider chunks: every chunk brings nearly all the experts over the link again, so fewer chunks are faster. The large experts add their rows straight to the output instead of keeping them,
+    so a chunk needs 0.5 GiB more than 16,384 tokens do, not 3. Off: `XOLOTL_PROMPT_CHUNK=16384`.
+  - The Engram layer's keys and values come from one cuBLAS BF16 product, its input rounded to BF16. Off: `XOLOTL_ENGRAM_CUBLAS=0`.
 
-  A 34K prompt that ends in text that is hard to predict, its last 900 tokens, `--route-prior` as good as off. KL and same top token are the means over the pairs with the three runs without the switches:
+  A 34K prompt that ends in text that is hard to predict, its last 900 tokens, `--route-prior` as good as off. KL and same top token are the means over the pairs with the three runs that had both off:
 
   | | KL | Same top token | Loss on the text |
   | --- | ---: | ---: | ---: |
-  | without them, run against run | 0.0105 | 94.5 % | 2.601 |
-  | `XOLOTL_PROMPT_CHUNK=24576` (two runs) | 0.0129 | 94.5 % | 2.602 |
-  | `XOLOTL_ENGRAM_CUBLAS=1` (two runs) | 0.0134 | 93.6 % | 2.595 |
-  | both (one run) | 0.0130 | 93.4 % | 2.602 |
+  | both off, run against run | 0.0105 | 94.5 % | 2.601 |
+  | wider chunks (two runs) | 0.0129 | 94.5 % | 2.602 |
+  | BF16 product (two runs) | 0.0134 | 93.6 % | 2.595 |
+  | both on, the default (one run) | 0.0130 | 93.4 % | 2.602 |
 - A read of more than 2,048 tokens gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
   order; if the card can no longer hold them, that is an error, not a smaller tier.
