@@ -45,7 +45,7 @@ model loads; a guard outside the session restores it when this process is killed
 
 exit: the job's own status; 2 = refused before the start (the model stayed); 3 = no Xolotl engine; 4 = restore failed; 5 = not released (a turn kept running, or another lease);
 75 = stalled; 76 = a condition broke; 77 = an expected file is missing; 124 = time limit."""
-import collections, fcntl, glob, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request
+import collections, fcntl, glob, hashlib, json, os, re, shlex, shutil, signal, stat, subprocess, sys, threading, time, urllib.error, urllib.request
 
 RUN = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'xol-lease')
 COMFY = ['http://127.0.0.1:' + p for p in dict.fromkeys([os.environ.get('COMFYUI_PORT', '8188')] + os.environ.get('XOL_COMFY_PORTS', '8188').split(',')) if p]
@@ -964,13 +964,23 @@ class Frame:
         """What the model reads when it is back. Expected files count once the work the job left behind has ended too."""
         o, miss, have = self.o, [], []
         for x in o['expect']:
-            f = [p for p in glob.glob(os.path.expanduser(x), recursive=True) if os.path.getmtime(p) >= self.t0 - 2 and os.path.getsize(p) > 0]
-            (have.extend(f) if f else miss.append(x))
+            matched = False
+            for p in glob.glob(os.path.expanduser(x), recursive=True):
+                try:
+                    s = os.stat(p)
+                except OSError:
+                    continue
+                if stat.S_ISREG(s.st_mode) and s.st_mtime >= self.t0 - 2 and s.st_size > 0:
+                    have.append((p, s.st_size))
+                    matched = True
+            if not matched:
+                miss.append(x)
         if miss and self.rc == 0:
             self.rc = 77
         state = {0: 'done', 75: 'STALLED', 76: 'CONDITION BROKEN', 77: 'FAILED', 130: 'STOPPED', 124: 'TIME LIMIT'}.get(self.rc if (self.why or self.rc in (0, 77)) else -1, 'FAILED (exit %d)' % self.rc)
         broke = [x for x in BROKE.values() if x] + self.errors
-        new = [x for x in written(self.places(), self.t0 - 1) if x[1] not in {os.path.abspath(f) for f in have}]
+        expected = {os.path.abspath(f) for f, _ in have}
+        new = [x for x in written(self.places(), self.t0 - 1) if x[1] not in expected]
         made = have or o['done-when'] or [x for x in new if not re.search(r'\.(log|txt|out|err|tmp|pid|lock)$', x[1])]
         failed = bool(self.rc) or bool(broke and not made)
         if broke and state == 'done':
@@ -980,8 +990,8 @@ class Frame:
             say('  error: ' + x)
         for x in self.notes[-20:]:
             say('  note from the job: ' + x)
-        for f in have[:20]:
-            say('  written: %s (%.1f MB)' % (f, os.path.getsize(f) / 1e6))
+        for f, z in have[:20]:
+            say('  written: %s (%.1f MB)' % (f, z / 1e6))
         if not self.L.get('cgroup'):
             for t, f, z in new[-8:]:
                 say('  new file: %s (%s)' % (f, '%.1f MB' % (z / 1e6) if z >= 1e5 else '%d bytes' % z))
