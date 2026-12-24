@@ -57,6 +57,7 @@ class PickTests(unittest.TestCase):
     def test_ada_main_card_does_not_change_with_what_is_busy(self):
         busy = {**R4090, "vram_free_gb": 3.0}
         self.assertEqual(self.names("nemochonk", busy, R5090)[0], "RTX 4090")
+        self.assertEqual(cards.main_arch("ada", ["8.9", "12.0"]), "89")                          # built for the card that is picked
 
     def test_every_size_gets_something_and_never_too_much(self):
         for gb in (4, 6, 8, 10, 11, 12, 16, 20, 24, 32, 48, 96):

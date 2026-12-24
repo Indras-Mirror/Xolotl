@@ -27,7 +27,7 @@ ENGINE_CARDS = {
 }
 TESTED = {
     "ds41": ("8.6", "8.9", "12.0"), "strata": ("8.6", "8.9", "12.0"), "inkling": ("8.6", "8.9"), "dense": ("8.9",), "glimmer": ("8.9",),
-    "lfm3": ("8.9",), "hy4": ("8.9",), "ernie": ("8.9",), "ada": ("8.9",),
+    "lfm3": ("8.9",), "hy4": ("8.9",), "ernie": ("8.9",), "ada": ("8.9", "12.0"),
 }
 
 
@@ -160,8 +160,9 @@ def pick(model: dict, variant: dict, hw: dict, card: int | None = None, dual: bo
             short.append(float(needs["ram_gb"]))
         else:
             # the freest card (in steps of 4 GB, so a desktop on one of two equal cards does not decide), then a tested kind, then the newer.
-            # An engine built for one kind of main card must get the same answer at every start: nothing that changes counts there
-            key = (tested(engine, m), total) if engine in ENGINE_CARDS else (round(_free(m) / 4), tested(engine, m), _cap(m) or (0, 0), _free(m))
+            # An engine built for one kind of main card must get the same answer at every start, and the one main_arch builds for:
+            # the first kind of its list, then the memory
+            key = (-ENGINE_CARDS[engine]["main"].index(hwmod.compute_cap(m)), total) if engine in ENGINE_CARDS else (round(_free(m) / 4), tested(engine, m), _cap(m) or (0, 0), _free(m))
             options.append((key,
                             {"class": cls, "main": m, "helper": helper, "needs": needs}))
     if options:

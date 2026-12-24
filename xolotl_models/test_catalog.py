@@ -249,8 +249,8 @@ class CatalogFitTests(unittest.TestCase):
             self.assertEqual(catalog.default_pick(make_hw([c]), self.cat)["id"], "deepseek")
         rows = self.rows(make_hw([r5090]))
         self.assertEqual(rows["nemochonk"]["verdict"], "fits")
-        self.assertIn("not tested on NVIDIA GeForce RTX 5090 yet", rows["nemochonk"]["reason"])
-        self.assertEqual(catalog.default_pick(make_hw([r5090]), self.cat)["id"], "deepseek")      # what somebody has run comes first
+        self.assertNotIn("not tested", rows["nemochonk"]["reason"])                               # an RTX 5090 ran the engine (#244)
+        self.assertEqual(catalog.default_pick(make_hw([r5090]), self.cat)["id"], "deepseek-ada")
         both = self.rows(make_hw([r3090, card(1, "NVIDIA GeForce RTX 4090", 24.0, "8.9")]))
         self.assertEqual(both["nemochonk"]["verdict"], "fits")
         self.assertEqual(hw.compute_cap({"name": "NVIDIA RTX 6000 Ada Generation"}), "8.9")

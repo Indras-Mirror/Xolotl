@@ -71,13 +71,13 @@ run a model's engine on that kind of card yet, the list says "not tested on ... 
 | 8 GB | also Qwen4, Inkling and Qwen3.8 Flash-Next with most experts in RAM (not tested under 12 GB) |
 | 10 to 12 GB | also Bonsai, and DeepSeek-V4.1 (GGUF), ERNIE and Hy4 with the experts in RAM and on NVMe (slow) |
 | 16 GB | also Qwen3.8-27B; Mistral 5 Nano on an RTX 40 (not tested on 16 GB) |
-| 20 GB and up | also Glimmer, and DeepSeek 1214 on [Xolotl-Ada](../src/ada/README.md) with an RTX 40 |
+| 20 GB and up | also Glimmer, and DeepSeek 1214 on [Xolotl-Ada](../src/ada/README.md) with an RTX 40 or RTX 50 |
 
 The RAM each model needs is in the table further down.
 
 **Which generation.** Every engine but one builds for RTX 20, 30, 40 and 50 (compute capability 7.5 and newer), also for a mix of them in one PC. An
 older card beside a newer one is left out of the build. Xolotl-Ada (`deepseek-ada`, `nemochonk`) is built for one kind of main card: an RTX 40, which is
-what we run, or an RTX 50, which nobody has run yet. Older cards on their own: [OLDER_GPUS.md](OLDER_GPUS.md).
+what we run, or an RTX 50 ([DeepSeek 1214 on an RTX 5090](../bench/results/2026-12-25-community-rtx-5090-ada-1214/README.md), measured by a user; `nemochonk` has not been reported on one). Older cards on their own: [OLDER_GPUS.md](OLDER_GPUS.md).
 
 **A second card** holds experts for a main card of 20 GB or more in DeepSeek-V4.1, ERNIE and Hy4: any card of 8 GB or more with 6 GB free. In Xolotl-Ada
 any RTX 30 or 40 card with 6 GB free helps, whatever its size (with an RTX 50 as the main card also another RTX 50). The installer takes the one with the

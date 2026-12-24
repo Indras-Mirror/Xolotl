@@ -11,6 +11,7 @@ How to read the table:
 
 | Folder | Hardware | Model | Prompt tok/s | Output tok/s | Strata | PR |
 |---|---|---|---|---|---|---|
+| [2026-12-25-community-rtx-5090-ada-1214](2026-12-25-community-rtx-5090-ada-1214/) | RTX 5090, Ryzen 9 9950X, 123 GiB | DeepSeek-V4.1-Flash-1214 XQ-EXL3, 512K | 2,482 / 4,080 exact (7.4K / 17.4K) | 56.3 / 60.8 exact; 126.8 / 138.3 with `--route-prior 0.7` | Xolotl-Ada 9daf1adb19 | issue #244 |
 | [2026-10-01-0.1.31-release](2026-10-01-0.1.31-release/) | RX 7900 XTX 24 GB, Ryzen 7 7700X | Coder IQ1_M | 545 to 900 median (0.1.30 to 0.1.31) | 16-34 to 17-65 | 0.1.30 / 0.1.31 | #404 |
 | [2026-10-01-community-2x-rtx-pro-4500](2026-10-01-community-2x-rtx-pro-4500/) | 2x RTX PRO 4500 32 GB, Threadripper 7960X | Swift IQ3_XXS | 1,428 / 2,454 / 2,785 | 115 / 120 / 93 | 0.1.30 | #418 |
 | [2026-10-02-community-2x-rtx-pro-4500-engine-0.1.36](2026-10-02-community-2x-rtx-pro-4500-engine-0.1.36/) | 2x RTX PRO 4500 32 GB, Threadripper 7960X | Swift IQ3_XXS | 2,960 / 5,065 / 5,762 | 127 / 130 / 105 | 0.1.36 | #418 |
