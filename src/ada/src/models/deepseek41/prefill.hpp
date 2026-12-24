@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace xolotl::model { struct PrefillCallbacks; }
+namespace xolotl::model { struct PrefillCallbacks; struct PrefillImageSpan; }
 
 namespace xolotl::models::deepseek41 {
 
@@ -24,10 +24,12 @@ public:
     /// Runs tokens[0..n) at positions pos0.. through the layers, chunk by chunk, leaving the layer state exactly as
     /// n single-token steps would for what any token from the read's stop on reads. `rows_after`: positions between these
     /// tokens and the stop (-1 unknown): rows further from it than the layers past the first ratio-1 layer can see stop at
-    /// that layer's compressor. `hist` is the session's token history (extended here).
+    /// that layer's compressor. `hist` is the session's token history (extended here). `images`: pictures among the tokens; their
+    /// rows are read as run_embeddings() reads them, in the same chunks as the text (a pass costs seconds however few rows it has).
     virtual bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
                      std::string& err, const model::PrefillCallbacks& callbacks,
-                     const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
+                     const int32_t* next_tokens = nullptr, int next_n = 0,
+                     const model::PrefillImageSpan* images = nullptr, int n_images = 0) = 0;
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The

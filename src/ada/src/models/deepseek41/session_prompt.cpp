@@ -16,7 +16,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         reopen_plan_ = 0;
     }
     in_prompt_ = r.more;
-    if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
+    const bool pictures = r.n_images > 0;   // the decode windows below read text only
+    if (pictures || (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt)) {
         std::string err;
         const int batched = r.n_tokens;
         // a read closed between chunks for the windows reopens for its remaining tokens, so a short
@@ -27,7 +28,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // a final short tail after a yield boundary runs decode windows on the whole tier
         // instead of reopening a prompt workspace just for a handful of tokens
         const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
-        if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
+        if (!prefill_ && !pictures && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
             if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
@@ -44,7 +45,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                if (r.n_tokens < step_tail) {
+                if (!pictures && r.n_tokens < step_tail) {
                     if (short_prompt_) {
                         short_prompt_ = false;
                         if (!r.more) in_prompt_ = false;
@@ -68,7 +69,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
+            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n, r.images, r.n_images))
                 return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);

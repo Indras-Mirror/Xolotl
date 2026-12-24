@@ -192,6 +192,8 @@ public:
     // session_prompt.cpp
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) override;
     void images_done() override;
+    bool prefill_mixed_images() const override { return true; }
+    bool prefill_media_stops() const override { return m_.prompt_dims().stq_dq_bytes == 0; }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                      const model::PrefillCallbacks&) override;
     model::Result kv_back(int64_t positions) override;

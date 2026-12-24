@@ -40,6 +40,8 @@ public:
     std::vector<float> file_use;        ///< [layer * n_expert + e]: the share of the last chunks' tokens that chose an expert
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
+    uint8_t* peer_ahead = nullptr;      ///< [peer_ahead_bytes] pinned: a second card's experts for two layers of a long chunk (PeerAhead)
+    uint64_t peer_ahead_bytes = 0;      ///< set before open(): 0 without a second card that holds experts of the main card's layers
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
     int share_rows = 0;                 ///< capacity of the CPU expert buffers
     float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped

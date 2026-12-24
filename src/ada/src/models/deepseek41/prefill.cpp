@@ -21,6 +21,7 @@
 #include "xolotl/kernels/native_mmvq.hpp"
 #include "xolotl/models/deepseek41/attn_index.hpp"
 #include "xolotl/models/deepseek41/kernels.hpp"
+#include "xolotl/models/deepseek41/prefill_index.hpp"
 #include "xolotl/prefill/moe_mmq.hpp"
 #include "xolotl/prefill/peer_share.hpp"
 #include "models/deepseek41/layer_ops.hpp"
@@ -43,6 +44,8 @@
 
 namespace xolotl::models::deepseek41 {
 namespace {
+
+constexpr int kTypeBF16 = 30;   // ggml's, which the vendored header lacks
 
 #define DS_CUDA(call)                                                                                   \
     do {                                                                                                \
@@ -219,20 +222,35 @@ public:
 
     bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
              std::string& err, const model::PrefillCallbacks& callbacks,
-             const int32_t* next_tokens = nullptr, int next_n = 0) override {
+             const int32_t* next_tokens = nullptr, int next_n = 0,
+             const model::PrefillImageSpan* images = nullptr, int n_images = 0) override {
         // the layers past the first ratio-1 layer read earlier positions through its compressed rows only, and each looks
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
         left_rows_ = cut_ > pos0;
-        return run_rows(tokens, nullptr, n, pos0, hist, err, callbacks, next_tokens, next_n);
+        if (n_images <= 0) return run_rows(tokens, {}, n, pos0, hist, err, callbacks, next_tokens, next_n);
+        std::vector<int32_t> ids(tokens, tokens + n);
+        std::vector<RowRun> pictures;
+        for (int i = 0; i < n_images; ++i) {
+            const model::PrefillImageSpan& p = images[i];
+            const int64_t at = p.pos - pos0;
+            if (!p.rows || p.n_rows <= 0 || at < 0 || at + p.n_rows > n || (!pictures.empty() && at < pictures.back().at + pictures.back().n)) {
+                err = "deepseek41: a picture's rows lie outside the text they were sent with";
+                return false;
+            }
+            pictures.push_back({(int) at, p.n_rows, p.rows});
+            std::fill_n(ids.begin() + at, p.n_rows, -1);   // a dead id for the n-gram hash
+        }
+        return run_rows(ids.data(), pictures, n, pos0, hist, err, callbacks, next_tokens, next_n);
     }
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,
                         const model::PrefillCallbacks& callbacks) override {
         cancel_ahead();
         cut_ = 0;
         left_rows_ = false;
-        return run_rows(nullptr, rows, n, pos0, hist, err, callbacks);
+        const std::vector<int32_t> dead((size_t) std::max(n, 0), -1);
+        return run_rows(dead.data(), {{0, n, rows}}, n, pos0, hist, err, callbacks);
     }
     void cancel_ahead() override {
         finish_reads(ahead_);
@@ -419,7 +437,14 @@ public:
         return yl;
     }
 
-    bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
+    /// Rows [at, at + n) of a read: a picture's embeddings, or text (rows == nullptr).
+    struct RowRun {
+        int at = 0, n = 0;
+        const float* rows = nullptr;
+    };
+
+    // `pictures`: the runs that are embeddings, in order; their tokens are -1.
+    bool run_rows(const int32_t* tokens, const std::vector<RowRun>& pictures, int n, int64_t pos0, std::vector<int32_t>& hist,
                   std::string& err, const model::PrefillCallbacks& callbacks,
                   const int32_t* next_tokens = nullptr, int next_n = 0) {
         if (pos0 == 0) {
@@ -437,23 +462,31 @@ public:
             const int rem = n - off - T;
             const int32_t* next_ptr = nullptr;
             int next_T = 0;
-            if (tokens) {
-                if (rem > 0) {
-                    next_ptr = tokens + off + T;
-                    next_T = std::min(cap_, rem);
-                } else if (next_tokens && next_n > 0) {
-                    next_ptr = next_tokens;
-                    next_T = std::min(cap_, next_n);
-                }
+            if (rem > 0) {
+                next_ptr = tokens + off + T;
+                next_T = std::min(cap_, rem);
+            } else if (next_tokens && next_n > 0) {
+                next_ptr = next_tokens;
+                next_T = std::min(cap_, next_n);
             }
+            // the chunk's rows as runs of text and of picture
+            std::vector<RowRun> runs;
+            int at = 0;
+            for (const RowRun& p : pictures) {
+                const int a = std::max(p.at - off, 0), b = std::min(p.at + p.n - off, T);
+                if (a >= b) continue;
+                if (a > at) runs.push_back({at, a - at, nullptr});
+                runs.push_back({a, b - a, p.rows + (size_t) (off + a - p.at) * g_.n_embd});
+                at = b;
+            }
+            if (at < T) runs.push_back({at, T - at, nullptr});
             core::progress_at("deepseek41 prefill: preparing chunk from token", pos0 + off);
             // Queued layer ticks borrow this call's live callback until the streams finish.
             struct DrainOnFailure {
                 PrefillImpl* owner;
                 ~DrainOnFailure() { if (owner) owner->sync_streams(); }
             } drain{this};
-            if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
-                       off, hist, next_ptr, next_T, callbacks.live)) {
+            if (!chunk(tokens + off, runs, T, pos0 + off, off, hist, next_ptr, next_T, callbacks.live)) {
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
             }
@@ -661,14 +694,14 @@ private:
         return true;
     }
 
-    // `embd` set: the chunk is input embeddings, not tokens (picture rows).
+    // `runs`: the chunk's rows in order, text or a picture's embeddings.
     // `next` and `next_T`: the chunk after this one, whose Engram reads start now.
-    bool chunk(const int32_t* tokens_in, const float* embd, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
+    bool chunk(const int32_t* tokens, const std::vector<RowRun>& runs, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
                const int32_t* next, int next_T, const std::function<void(int)>& live) {
         const size_t n = (size_t) g_.n_embd;
         std::string err;
-        const std::vector<int32_t> dead((size_t) (embd ? T : 0), -1);
-        const int32_t* tokens = embd ? dead.data() : tokens_in;
+        bool text = false, pictures = false;
+        for (const RowRun& q : runs) (q.rows ? pictures : text) = true;
         const size_t hist_before = hist.size();
         struct HistRollback {
             std::vector<int32_t>& h;
@@ -679,25 +712,6 @@ private:
             }
         } rollback{hist, hist_before, false};
 
-        // embeddings, repeated into the four streams, kEmbedRows tokens at a time (the first layer is card 0's)
-        {
-            core::OnDevice here(dev_[0]);
-            const int rows = prefillp::kEmbedRows;
-            float* const emb = host_->embed.data();
-            for (int t0 = 0; t0 < T; t0 += rows) {
-                const int nt = std::min(rows, T - t0);
-                for (int i = 0; i < nt; ++i) {
-                    const int t = t0 + i;
-                    float* row = emb + (size_t) i * kHcMult * n;
-                    if (embd) std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
-                    else if (!m_.embedding_row(tokens[t], row, err)) return fail(err);
-                    for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
-                }
-                DS_CUDA(cudaMemcpyAsync(cd_[0].x + (size_t) t0 * kHcMult * n, emb,
-                                        (size_t) nt * kHcMult * n * sizeof(float), cudaMemcpyHostToDevice, st_[0]));
-                DS_CUDA(cudaStreamSynchronize(st_[0]));
-            }
-        }
         hist.insert(hist.end(), tokens, tokens + T);
 
         // Engram rows for every Engram layer: this chunk's were requested a chunk ago, so their SSD reads overlapped it
@@ -709,7 +723,7 @@ private:
             EngramReads* r;
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
-        if (!en.layers.empty() && !embd) {
+        if (!en.layers.empty() && text) {
             const uint64_t cur_hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
             if (ahead_.pos0 == pos0 && ahead_.T == T && ahead_.hash == cur_hash) {
                 cur = std::move(ahead_);
@@ -720,6 +734,42 @@ private:
                 issue_reads(cur, ahead_, tokens, T, pos0, hist);
             }
             if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
+        }
+
+        // embeddings (the first layer is card 0's): the CPU's threads fetch the rows a piece at a time, the card repeats them into its four streams
+        {
+            core::OnDevice here(dev_[0]);
+            const int rows = prefillp::kEmbedRows * kHcMult;
+            float* const emb = host_->embed.data();
+            for (int t0 = 0; t0 < T; t0 += rows) {
+                const int nt = std::min(rows, T - t0);
+                const int nth = std::clamp(nt / 64, 1, (int) kEngramThreads);
+                std::vector<std::string> errs((size_t) nth);
+                const auto fetch = [&](int w) {
+                    size_t at = 0;   // the run row t lies in
+                    for (int i = (int) ((int64_t) nt * w / nth), end = (int) ((int64_t) nt * (w + 1) / nth); i < end; ++i) {
+                        const int t = t0 + i;
+                        while (t >= runs[at].at + runs[at].n) ++at;
+                        float* const row = emb + (size_t) i * n;
+                        if (const float* e = runs[at].rows) std::copy_n(e + (size_t) (t - runs[at].at) * n, n, row);
+                        else if (!m_.embedding_row(tokens[t], row, errs[(size_t) w])) return;
+                    }
+                };
+                {
+                    std::vector<std::thread> th;
+                    for (int w = 1; w < nth; ++w) th.emplace_back(fetch, w);
+                    fetch(0);
+                    for (std::thread& q : th) q.join();
+                }
+                for (const std::string& e : errs)
+                    if (!e.empty()) return fail(e);
+                float* const x = cd_[0].x + (size_t) t0 * kHcMult * n;
+                const size_t row = n * sizeof(float), pitch = kHcMult * row;
+                DS_CUDA(cudaMemcpy2DAsync(x, pitch, emb, row, row, (size_t) nt, cudaMemcpyHostToDevice, st_[0]));
+                for (int q = 1; q < kHcMult; ++q)
+                    DS_CUDA(cudaMemcpy2DAsync(x + (size_t) q * n, pitch, x, pitch, row, (size_t) nt, cudaMemcpyDeviceToDevice, st_[0]));
+                DS_CUDA(cudaStreamSynchronize(st_[0]));
+            }
         }
 
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
@@ -739,8 +789,8 @@ private:
 
         EngramTiming timing;   // the chunk's Engram staging: SSD wait, CPU dequant, and the GPU's wait at its layer
         // The Engram layers this run reaches, in layer order (the meta need not list them so), and the next one staged.
-        // Picture rows (`embd != nullptr`) skip Engram completely, so none are staged or timed.
-        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
+        // Picture rows get none: a chunk of nothing else stages and times nothing.
+        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, !text);
         std::vector<uint8_t> staged(en.layers.size(), 0);
         const auto next_unstaged = [&]() {
             for (size_t i : eng_order)
@@ -784,7 +834,7 @@ private:
             cudaEventRecord(ev_.back(), st_[0]);
         }
 
-        PromptRecord* const rec = embd ? nullptr : record_.get();
+        PromptRecord* const rec = pictures ? nullptr : record_.get();
         if (rec) rec->begin(tokens, T, pos0);
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
@@ -797,9 +847,9 @@ private:
             if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
             // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
             // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
-            if (!embd && !stage_ahead(il)) return false;
+            if (text && !stage_ahead(il)) return false;
             for (size_t k = 0; k < en.layers.size(); ++k) {
-                if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
+                if (en.layers[k] != il || !text) continue;
                 if (!staged[k] && !stage_one(k)) return false;   // the reads had not landed yet: wait here
                 cudaEventRecord(cd.wait_ev[2 * k], st);
                 DS_CUDA(cudaStreamWaitEvent(st, cd.stage_ready, 0));   // the rows are whole before this layer reads them
@@ -808,7 +858,9 @@ private:
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
                 if (!kvw || !gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 const int in = n_cols * 256;
-                if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, cd.rows_all, T, cd.kv_dev, st)))
+                if (kvw->type == kTypeBF16 && T > 8 && in % 32 == 0)   // one product: eight rows at a time read all of W for each eight
+                    gemm_bf16((const uint16_t*) kvw->ptr, cd.rows_all, T, in, (int) (5 * n), cd.kv_dev, st);
+                else if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, cd.rows_all, T, cd.kv_dev, st)))
                 for (int t0 = 0; t0 < T; t0 += 8) {
                     const int nc = std::min(8, T - t0);
                     dense_f32(*kvw, cd.rows_all + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n, in,
@@ -816,7 +868,9 @@ private:
                 }
                 EngramArgs ea;
                 ea.n_embd = (int) n;
-                engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
+                for (const RowRun& q : runs)   // picture rows get no Engram contribution
+                    if (!q.rows)
+                        engram_apply(cd.kv_dev + (size_t) q.at * 5 * n, (const float*) gw->ptr, nullptr, q.n, ea, cd.x + (size_t) q.at * kHcMult * n, st);
                 DS_CUDA(cudaEventRecord(cd.stage_free, st));   // rows_all is free once this layer's use runs
                 held[card] = false;
                 if (!stage_ahead(il)) return false;
@@ -856,15 +910,20 @@ private:
                                 wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
                 hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
                                 cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
-                // picture rows select experts with the image bias
-                const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
-                if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
-                if (Tf >= 256 && n % 32 == 0) {
-                    kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
-                    router_select(cd.rlogits, bias, Tf, ra, cd.ids, cd.rw, st);
-                } else {
-                    router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
+                const bool wide = Tf >= 256 && n % 32 == 0;
+                if (wide) kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
+                for (const RowRun& q : runs) {
+                    const int a = std::max(q.at, r1) - r1, nq = q.at + q.n - r1 - a;
+                    if (nq <= 0) continue;
+                    // picture rows select experts with the image bias
+                    const float* bias = q.rows ? wf(il, "exp_probs_b_vl.bias") : nullptr;
+                    if (!bias) bias = wf(il, "exp_probs_b.bias");
+                    float* const lg = cd.rlogits + (size_t) a * (size_t) g_.n_expert;
+                    int32_t* const ids = cd.ids + (size_t) a * (size_t) K;
+                    float* const rw = cd.rw + (size_t) a * (size_t) K;
+                    if (wide) router_select(lg, bias, nq, ra, ids, rw, st);
+                    else router(nx + (size_t) a * n, wf(il, "ffn_gate_inp.weight"), bias, nq, ra, lg, ids, rw, st);
                 }
                 if (rec) rec->experts(il, cd.ids, st);
                 if (cd.ffn) {

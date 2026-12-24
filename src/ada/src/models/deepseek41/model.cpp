@@ -376,6 +376,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (card == 0) {
         s.host.open = [this](std::string& err) {
             if (tiers_.vision && !vision_blas().open(err)) return false;
+            if (gpus_.mode == program::GpuMode::Peer && !gpus_.peers().empty()) prompt_host_.peer_ahead_bytes = prefillp::kPeerAheadBytes;
             return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
         };
         s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };

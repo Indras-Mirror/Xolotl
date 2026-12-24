@@ -27,6 +27,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/file_ahead.hpp"
+#include "models/deepseek41/peer_ahead.hpp"
 #include "models/deepseek41/mixed_experts.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
@@ -273,7 +274,14 @@ private:
     uint32_t *stq_v8_plan_ = nullptr, *h_v8_plan_ = nullptr;
     size_t stq_v8_plan_words_ = 0;
     int64_t stq_v8_max_rows_ = 0;
-    uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
+    struct StqStage {   // one expert's blob on the card: the link fills the next ones while the card reads this one
+        uint8_t* blob = nullptr;
+        cudaEvent_t copied = nullptr, done = nullptr;
+    } stq_stage_[prefillp::kStqStages];
+    cudaEvent_t stq_host_used_[2] = {nullptr, nullptr};   // the copies out of the two host buffers of single reads
+    uint64_t stq_stage_seq_ = 0, stq_host_seq_ = 0, stq_dq_seq_ = 0;
+    PeerAhead peer_ahead_;                   // the second card's experts, a layer ahead
+    void peer_start(int layer);
     FileAhead file_ahead_;                   // routed_stq's reads of the experts only the file has (one card's layers)
     std::deque<std::pair<cudaEvent_t, int64_t>> file_out_;   // copies out of its ring in flight: event, blob
     void file_release(bool wait_oldest);

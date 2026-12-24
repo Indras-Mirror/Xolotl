@@ -217,6 +217,9 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
     virtual bool prefill_mixed_images() const { return false; }
+    /// False: every part of a read costs a pass over experts in RAM or in the file, seconds however few tokens it has, so a prompt with
+    /// pictures does not stop at its last picture for a checkpoint of its own; the turn's checkpoint is the one the chat goes on from.
+    virtual bool prefill_media_stops() const { return true; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.

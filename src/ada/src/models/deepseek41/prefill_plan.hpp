@@ -23,6 +23,9 @@ constexpr int64_t kStageRows = 16384;              // (token, slot) rows one exp
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
+constexpr int kStqStages = 12;                     // experts of a pack with EXL3 / STQ experts on their way to the card at once, one a buffer
+constexpr uint64_t kPeerAheadBytes = 640ull << 20;  // pinned RAM a second card's experts wait in, a layer ahead: two layers of 24 to 28
+constexpr int kPeerAheadTokens = 2048;             // ... in chunks from this many tokens: below, their rows are the smaller load
 constexpr int kStqRingPieces = 64;                 // ... of a pack with EXL3 / STQ experts, whose layers read their own (FileAhead)
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
@@ -83,7 +86,7 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
     return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
-           d.stq_dq_bytes;
+           d.stq_dq_bytes + (d.stq_dq_bytes > 0 ? kStqStages * d.expert_blob_bytes : 0);
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }

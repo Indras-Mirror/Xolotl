@@ -54,7 +54,7 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
 }
 
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) peer_ahead, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -88,6 +88,11 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
               pin(stage[1], stage_cap * slot, kPortable) &&
               pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
     act = ok ? (uint8_t*) platform::alloc_aligned(act_stride * (size_t) share_rows, 64) : nullptr;
+    if (ok && act && all_stq && !pin(peer_ahead, (size_t) peer_ahead_bytes, kPortable)) {   // a chunk does without
+        cudaGetLastError();
+        peer_ahead = nullptr;
+    }
+    if (!peer_ahead) peer_ahead_bytes = 0;
     if (!ok || !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";

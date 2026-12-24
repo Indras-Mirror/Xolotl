@@ -29,6 +29,12 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         if (b.copied) cudaEventDestroy(b.copied);
         if (b.done) cudaEventDestroy(b.done);
     }
+    for (StqStage& b : stq_stage_) {
+        if (b.copied) cudaEventDestroy(b.copied);
+        if (b.done) cudaEventDestroy(b.done);
+    }
+    for (cudaEvent_t e : stq_host_used_)
+        if (e) cudaEventDestroy(e);
     for (Stage& b : dstage_) {
         if (b.copied) cudaEventDestroy(b.copied);
         if (b.done) cudaEventDestroy(b.done);
@@ -108,6 +114,10 @@ bool PrefillFfnImpl::init(std::string& err) {
                  cudaEventCreateWithFlags(&dq_done_[i], cudaEventDisableTiming) == cudaSuccess &&
                  cudaEventCreateWithFlags(&dq_free_[i], cudaEventDisableTiming) == cudaSuccess;
         }
+        for (StqStage& b : stq_stage_)
+            ok = ok && dev(b.blob, slot_) && cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) == cudaSuccess;
+        for (cudaEvent_t& e : stq_host_used_) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
         ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
              cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
     }

@@ -55,6 +55,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     cudaEventSynchronize(h_done_[buf]);
     const double t_host = now_ms();
     stq_times_.ids += t_host - t_ids;
+    if (il == tier_lo_) peer_ahead_.forget();
+    if (!peer_ahead_.started(il)) peer_start(il);
+    peer_start(il + 1);
     int32_t* const map_h = h_map_[buf];
     int32_t* const tok_h = h_tok_[buf];
     std::vector<std::vector<int32_t>> by((size_t) NE);   // pair = t * K + slot
@@ -169,7 +172,26 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         // An expert crosses a narrow link (a x4 slot) in more time than the main card needs to fetch and run it, and those copies hold
         // the layer up: there each card keeps to its own experts.
         const prefill::ShareRates* rates = stq_share_rates_for(tl);
-        if (rates && rates->link1 * 2 < rates->link0) rates = nullptr;
+        if (rates && rates->link1 * 2 < rates->link0) {
+            rates = nullptr;
+            // Its own experts cost that link their rows on the way back, and all of them together the chunk's rows on the way there.
+            // Past a few hundred rows an expert's blob is the smaller load: the main card fetches it and computes it.
+            const auto rows_back = [&](const ActiveExp& ae) { return (uint64_t) ae.ne * (uint64_t) n * 4; };
+            cudaEvent_t ready = nullptr;
+            uint64_t stay = (uint64_t) T * (uint64_t) n * 2, fetch = 0;
+            for (const ActiveExp& ae : peer_list) {
+                if (peer_ahead_.find(il, ae.e, ready)) continue;   // on its way already
+                fetch += ae.ebytes;
+                stay += std::min(ae.ebytes, rows_back(ae));
+            }
+            const bool all = fetch <= stay;
+            std::erase_if(peer_list, [&](const ActiveExp& ae) {
+                if (!all && ae.ebytes >= rows_back(ae) && !peer_ahead_.find(il, ae.e, ready)) return false;
+                other.push_back(ae);
+                ++stq_times_.pulled;
+                return true;
+            });
+        }
         stq_times_.own += (int) peer_list.size();
         if (rates) {
             std::vector<ActiveExp> ram_elig;
@@ -265,6 +287,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     // the experts only the file has go last, their reads start now: the card runs the others meanwhile
     const auto in_file = [](const ActiveExp& a) { return !a.src.dev && !a.src.pinned && !a.src.peer; };
     const size_t file_at = (size_t) (std::stable_partition(other.begin(), other.end(), [&](const ActiveExp& a) { return !in_file(a); }) - other.begin());
+    // the second card's come over the slower link: the RAM's go first
+    std::stable_partition(other.begin(), other.begin() + (ptrdiff_t) file_at, [](const ActiveExp& a) { return a.src.peer == nullptr; });
     // the drive writes the file's experts into the card itself, unless the tier's experts lie there
     const FileWindow* const fw = tier_ && tier_->tail_in_use() ? nullptr : m_.file_window();
     const bool file_reads = tier_ && m_.cards() == 1 && (fw || host.ring != nullptr);
@@ -495,6 +519,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     }
 
     // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM).
+    cudaEvent_t peer_ready = nullptr;
     for (size_t i = 0; i < other.size(); ++i) {
         const ActiveExp& ae = other[i];
         const int e = ae.e;
@@ -504,7 +529,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         const uint64_t ebytes = ae.ebytes;
         const core::ExpertTier::Source& src = ae.src;
         const void* blob_dev = nullptr;
-        Stage* staged = nullptr;
+        StqStage* staged = nullptr;
         int64_t in_window = -1;   // the blob whose place in the window the kernels below read
         const uint8_t* in_ram = nullptr;   // or in the ring in RAM
         if (file_reads && !src.dev && !src.pinned && !src.peer) {
@@ -523,35 +548,40 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (src.dev) {
             blob_dev = src.dev;
         } else if (in_window < 0) {
-            Stage& B = stage_[stq_stage_seq_++ & 1];
+            StqStage& B = stq_stage_[stq_stage_seq_++ % prefillp::kStqStages];
             staged = &B;
             cudaStreamWaitEvent(copy_, B.done, 0);
             if (src.pinned) {
-                cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                cudaMemcpyAsync(B.blob, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+            } else if (const uint8_t* const at = src.peer ? peer_ahead_.find(il, e, peer_ready) : nullptr) {
+                cudaStreamWaitEvent(copy_, peer_ready, 0);
+                cudaMemcpyAsync(B.blob, at, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
             } else if (src.peer && tier_ && tier_->peer_for(tl)) {
                 int main_dev = 0;
                 cudaGetDevice(&main_dev);
                 const cudaError_t pe =
-                    cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, tier_->peer_for(tl)->device(), (size_t) ebytes, copy_);
+                    cudaMemcpyPeerAsync(B.blob, main_dev, src.peer, tier_->peer_for(tl)->device(), (size_t) ebytes, copy_);
                 if (pe != cudaSuccess) {
                     err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
                     return false;
                 }
             } else if (in_ram) {
-                cudaMemcpyAsync(B.blobs, in_ram, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                cudaMemcpyAsync(B.blob, in_ram, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
                 if (!file_used(blob_id(il, e), copy_, err)) return false;
                 feed();
             } else {
-                cudaEventSynchronize(B.copied);
+                const int h = (int) (stq_host_seq_++ & 1);
+                cudaEventSynchronize(stq_host_used_[h]);
                 const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
-                if (!platform::pread_all(m_.experts_fd(), B.host, (size_t) ebytes, off)) {
+                if (!platform::pread_all(m_.experts_fd(), stage_[h].host, (size_t) ebytes, off)) {
                     err = "deepseek41: short read of an STQ expert blob";
                     return false;
                 }
-                cudaMemcpyAsync(B.blobs, B.host, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                cudaMemcpyAsync(B.blob, stage_[h].host, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                cudaEventRecord(stq_host_used_[h], copy_);
             }
             cudaEventRecord(B.copied, copy_);
-            blob_dev = B.blobs;
+            blob_dev = B.blob;
         }
         // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
         // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
@@ -610,6 +640,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         cudaEventRecord(dq_free_[d], st);
     }
+    peer_ahead_.read_by(il, copy_);
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them
         const double t0 = now_ms();
@@ -640,6 +671,27 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         stq_times_ = StqTimes{};
     }
     return true;
+}
+
+// Queues the copies of the second card's experts that layer `il`'s chunk will probably choose for more rows than their blobs weigh.
+void PrefillFfnImpl::peer_start(int il) {
+    PromptHost& host = m_.prompt_host();
+    if (!host.peer_ahead || m_.cards() != 1 || il >= tier_lo_ + run_layers_ || (size_t) (il - tier_lo_) >= layer_tokens_.size()) return;
+    const int tl = il - tier_lo_, T = layer_tokens_[(size_t) tl];
+    const prefill::ShareRates* const r = stq_share_rates_for(tl);
+    core::PeerExperts* const peer = tier_ ? tier_->peer_for(tl) : nullptr;
+    if (T < prefillp::kPeerAheadTokens || !peer || !stq_peer_for(tl) || !r || r->link1 * 2 >= r->link0) return;
+    if (!peer_ahead_.is_open() && !peer_ahead_.open(host.peer_ahead, host.peer_ahead_bytes)) return;
+    const size_t at = (size_t) il * (size_t) g_.n_expert;
+    const float* const use = host.file_use.size() >= at + (size_t) g_.n_expert ? host.file_use.data() + at : nullptr;
+    const bool seen = use && std::any_of(use, use + g_.n_expert, [](float u) { return u > 0; });
+    std::vector<PeerAhead::Blob> blobs;
+    for (int e = 0; e < g_.n_expert; ++e) {
+        const uint8_t* const src = tier_->locate(tl, e).peer;
+        const uint64_t bytes = src ? m_.pack().experts[(size_t) il].blob_size(e) : 0;
+        if (src && (!seen || (double) use[e] * T * g_.n_embd * 4 >= 0.7 * (double) bytes)) blobs.push_back({e, src, bytes});
+    }
+    peer_ahead_.start(il, tier_->peer_card_index(tl), peer->device(), blobs);
 }
 
 // Asks for the rest of the guesses while the ring has room.

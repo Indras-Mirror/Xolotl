@@ -333,6 +333,9 @@ private:
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
+    void limit_parts() override {
+        if (!rt_.session().prefill_media_stops()) media_at = media_prefix_at = -1;
+    }
     Flow read_windows(int64_t to, int fw);
     xolotl::model::Result read_beside(xolotl::model::PrefillRequest& pr, bool& failed);
     bool yield_admission();

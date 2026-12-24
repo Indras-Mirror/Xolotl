@@ -186,7 +186,8 @@ Flow SessionRequest::read_to(int64_t to) {
     if (at < to && !rt_.pool_yield_read(rt_.active_slot(), n - at)) return Flow::error;
     mark_first_phase(FirstTokenTiming::Park);
     bool after_image = false;
-    const bool mixed_capable = rt_.session().prefill_mixed_images();
+    // beside running slots the text goes in chunks of the grid, so their windows run between the chunks
+    const bool mixed_capable = rt_.session().prefill_mixed_images() && !rt_.batch_running();
     const int64_t mixed_target = rt_.session().prefill_mixed_chunk_rows() > 0
                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
                                      : 16384;
