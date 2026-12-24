@@ -55,6 +55,29 @@ speeds below are from before that. The same chats before / after, 300 to 350 tok
 | 4,150 | 7.26 | 6.89 |
 | 6,087 and 8,174, first request | 8.39, 9.87 | 7.99, 10.06 |
 
+**24 Dec, a better drafter in the same room:** [`drafter/DSpark-1214-192x2bit.gguf`](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored/tree/main/drafter)
+keeps 96, 64 and 32 experts in the drafter's three stages instead of 32 each, stored at 2 bits (EXL3) instead of 4. Tokens a pass when all five guesses are
+checked, on recorded text that was not used to make it:
+
+| Drafter | Experts in VRAM | Agent work | Code | Story |
+| --- | ---: | ---: | ---: | ---: |
+| in the pack, 32 a stage | 1.7 GB | 2.98 | 3.58 | 1.83 |
+| **192 experts at 2 bits** | **1.6 GB** | **3.60** | **3.79** | **1.88** |
+| all 384 at 4 bits | 6.8 GB | 3.61 | 3.80 | 1.91 |
+
+The gain in tok/s is smaller, because the server picks how far to guess and mostly guesses two to four tokens. Old against new, 350 tokens each, two runs:
+
+| | Old drafter | New drafter |
+| --- | ---: | ---: |
+| Five chats (code, next turn, story, two agent turns), all together | 53.0 tok/s | 54.4 tok/s |
+| A real session at 79K to 86K of context (3 answers) / at 86K to 95K (7 answers) | 51 tok/s | 56 tok/s |
+
+Runs of one drafter differ by up to 15 %, and the two sessions were different work. The speeds are from this drafter after a further 2,000 training steps on our
+own chats, which stay private; that version guesses about 1 % better on the held-out text. In that session a first prompt of 86K tokens took 65 s to
+read, and messages of 1,000 to 2,300 tokens 3.3 to 5.2 s.
+
+Start the server with `XOLOTL_DRAFTER=<path>/DSpark-1214-192x2bit.gguf` in front (`xolotl setup` does that by itself). How it is made: [tools/draft_train](../../tools/draft_train/README.md).
+
 With 16 GB less RAM for experts, measured before the change, the same messages took 22 to 45 % longer.
 
 A real session on the same PC, 11 answers while the context grew from 11K to 41K, same settings:
@@ -117,6 +140,7 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 - Prompts of an EXL3 pack on one main card: the CPU takes a share of the RAM experts beside the link. `XOLOTL_PROMPT_CPU=0` turns it off; the value
   is the CPU's time against the link's (default 1.0, more did not help).
 - The `time=` part of a reply's closing line in the server log says what the reply waited for: the main card, the CPU, the second card, the drive.
+- `XOLOTL_DRAFTER=FILE` (DeepSeek): another DSpark drafter than the pack's, also one that holds only some of its experts or has them at 2 bits.
 - `--ablate FILE[:SCALE]`: an ablation sidecar (ABLQ, ABL2 or ABL3), applied while the engine runs.
 - `--spec N`: rows a decode window may hold with the MTP drafter (default 4, 1 for no drafts).
 - APIs: OpenAI chat completions and responses, Anthropic messages. More: [Nano](docs/models/mistral5.md), [DeepSeek](docs/models/deepseek41.md),

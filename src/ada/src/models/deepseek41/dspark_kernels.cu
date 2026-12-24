@@ -407,7 +407,28 @@ void check(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+__global__ void k_squeezed_plan(const unsigned char* experts, size_t stride, const int32_t* __restrict__ ids, int pairs, int k,
+                                const int32_t* __restrict__ live, unsigned long long* __restrict__ grp_ptr, int32_t* __restrict__ grp_start,
+                                int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok, int32_t* __restrict__ n_groups) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p == 0) *n_groups = live ? min(max(*live, 0) * k, pairs) : pairs;
+    if (p > pairs) return;
+    grp_start[p] = p;
+    if (p == pairs) return;
+    grp_ptr[p] = (unsigned long long) (experts + (size_t) ids[p] * stride);
+    ent_dst[p] = p;
+    ent_tok[p] = p / k;
+}
+
 }  // namespace
+
+void dspark_squeezed_plan(const void* experts, size_t stride, const int32_t* ids, int n_tokens, int k, const int32_t* live_rows,
+                          unsigned long long* grp_ptr, int32_t* grp_start, int32_t* ent_dst, int32_t* ent_tok, int32_t* n_groups, void* stream) {
+    const int pairs = n_tokens * k;
+    k_squeezed_plan<<<(unsigned) (pairs / 64 + 1), 64, 0, (cudaStream_t) stream>>>((const unsigned char*) experts, stride, ids, pairs, k, live_rows,
+                                                                                 grp_ptr, grp_start, ent_dst, ent_tok, n_groups);
+    check("dspark_squeezed_plan");
+}
 
 void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1, const int32_t* ids,
                         int n_tokens, int k, float clamp, const int32_t* live_rows, void* h_q8_1, void* stream,

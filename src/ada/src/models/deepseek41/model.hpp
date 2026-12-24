@@ -71,6 +71,8 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 /// The device bytes of a session's drafter feature rows (DsparkDrafter::feature_floats over its window), 0 for a pack with
 /// no drafter.
 uint64_t dspark_feature_bytes(const Pack& pack);
+/// Whether a drafter's file holds only some of its experts (tools/draft_train writes such files): it has made the choice --draft-experts makes.
+bool dspark_file_is_trimmed(const GgufFile& g);
 
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:

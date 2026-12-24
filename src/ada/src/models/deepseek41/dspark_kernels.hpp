@@ -30,6 +30,11 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
 void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const int32_t* ids, int n_tokens, int k,
                      const int32_t* live_rows, float* d, void* stream, int live_stride = 0);
 
+/// The plan of a grouped EXL3 call (kernels::exl3_expert_grouped) for [n_tokens][k] pairs, a group a pair: grp_ptr[p] = experts + ids[p] *
+/// stride, grp_start[p] = p, ent_dst[p] = p, ent_tok[p] = p / k; *n_groups = k * min(*live_rows, n_tokens), all pairs without live_rows (device).
+void dspark_squeezed_plan(const void* experts, size_t stride, const int32_t* ids, int n_tokens, int k, const int32_t* live_rows,
+                          unsigned long long* grp_ptr, int32_t* grp_start, int32_t* ent_dst, int32_t* ent_tok, int32_t* n_groups, void* stream);
+
 /// out[t][i] = sum_k w[t*K + k] * d[(t*K + k)][i] + shared[t][i].
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,
                         void* stream);

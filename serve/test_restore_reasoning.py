@@ -114,6 +114,42 @@ class RestoreReasoningSameAnswer(unittest.TestCase):
         self.assertNotIn("plan", prompt)
 
 
+class RestoreReasoningPicture(unittest.TestCase):
+    """A desktop agent's message is its text and then the screenshot: the text lies a thousand picture rows before the end
+    of the prompt, and its thinking was never found (every step read the whole conversation again)."""
+
+    def service(self):
+        svc = Service.__new__(Service)
+        svc.tok = ByteTokenizer()
+        svc.recent_reasoning, svc.reasoning_mu = __import__("collections").OrderedDict(), __import__("threading").Lock()
+        return svc
+
+    def ask(self, svc, text, pictures, answer, thinking):
+        p = "<|vision_start|>" + "<|image_pad|>" * 1500 + "<|vision_end|>"
+        ids = svc.tok.encode(f"<|im_start|>user\n{text}{p * pictures}<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
+        svc._remember_reasoning(ids, True, answer, (), thinking)
+
+    def turn(self, text, pictures):
+        return {"role": "user", "content": [{"type": "text", "text": text}] +
+                [{"type": "image_url", "image_url": {"url": "x"}}] * pictures}
+
+    def test_picture_after_the_text(self):
+        for pictures in (1, 3):
+            with self.subTest(pictures=pictures):
+                svc = self.service()
+                self.ask(svc, "the screen now, step one", pictures, "click it", "my plan")
+                m = [self.turn("the screen now, step one", pictures), {"role": "assistant", "content": "click it"}, self.turn("next", 1)]
+                svc._restore_reasoning(m)
+                self.assertEqual(m[1].get("reasoning_content"), "my plan")
+
+    def test_another_turn_still_gets_none(self):
+        svc = self.service()
+        self.ask(svc, "the screen now, step one", 1, "click it", "my plan")
+        m = [self.turn("the screen now, step two", 1), {"role": "assistant", "content": "click it"}, self.turn("next", 1)]
+        svc._restore_reasoning(m, log=False)
+        self.assertIsNone(m[1].get("reasoning_content"))
+
+
 class RestoreReasoningToolCall(unittest.TestCase):
     """A tool-call turn has no answer text: its thinking is found by the call (name and arguments)."""
     TOOLS = [{"type": "function", "function": {"name": "get", "description": "d",

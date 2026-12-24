@@ -27,6 +27,8 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_internal.hpp"
+#include "models/deepseek41/prompt_record.hpp"
+#include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "xolotl/core/expert_tier.hpp"
 
@@ -405,7 +407,7 @@ public:
 
     // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
     int skip_layer() const {
-        if (!m_.tiers().prompt_skip) return -1;
+        if (!m_.tiers().prompt_skip || record_) return -1;
         int yl = -1;
         for (int il = 0; il < g_.n_layers && yl < 0; ++il)
             if (g_.compress_ratio[(size_t) il] == 1) yl = il;
@@ -782,6 +784,8 @@ private:
             cudaEventRecord(ev_.back(), st_[0]);
         }
 
+        PromptRecord* const rec = embd ? nullptr : record_.get();
+        if (rec) rec->begin(tokens, T, pos0);
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = 0; il < n_run; ++il) {
@@ -823,6 +827,10 @@ private:
             const int r1 = yl > 0 && il >= yl ? cut : 0;
             const int Ta = T - r0, Tf = T - r1;
             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+            if (const int slot = rec ? PromptRecord::slot(il) : -1; slot >= 0) {   // cur is free until the mixes write it
+                dspark_hc_mean(cd.x, T, (int) n, cd.cur, (int) n, st);
+                rec->rows(slot, cd.cur, st);
+            }
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                             wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
@@ -858,6 +866,7 @@ private:
                 } else {
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
+                if (rec) rec->experts(il, cd.ids, st);
                 if (cd.ffn) {
                     cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
@@ -878,6 +887,15 @@ private:
                 ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
                 DS_CUDA(cudaLaunchHostFunc(st, &prefill_detail::tick, &ticks_[(size_t) il]));
             }
+        }
+        if (rec) {   // the state the output matrix reads, as the decode path makes it for its one row
+            Card& cd = cd_[(size_t) (nc_ - 1)];
+            cudaStream_t st = st_[(size_t) (nc_ - 1)];
+            core::OnDevice here(dev_[(size_t) (nc_ - 1)]);
+            hc_pre(cd.x, pre_prev, kHcCoef, T, (int) n, cd.cur, st);
+            rms_norm(cd.cur, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, cd.normed, st);
+            rec->rows(3, cd.normed, st);
+            rec->end();
         }
         for (int c = 0; c < nc_; ++c) {
             core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[c], pos0);
@@ -952,6 +970,7 @@ private:
 
     DsModel& m_;
     const Geometry& g_;
+    std::unique_ptr<PromptRecord> record_ = PromptRecord::from_env(g_.n_embd, g_.n_layers, g_.n_used);   ///< null: nothing recorded
     int cap_;
     int nc_ = 1;      // the cards the run divides its layers over
     int xcut_ = 0;    // the first layer card 1 runs

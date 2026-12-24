@@ -6969,7 +6969,7 @@ class Service:
             print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
         if not key or not reasoning:
             return
-        end = self.tok.decode(ids[-160:])
+        end = self.tok.decode(self._without_media(ids))
         with self.reasoning_mu:
             written = self.recent_reasoning.setdefault(key, [])
             written.append((end, reasoning))
@@ -6981,6 +6981,19 @@ class Service:
             # it, and the prompt leaves the conversation cache at that turn (~2 KB each)
             while len(self.recent_reasoning) > 4096:
                 self.recent_reasoning.popitem(last=False)
+
+    def _without_media(self, ids, n=160):
+        """The last `n` tokens of a prompt without the rows of its pictures and videos: a message that ends with a
+        screenshot (a desktop agent's: the text first, then the picture) has its text a thousand rows earlier."""
+        pads = {IMAGE_PAD, VIDEO_PAD or "<|video_pad|>"}
+        pads = {got[0] for got in (self.tok.encode(p, parse_special=True) for p in pads) if len(got) == 1}
+        out = []
+        for t in reversed(ids):
+            if t not in pads:
+                out.append(t)
+                if len(out) == n:
+                    break
+        return out[::-1]
 
     def _restore_reasoning(self, messages, log=True):
         """An assistant turn sent back without its thinking (OpenAI chat clients drop reasoning_content) gets the
@@ -7028,6 +7041,12 @@ class Service:
         text = before.get("content")
         if isinstance(text, list):
             text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
+        # a picture after the text leaves its own markers there (their rows are not in the remembered end)
+        after = 0
+        for p in reversed(before["content"]) if isinstance(before.get("content"), list) else ():
+            if not isinstance(p, dict) or p.get("type") == "text" and (p.get("text") or "").strip():
+                break
+            after += p.get("type") != "text"
         tail = text.strip()[-48:] if isinstance(text, str) else ""
         if not tail:
             return None
@@ -7035,7 +7054,7 @@ class Service:
             if claimed is not None and n in claimed:
                 continue
             at = ctx.rfind(tail)
-            if at >= 0 and len(ctx) - at - len(tail) <= 80:
+            if at >= 0 and len(ctx) - at - len(tail) <= 80 + 48 * after:
                 if claimed is not None:
                     claimed.add(n)
                 return r

@@ -14,7 +14,9 @@
 #include "xolotl/core/loader.hpp"
 #include "xolotl/core/on_device.hpp"
 #include "xolotl/core/window_sync.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
 #include "xolotl/kernels/dense_ops.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
 #include "xolotl/kernels/native_mmvq.hpp"
 #include "xolotl/kernels/q6k_vhead.hpp"
 #include "xolotl/log.hpp"
@@ -56,6 +58,8 @@ struct W {
 
 struct Stage {
     W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, gate_exps, up_exps, down_exps;
+    W squeezed;                 ///< else all three as EXL3 blobs [n_exp][squeezed_bytes] (type: 160 + 2 bits), gate_exps .. down_exps empty
+    size_t squeezed_bytes = 0;
     float *q_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
     float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
     float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
@@ -110,6 +114,10 @@ struct DsparkDrafter::Impl {
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     int32_t *dmeta_b = nullptr, *dpos_b = nullptr, *dsel_b = nullptr, *dlive_b = nullptr, *dtok_b = nullptr;
     float *d_q_p = nullptr;
+    // squeezed experts: the grouped call's plan and its scratch
+    unsigned long long* sq_ptr = nullptr;
+    int32_t *sq_start = nullptr, *sq_dst = nullptr, *sq_tok = nullptr, *sq_n = nullptr;
+    void* sq_ws = nullptr;
     DsparkDrawMeta* d_draw_meta = nullptr;
     float* x_mask = nullptr;   // the mask rows of the block's input, four streams each
 
@@ -179,6 +187,7 @@ struct DsparkDrafter::Impl {
     static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev);
     // dspark_run.cpp
     void run_body();
+    void run_experts(const Stage& s, int rows, const int32_t* live_rows, int live_stride);
     void run_head(int n, bool draw_stochastic);
     void run_stage_pre_attn_batch(int S, int l);
     void run_stage_post_ffn_batch(int S, int l);

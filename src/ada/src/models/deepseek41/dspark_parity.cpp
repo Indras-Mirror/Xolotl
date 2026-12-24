@@ -3,6 +3,8 @@
 // a microbench line for the expert kernels; and a drafter that keeps some experts computes what the whole one does on them.
 #include "dspark_parity_util.hpp"
 #include "xolotl/core/device_copy.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
 #include "xolotl/kernels/native_mmvq.hpp"
 #include "xolotl/kernels/sampler.hpp"
 #include "xolotl/models/deepseek41/kernels.hpp"
@@ -402,6 +404,71 @@ int main() {
     const double bytes = (double) kT * kK * (2.0 * kFF * mxfp4_row_bytes(kIn) + (double) kOut * mxfp4_row_bytes(kFF));
     std::printf("bench: 5 rows x top-3 expert layer %.1f us (%.0f GB/s of pair-reads)\n", 1000.0 * ms / kReps,
                 bytes / (ms / kReps * 1e-3) / 1e9);
+
+    // ---- squeezed experts: the plan of a grouped EXL3 call over the pairs, against the same matrices in the original basis
+    {
+        const int type = xolotl::kernels::cpu::kExl3TypeBase + 4;   // 2 bits
+        const auto L = xolotl::kernels::exl3_expert_layout(type, type, kIn, kFF);
+        constexpr int kN3 = 4, kLiveRows = 3;
+        const size_t vec = xolotl::kernels::cpu::exl3_vec_bytes(kIn, kFF);
+        std::vector<uint8_t> blob(L.bytes * kN3);
+        for (uint8_t& b : blob) b = (uint8_t) rng();   // any bits are a trellis
+        for (int e = 0; e < kN3; ++e)                    // the vectors: +-0.25 .. 0.5
+            for (size_t i = 0; i < vec / 2; ++i) {
+                const uint16_t h = (uint16_t) ((rng() & 1) << 15 | (0x3400 + (rng() & 0x3ff)));
+                std::memcpy(&blob[L.bytes * (size_t) (e + 1) - vec + 2 * i], &h, 2);
+            }
+        std::vector<float> x((size_t) kT * kIn);
+        for (float& v : x) v = 0.1f * nd(rng);
+        std::vector<int32_t> id((size_t) kT * kK), live{kLiveRows};
+        for (int32_t& i : id) i = (int32_t) (rng() % kN3);
+        Dev<uint8_t> db(blob);
+        Dev<float> dx(x), out((size_t) kT * kK * kOut);
+        Dev<int32_t> dids(id), dl(live), gs((size_t) kT * kK + 1), ed((size_t) kT * kK), et((size_t) kT * kK), ng(1);
+        Dev<unsigned long long> gp((size_t) kT * kK);
+        Dev<uint8_t> ws(xolotl::kernels::exl3_expert_scratch_bytes(kT * kK, kIn, kFF));
+        const auto run = [&](const int32_t* lv) {
+            dspark_squeezed_plan(db.p, L.bytes, dids.p, kT, kK, lv, gp.p, gs.p, ed.p, et.p, ng.p, qs);
+            xolotl::kernels::exl3_expert_grouped(L, gp.p, gs.p, ng.p, ed.p, et.p, kT * kK, kT * kK, dx.p, ws.p, out.p, qs, kT * kK, 10.f);
+        };
+        check(cudaMemset(out.p, 0, out.n * 4), "memset");
+        run(dl.p);
+        check(cudaDeviceSynchronize(), "squeezed experts");
+        const std::vector<float> got = out.down();
+        Dev<uint16_t> wgu((size_t) 2 * kFF * kIn), wd((size_t) kOut * kFF);
+        std::vector<std::vector<uint16_t>> gu(kN3), dn(kN3);
+        for (int e = 0; e < kN3; ++e) {
+            xolotl::kernels::exl3_dequant_gu_f16(L, db.p + L.bytes * (size_t) e, wgu.p, qs);
+            xolotl::kernels::exl3_dequant_down_f16(L, db.p + L.bytes * (size_t) e, wd.p, qs);
+            check(cudaDeviceSynchronize(), "squeezed experts");
+            gu[(size_t) e] = wgu.down();
+            dn[(size_t) e] = wd.down();
+        }
+        std::vector<float> want(got.size(), 0.f);
+        for (int p = 0; p < kLiveRows * kK; ++p) {
+            const float* xr = &x[(size_t) (p / kK) * kIn];
+            const auto &g = gu[(size_t) id[(size_t) p]], &d = dn[(size_t) id[(size_t) p]];
+            const auto dot = [](const uint16_t* w, const float* v, int n) {
+                double t = 0;
+                for (int i = 0; i < n; ++i) t += (double) half_bits(w[i]) * v[i];
+                return (float) t;
+            };
+            std::vector<float> h((size_t) kFF);
+            for (int r = 0; r < kFF; ++r) {
+                const float gv = std::min(dot(&g[(size_t) (2 * r) * kIn], xr, kIn), 10.f);
+                const float uv = std::clamp(dot(&g[(size_t) (2 * r + 1) * kIn], xr, kIn), -10.f, 10.f);
+                h[(size_t) r] = gv / (1.f + std::exp(-gv)) * uv;
+            }
+            for (int r = 0; r < kOut; ++r) want[(size_t) p * kOut + r] = dot(&d[(size_t) r * kFF], h.data(), kFF);
+        }
+        verdict("squeezed experts", dstest::compare(got, want), 3e-3);
+        cudaEventRecord(e0, qs);
+        for (int i = 0; i < kReps; ++i) run(nullptr);
+        cudaEventRecord(e1, qs);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&ms, e0, e1);
+        std::printf("bench: the same layer at 2 bits %.1f us\n", 1000.0 * ms / kReps);
+    }
 
     // ---- staged latents: a verify window's rows projected together (8 slots, as DsparkDrafter::stage) and the accepted
     // ones committed into a ring hold the bits a projection of only those rows would write (as DsparkDrafter::inject)

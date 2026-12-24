@@ -20,7 +20,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from gguf_reader import GGUF_MAGIC, GGUFFile  # noqa: E402
 
 # writable ggml_type ids, matching GGML_TYPES in gguf_reader.py
-TYPE_IDS = {"F32": 0, "F16": 1, "Q4_0": 2, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q2_0": 42, "NVFP4": 40, "IQ2_XXS": 16, "IQ1_S": 19, "IQ4_NL": 20,
+TYPE_IDS = {"F32": 0, "F16": 1, "I8": 24, "Q4_0": 2, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q2_0": 42, "NVFP4": 40, "IQ2_XXS": 16, "IQ1_S": 19, "IQ4_NL": 20,
             "MXFP4": 39, "BF16": 30, "Q4_K": 12, "F8_E4M3_RAW": 43, "MXFP8": 46,
             "IQ2_XS": 17, "IQ3_XXS": 18, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29}
 DEFAULT_ALIGNMENT = 32

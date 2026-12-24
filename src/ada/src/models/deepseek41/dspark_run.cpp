@@ -64,8 +64,7 @@ void DsparkDrafter::Impl::run_body() {
         after(st, br_st, ev_br[0]);
         // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
         const int32_t* live = l == kStages - 1 ? dlive : nullptr;
-        dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_hq, st);
-        dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st);
+        run_experts(s, kT, live, 0);
         if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
             kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, kT, br_st);
         } else {
@@ -82,6 +81,20 @@ void DsparkDrafter::Impl::run_body() {
     // collapse with the last FFN's pre-mix (no head mix), norm
     hc_pre(x, coef_f[(kStages - 1) & 1], kHcCoef, kT, kN, hcout, st);
     rms_norm_rows(hcout, out_norm, kT, kN, kEps, normed, st);
+}
+
+// The chosen experts' outputs for `rows` rows of `normed` (q8_1 in sh_q1) into moe_d; the rows live_rows leaves out are not read.
+void DsparkDrafter::Impl::run_experts(const Stage& s, int rows, const int32_t* live_rows, int live_stride) {
+    if (!s.squeezed.p) {
+        dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, rows, kUsed, 10.f, live_rows, moe_hq, st, live_stride);
+        dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, rows, kUsed, live_rows, moe_d, st, live_stride);
+        return;
+    }
+    // several slots' live rows are no prefix of the pairs: all of them run then
+    dspark_squeezed_plan(s.squeezed.p, s.squeezed_bytes, ids, rows, kUsed, live_stride > 0 ? nullptr : live_rows, sq_ptr, sq_start, sq_dst, sq_tok, sq_n, st);
+    const kernels::NativeExpertLayout L = kernels::exl3_expert_layout(s.squeezed.type, s.squeezed.type, kN, kFF);
+    const int pairs = rows * kUsed;
+    kernels::exl3_expert_grouped(L, sq_ptr, sq_start, sq_n, sq_dst, sq_tok, pairs, pairs, normed, sq_ws, moe_d, st, pairs, 10.f);
 }
 
 // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before
@@ -169,9 +182,7 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     after(st, br_st, ev_br[0]);
     const int32_t* live_ptr = l == kStages - 1 ? dlive_b : nullptr;
     const int live_stride = l == kStages - 1 ? kT : 0;
-    dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, rows, kUsed, 10.f, live_ptr, moe_hq, st,
-                       live_stride);
-    dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, rows, kUsed, live_ptr, moe_d, st, live_stride);
+    run_experts(s, rows, live_ptr, live_stride);
     if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
         kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, rows, br_st);
     } else {

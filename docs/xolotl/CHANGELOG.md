@@ -2,6 +2,16 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 24 Dec 2026: DeepSeek 1214's drafter with 192 experts at 2 bits
+
+- [`drafter/DSpark-1214-192x2bit.gguf`](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored/tree/main/drafter): 96, 64 and 32 experts a
+  stage at 2 bits (EXL3, each fitted to the inputs it sees) in less room than the 32 a stage at 4 bits of before (1.6 against 1.7 GB). Tokens a pass with five guesses on held-out text:
+  agent work 2.98 -> 3.60, code 3.58 -> 3.79, story 1.83 -> 1.88; all 384 experts at 4 bits give 3.61, 3.80 and 1.91.
+- In the server the same chats went from 53.0 to 54.4 tok/s, a real session at 86K to 95K of context ran at 56 tok/s: [numbers](../../src/ada/README.md#speed-deepseek-v41-flash-1214).
+- Xolotl-Ada reads another drafter with `XOLOTL_DRAFTER=<file>`: any number of experts a stage, at 4 bits or as EXL3. A layer of the drafter's experts takes 232 us at 2 bits, 288 us at 4.
+- [`tools/draft_train`](../../tools/draft_train/README.md): records a model's own prompts (`XOLOTL_PROMPT_RECORD`), picks the drafter's experts from them, squeezes them, trains the rest and writes the file.
+- A chat whose message ends with a picture gets its earlier thinking back: the server looked for the text only at the very end of the prompt.
+
 ## 24 Dec 2026: the installer knows the new models and any card
 
 - `xolotl setup` offers DeepSeek 1214 and Mistral 5 Nano (NemoChonk) on Xolotl-Ada: it checks for CUDA 13 and GCC 13 first, builds `src/ada` and starts its own server.

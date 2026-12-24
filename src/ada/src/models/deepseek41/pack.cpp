@@ -181,6 +181,15 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
 
     p.vision = p.file.range("vision/mmproj");
     p.dspark = p.file.range("dspark/gguf");
+    // another drafter for this model (tools/draft_train writes one), without rewriting the pack
+    if (const char* const other = std::getenv("XOLOTL_DRAFTER"); other != nullptr && *other != 0 && !p.dspark.empty()) {
+        const core::FileRange f(other);
+        if (!f.exists()) {
+            err = std::string("XOLOTL_DRAFTER: cannot read ") + other;
+            return false;
+        }
+        p.dspark = core::FileRange(other, 0, f.size());
+    }
 
     // the experts section and its per-layer layout
     p.experts_range = p.file.range("experts");

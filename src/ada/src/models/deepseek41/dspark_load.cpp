@@ -28,6 +28,15 @@ std::string gguf_problem(const GgufFile& g) {
 
 }  // namespace
 
+bool dspark_file_is_trimmed(const GgufFile& g) {
+    for (int l = 0; l < kStages; ++l) {
+        if (g.find("blk." + std::to_string(l) + ".ffn_squeezed_exps")) return true;
+        const TensorInfo* t = g.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
+        if (t && !t->shape.empty() && t->shape.back() < (uint64_t) kExperts) return true;
+    }
+    return false;
+}
+
 uint64_t dspark_feature_bytes(const Pack& pack) {
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return 0;
     try {
@@ -189,21 +198,67 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         }
         return upload_t(*t, bytes_of(*t), (void**) &p);
     };
-    // a stage's kept experts, and their router rows and biases, in ascending order
-    const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
+    // a stage's kept experts, and their router rows and biases, in ascending order; a file that holds fewer than all of them (a
+    // trained drafter: tools/draft_train) has made the choice, stage by stage
+    std::vector<std::vector<int>> keep;
+    if (dspark_file_is_trimmed(*g)) {
+        kept_note.clear();
+        for (int l = 0; l < kStages; ++l) {
+            const TensorInfo* t = g->find("blk." + std::to_string(l) + ".ffn_squeezed_exps");
+            if (!t) t = find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
+            if (!t) return false;
+            const int n = (int) t->shape.back();
+            if (n < kUsed || n > kExperts) {
+                err = "dspark: " + t->name + " holds " + std::to_string(n) + " experts";
+                return false;
+            }
+            std::vector<int> all((size_t) n);
+            for (int e = 0; e < n; ++e) all[(size_t) e] = e;
+            keep.push_back(std::move(all));
+            kept_note += (l ? " / " : "") + std::to_string(n);
+        }
+        kept_note += " experts per stage, the file's own choice";
+    } else {
+        keep = kept_experts(ranking, keep_asked);
+    }
     auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
         const TensorInfo* t = find(n);
         if (!t) return false;
         w.type = (int) t->type;
-        const size_t one = bytes_of(*t) / kExperts;
+        const size_t one = bytes_of(*t) / (size_t) t->shape.back();
+        if (k.back() >= (int) t->shape.back()) {
+            err = "dspark: " + n + " holds too few experts";
+            return false;
+        }
         if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad)) return false;
         for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * one, one, (uint8_t*) w.p + i * one);
         return true;
     };
+    // a stage's experts as EXL3 blobs (tools/draft_train/squeeze.py), bytes [n_exp][blob]
+    bool any_squeezed = false;
+    auto squeezed_of = [&](const std::string& n, Stage& s) {
+        const TensorInfo* t = g->find(n);
+        if (!t) return false;
+        const MetaValue* half_bits = g->get("dflash.squeezed_half_bits");
+        s.squeezed.type = kernels::cpu::kExl3TypeBase + (half_bits ? (int) half_bits->u : 0);
+        if (!half_bits || !kernels::exl3_expert_supported(s.squeezed.type, s.squeezed.type, kN, kFF)) {
+            err = "dspark: " + n + " has a bitrate no kernel reads";
+            return false;
+        }
+        s.squeezed_bytes = kernels::exl3_expert_layout(s.squeezed.type, s.squeezed.type, kN, kFF).bytes;
+        const size_t all = s.squeezed_bytes * (size_t) s.n_exp;
+        if (t->type != 24 || t->elements() != all) {
+            err = "dspark: " + n + " is not " + std::to_string(s.n_exp) + " experts of " + std::to_string(s.squeezed_bytes) + " bytes";
+            return false;
+        }
+        if (!alloc(&s.squeezed.p, all)) return false;
+        queue(t->offset, all, s.squeezed.p);
+        return any_squeezed = true;
+    };
     auto rows_of = [&](const std::string& n, float*& p, size_t row_floats, const std::vector<int>& k) {
         const TensorInfo* t = find(n);
         if (!t) return false;
-        if (t->type != 0 || t->elements() != row_floats * kExperts) {
+        if (t->type != 0 || t->elements() % row_floats || t->elements() / row_floats <= (uint64_t) k.back()) {
             err = "dspark: " + n + " is not the expected fp32 tensor";
             return false;
         }
@@ -221,8 +276,9 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
                   wt(b + "attn_kv.weight", s.wkv) && wt(b + "attn_output_a.weight", s.wo_a) &&
                   wt(b + "attn_output_b.weight", s.wo_b) && wt(b + "ffn_gate_shexp.weight", s.sh_gate) &&
                   wt(b + "ffn_up_shexp.weight", s.sh_up) && wt(b + "ffn_down_shexp.weight", s.sh_down) &&
-                  experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
-                  experts_of(b + "ffn_down_exps.weight", s.down_exps, kp);
+                  (squeezed_of(b + "ffn_squeezed_exps", s) ||
+                   (err.empty() && experts_of(b + "ffn_gate_exps.weight", s.gate_exps, kp) && experts_of(b + "ffn_up_exps.weight", s.up_exps, kp) &&
+                    experts_of(b + "ffn_down_exps.weight", s.down_exps, kp)));
         ok = ok && ft(b + "attn_q_a_norm.weight", s.q_norm, 1280) && ft(b + "attn_kv_a_norm.weight", s.kv_norm, 512) &&
              ft(b + "attn_sinks.weight", s.sinks, 64) && ft(b + "attn_norm.weight", s.attn_norm, kN) &&
              ft(b + "ffn_norm.weight", s.ffn_norm, kN) && ft(b + "hc_attn_fn.weight", s.hc_attn_fn, 20480 * 24) &&
@@ -234,7 +290,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             if (err.empty()) err = "dspark: cannot upload stage " + std::to_string(l);
             return false;
         }
-        if (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4) {
+        if (!s.squeezed.p && (s.gate_exps.type != kMxfp4 || s.up_exps.type != kMxfp4 || s.down_exps.type != kMxfp4)) {
             err = "dspark: the routed experts are not MXFP4";
             return false;
         }
@@ -332,6 +388,11 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
          buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
+    if (any_squeezed) {
+        const size_t pairs = (size_t) cap_rows * kUsed;
+        ok = ok && buf(sq_ptr, pairs) && buf(sq_start, pairs + 1) && buf(sq_dst, pairs) && buf(sq_tok, pairs) && buf(sq_n, 1) &&
+             alloc(&sq_ws, kernels::exl3_expert_scratch_bytes((int64_t) pairs, kN, kFF));
+    }
     if (batch_cap > 1) {
         ok = ok && alloc(&am_ws_batch, dspark_argmax_batch_workspace_bytes(batch_cap)) &&
              buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&

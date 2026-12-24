@@ -9,7 +9,7 @@
    "license": "MIT + Indras Mirror XQ License v1.2",
    "status": "ready",
    "engine": "ada",
-   "about": "552B MoE DeepSeek-V4.1-Flash 1214 as one 155 GB .xolotl file for an RTX 40 main card, alone or with any RTX 30 or 40 card as helper (a 3060, a 3090 ...): 512K context, vision, ~37 tok/s on a 4090 + 3060 with 110 GB RAM. No RTX 40 card: take `deepseek` (GGUF, same quant).",
+   "about": "552B MoE DeepSeek-V4.1-Flash 1214 as one 155 GB .xolotl file for an RTX 40 main card, alone or with any RTX 30 or 40 card as helper (a 3060, a 3090 ...): 512K context, vision, ~55 tok/s on a 4090 + 3060 with 110 GB RAM. No RTX 40 card: take `deepseek` (GGUF, same quant).",
    "variants": [
     {
      "id": "xq-exl3-1214-xolotl",
@@ -50,6 +50,20 @@
        "--ablate",
        "{dir}/uncensor/ds41-1214.abl2"
       ]
+     }
+    },
+    {
+     "id": "drafter",
+     "label": "better drafter",
+     "default": true,
+     "about": "192 of the drafter's experts at 2 bits (2.4 GB to download) instead of 96 at 4: more guesses kept, no more VRAM; off = the drafter in the pack",
+     "files": [
+      "drafter/DSpark-1214-192x2bit.gguf"
+     ],
+     "adds": {
+      "env": {
+       "XOLOTL_DRAFTER": "{dir}/drafter/DSpark-1214-192x2bit.gguf"
+      }
      }
     },
     {

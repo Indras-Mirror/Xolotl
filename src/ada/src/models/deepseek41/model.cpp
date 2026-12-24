@@ -96,9 +96,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
     const std::string ranking = dspark_ranking_path(profile_dir);
     uint64_t rbytes = 0;
-    const int keep = draft_experts > 0 && !ranking.empty() && platform::file_size(ranking, rbytes) && rbytes > 0 ? draft_experts : 0;
+    int keep = draft_experts > 0 && !ranking.empty() && platform::file_size(ranking, rbytes) && rbytes > 0 ? draft_experts : 0;
     try {
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
+        if (dspark_file_is_trimmed(g)) keep = 0;   // it is counted as it is
         for (const TensorInfo& t : g.tensors()) {
             uint64_t b = t.type == kMxfp4 ? t.elements() / (uint64_t) kMxfp4BlockElems * (uint64_t) kMxfp4BlockBytes : tensor_payload_bytes(t);
             if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)

@@ -180,6 +180,11 @@ xolotl deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, wind
 
 Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`:
 
+- `XOLOTL_DRAFTER=<file.gguf>` replaces the pack's drafter. A file may hold fewer than 128 experts a stage, a number for each stage: that choice stands and
+  `--draft-experts` has no effect. Its experts are MXFP4 (`blk.N.ffn_{gate,up,down}_exps.weight`) or EXL3 blobs (`blk.N.ffn_squeezed_exps`, I8
+  [blob bytes, experts], with `dflash.squeezed_half_bits` = 2 K), which run on the main model's EXL3 kernels. Written by `tools/draft_train/export.py`.
+- `XOLOTL_PROMPT_RECORD=<dir>` writes what a drafter is trained on for every prompt chunk read: tokens, the drafter's input features, the last state and each
+  layer's experts (about 48 KB a token). It holds the text of the prompts, so keep the folder private.
 - The drafter takes 2.41 GiB of the main card with 32 experts per stage, 7.47 GiB with all 128 (which leaves 28 to 29 experts per
   layer in the file). A block takes 1.4 ms. On `Q6_K`-head packs, the drafter reuses the main model's ~197 MiB `q6k_vhead` proxy in place when on the head card (0 extra VRAM), or packs its own ~197 MiB proxy copy after expert-tier attachment when placed off the head card in `split` mode and that card has full expert residency plus spare headroom (0 bytes and 0 displaced slots on tight cards).
 - Greedy, 800 tokens, cold, tok/s (tokens per window):
