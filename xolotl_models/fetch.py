@@ -187,6 +187,10 @@ class Plan:
     @property
     def disk_needed(self) -> int:
         """Additional space to fetch the files not already verified at the destination."""
+        return sum(self._disk_bytes())
+
+    def _disk_bytes(self) -> tuple[int, int]:
+        """Bytes kept after fetching, and temporary space needed while joining parts."""
         sess = _Session(Path(self.dest) / SESSION_NAME)
         # Count all parts of an unfinished join, even if some are already on disk.
         parts = {p for j in self.joins for p in j.parts}
@@ -200,22 +204,42 @@ class Plan:
             else:
                 # Each part is appended before it is deleted.
                 extra += max((sizes.get(p, 0) for p in j.parts), default=0)
-        return sum(sizes.values()) + extra
+        return sum(sizes.values()), extra
 
     def check_disk(self, headroom: int = DISK_HEADROOM) -> int:
         """Raise DiskError when free space at dest is below disk_needed + headroom.  Returns free bytes."""
-        dest = Path(self.dest)
-        probe = dest
-        while not probe.exists() and probe != probe.parent:
-            probe = probe.parent
-        free = _disk_free(probe)
-        peak = self.disk_needed
-        need = peak + headroom
-        if free < need:
-            raise DiskError(
-                f"not enough disk space at {dest}: need {_human(need)} ({_human(peak)} download peak "
-                f"+ {_human(headroom)} headroom), free {_human(free)}")
+        _, free = _disk_space(self.dest)
+        _check_space(self.dest, free, self.disk_needed, headroom)
         return free
+
+
+def check_disk_for_plans(plans: list[Plan]) -> int:
+    """Check each filesystem before sequential downloads. Return the peak across all destinations."""
+    kept: dict[int, int] = {}
+    peak = 0
+    for pl in plans:
+        device, free = _disk_space(pl.dest)
+        size, extra = pl._disk_bytes()
+        # Earlier files remain on the drive, but their join space is available again.
+        kept[device] = kept.get(device, 0) + size
+        _check_space(pl.dest, free, kept[device] + extra, DISK_HEADROOM)
+        peak = max(peak, sum(kept.values()) + extra)
+    return peak
+
+
+def _disk_space(dest: Path) -> tuple[int, int]:
+    probe = Path(dest)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return probe.stat().st_dev, _disk_free(probe)
+
+
+def _check_space(dest: Path, free: int, peak: int, headroom: int) -> None:
+    need = peak + headroom
+    if free < need:
+        raise DiskError(
+            f"not enough disk space at {dest}: need {_human(need)} ({_human(peak)} download peak "
+            f"+ {_human(headroom)} headroom), free {_human(free)}")
 
 
 def _disk_free(path: Path) -> int:
