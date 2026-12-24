@@ -563,7 +563,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const int64_t n = tiered_copies
+    int64_t n = tiered_copies
         ? fit_tiered_slots(free_b + tail_room(), reclaim_room, free_floor_, want)
         : core::policy::reclaim_slots(free_b, reclaim_room, free_floor_, one_each_, want);
     if (n < 1) {
@@ -572,7 +572,14 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
               std::to_string(free_b >> 20) + " MiB free)";
         return false;
     }
-    if (!reopen_base(n, err)) return false;
+    // Something else on the card can take memory between the reading above and the open (a desktop, images): a few slots
+    // fewer keep the tier open, and planned_per_layer_ still names the size a later reclaim grows back to.
+    while (!reopen_base(n, err)) {
+        if (n <= 1) return false;
+        xolotl::log::warn(s_.area.c_str(), "%s; trying fewer", err.c_str());
+        n -= std::max<int64_t>(1, n / 8);
+    }
+    err.clear();
     open_fetch_scratch(/*after_reclaim=*/true);
     if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
     if (n < want)

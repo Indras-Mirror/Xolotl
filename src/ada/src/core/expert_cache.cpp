@@ -397,7 +397,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
     if (xolotl::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
-        if ((uint64_t) free_b < want) {
+        // a shared tail is on the card already (set_shared_tail): the arena maps it, it takes no free memory
+        const uint64_t tail = tail_handle_ != 0 && seg_req_ > 0 && want > (uint64_t) tail_bytes_ ? (uint64_t) tail_bytes_ : 0;
+        if ((uint64_t) free_b + tail < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
                           "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
