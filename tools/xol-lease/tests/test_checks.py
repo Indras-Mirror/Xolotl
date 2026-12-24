@@ -44,7 +44,7 @@ def part2():
     r=runs('error in the output, exit 0, no file: probably failed',sh('python3 -c "raise ValueError(\'no such lora\')"; true'),0,'PROBABLY FAILED'); ok('  the error line is quoted','error: ValueError: no such lora' in r[2],r)
     r=runs('error in the output but a file came out',sh('echo "ValueError: one of them"; echo x > pic.png'),0,'LOOK AT THESE ERRORS'); ok('  the new file is named','new file: '+J+'/pic.png' in r[2],r)
     r=runs('harmless words are left alone',sh('echo "0 errors, Error: 0.013"; echo "ErrorHandler ready"; echo "no exceptions raised"; echo "error rate 3%"'),0,'closed: done after'); ok('  no error line','error:' not in r[2],r)
-    r=runs('--expect written: named as written, once',('--expect','pic2.png','--','bash','-c','echo x > pic2.png'),0,'written: pic2.png')
+    r=runs('--expect written: named as written, once',('--expect','pic2.png','--','bash','-c','echo x > pic2.png'),0,'written: pic2.png'); ok('  and not as a new file too','new file' not in r[2],r)
     # ComfyUI's own word
     HIST['old']=broke('3','from before'); c=ThreadingHTTPServer(('127.0.0.1',int(CP)),C); threading.Thread(target=c.serve_forever,daemon=True).start()
     threading.Timer(4,lambda:HIST.update(new=broke('12','size mismatch for lora'))).start()

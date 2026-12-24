@@ -970,7 +970,7 @@ class Frame:
             self.rc = 77
         state = {0: 'done', 75: 'STALLED', 76: 'CONDITION BROKEN', 77: 'FAILED', 130: 'STOPPED', 124: 'TIME LIMIT'}.get(self.rc if (self.why or self.rc in (0, 77)) else -1, 'FAILED (exit %d)' % self.rc)
         broke = [x for x in BROKE.values() if x] + self.errors
-        new = [x for x in written(self.places(), self.t0 - 1) if x[1] not in have]
+        new = [x for x in written(self.places(), self.t0 - 1) if x[1] not in {os.path.abspath(f) for f in have}]
         made = have or o['done-when'] or [x for x in new if not re.search(r'\.(log|txt|out|err|tmp|pid|lock)$', x[1])]
         failed = bool(self.rc) or bool(broke and not made)
         if broke and state == 'done':
