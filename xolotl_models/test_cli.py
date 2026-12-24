@@ -521,7 +521,11 @@ class TestStatusStop(CliBase):
         self.assertFalse(pid_path.exists())
 
     def test_stop_refuses_non_server_process(self):
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "unrelated"])
+        # A script under an Xolotl checkout is not necessarily the model server.
+        worker = self.root / "Xolotl" / "worker.py"
+        worker.parent.mkdir()
+        worker.write_text("import time; time.sleep(30)", encoding="utf-8")
+        proc = subprocess.Popen([sys.executable, str(worker)])
         try:
             pid_path = cli._pid_file("lfm3")
             pid_path.parent.mkdir(parents=True, exist_ok=True)
