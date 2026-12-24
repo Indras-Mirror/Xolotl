@@ -587,7 +587,8 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   Only local `#` references work. Engines without native grammar use schema prompting followed by server validation,
   with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
   without it the answer is only checked to be one JSON object. Malformed output returns **502** with
-  `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.
+  `error.code: structured_output_failed`, an invalid schema **400**. On `/v1/chat/completions`, combining a JSON format with tools or
+  MCP returns **400**. To get a JSON answer after a tool call, use [the Responses API](#the-responses-api-and-codex-cli).
   Streaming buffers the answer and emits content only after validation. Math answers often hold LaTeX such as `\alpha`, which is
   not a valid JSON escape. Add `"repair_latex_escapes": true` to the `response_format` (or to `text.format` on `/v1/responses`) and,
   only after the strict parse failed, the server doubles the backslashes that are not valid escapes and checks the answer again.
@@ -990,13 +991,30 @@ endpoints are refused with an error that says so.
 | `tool_choice` | `"auto"` (default) lets the model decide. `"none"` hides the tools. `"required"` starts a call to one of the available tools. You can also name a tool. |
 | `reasoning.effort` | `none`/`minimal`, `low`, `medium`, `high`/`xhigh`; without it the config's `reasoning_effort`, else the model's default |
 | `max_output_tokens` | The output cap, thinking included. Running out ends the response `incomplete`. `0` and `-1` (or leaving it out) mean no cap, as for `max_tokens`; anything below `-1` is a 400 |
-| `text.format` | `json_schema` and `json_object` use the JSON formats above (checked, not constrained) |
+| `text.format` | `json_schema` and `json_object` work with or without tools. The server validates the final answer after generation. |
 | `client_metadata["x-codex-turn-metadata"]` thread-title request | Opt-in `"codex_thread_titles": true`: answered without the engine as `{"title": "<the user's line, cut to 36 characters>"}` so the conversation keeps the prompt cache |
 
 To pick a specific tool, set `tool_choice` to `{"type":"function","name":"lookup"}` or `{"type":"custom","name":"edit"}`.
 For a function in a namespace, include the namespace, as in `{"type":"function","namespace":"files","name":"lookup"}`.
 The server starts the call and the model supplies the arguments. The server falls back to `"auto"` if it does not recognize
 the choice, the named tool is unavailable, or you set `"required"` without any available tools.
+
+**JSON answers with tools.** This request to `POST /v1/responses` lets the model call `lookup` before answering in JSON.
+
+```json
+{
+  "model": "strata",
+  "input": [{"role": "user", "content": "Look up train 42 and return its status as JSON."}],
+  "tools": [{"type": "function", "name": "lookup",
+             "parameters": {"type": "object", "properties": {"train": {"type": "string"}}, "required": ["train"]}}],
+  "text": {"format": {"type": "json_object"}}
+}
+```
+
+If the response includes a `function_call`, run the function with the supplied arguments. Append the response's `output` items
+to the original `input`, then add a `function_call_output` with the matching `call_id` and the result in `output`. Send the
+request again with the same `tools` and `text.format`. The server skips JSON validation on turns that contain a tool call,
+including any accompanying text. It checks the answer when the model replies without calling a tool.
 
 The final event (`response.completed` or `response.incomplete`) and a non-streaming reply carry the same top-level `timings` object as
 `/v1/chat/completions`.
