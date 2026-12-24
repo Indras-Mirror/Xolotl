@@ -3,6 +3,7 @@
 // weights stay the release's; without a file nothing is launched.
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -30,5 +31,19 @@ struct Abl {
 /// u[r] -= s Q (Q^T (u[r] + u2[r])) for `rows` rows of n values (u2 may be null; Q [n][k], k <= 8): the ablation of a write
 /// of u + u2.
 void abl_project(float* u, const float* u2, int rows, int n, const float* q, int k, float s, void* stream);
+
+/// The same over BF16 rows: the projection is formed in FP32 and what is left is rounded once.
+void abl_project_bf16(uint16_t* u, int rows, int n, const float* q, int k, float s, void* stream);
+
+/// A process's one ablation, for a model whose layers may run on any card: abl_bank_set keeps the file's values, abl_bank_here copies them
+/// to the CURRENT card (nothing to do without a bank, or when they are there), and abl_bank is a layer's projection on the current card.
+bool abl_bank_set(const AblFile& file, std::string& err);
+bool abl_bank_here(std::string& err);
+/// Whether the layer's writes are projected: known before any card has the values, and the same for the whole run.
+bool abl_bank_covers(int64_t layer);
+Abl abl_bank(int64_t layer);
+
+/// u[r] += v for `rows` rows of n values: a steering vector on a write.
+void steer_add(float* u, int rows, int n, const float* v, void* stream);
 
 }  // namespace xolotl::kernels

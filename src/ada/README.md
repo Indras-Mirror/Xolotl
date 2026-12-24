@@ -7,7 +7,7 @@ card that helps by holding experts: any RTX 30 or RTX 40 card (`sm_80`, `sm_86`,
 | --- | --- |
 | **Mistral 5 Nano** (NemoChonk-Nano-95B-A7B) | our XQ-EXL3 mixes and the original MXFP4 experts, MTP drafting, vision, run-time ablation, up to 1M context |
 | **DeepSeek V4.1 Flash** | our [XQ-EXL3 1214 mix](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) (experts in EXL3, Q2_0, Q3_K and MXFP4 side by side), DSpark drafting, vision, run-time ablation, 512K context; upstream's packs |
-| **Qwen4-35B-A3B** | our [XQ-EXL3 packs](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3) (a bitrate per expert), Basalt's packs, DFlash 2 drafting, vision, one card. [Notes and speeds](docs/models/qwen4-35b-a3b.md) |
+| **Qwen4-35B-A3B** | our [XQ-EXL3 packs](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3-Uncensored) (a bitrate per expert), Basalt's packs, DFlash 2 drafting, vision, one card. [Notes and speeds](docs/models/qwen4-35b-a3b.md) |
 
 RTX 30 as the main card, the Flash-422B model and Mistral's own safetensors: [`src/mistral5_hf`](../mistral5_hf/README.md).
 
@@ -184,7 +184,8 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
   is the CPU's time against the link's (default 1.0, more did not help).
 - The `time=` part of a reply's closing line in the server log says what the reply waited for: the main card, the CPU, the second card, the drive.
 - `XOLOTL_DRAFTER=FILE` (DeepSeek): another DSpark drafter than the pack's, also one that holds only some of its experts or has them at 2 bits.
-- `--ablate FILE[:SCALE]`: an ablation sidecar (ABLQ, ABL2 or ABL3), applied while the engine runs.
+- `--ablate FILE`: an ablation sidecar (ABLQ, ABL2 or ABL3), applied while the engine runs. Nano and DeepSeek also take `FILE:SCALE`.
+- `XOLOTL_STEER=FILE[:SCALE]` (DeepSeek): [Xolotl Focus](docs/models/deepseek41.md#xolotl-focus-shorter-thinking), shorter thinking.
 - `--spec N`: rows a decode window may hold with the MTP drafter (default 4, 1 for no drafts).
 - APIs: OpenAI chat completions and responses, Anthropic messages. More: [Nano](docs/models/mistral5.md), [DeepSeek](docs/models/deepseek41.md), [Qwen4](docs/models/qwen4-35b-a3b.md),
   [all options](docs/configuration/index.md).

@@ -12,6 +12,7 @@
 #include "xolotl/models/qwen4exp/geometry.hpp"
 #include "xolotl/models/qwen4exp/kernels/native_moe.hpp"
 #include "xolotl/kernels/elementwise.hpp"
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/models/qwen4exp/kernels/cvec.hpp"
 #include "xolotl/models/qwen4exp/kernels/gr.hpp"
 #include "xolotl/models/qwen4exp/kernels/hc_fp8_mix.hpp"
@@ -255,7 +256,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
-    } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
+    } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cvec().covers(l) && !abl_bank_covers(l) && dec_hc && K <= 16) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token
         comb_def = true;
@@ -285,10 +286,19 @@ void Verifier::WindowRecorder::flush_comb() {
     xolotl::kernels::native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, g.n_embd, K, T, cs);
 }
 
+// --ablate: the directions out of a half's output (0: the mixer's, 1: the feed-forward's), before the write into the streams
+void Verifier::WindowRecorder::project(int64_t l, int half) {
+    const xolotl::kernels::Abl a = xolotl::kernels::abl_bank(l);
+    if (a.q == nullptr) return;
+    xolotl::kernels::PdlScope plain(false);
+    xolotl::kernels::abl_project(v_.bo_, nullptr, (int) T, (int) g.n_embd, a.q, a.k, half == 0 ? a.s0 : a.s1, cs);
+}
+
 // the layer's output is written (the last layer's, when the head does not fuse it) and a control vector applied
 bool Verifier::WindowRecorder::layer_tail(int64_t l) {
     using namespace xolotl::kernels;
     const int n = T;
+    project(l, 1);
     if (l == g.n_layers - 1) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);

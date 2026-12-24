@@ -426,7 +426,7 @@ public:
 
     // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
     int skip_layer() const {
-        if (!m_.tiers().prompt_skip || record_) return -1;
+        if (!m_.tiers().prompt_skip || record_ || means_) return -1;
         int yl = -1;
         for (int il = 0; il < g_.n_layers && yl < 0; ++il)
             if (g_.compress_ratio[(size_t) il] == 1) yl = il;
@@ -851,6 +851,7 @@ private:
 
         PromptRecord* const rec = pictures ? nullptr : record_.get();
         if (rec) rec->begin(tokens, T, pos0);
+        StateMeans* const means = !pictures && means_ && means_->begin(tokens, T) ? means_ : nullptr;
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = 0; il < n_run; ++il) {
@@ -900,6 +901,10 @@ private:
             if (const int slot = rec ? PromptRecord::slot(il) : -1; slot >= 0) {   // cur is free until the mixes write it
                 dspark_hc_mean(cd.x, T, (int) n, cd.cur, (int) n, st);
                 rec->rows(slot, cd.cur, st);
+            }
+            if (means) {
+                dspark_hc_mean(cd.x, T, (int) n, cd.cur, (int) n, st);
+                means->rows(il, cd.cur, st);
             }
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
@@ -976,6 +981,7 @@ private:
             rec->rows(3, cd.normed, st);
             rec->end();
         }
+        if (means) means->end();
         for (int c = 0; c < nc_; ++c) {
             core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[c], pos0);
             DS_CUDA(cudaStreamSynchronize(st_[c]));
@@ -1050,6 +1056,7 @@ private:
     DsModel& m_;
     const Geometry& g_;
     std::unique_ptr<PromptRecord> record_ = PromptRecord::from_env(g_.n_embd, g_.n_layers, g_.n_used);   ///< null: nothing recorded
+    StateMeans* const means_ = StateMeans::from_env(g_.n_embd, g_.n_layers);
     int cap_;
     int nc_ = 1;      // the cards the run divides its layers over
     int xcut_ = 0;    // the first layer card 1 runs

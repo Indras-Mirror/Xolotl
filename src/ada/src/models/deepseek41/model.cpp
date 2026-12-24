@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 
 #include <numeric>
 
@@ -216,6 +217,48 @@ bool DsModel::load_ablation(const std::string& file, std::string& err) {
         abl_[(size_t) l] = {(const float*) q, L.k, L.s0, L.s1};
     }
     xolotl::log::info("xolotl deepseek41", "ablation: %s", af.summary.c_str());
+    return true;
+}
+
+// FILE[:SCALE]: "STR1", int32 n_embd, int32 n_layers, then per layer int32 on and, when on, n_embd floats.
+bool DsModel::load_steering(const std::string& spec, std::string& err) {
+    const Geometry& g = pack_.geo;
+    std::string path = spec;
+    float scale = 1.0f;
+    if (const size_t c = spec.rfind(':'); c != std::string::npos && c + 1 < spec.size()) {
+        char* end = nullptr;
+        const float v = std::strtof(spec.c_str() + c + 1, &end);
+        if (end && *end == '\0') scale = v, path = spec.substr(0, c);
+    }
+    std::ifstream f(path, std::ios::binary);
+    char magic[4] = {};
+    int32_t n = 0, nl = 0;
+    const auto rd = [&](void* p, size_t b) { return (bool) f.read((char*) p, (std::streamsize) b); };
+    if (!f || !rd(magic, 4) || std::memcmp(magic, "STR1", 4) != 0 || !rd(&n, 4) || !rd(&nl, 4) || n != (int32_t) g.n_embd || nl != (int32_t) g.n_layers) {
+        err = path + ": not a steering file for this model";
+        return false;
+    }
+    steer_.assign((size_t) nl, nullptr);
+    std::vector<float> v((size_t) n);
+    int count = 0;
+    for (int l = 0; l < nl; ++l) {
+        int32_t on = 0;
+        if (!rd(&on, 4) || (on && !rd(v.data(), v.size() * 4))) {
+            err = path + ": ends inside layer " + std::to_string(l);
+            return false;
+        }
+        if (!on || scale == 0.0f) continue;
+        for (float& x : v) x *= scale;
+        core::OnDevice here(card_device(card_of(l)));
+        void* p = nullptr;
+        if (cudaMalloc(&p, v.size() * 4) != cudaSuccess || cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "out of device memory for the steering vectors";
+            return false;
+        }
+        steer_[(size_t) l] = (const float*) p;
+        ++count;
+    }
+    xolotl::log::info("xolotl deepseek41", "steering: %s x%g on %d of %d layers' attention output", path.c_str(), scale, count, nl);
     return true;
 }
 
@@ -828,6 +871,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     if (!req.ablate_file.empty() && !load_ablation(req.ablate_file, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (const char* s = std::getenv("XOLOTL_STEER"); s && *s && !load_steering(s, err)) return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // before anything is sized from the free memory
     bool stq = !pack_.experts.empty();

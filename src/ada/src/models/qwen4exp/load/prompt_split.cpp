@@ -7,6 +7,7 @@
 #include "xolotl/core/cuda_cc.hpp"
 #include "xolotl/core/model_file.hpp"
 #include "xolotl/kernels/bf16_bits.hpp"
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/models/qwen4exp/kernels/cvec.hpp"
 
 namespace xolotl::models::qwen4exp::generate {
@@ -50,7 +51,7 @@ int split_plan(Context& context) {
             }
             const xolotl::core::OnDevice on(st->dev);
             st->link_gbps = link_gbps(o.reproducible);
-            if (!xolotl::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card
+            if (!xolotl::kernels::cvec_replicate(err) || !xolotl::kernels::abl_bank_here(err)) {   // this stage applies the vector on its card
                 xolotl::log::warn("xolotl generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
                 err.clear();
                 off = "the control vector's tables on a tier card";

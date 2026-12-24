@@ -164,7 +164,7 @@ int sessions(Context& context) {
             return 1;
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
-        if (!xolotl::kernels::cvec_replicate(err)) {
+        if (!xolotl::kernels::cvec_replicate(err) || !xolotl::kernels::abl_bank_here(err)) {
             xolotl::log::error("xolotl generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
             return 1;
         }

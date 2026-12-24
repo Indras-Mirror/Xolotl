@@ -80,6 +80,7 @@
 #include "xolotl/program/ppl_gate.hpp"
 #include "xolotl/spec/draft_policy.hpp"
 #include "xolotl/spec/suffix_drafter.hpp"
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/models/qwen4exp/kernels/cvec.hpp"
 #include "xolotl/models/qwen4exp/kernels/hc_fused.hpp"
 #include "xolotl/core/progress.hpp"

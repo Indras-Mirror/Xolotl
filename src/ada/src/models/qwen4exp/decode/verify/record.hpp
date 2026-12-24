@@ -28,6 +28,7 @@ struct Verifier::WindowRecorder {
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
     bool post(int64_t l);
     bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
+    void project(int64_t l, int half);               // --ablate, on a half's output
     bool layer_tail(int64_t l);                       // after the layer's output: the last layer's write, a control vector
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }

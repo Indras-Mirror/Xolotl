@@ -80,6 +80,20 @@
      }
     },
     {
+     "id": "focus",
+     "label": "Xolotl Focus",
+     "default": false,
+     "about": "Shorter thinking (120 KB): about half the tokens on agent tasks at the same score; for hard maths leave it off. It changes the answers",
+     "files": [
+      "focus/ds41-1214-focus-strong.str"
+     ],
+     "adds": {
+      "env": {
+       "XOLOTL_STEER": "{dir}/focus/ds41-1214-focus-strong.str"
+      }
+     }
+    },
+    {
      "id": "route-prior",
      "label": "fast routing",
      "default": true,

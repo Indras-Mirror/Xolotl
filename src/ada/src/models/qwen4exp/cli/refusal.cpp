@@ -6,17 +6,35 @@
 
 #include "xolotl/artifact/gguf_reader.hpp"
 #include "xolotl/models/qwen4exp/decode/layout.hpp"
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/models/qwen4exp/kernels/cvec.hpp"
 #include "xolotl/log.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <vector>
 
 namespace xolotl::models::qwen4exp::cli {
 
+// Xolotl's own sidecars (ABLQ, ABL2, ABL3) are recognised by their first bytes.
+static bool is_abl(const std::string& path) {
+    char m[4] = {};
+    return std::ifstream(path, std::ios::binary).read(m, 4) && std::memcmp(m, "ABL", 3) == 0;
+}
+
 bool load_refusal(const std::string& path, const xolotl::core::ModelGeometry& g, std::string& summary, std::string& err) {
+    if (is_abl(path)) {   // up to 8 directions a layer, out of each half's output before it is written
+        xolotl::kernels::AblFile f;
+        if (!xolotl::kernels::read_abl(path, (int) g.n_layers, (int) g.n_embd, f, err) || !xolotl::kernels::abl_bank_set(f, err)) return false;
+        int on = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) on += xolotl::kernels::abl_bank_covers(l);
+        summary = std::to_string(on) + ":0-" + std::to_string(g.n_layers - 1) + ":writes";
+        xolotl::log::info("xolotl generate", "ablation: %s", f.summary.c_str());
+        return true;
+    }
     const int64_t L = g.n_layers, N = g.n_embd;
     std::vector<float> dir((size_t) (L * N), 0.0f);
     std::vector<bool> have((size_t) L, false);

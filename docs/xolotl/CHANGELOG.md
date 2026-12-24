@@ -2,11 +2,19 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 25 Dec 2026: Xolotl Focus, shorter thinking for DeepSeek 1214
+
+- [Xolotl Focus](../../src/ada/docs/models/deepseek41.md#xolotl-focus-shorter-thinking) is a 120 KB file that Xolotl-Ada applies while the model runs (`XOLOTL_STEER=FILE[:SCALE]`, off by default, changes the answers). Six agent
+  tasks, mean of three runs: 37.0K tokens and 554 s with the strong file, 84.9K and 1,251 s without, at the same score. On hard maths (AIME 2025, 30 problems) it missed two where the API missed none.
+- `src/ada/tools/focus/` makes such a file from finished answers, with the engine started with `XOLOTL_STATE_MEANS=FILE:OPEN,CLOSE`. The direction is [Concept's](../WSP.md).
+- Xolotl-Ada, Qwen4-35B-A3B: `--ablate` also reads our ABLQ, ABL2 and ABL3 sidecars, applied to what each mixer and each expert layer writes. With our public `Qwen4-35B-A3B-uncensor.abl2` it refused 0 of 100 harmful prompts, without it 95.
+- `xol-lease --expect` counts only regular files, and a dangling link beside a finished file no longer breaks the report ([#239](https://github.com/Indras-Mirror/Xolotl/pull/239), Pybsama).
+
 ## 25 Dec 2026: Qwen4-35B-A3B on Xolotl-Ada, with a bitrate per expert
 
 - Xolotl-Ada runs `qwen4exp` packs on one RTX 40 card: Basalt-Ada's Qwen4 code of 24 December, part of the default build. Basalt's own packs open as they are.
 - EXL3 experts of one layer may have different bitrates (1.5 to 6 bits, gate and up one, down its own). `tools/convert/qwen4_exl3.py` makes such a pack from a `qwen4exp` pack and an EXL3 sidecar.
-- [Two packs](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3), RTX 4090: 341 / 769 / 285 tok/s (conversation / structured output / prose) with 15.4 GiB of experts, 319 / 697 / 280 with 19.0 GiB. KL to Q8_0 0.134 and 0.130 where Basalt's NVFP4 file has
+- [Two packs](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3-Uncensored), RTX 4090: 341 / 769 / 285 tok/s (conversation / structured output / prose) with 15.4 GiB of experts, 319 / 697 / 280 with 19.0 GiB. KL to Q8_0 0.134 and 0.130 where Basalt's NVFP4 file has
   0.151: [numbers](../../src/ada/docs/models/qwen4-35b-a3b.md).
 - `exl3_gateless_parity` and `exl3_mixed_parity` build without `-DBUILD_TESTING=ON`, which does not configure in this tree because most of upstream's tests are not in it.
 

@@ -47,4 +47,26 @@ private:
     std::vector<int16_t> experts_;
 };
 
+/// XOLOTL_STATE_MEANS=FILE:OPEN,CLOSE[,TAIL]: what steers a model towards the end of its thinking. Over every prompt read, the sums of the
+/// state that enters each layer (the mean of the four streams), of the thinking tokens between the token ids OPEN and CLOSE, in two
+/// classes: the last TAIL (48) before CLOSE and the rest. A prompt without both ids, or read in two chunks, is left out. FILE after every
+/// prompt: "STM1", int32 n_embd, n_layers, float64 tokens of the rest, of the tail, then float64 [2][n_layers][n_embd] sums, [2][n_layers] norms.
+class StateMeans {
+public:
+    /// The run's one collector (null: off): a prompt path is made anew for a request, the sums go on over all of them.
+    static StateMeans* from_env(int n_embd, int n_layers);
+    /// Whether this prompt counts.
+    bool begin(const int32_t* tokens, int T);
+    void rows(int layer, const float* rows, void* stream);
+    void end();
+
+private:
+    std::string file_;
+    int32_t n_embd_ = 0, n_layers_ = 0, open_ = -1, close_ = -1;
+    int tail_ = 48, T_ = 0, a_ = 0, b_ = 0;   ///< the prompt's thinking tokens [a, b)
+    double tokens_[2] = {};
+    std::vector<double> sums_, norms_;
+    std::vector<float> f32_;
+};
+
 }  // namespace xolotl::models::deepseek41

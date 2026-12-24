@@ -238,6 +238,39 @@ context, as with one slot. A slot's prompt reads in 4,096-token chunks of the ca
 them ([continuous batching](../architecture/continuous.md#experts-in-ram)). With experts in RAM a batch's rows reach other experts
 than one slot's window, so a request's tokens are not the same alone and batched.
 
+## Xolotl Focus: shorter thinking
+
+Our 1214 pack thinks longer than DeepSeek's API does: 1.32 to 1.43 times the tokens on the same 40 maths problems, over four runs. Routing shortcuts, the ablation sidecar and the effort level were each
+switched off and are not the cause, which leaves the quantisation. Focus is a small file that shortens the thinking again while the model runs. Nothing is trained and no weight changes.
+
+```sh
+XOLOTL_STEER=focus/ds41-1214-focus-strong.str xolotl-ada serve MODEL.xolotl ...
+```
+
+`XOLOTL_STEER=FILE[:SCALE]` (off by default) adds one vector to the attention output of six layers, 20 to 30, every second one. The vector is the model's mean state over the last 48 thinking tokens before it stops
+thinking, minus its mean state over the rest of the thinking, times a strength. **It changes the answers.** Both files (120 KB) are in
+[the model's repo](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored/tree/main/focus). They are made for 1214 and refused by a model of another shape.
+
+RTX 4090 + RTX 3060, `--route-prior 0.7`, ablation on. Gauntlet v3-small is six agent tasks at temperature 1, the mean of three runs; AIME 2025 is greedy at effort high.
+
+| | Off | Medium (0.28) | Strong (0.45) | DeepSeek's API |
+| --- | ---: | ---: | ---: | ---: |
+| 40 maths problems, tokens against the API | 1.37 | 1.11 | 0.98 | 1 |
+| 40 maths problems, right | 39.5 (mean of 4 runs) | 40 | 39 | 40 |
+| Gauntlet v3-small, score | 4.83 | 4.73 | 4.83 | 4.50 (one run) |
+| Gauntlet v3-small, tokens | 84.9K | 50.1K | 37.0K | 62.5K |
+| Gauntlet v3-small, time | 1,251 s | 729 s | 554 s | |
+| AIME 2025, problems 1 to 15, right | 15 | 14 | 13 | 15 |
+| the same, tokens a problem | 3,032 | 2,606 | 5,114 | 2,952 |
+| AIME 2025, problems 16 to 30, right | not run yet | 15 | 15 | 15 |
+| the same, tokens a problem | not run yet | 7,578 | 6,086 | 7,144 |
+
+Agent work lost nothing at either strength. On hard maths the two files got one and two problems of 30 less, which is too few to tell from chance, and one problem ran to 49,888 tokens with Strong. Pictures and tool calls work with it (one check each).
+
+To make a file for another checkpoint: `tools/focus/capture.py` reads finished answers through an engine started with `XOLOTL_STATE_MEANS=FILE:OPEN,CLOSE` (the token ids of `<think>` and `</think>`: 128821 and
+128822), and `tools/focus/fit.py` writes the file. 200 answers from DeepSeek's API (455,287 thinking tokens) took a few minutes. The direction, the last thinking tokens minus the rest, is Concept's method
+([weight-space programming](../../../../docs/WSP.md)), used here on the running model's states where Concept writes it into the weights.
+
 ## Lossy flags
 
 Off by default. `--route-prior` and `--route-tail-skip` change output, and each is named in one start warning. What they do on

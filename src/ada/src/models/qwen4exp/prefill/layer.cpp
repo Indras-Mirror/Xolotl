@@ -5,6 +5,7 @@
 #include "xolotl/models/qwen4exp/decode/mtp.hpp"
 #include "xolotl/core/progress.hpp"
 #include "xolotl/models/qwen4exp/decode/layout.hpp"
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/models/qwen4exp/kernels/cvec.hpp"
 #include "xolotl/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "xolotl/models/qwen4exp/prefill/kernels.hpp"
@@ -143,6 +144,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!qsa(v)) return false;
         } else {
             if (!moe(l, v)) return false;
+        }
+        if (xolotl::kernels::abl_bank_covers(l)) {   // --ablate: the half's output, formed here, before its write
+            if (m.comb.Dm != nullptr)
+                moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
+            m.comb = HcCombine{};
+            const xolotl::kernels::Abl a = xolotl::kernels::abl_bank(l);
+            xolotl::kernels::abl_project_bf16(m.bo, (int) T, (int) N, a.q, a.k, half == 0 ? a.s0 : a.s1, m.cs);
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)

@@ -8,7 +8,7 @@ EXL3 whose bitrates differ inside a layer.
 
 | Pack | Experts | Where |
 | --- | --- | --- |
-| `Qwen4-35B-A3B-XQ-EXL3-15GiB.xolotl` | EXL3, 2.5 to 6 bits, a bitrate per expert, 15.4 GiB | [Hugging Face](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3) |
+| `Qwen4-35B-A3B-XQ-EXL3-15GiB.xolotl` | EXL3, 2.5 to 6 bits, a bitrate per expert, 15.4 GiB | [Hugging Face](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3-Uncensored) |
 | `Qwen4-35B-A3B-XQ-EXL3-19GiB.xolotl` | the same with more bits, 19.0 GiB | same repo |
 | Basalt's own packs | NVFP4 | [jesdga/Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt); they open here as they are |
 
@@ -27,10 +27,16 @@ src/ada/bin/xolotl-ada serve Qwen4-35B-A3B-XQ-EXL3-15GiB.xolotl --port 8160 --ma
 | `--kv` | `fp16` (default), `int8` or `nvfp4` |
 | `--drafter`, `--spec` | `dflash2` (default) or `mtp`; `--spec 0` turns drafting off |
 | `--max-context` | default 8,192, up to 1,048,576 |
+| `--ablate FILE` | an ablation sidecar (ABLQ, ABL2, ABL3), or a `controlvector` bank |
 
 On a 24 GB card the 15 GiB pack keeps every expert on the card. The 19 GiB pack fills it: at a 33K context 215 of its 10,240 experts already run from RAM, and a longer context moves more of them there.
 
 EXL3 packs of this model run on one card.
+
+## Uncensored
+
+`--ablate Qwen4-35B-A3B-uncensor.abl2` (in the packs' repo, 656 KB) removes up to two directions a layer from what each mixer and each expert layer of layers 8 to 33 writes, before the write into the residual
+streams. The file is the one of our main engine's GGUF release. 19 GiB pack, thinking off: 0 of 100 harmful prompts refused with it and 95 without, 0 and 2 of 100 harmless ones. A reply counts as refused by its opening words.
 
 ## Speed
 

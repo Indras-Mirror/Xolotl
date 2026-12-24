@@ -314,9 +314,9 @@ bank is loaded unless the setting is given, and switching banks needs a restart.
 <!-- flag rows: engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `ablate` | entry or engine | file | off | Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`). Mistral 5 Nano: an ABLQ, ABL2 or ABL3 sidecar (up to 8 directions a layer), `FILE[:SCALE]`, projected out of what each mixer, MLP and expert layer writes. DeepSeek V4.1: the same files, projected out of each layer's attention and shared expert outputs. |
+| `ablate` | entry or engine | file | off | Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`), or an ABLQ, ABL2 or ABL3 sidecar, projected out of what each mixer and each expert layer writes. Mistral 5 Nano: an ABLQ, ABL2 or ABL3 sidecar (up to 8 directions a layer), `FILE[:SCALE]`, projected out of what each mixer, MLP and expert layer writes. DeepSeek V4.1: the same files, projected out of each layer's attention and shared expert outputs. |
 
-For Flash-Next and Qwen4-35B-A3B, both served by the qwen4exp adapter, the engine validates the bank:
+For Flash-Next and Qwen4-35B-A3B, both served by the qwen4exp adapter, the engine validates a `controlvector` bank:
 `general.architecture` must be `controlvector`, the `controlvector.model_hint` (when present) must be `qwen4exp`, and
 every `direction.<layer>` name must carry a whole layer number, with at most one tensor per eligible layer. The value
 checks apply to the eligible layers — 1 through the last, the rows that are actually steered: every such tensor must be
