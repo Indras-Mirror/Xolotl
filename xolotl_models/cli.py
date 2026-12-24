@@ -314,11 +314,10 @@ def _download(model: dict, variant: dict, extras: list[dict], dest: Path, out, d
     plans, err = _plan_downloads(model, variant, extras, dest)
     if err is not None:
         return None, err
-    for pl in plans:
-        try:
-            pl.check_disk()
-        except fetch.DiskError as e:
-            return None, str(e)
+    try:
+        fetch.check_disk_for_plans(plans)
+    except fetch.DiskError as e:
+        return None, str(e)
     if dry_run:
         for pl in plans:
             print(f"  {pl.repo}: {len(pl.downloads)} file(s), {_human(pl.total_bytes)} into {pl.dest}", file=out)
@@ -558,6 +557,7 @@ def cmd_setup(args, p: _Prompt) -> int:
     binary_name = info["primary_binary"]
 
     plans = None
+    disk_peak = None
     if args.no_download:
         download_str = "skipped (--no-download)"
     else:
@@ -576,12 +576,11 @@ def cmd_setup(args, p: _Prompt) -> int:
             return 1
         total_bytes = sum(pl.total_bytes for pl in plans)
         download_str = f"~{total_bytes / 1e9:.2f} GB ({len(plans)} repo(s))"
-        for pl in plans:
-            try:
-                pl.check_disk()
-            except fetch.DiskError as e:
-                p.say(f"error: {e}")
-                return 1
+        try:
+            disk_peak = fetch.check_disk_for_plans(plans)
+        except fetch.DiskError as e:
+            p.say(f"error: {e}")
+            return 1
 
     located = engines.locate(eid, [args.src_dir] if args.src_dir else None, os_name=_osn())
     if located is not None:
@@ -606,8 +605,8 @@ def cmd_setup(args, p: _Prompt) -> int:
         engine_str = f"{eid} ({binary_name}) - will build with CMake + CUDA ({tc.get('cmake', {}).get('version') or 'cmake'}, nvcc {tc.get('nvcc', {}).get('version') or '?'})"
 
     peak_str = "?"
-    if plans is not None:
-        peak_str = f"~{sum(pl.disk_needed for pl in plans) / 1e9:.2f} GB"
+    if disk_peak is not None:
+        peak_str = f"~{disk_peak / 1e9:.2f} GB"
     elif needs.get("disk_gb"):
         peak_str = f"~{needs.get('disk_gb'):g} GB (catalog estimate)"
 

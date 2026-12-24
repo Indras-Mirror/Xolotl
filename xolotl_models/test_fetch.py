@@ -486,6 +486,28 @@ class TestFetch(FetchTestBase):
             self.assertEqual(pl.disk_needed, 250)
         self.assertEqual(model.stat().st_size, 150)
 
+    def test_disk_for_sequential_plans(self):
+        self.fake.add("m.gguf.part-01-of-02", b"a" * 100)
+        self.fake.add("m.gguf.part-02-of-02", b"b" * 50)
+        self.fake.add("extra.bin", b"e" * 80)
+        model = fetch.plan(self.fake.repo, ["m.gguf"], self.dest)
+        extra = fetch.plan(self.fake.repo, ["extra.bin"], self.dest / "extras")
+
+        # The join peaks at 250 and leaves 150 behind. Both fit only if the join runs first.
+        free = fetch.DISK_HEADROOM + 250
+        with patch.object(fetch, "_disk_free", return_value=free):
+            self.assertEqual(fetch.check_disk_for_plans([model, extra]), 250)
+            with self.assertRaises(fetch.DiskError):
+                fetch.check_disk_for_plans([extra, model])
+
+        # A separately mounted extras folder has its own budget.
+        with patch.object(fetch, "_disk_space", side_effect=[(1, fetch.DISK_HEADROOM + 80), (2, free)]):
+            self.assertEqual(fetch.check_disk_for_plans([extra, model]), 330)
+
+        fetch.fetch(model)
+        with patch.object(fetch, "_disk_free", return_value=fetch.DISK_HEADROOM + 80):
+            self.assertEqual(fetch.check_disk_for_plans([model, extra]), 80)
+
     def test_dry_run_disk_check_failure(self):
         self.fake.add("big.bin", b"x" * 10_000)
         pl = fetch.plan(self.fake.repo, ["big.bin"], self.dest)

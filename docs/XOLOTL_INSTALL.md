@@ -226,7 +226,8 @@ Remove the `PATH` line/entry the installer added if you no longer want the folde
   compiler (g++/clang++ or Visual Studio 2022 Build Tools on Windows).
 - **Not enough disk** - the download total includes every requested file. The disk check skips files that still match
   the installer's verification record, including completed joins. It budgets all parts of an unfinished join, space
-  to append its largest part and 2 GiB of headroom. Use `--models-dir` to choose a drive with more space.
+  to append its largest part and 2 GiB of headroom. `setup` and `get` count the model and extras together on each
+  drive, even when they come from different repos. Use `--models-dir` to choose a drive with more space.
 - **`xol-<id>` not found** - the launcher folder is `~/.local/bin`; add it to `PATH` with
   `export PATH="$HOME/.local/bin:$PATH"` (the installer prints the line if it is missing). On Windows open a new
   terminal so the user `PATH` change is picked up.

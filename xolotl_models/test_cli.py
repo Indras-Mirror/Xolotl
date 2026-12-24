@@ -158,6 +158,20 @@ class TestHelp(CliBase):
 
 
 class TestSetup(CliBase):
+    def test_disk_check_combines_repos_before_downloading(self):
+        # FakeFetch gives each file 1 KiB. Each repo fits alone, but both write to the same drive.
+        groups = {("org/model", ""): ["model.bin"], ("org/draft", "draft"): ["draft.bin"]}
+        with mock.patch.object(cli, "_wanted_groups", return_value=groups), \
+                mock.patch.object(fetch, "_disk_free", return_value=fetch.DISK_HEADROOM + 1024):
+            for argv in (["setup", "--model", "lfm3", "--yes", "--skip-build"],
+                         ["get", "lfm3", "--dry-run"], ["get", "lfm3"]):
+                with self.subTest(argv=argv):
+                    rc, out = self.run_cli(argv)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("not enough disk space", out)
+                    self.assertEqual(self.fake_fetch.fetched, [])
+                    self.assertEqual(self.state(), {})
+
     def test_non_interactive_defaults(self):
         rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--models-dir", str(self.root / "models"),
                                 "--skip-build", "--no-download"])
