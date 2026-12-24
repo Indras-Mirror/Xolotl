@@ -637,6 +637,19 @@ class OverHttp(Server):
         c.close()
         self.assertEqual((r.status, err["type"], err["param"]), (400, "invalid_request_error", None))
 
+    def test_additional_tool_errors_point_to_the_input_item(self):
+        bad = {"type": "function", "name": "lookup", "parameters": []}
+        ns = {"type": "namespace", "name": "files", "tools": [bad]}
+        for tool, param in ((bad, "input[2].tools[1].parameters"),
+                            (ns, "input[2].tools[1].tools[0].parameters")):
+            with self.subTest(param=param):
+                items = [{"role": "user", "content": "hi"},
+                         {"type": "additional_tools", "tools": [{"type": "function", "name": "first"}]},
+                         {"type": "additional_tools", "tools": [{"type": "custom", "name": "edit"}, tool]}]
+                code, r = self.post({"model": "m", "input": items, "tools": TOOLS})
+                self.assertEqual(code, 400)
+                self.assertEqual(r["error"]["param"], param)
+
     def test_too_long_for_the_context(self):
         code, r = self.post({"model": "m", "input": "x" * 20000})
         self.assertEqual(code, 400)
