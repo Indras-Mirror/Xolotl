@@ -244,12 +244,13 @@ def request_tools(req: dict):
         given = []
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
-    # #782 (Codex v0.160): `additional_tools` input items carry more tool definitions (a `tools` array, as the request
-    # has); they join the request's own, and an item without a usable array adds nothing
-    extra = [t for item in (req.get("input") if isinstance(req.get("input"), list) else [])
-             if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
-             for t in item["tools"]]
-    given = list(given) + extra
+    # Keep each tool's request path when merging additional_tools items (#782).
+    entries = [(tool, f"tools[{i}]") for i, tool in enumerate(given)]
+    items = req.get("input")
+    if isinstance(items, list):
+        for i, item in enumerate(items):
+            if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list):
+                entries.extend((tool, f"input[{i}].tools[{j}]") for j, tool in enumerate(item["tools"]))
 
     def add(tool, param, namespace=None, ns_description=""):
         kind = tool.get("type")
@@ -277,8 +278,7 @@ def request_tools(req: dict):
         tools.append({"name": flat, "description": description, "parameters": params})
         names[flat] = (namespace, name, kind)
 
-    for i, tool in enumerate(given):
-        param = f"tools[{i}]"
+    for tool, param in entries:
         if not isinstance(tool, dict):
             raise ResponsesError("expected a tool object", param)
         kind = tool.get("type")
