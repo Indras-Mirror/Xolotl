@@ -45,6 +45,9 @@ def part2():
     r=runs('error in the output but a file came out',sh('echo "ValueError: one of them"; echo x > pic.png'),0,'LOOK AT THESE ERRORS'); ok('  the new file is named','new file: '+J+'/pic.png' in r[2],r)
     r=runs('harmless words are left alone',sh('echo "0 errors, Error: 0.013"; echo "ErrorHandler ready"; echo "no exceptions raised"; echo "error rate 3%"'),0,'closed: done after'); ok('  no error line','error:' not in r[2],r)
     r=runs('--expect written: named as written, once',('--expect','pic2.png','--','bash','-c','echo x > pic2.png'),0,'written: pic2.png'); ok('  and not as a new file too','new file' not in r[2],r)
+    runs('a directory is not an expected file',sh('mkdir folder.png','--expect','folder.png'),77,'MISSING: folder.png')
+    runs('a dangling link is missing',sh('ln -s absent broken.png','--expect','broken.png'),77,'MISSING: broken.png')
+    runs('a glob can still find a file beside a dangling link',sh('ln -s absent job-1.png; echo x > job-2.png','--expect','job-*.png'),0,'written: job-2.png')
     # ComfyUI's own word
     HIST['old']=broke('3','from before'); c=ThreadingHTTPServer(('127.0.0.1',int(CP)),C); threading.Thread(target=c.serve_forever,daemon=True).start()
     threading.Timer(4,lambda:HIST.update(new=broke('12','size mismatch for lora'))).start()
