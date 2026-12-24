@@ -9,6 +9,7 @@
 #include "xolotl/models/qwen4exp/decode/dmtp.hpp"
 #include "xolotl/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
+#include "../load/dense_patch.hpp"
 #include "../load/engine_local.hpp"
 #include "xolotl/program/expert_spill.hpp"
 #include "xolotl/program/grammar/guard.hpp"
@@ -76,6 +77,7 @@ struct Context {
     std::vector<int32_t>& mrope_host;
     std::string& cvec_summary;
     std::string& ablate_summary;
+    const DensePatch& dense_patch;   ///< the fine-tunes mixed into the projections
     xolotl::core::SessionState& ss;
     cudaStream_t& main_stream;
     void* const& main_cs;

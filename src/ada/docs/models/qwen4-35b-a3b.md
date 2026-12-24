@@ -38,6 +38,19 @@ EXL3 packs of this model run on one card.
 `--ablate Qwen4-35B-A3B-uncensor.abl2` (in the packs' repo, 656 KB) removes up to two directions a layer from what each mixer and each expert layer of layers 8 to 33 writes, before the write into the residual
 streams. The file is the one of our main engine's GGUF release. 19 GiB pack, thinking off: 0 of 100 harmful prompts refused with it and 95 without, 0 and 2 of 100 harmless ones. A reply counts as refused by its opening words.
 
+## Fine-tunes, mixed in while loading
+
+The engine can mix fine-tunes of the dense projections (attention, hybrid mixer, shared expert) into the pack's int8 rows while it loads. The model file is not changed, no VRAM is added and
+nothing is computed per token. Two files, each optional, named by the environment:
+
+| Variable | File |
+| --- | --- |
+| `XOLOTL_TENSOR_OVERRIDE` | a GGUF of whole projections in Q8_0 that stand in for the pack's |
+| `XOLOTL_LORA_STACK` | an `LST1` file of low-rank deltas, `y += B (A x)`: "LST1", int32 n, then per entry int32 layer, target, in, out, rank, float32 A[rank][in], float32 B[out][rank]. Targets 0 to 9: `attn_qkv`, `attn_gate`, `ssm_out`, `attn_q`, `attn_k`, `attn_v`, `attn_output`, `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` |
+
+They are the files our main engine reads, and both can be given together with `--ablate`. A changed row is rounded to int8 again (one scale a row, as the converter does). A file that does not fit the pack
+stops the start with the reason. Deltas on the router are refused. Conversations saved on disk are kept apart per mix.
+
 ## Speed
 
 RTX 4090 alone (Ryzen 7 5700X), fp16 K/V, DFlash 2 drafts, mean of three runs, tok/s, 24 December 2026:

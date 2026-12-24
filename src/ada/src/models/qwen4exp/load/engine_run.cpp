@@ -19,6 +19,7 @@
 #include "xolotl/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "xolotl/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
+#include "dense_patch.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
@@ -184,11 +185,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const xolotl::core::ExpertFiles expert_files = xolotl::core::ExpertFiles::from(srcs);
     // the int8 projections by layer: each card holds its own layers' (the main load and each split stage place theirs)
     DenseI8 dense_i8;
+    DensePatch dense_patch;   // the fine-tunes the environment names, mixed into them as they load
     {
         std::set<std::string> index_names;
         for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
         std::string i8err;
         if (!dense_i8.open(model_file.meta().get("dense_i8"), index_names, i8err)) return fatal_start_error(o.model + ": " + i8err);
+        if (!dense_patch.open_env(dense_i8.tensors(), i8err)) return fatal_start_error(i8err);
+        if (!dense_patch.empty()) {
+            dense_i8.set_patch(&dense_patch);
+            xolotl::log::info("xolotl generate", "fine-tunes, mixed in while loading: %s", dense_patch.describe().c_str());
+        }
     }
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
@@ -520,6 +527,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.split_same = &split_same;
     context.split = &split;
     context.dense_i8 = &dense_i8;
+    context.dense_patch = &dense_patch;
     context.multi_gpu = &multi_gpu;
     context.pipe_batch_want = &pipe_batch_want;
     context.kPairMib0 = &kPairMib0;

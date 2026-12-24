@@ -41,6 +41,7 @@ int SessionRuntime::init_before_input() {
             bank_hashed = bank.has_value();
             if (bank_hashed) text += " ablate " + std::to_string(*bank);
         }
+        if (const uint64_t mix = session().weights_identity(); mix != 0) text += " weights " + std::to_string(mix);
         const uint64_t identity = xolotl::core::conversation_store_hash_file(
             o.model, xolotl::core::conversation_store_hash(text.data(), text.size(), 1));
         std::string de;

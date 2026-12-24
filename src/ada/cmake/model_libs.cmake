@@ -24,6 +24,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/peers.cpp
   src/models/qwen4exp/load/split.cpp
   src/models/qwen4exp/load/dense_i8.cpp
+  src/models/qwen4exp/load/dense_patch.cpp
   src/models/qwen4exp/load/helpers.cpp
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
@@ -169,6 +170,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dense_i8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dense_i8_test PRIVATE model_file artifact warnings)
   xolotl_cpu_test(NAME qwen4exp_dense_i8_test COMMAND qwen4exp_dense_i8_test)
+  # fine-tunes mixed into the int8 projections at load: the files' heads, the refusals, the mix itself (host only)
+  add_executable(qwen4exp_dense_patch_test tests/models/qwen4exp/dense_patch_test.cpp)
+  target_include_directories(qwen4exp_dense_patch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_dense_patch_test PRIVATE model_qwen4exp_engine warnings)
+  xolotl_cpu_test(NAME qwen4exp_dense_patch_test COMMAND qwen4exp_dense_patch_test)
   # what the DFlash 2 loader accepts from a pack: tensor spans and the shapes it rounds (host only)
   add_executable(qwen4exp_dflash2_checks_test tests/models/qwen4exp/dflash2_checks_test.cpp)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

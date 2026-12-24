@@ -19,6 +19,8 @@ class WeightTable;
 
 namespace xolotl::models::qwen4exp {
 
+class DensePatch;
+
 class DenseI8 {
 public:
     struct Tensor {
@@ -76,6 +78,9 @@ public:
         return true;
     }
 
+    /// Fine-tunes mixed into the tensors place() queues (dense_patch.hpp; null: none).
+    void set_patch(const DensePatch* patch) { patch_ = patch; }
+
     bool empty() const { return t_.empty(); }
     const std::string& section() const { return section_; }
     const std::vector<Tensor>& tensors() const { return t_; }
@@ -120,6 +125,7 @@ public:
 private:
     std::vector<Tensor> t_;
     std::string section_;
+    const DensePatch* patch_ = nullptr;
 };
 
 }  // namespace xolotl::models::qwen4exp

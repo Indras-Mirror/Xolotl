@@ -380,6 +380,7 @@ int prompt_split(Context& context) {
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
     // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
     if (!xolotl::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    context.dense_patch->release();
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();

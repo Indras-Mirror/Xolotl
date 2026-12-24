@@ -109,6 +109,7 @@ public:
     xolotl::model::Result cells_source(std::vector<xolotl::core::ConversationKvSource>& kv, int64_t positions) override;
     xolotl::model::Result restore_cells_read(const std::vector<xolotl::core::ConversationKv>& shapes,
                                              xolotl::core::ConversationKvRead& kv, int64_t positions) override;
+    uint64_t weights_identity() const override { return e_.dense_patch.identity(); }
     int64_t disk_row_cells() const override { return xolotl::kernels::qsa_real_shapes().idx_block; }
     xolotl::model::Result set_history(const int32_t* tokens, int64_t n) override;
 

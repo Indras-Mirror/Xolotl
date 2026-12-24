@@ -446,6 +446,9 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
+    /// Names what the start mixed into the model file's weights (0: nothing).  A saved conversation's state is that of
+    /// these weights, so the disk cache of one mix is never read under another.
+    virtual uint64_t weights_identity() const { return 0; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file.

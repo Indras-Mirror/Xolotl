@@ -5,6 +5,7 @@
 #include "xolotl/model/stage_tuner.hpp"
 #include "xolotl/models/qwen4exp/shared_names.hpp"
 #include "dense_i8.hpp"
+#include "dense_patch.hpp"
 #include "helpers.hpp"
 #include "xolotl/models/qwen4exp/decode/dflash2.hpp"
 #include "xolotl/models/qwen4exp/decode/dmtp.hpp"
@@ -32,6 +33,7 @@ struct Context {
     std::vector<int>* split_devs = nullptr;
     bool* split_same = nullptr;
     const DenseI8* dense_i8 = nullptr;   ///< the int8 projections by layer (meta.dense_i8)
+    const DensePatch* dense_patch = nullptr;   ///< the fine-tunes mixed into them
     LayerSplit* split = nullptr;   ///< gpu-mode split: the stages' cut, behind the shared SplitHooks driver
     bool* multi_gpu = nullptr;
     bool* pipe_batch_want = nullptr;

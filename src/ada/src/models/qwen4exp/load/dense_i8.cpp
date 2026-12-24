@@ -1,6 +1,7 @@
 // src/models/qwen4exp/load/dense_i8.cpp - see dense_i8.hpp.
 #include "dense_i8.hpp"
 
+#include "dense_patch.hpp"
 #include "xolotl/core/loader.hpp"
 #include "xolotl/core/weights.hpp"
 #include "xolotl/kernels/native_mmvq.hpp"
@@ -16,6 +17,7 @@ bool DenseI8::place(const xolotl::core::ModelFile& mf, xolotl::core::WeightTable
         return false;
     }
     const int file = reads.file(r.path);
+    DensePatch::Batch* mixed = nullptr;   // the tensors a fine-tune changes: mixed in host memory, then copied
     for (const Placed& p : place_plan(lb, le, outside)) {
         const Tensor& t = *p.t;
         const xolotl::core::WeightRef* ref = wt.find(t.name);
@@ -36,11 +38,16 @@ bool DenseI8::place(const xolotl::core::ModelFile& mf, xolotl::core::WeightTable
         c.bytes = t.in * t.out;
         c.dev = codes;
         c.device = dev;
-        reads.add(c);
         xolotl::core::LoadItem sc = c;
         sc.off = r.offset + t.scales_offset;
         sc.bytes = t.out * 4;
         sc.dev = scales;
+        if (const DensePatch::Source* s = patch_ != nullptr ? patch_->find(t.name) : nullptr; s != nullptr) {
+            if (mixed == nullptr) mixed = patch_->batch(r.path, r.offset);
+            c.from = mixed->add(t, *s, reads);
+            sc.from = c.from + t.codes_bytes();
+        }
+        reads.add(c);
         reads.add(sc);
         wt.set_i8(t.name, codes, scales);
         // decode reads the same copy as a native matrix of the int8-row form, the scales right after the codes
@@ -50,6 +57,7 @@ bool DenseI8::place(const xolotl::core::ModelFile& mf, xolotl::core::WeightTable
             return false;
         }
     }
+    if (mixed != nullptr) reads.after_reads([mixed](std::string& e) { return mixed->run(e); });
     return true;
 }
 
