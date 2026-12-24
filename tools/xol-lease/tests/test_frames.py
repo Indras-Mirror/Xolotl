@@ -22,7 +22,7 @@ def part1():
     r=run('--url',B,'--','true'); ok('strata: sleep refused -> unload, load',r[0]==0 and st(B)[0] and st(B)[2][-2:]==['/unload','/load'],(r,st(B)))
     g(A+'/busy/3'); r=run('--url',A,'--','echo','x'); ok('busy turn: waits, then runs',r[0]==0 and r[3]>3 and st(A)[:2]==(True,False),r)
     g(A+'/busy/6'); r=run('--url',A,'--wait','1','--','echo','x'); time.sleep(5); s=st(A); ok('busy too long: exit 5, job not run',r[0]==5 and r[1]=='' and nolease(),(r,s)); print('   state after refusal',s)
-    # SIGKILL the lease as Quetza does (whole tree)
+    # SIGKILL the lease as agents do (whole tree)
     urllib.request.urlopen(urllib.request.Request(A+'/wake',b'{}'))
     p=subprocess.Popen([X,'--url',A,'--cleanup','touch '+D0+'/xl-clean','--','bash','-c','sleep 971 & sleep 972'],stderr=subprocess.PIPE,start_new_session=True); time.sleep(2.5); mid=st(A)[:2]
     os.killpg(p.pid,signal.SIGKILL); c=D0+'/xl-clean'
