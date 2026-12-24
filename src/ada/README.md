@@ -55,6 +55,19 @@ speeds below are from before that. The same chats before / after, 300 to 350 tok
 | 4,150 | 7.26 | 6.89 |
 | 6,087 and 8,174, first request | 8.39, 9.87 | 7.99, 10.06 |
 
+**24 Dec, long prompts 1.4x faster:** with a helper card in a slow slot (here a 3060 on PCIe 3.0 x4) the 4090 was idle for almost half of a long prompt, waiting
+for the rows the 3060 computes. Now the helper's experts of the next layer are copied to RAM while the layer before runs, and the 4090 computes them itself.
+Pictures no longer cut a prompt into pieces either.
+
+| | Before | After |
+| --- | ---: | ---: |
+| 40,000 tokens, one prompt, same tokens out | 27.6 s (1,450 tok/s) | 18.9 s (2,115 tok/s) |
+| First message of a chat, 9.7K / 11.4K tokens | 9.8 / 10.0 s | 7.8 / 8.6 s |
+| 4K tokens with three pictures, first request | 18.6 s | 9.2 s |
+| Six chat turns with 0.4K to 3.2K new tokens, two chats | 24.5, 23.9 s | 23.3, 23.2 s |
+
+Short messages gain little: they wait for the 4090's own link.
+
 **24 Dec, a better drafter in the same room:** [`drafter/DSpark-1214-192x2bit.gguf`](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored/tree/main/drafter)
 keeps 96, 64 and 32 experts in the drafter's three stages instead of 32 each, stored at 2 bits (EXL3) instead of 4. Tokens a pass when all five guesses are
 checked, on recorded text that was not used to make it:
@@ -73,7 +86,7 @@ The gain in tok/s is smaller, because the server picks how far to guess and most
 | A real session at 79K to 86K of context (3 answers) / at 86K to 95K (7 answers) | 51 tok/s | 56 tok/s |
 
 Runs of one drafter differ by up to 15 %, and the two sessions were different work. The speeds are from this drafter after a further 2,000 training steps on our
-own chats, which stay private; that version guesses about 1 % better on the held-out text. In that session a first prompt of 86K tokens took 65 s to
+own chats, which stay private; that version guesses about 1 % better on the held-out text. In that session, before the faster long prompts above, a first prompt of 86K tokens took 65 s to
 read, and messages of 1,000 to 2,300 tokens 3.3 to 5.2 s.
 
 Start the server with `XOLOTL_DRAFTER=<path>/DSpark-1214-192x2bit.gguf` in front (`xolotl setup` does that by itself). How it is made: [tools/draft_train](../../tools/draft_train/README.md).

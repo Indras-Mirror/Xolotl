@@ -2,6 +2,14 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 24 Dec 2026: DeepSeek reads long prompts 1.4x faster on a card with a helper in a slow slot
+
+- Xolotl-Ada, RTX 4090 + RTX 3060 on PCIe 3.0 x4: 40,000 tokens in 18.9 s, 27.6 s before, same tokens out: [numbers](../../src/ada/README.md#speed-deepseek-v41-flash-1214).
+- A second card whose link is under half as fast as the main card's no longer computes its experts in a long prompt: they are copied to RAM one layer ahead (640 MiB pinned)
+  and the main card computes them. Cards on equal links split the work as before.
+- Pictures and text go through in the same chunks. A 4K prompt with three pictures takes 9.2 s instead of 18.6. The first token was the same in all 8 picture prompts tested.
+- The Engram layer's keys and values are one BF16 product instead of 8 rows at a time, embeddings are read by 8 threads, and there are 12 stage buffers.
+
 ## 24 Dec 2026: DeepSeek 1214's drafter with 192 experts at 2 bits
 
 - [`drafter/DSpark-1214-192x2bit.gguf`](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored/tree/main/drafter): 96, 64 and 32 experts a

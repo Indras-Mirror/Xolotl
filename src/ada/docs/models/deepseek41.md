@@ -136,6 +136,9 @@ modes it runs.
 - With a peer card, each layer of a chunk splits its experts: the card holding that layer computes its own and a share of the
   RAM ones, read over its own PCIe link, while the main card computes the rest; the share is priced from each card's link and SM
   clock. Each peer card's prompt buffers come out of its own memory before its slots are sized.
+- When the peer card's link is under half as fast as the main card's, that split is not used: the peer's experts of the next layer are copied to
+  640 MiB of pinned RAM while the layer before runs, and the main card computes them.
+- Pictures are read in the same chunks as the text around them.
 - Under `--gpu A,B --gpu-mode split`, prompts of at least 128 tokens automatically open temporary split-mode `PeerShare` helpers
   borrowing the idle partner GPU (`2048`-row / 3-buf, falling back to `1024`-row / 2-buf or off when free VRAM is tight) and close
   them at prompt end so decode retains full VRAM. No extra flag is required. Prefill gains scale with host DRAM and PCIe

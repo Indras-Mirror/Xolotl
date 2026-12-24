@@ -12,7 +12,7 @@
 
 > **New this week**
 > - **[Xolotl-Ada](src/ada/README.md), a new engine for RTX 40 cards**: Mistral 5 Nano at 130-150 tok/s, and DeepSeek-V4.1-Flash-1214 at 56 to 57 tok/s on average in
->   real sessions, up to 95K of context (24 Dec). It reads a 20K prompt at 1,226 tok/s and an 86K one at 1,318. Both on a 4090 + 3060 at 512K context, with drafting and vision.
+>   real sessions, up to 95K of context (24 Dec). It reads a 40K prompt at 2,115 tok/s. Both on a 4090 + 3060 at 512K context, with drafting and vision.
 > - **[xol-release](#xol-release-a-local-model-that-can-use-its-own-gpu)**: the model steps off the cards for a job (pictures, training, a build, another model as
 >   its worker) and comes back with its conversation still warm.
 > - **[Xolotl Direct](docs/XOLOTL_DIRECT.md) for both cards** (opt-in, Linux): the drive writes experts straight into VRAM and the two cards reach each other's
