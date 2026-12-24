@@ -517,7 +517,10 @@ def cmd_setup(args, p: _Prompt) -> int:
             and not os.environ.get("XOLOTL_NO_SCAN"):
         p.say("Looking for a copy of this model already on this PC (up to ~20 s) ...")
         hits = scan.find_existing({"models": [model]}, budget_s=20.0)
-        hit = scan.find_for(model, variant, hits) or (hits[0] if hits else None)
+        hit = scan.find_for(model, variant, hits)
+        # An unattended setup must not replace an explicit --variant with another local copy.
+        if not hit and hits and not (args.variant and p.yes):
+            hit = hits[0]
         if hit and os.access(hit["dir"], os.W_OK):
             ans = "y" if p.yes else p.ask(f"Found {hit['variant']} ({hit['size_gb']} GB) in {hit['dir']}. Use it instead of "
                                            f"downloading? [Y/n]: ", "y")
