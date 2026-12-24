@@ -37,6 +37,7 @@ waited for while it works, then stopped (servers too; `--leave` keeps what is of
 | `--done-when CMD` | your own test succeeds: the goal is reached, even if the program hangs or never exits. Use it instead of `timeout`: you are back within seconds. If it is true before the job starts (old results), the command is refused |
 | `--while CMD` | your own test stops succeeding |
 | `--fail-on REGEX` | the output contains it |
+| `--about S` | how long you think the job takes (the Bash `timeout` you give is used for it). Past three times that, 2 min without any work ends it; a job that still works goes on |
 | `--stall S`, `--ttl S`, `--every S` | other times: stall, limit, how often your tests run |
 | `--goal TEXT` | (closes nothing) your note to yourself: what this is for and what comes next. You get it back |
 
@@ -88,6 +89,9 @@ Compare in pairs (old, new, old, new). Never load or unload kernel modules in a 
 
 1. Never stop your own engine (systemctl, pkill): use a frame.
 2. Never put GPU work in the background (`&` outside a frame): two jobs on a full machine is what freezes it.
-3. RAM counts too: a big build or dataset goes in a frame as well.
+3. RAM counts too, but look first (`free -g`): a frame is for a build or dataset that needs more than is free beside you, minus 8 GB. Work on the
+   CPU alone (ffmpeg, scanning video, data preparation) runs beside you.
 4. Quote what the tool printed, not what you expect. `xol-lease --status` shows the engine, the memory and the open frames.
-5. Something stuck: `xol-lease holder`, then `xol-lease release`.
+5. `xol-lease acquire` (hold the cards) is for other programs: from your own session it is refused, the hold would end with the command. Looking at the
+   cards (`nvidia-smi`, `torch.cuda.get_device_name`) needs no frame.
+6. Something stuck: `xol-lease holder`, then `xol-lease release`.

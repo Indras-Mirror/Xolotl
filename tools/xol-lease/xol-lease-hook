@@ -26,7 +26,17 @@ SIGNAL = re.compile(r'(^|[^A-Za-z0-9_-])(train|training|finetune|fine-tune|q?lor
                     r'nvenc|h264_nvenc|hevc_nvenc|av1_nvenc|nvdec|-?-hwaccel\s+cuda|blender|nvcc-run|--gpus?|--device[= ]cuda)([^A-Za-z0-9_-]|$)', re.I)
 SOURCE = re.compile(r'(?:^|[;\n])\s*(?:import|from)\s+(?:[\w.]+\s*,\s*)*(torch|diffusers|transformers|vllm|cupy|tensorflow|jax|onnxruntime|faster_whisper|bitsandbytes|unsloth|cv2\.cuda|bpy)\b|cuda:\d|\.cuda\(\)|\.to\(.cuda|'
                     r'(127\.0\.0\.1|localhost):8188|\bcomfy\s+run|--gpus?\b|CUDA_VISIBLE_DEVICES=\d', re.M)
+DATA_OPT = re.compile(r'^--?(split|subset|fold|part|set|out|output|data|dataset|dir|input|name|tag|label)([-_]\w+)?$')    # their values name data, not work
 NO_LOAD = re.compile(r'\s(--help|-h|--version|-V)(\s|$)|py_compile|CUDA_VISIBLE_DEVICES=(""|\'\'|-1)?(\s|$)')
+
+
+LOOK = re.compile(r'torch\.(__version__|version\.\w+|cuda\.(is_available|device_count|current_device|get_device_name|get_device_properties|get_device_capability|get_arch_list|mem_get_info|is_bf16_supported)\b)')
+
+
+def only_looks(code):
+    """A one-liner that asks torch about the cards and puts nothing on them: it runs beside the model."""
+    left = LOOK.sub('', re.sub(r'\bimport\s+torch\b(\s*,\s*(sys|os|platform))*\s*(?=[;\n]|$)', '', code))
+    return len(code) < 600 and bool(LOOK.search(code)) and not re.search(r'torch|\bcuda\b|\.to\(|(import|from)\s+(?!sys|os|platform)\w', left)
 
 
 ENGINES = re.compile(r'^(xolotl-ada|ds41_generate)$|serve\.server')
@@ -169,10 +179,13 @@ def judge(cmd, cwd):
             code += '\n' + read(f, cwd) if f else ''
             if '-c' in w[1:-1]:
                 k = w.index('-c')
-                code += '\n' + w[k + 1]
+                code += '' if only_looks(w[k + 1]) else '\n' + w[k + 1]
                 w = w[:k] + w[k + 2:]
         # folder names say nothing about the work (reading a file under ComfyUI/ needs no card): only the last part of a path counts
-        if SIGNAL.search(' '.join(env + [os.path.basename(x.rstrip('/')) if '/' in x else x for x in w])):
+        # of a file or program, nothing of a folder given as data (a dataset's train/)
+        named = [x if '/' not in x else '' if i and not re.search(r'\.\w{1,5}$', x) else os.path.basename(x) for i, x in enumerate(w)]
+        named = [x for i, x in enumerate(named) if not (i and DATA_OPT.match(w[i - 1])) and not DATA_OPT.match(x.split('=')[0])]
+        if SIGNAL.search(' '.join(env + named)):
             why = why or 'the command (%s)' % first
         elif SOURCE.search(code):
             why = why or 'the script it runs'
@@ -225,16 +238,24 @@ def main():
         return
     new = dict(inp)
     new.pop('run_in_background', None)          # the model cannot work beside this job: it waits for it
-    new['timeout'] = (TTL + SLACK_S) * 1000
+    try:
+        about = max(int(float(inp.get('timeout') or 0) / 1000), 0)     # the model's own guess of how long the job takes
+    except (TypeError, ValueError):
+        about = 0
+    new['timeout'] = (TTL + SLACK_S) * 1000     # only a backstop: xol-lease ends a job that is stuck
     if kind == 'lease':
         # the command stays readable in the line, so a permission prompt shows what will run
-        new['command'] = 'xol-lease --url %s --ttl %d -- bash -c %s' % (shlex.quote(url), TTL, shlex.quote(cmd))
+        what = shlex.quote(' '.join((inp.get('description') or cmd).split())[:120])     # shown in the window while the model is away
+        opts = '--url %s --ttl %d%s --what %s' % (shlex.quote(url), TTL, ' --about %d' % about if about else '', what)
+        new['command'] = 'xol-lease %s -- bash -c %s' % (opts, shlex.quote(cmd))
         if len(new['command']) > 100_000:           # one argument may not be longer than 128 KB
             fd, f = tempfile.mkstemp(prefix='xol-job-', suffix='.sh', dir=os.environ.get('XDG_RUNTIME_DIR') or '/tmp')
             with os.fdopen(fd, 'w') as o:
                 o.write(cmd + '\n')
-            new['command'] = 'xol-lease --url %s --ttl %d --cleanup %s -- bash %s' % (shlex.quote(url), TTL, shlex.quote('rm -f ' + f), f)
+            new['command'] = 'xol-lease %s --cleanup %s -- bash %s' % (opts, shlex.quote('rm -f ' + f), f)
         dbg('leased for', why)
+    if kind == 'own' and about:
+        new['command'] = 'export XOL_LEASE_ABOUT_S=%d; %s' % (about, new['command'])
     h['updatedInput'] = new
     print(json.dumps({'hookSpecificOutput': h}))
 

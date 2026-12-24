@@ -4,15 +4,19 @@
   xol-lease [options] -- CMD [ARGS...]   run CMD with the model released, restore it afterwards
   xol-lease acquire [options]            release now and hold (the caller's process owns the lease)
   xol-lease release                      give a held lease back
+  xol-lease back                         from outside: the model comes back now. The job goes on beside it when it fits there, else it is stopped
   xol-lease tell done|fail|extend|note [TEXT|SECONDS]   from inside: close the frame now, give it more time, or leave word for the model
   xol-lease holder | --status            who holds a lease | what the engine and the cards are doing
 
   --url URL            the engine (default: $XOL_URL, $ANTHROPIC_BASE_URL, else the loaded local one)
+  --what TEXT          what the job is, for a window that shows the model is away
   --also URL           another local Xolotl engine to release with it ($XOL_LEASE_ALSO, comma separated)
   --auto|--sleep|--unload   how (default auto: Xolotl-Ada unloads; the older server sleeps when it can and RAM allows)
   --need-ram GIB       the job needs this much RAM (forces an unload when a sleep would not leave it)
   --wait S             how long a running turn may take to finish first (default 120)
   --queue S            how long to wait for another lease (default 1800)
+  --about S            how long the job should take. Past three times that (at least 3 min) it may be quiet for 2 min only, then it counts as stuck;
+                       a job that still works goes on, up to --ttl
   --ttl S              stop the job after this long (default 14400)
 
   Conditions of the frame (the job and everything it starts). When one breaks, the frame is closed: the job is stopped, the model comes
@@ -231,6 +235,12 @@ def save(L):
     os.replace(tmp, path(L['id']))
 
 
+def stage(L, p):
+    """What the session's window shows while the model is away: leaving, off, loading."""
+    L['phase'], L['phase_at'] = p, time.time()
+    save(L)
+
+
 def load(i):
     try:
         with open(path(i)) as f:
@@ -254,10 +264,20 @@ def tell(args):
         die('xol-lease tell done|fail [why] | extend SECONDS | note TEXT', 2)
     mine = [i for i in ancestors() if load(i)]
     if not mine:
+        if ancestors():             # the model came back while the job goes on (back): there is no frame to tell any more
+            return 0
         die('not inside a frame', 2)
     with open(path(mine[-1])[:-5] + '.say', 'a') as f:
         f.write('%s %s\n' % (verb, text))
     return 0
+
+
+def back_asked(L):
+    try:
+        with open(path(L['id'])[:-5] + '.say') as f:
+            return any(l.startswith('back') and l != 'back-if-it-fits' for l in f.read().split('\n'))
+    except OSError:
+        return False
 
 
 def alive(L):
@@ -328,7 +348,7 @@ def start_guard(L):
     """A process outside the session's tree: agents kill a stopped command with SIGKILL, so no trap would run."""
     u = 'xol-lease-guard-' + L['id']
     r = subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--unit', u, '--setenv=PATH=' + os.environ.get('PATH', ''),
-                        '--setenv=XOL_LEASE_IDLE_S=%g' % IDLE_S, '--setenv=XOL_COMFY_PORTS=' + ','.join(u.rsplit(':', 1)[1] for u in COMFY),
+                        '--setenv=XOL_LEASE_IDLE_S=%g' % IDLE_S, *(['--setenv=XDG_RUNTIME_DIR=' + os.environ['XDG_RUNTIME_DIR']] if os.environ.get('XDG_RUNTIME_DIR') else []), '--setenv=XOL_COMFY_PORTS=' + ','.join(u.rsplit(':', 1)[1] for u in COMFY),
                         sys.executable, SELF, '__guard', L['id']], capture_output=True, text=True)
     if r.returncode:
         say('no guard (%s): if this process is killed, run: xol-lease release' % r.stderr.strip()[:120])
@@ -361,7 +381,7 @@ def release_all(L, wait_s, need_ram):
                 break
             low = v
             time.sleep(0.5)
-    L['free_vram_mib'], L['free_ram_gib'] = vram(), round(ram(), 1)
+    L['free_vram_mib'], L['free_ram_gib'], L['ram_before'] = vram(), round(ram(), 1), round(r0, 1)
     say('released in %.0f s: VRAM in use %.1f -> %.1f GiB, RAM free %.0f -> %.0f GiB' % (time.time() - t0, v0 / 1024, L['free_vram_mib'] / 1024, r0, L['free_ram_gib']))
     return True
 
@@ -460,7 +480,7 @@ def clean(L):
 def settle(L, until):
     """Wait for work the job left running (a submitted render, a training in the background), then clear the cards."""
     told, idle, t0, used = False, None, time.time(), None
-    while time.time() < until:
+    while time.time() < until and not back_asked(L):
         q, left, rest = comfy_queue(), gpu_pids() & scope_pids(L), leftovers(L)
         if q:
             idle = None
@@ -521,6 +541,9 @@ def settle(L, until):
 
 
 def give_back(L, timeout, until):
+    if L.get('rejoined'):
+        settle(L, until)
+        return True
     if L.get('no_restore'):
         settle(L, until)
         for e in L['engines']:      # unpaused: its next request loads it again
@@ -530,6 +553,7 @@ def give_back(L, timeout, until):
         say('left released: the next request loads the model')
         return True
     settle(L, until)
+    stage(L, 'loading')
     t0, ok = time.time(), True
     for e in reversed(L['engines']):
         r = bring_back(e, timeout)
@@ -558,6 +582,7 @@ class Frame:
             t.start()
         self.told, self.notes = 0, []
         self.use, self.next_look, self.next_check = None, 0, time.time() + o['every']
+        self.gpu, self.mem = False, 0.0
 
     def pump(self, src, dst):
         tail = b''
@@ -602,6 +627,31 @@ class Frame:
             pass
         return cpu, disk, time.time()
 
+    def needs(self):
+        """What the job takes of the machine: whether anything was on the cards, and its RAM without the file cache."""
+        free = self.L.get('free_vram_mib')
+        self.gpu = self.gpu or bool(gpu_pids() & scope_pids(self.L)) or (free is not None and vram() > free + 1024) or bool(comfy_queue())
+        try:
+            with open('/sys/fs/cgroup' + cgroup(self.L) + '/memory.stat') as f:
+                self.mem = max(self.mem, sum(int(x) for x in re.findall(r'^(?:anon|shmem) (\d+)', f.read(), re.M)) / 2 ** 30)
+        except OSError:
+            pass
+
+    def beside(self):
+        """Whether the model fits next to the job as it is now."""
+        return not self.L.get('cgroup') and not self.gpu and self.mem < self.L.get('ram_before', 0) - 8
+
+    def rejoin(self):
+        """The model comes back while the job goes on: the lease ends, the job keeps its limits and conditions."""
+        stage(self.L, 'loading')
+        for e in reversed(self.L['engines']):
+            bring_back(e, self.L['restore_timeout'])
+        self.L['rejoined'] = True
+        self.L.pop('free_vram_mib', None)                   # nothing to wait for at the end: the cards are the model's
+        drop(self.L)
+        self.told = 0
+        say('the model is back, the job goes on beside it')
+
     @staticmethod
     def true(cmd):
         try:
@@ -624,6 +674,11 @@ class Frame:
                 self.moved = max(self.moved, time.time() + (float(text) if self.o['stall'] else 0) - self.o['stall'])
             elif verb == 'note':
                 self.notes.append(text)
+            elif verb in ('back', 'back-if-it-fits'):
+                if self.beside():
+                    return self.rejoin()
+                if verb == 'back':
+                    self.close(130, 'the user asked for the model back')
             else:
                 self.close(0 if verb == 'done' else 76, ('the job says it is done' if verb == 'done' else 'the job gave up') + (': ' + text if text else ''))
 
@@ -635,12 +690,17 @@ class Frame:
         if now >= self.next_look:
             self.next_look = now + 5
             u = self.usage()
+            self.needs()
+            if not self.L.get('cgroup') and not self.L.get('rejoined') and self.L.get('beside') != self.beside():
+                self.L['beside'] = self.beside()            # the window says what bringing the model back would do to the job
+                save(self.L)
             if self.use:
                 dt = max(u[2] - self.use[2], 0.1)
                 if (u[0] - self.use[0]) / 1e6 / dt > 0.05 or u[1] - self.use[1] > 1 << 20 or gpu_util() > 5:
                     self.moved = now
             self.use = u
-            if o['stall'] and now - self.moved > o['stall']:
+            quiet = min(o['stall'], 120) if o['about'] and now - self.t0 > max(3 * o['about'], 180) else o['stall']
+            if o['stall'] and now - self.moved > quiet:
                 return self.close(75, 'it stalled: no output, no GPU, CPU or disk work for %d s' % (now - self.moved))
         if now >= self.next_check and (o['while'] or o['done-when']):
             for c in o['done-when']:
@@ -675,7 +735,7 @@ class Frame:
             (have.extend(f) if f else miss.append(x))
         if miss and self.rc == 0:
             self.rc = 77
-        state = {0: 'done', 75: 'STALLED', 76: 'CONDITION BROKEN', 77: 'FAILED', 124: 'TIME LIMIT'}.get(self.rc if (self.why or self.rc in (0, 77)) else -1, 'FAILED (exit %d)' % self.rc)
+        state = {0: 'done', 75: 'STALLED', 76: 'CONDITION BROKEN', 77: 'FAILED', 130: 'STOPPED', 124: 'TIME LIMIT'}.get(self.rc if (self.why or self.rc in (0, 77)) else -1, 'FAILED (exit %d)' % self.rc)
         say(('step' if self.L.get('cgroup') else 'frame') + ' closed: %s after %.0f s%s' % (state, time.time() - self.t0, ' - ' + self.why if self.why else ''))
         for x in self.notes[-20:]:
             say('  note from the job: ' + x)
@@ -687,6 +747,9 @@ class Frame:
             say('  its last lines:\n    ' + '\n    '.join(list(self.last)[-12:]))
         if o['goal']:
             say('  your goal was: ' + o['goal'])
+        if self.beside() and not self.L.get('rejoined') and time.time() - self.t0 > 20:
+            say('  it used no graphics card and %.1f GB of RAM, and %.0f GB were free with you loaded: work like this runs beside you, without a frame'
+                % (self.mem, self.L['ram_before']))
         return self.rc
 
 
@@ -768,12 +831,12 @@ def guard(i):
 
 # --------------------------------------------------------------------------------------------------------------- main
 def parse(argv):
-    o = dict(sub='run', url=None, also=[], how='auto', need=0.0, wait=120, queue=1800, ttl=14400, restore=600, cleanup=[], goal='', every=5, stall=float(os.environ.get('XOL_LEASE_STALL_S') or 900), expect=[], no_restore=False, leave=False, status=False, dry=False, job=[])
+    o = dict(sub='run', url=None, also=[], how='auto', what='', about=float(os.environ.pop('XOL_LEASE_ABOUT_S', 0) or 0), need=0.0, wait=120, queue=1800, ttl=14400, restore=600, cleanup=[], goal='', every=5, stall=float(os.environ.get('XOL_LEASE_STALL_S') or 900), expect=[], no_restore=False, leave=False, status=False, dry=False, job=[])
     if argv and argv[0] in ('acquire', 'release', 'holder'):
         o['sub'], argv = argv[0], argv[1:]
     o.update({'while': [], 'done-when': [], 'fail-on': []})
     many = ('--also', '--cleanup', '--expect', '--while', '--done-when', '--fail-on')
-    val = {'--goal': 'goal', '--every': 'every', '--stall': 'stall', '--url': 'url', '--need-ram': 'need', '--wait': 'wait', '--queue': 'queue', '--ttl': 'ttl', '--restore-timeout': 'restore', '--mode': 'how'}
+    val = {'--goal': 'goal', '--what': 'what', '--about': 'about', '--every': 'every', '--stall': 'stall', '--url': 'url', '--need-ram': 'need', '--wait': 'wait', '--queue': 'queue', '--ttl': 'ttl', '--restore-timeout': 'restore', '--mode': 'how'}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -792,7 +855,7 @@ def parse(argv):
             else:
                 k = val[a]
                 try:
-                    o[k] = v if k in ('url', 'how', 'goal') else float(v)
+                    o[k] = v if k in ('url', 'how', 'goal', 'what') else float(v)
                 except ValueError:
                     die('%s: not a number: %s' % (a, v), 2)
         elif a in ('--auto', '--sleep', '--unload'):
@@ -816,6 +879,14 @@ def parse(argv):
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == '__guard':
         return guard(sys.argv[2])
+    if sys.argv[1:2] == ['back']:
+        live = [L for L in leases() if alive(L) and not L.get('hold')]
+        for L in live:
+            with open(path(L['id'])[:-5] + '.say', 'a') as f:
+                f.write('back\n')
+            say('asked for the model back:', L['what'])
+        if not live:
+            sys.argv[1:] = ['release']
     if sys.argv[1:2] == ['tell']:
         return tell(sys.argv[2:])
     o = parse(sys.argv[1:])
@@ -863,15 +934,19 @@ def main():
             already_true(o)
             return step(o)
 
+    if o['sub'] == 'acquire' and os.environ.get('XOL_RELEASE') == '1' and base(os.environ.get('ANTHROPIC_BASE_URL') or '') == url:
+        say('refused: you are the model this would unload, and you are needed again as soon as this command ends, so the hold would end with it (a swap for nothing). '
+            'Put the whole job, checks included, in ONE command: xol-lease --goal "..." -- bash -c \'step 1 && step 2\'. Looking at the cards (nvidia-smi, torch.cuda.get_device_name) needs no frame.')
+        return 2
     engines = [dict(url=url, kind=kind, model=h.get('model') or url, how=o['how'])]
     for u in o['also'] + [x for x in os.environ.get('XOL_LEASE_ALSO', '').split(',') if x.strip()]:
         k, hh = engine(base(u))
         if k and base(u) != url:
             engines.append(dict(url=base(u), kind=k, model=hh.get('model') or u, how=o['how']))
     i = '%d-%d' % (os.getpid(), int(time.time()) % 100000)
-    what = os.environ.pop('XOL_FRAME_NAME', '') or ' '.join(o['job'])[:120] if o['job'] else 'held by %s' % name_of(os.getppid())
+    what = os.environ.pop('XOL_FRAME_NAME', '') or o['what'] or ' '.join(o['job'])[:120] if o['job'] else 'held by %s' % name_of(os.getppid())
     own = os.getppid() if o['sub'] == 'acquire' else os.getpid()
-    L = dict(id=i, what=what, since=time.time(), ttl=o['ttl'], owner=[own, born(own)], guard=None, engines=engines, scope=None, cleanup=o['cleanup'],
+    L = dict(id=i, what=what, goal=o['goal'], about=o['about'], phase='leaving', phase_at=time.time(), since=time.time(), ttl=o['ttl'], owner=[own, born(own)], guard=None, engines=engines, scope=None, cleanup=o['cleanup'],
              depth=len(ancestors()), hold=o['sub'] == 'acquire', no_restore=o['no_restore'], leave=o['leave'], restore_timeout=o['restore'])
     if o['dry']:
         print(json.dumps(dict(engines=engines, vram_gib=round(vram() / 1024, 1), ram_free_gib=round(ram()), ttl=o['ttl'], job=o['job']), indent=1))
@@ -908,12 +983,12 @@ def main():
             return 5
         if L['hold']:
             L['owner'] = [own, born(own)]
-            save(L)
+            stage(L, 'off')
             say('held for', name_of(own), '(xol-lease release gives it back)')
             return 0
         env = dict(os.environ, XOL_LEASE_ID=':'.join(ancestors() + [i]), XOL_FRAME=i)
         L['scope'] = 'xol-job-%s.scope' % i
-        save(L)
+        stage(L, 'off')
         cap = max(int(ram() - MARGIN_GIB), 4)
         cmd = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', L['scope'], '-p', 'MemoryMax=%dG' % cap, '-p', 'MemorySwapMax=2G', '--'] + o['job']
         frame = Frame(L, o, cmd, env)
@@ -929,6 +1004,8 @@ def main():
             ok = back()
             if frame and hasattr(frame, 'rc'):
                 rc = frame.report()
+                if o['what'] and not L.get('rejoined'):                               # the hook made this frame: the model does not know it was away
+                    say('this command ran in a frame: you were off the cards for %.0f s and are back. Say so to the user in one line.' % (time.time() - L['since']))
     return rc if ok else 4
 
 
