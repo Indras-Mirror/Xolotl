@@ -51,6 +51,16 @@ nothing is computed per token. Two files, each optional, named by the environmen
 They are the files our main engine reads, and both can be given together with `--ablate`. A changed row is rounded to int8 again (one scale a row, as the converter does). A file that does not fit the pack
 stops the start with the reason. Deltas on the router are refused. Conversations saved on disk are kept apart per mix.
 
+Both files are in our [GGUF repo](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored):
+
+```sh
+XOLOTL_TENSOR_OVERRIDE=Qwen4-35B-A3B-Swift-attn.override.gguf XOLOTL_LORA_STACK=Qwen4-35B-A3B-Sparkle-Unbound-r64.lst \
+  src/ada/bin/xolotl-ada serve Qwen4-35B-A3B-XQ-EXL3-19GiB.xolotl --port 8160 --max-context 524288 --kv int8 --vision dynamic --ablate Qwen4-35B-A3B-uncensor.abl2
+```
+
+The first is the attention of [Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) by ukisai, the second the sum of [Kvark-Sparkle-2.1](https://huggingface.co/Egzakta/Kvark-Sparkle-2.1-35B-A3B)
+by Egzakta AI Lab and [Unbound v1.2](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-LoRA) by nokeep. Together they change 250 projections and add 2.7 s to the start on a Ryzen 7 5700X.
+
 ## Speed
 
 RTX 4090 alone (Ryzen 7 5700X), fp16 K/V, DFlash 2 drafts, mean of three runs, tok/s, 24 December 2026:
@@ -63,7 +73,25 @@ RTX 4090 alone (Ryzen 7 5700X), fp16 K/V, DFlash 2 drafts, mean of three runs, t
 | 19 GiB, `--ple-io ram` | 335 | 694 | 275 | 12,994 |
 | Basalt's NVFP4 file, `--ple-io ram` | 366 | 766 | 293 | 14,824 |
 
-With a 112,829-token prompt in the context (int8 K/V, one short answer each) the 15 GiB pack reads it at 12,965 tok/s and writes at 377 tok/s, the 19 GiB pack at 11,916 and 146.
+Long chats, int8 K/V, `--max-context 524288`, with the ablation file and the three fine-tunes above, 25 December 2026, one run, answers of up to 700 tokens:
+
+| | short chats: code / explaining / story | reading 104,757 tokens | first answer after it | next answer |
+| --- | ---: | ---: | ---: | ---: |
+| 19 GiB | 436 / 296 / 219 | 9,574 | 232 | 376 |
+| 15 GiB | 588 / 344 / 225 | 11,851 | 287 | 433 |
+
+### On a 12 GB card (simulated)
+
+The 15 GiB pack with the same add-ons on the RTX 4090 with 11,500 MiB of its memory left free and the engine limited to 28 GiB of RAM, `--max-context 524288`. The experts that do not fit on the card run on the
+CPU (Ryzen 7 5700X, DDR4). A real 12 GB card is slower than a 4090, so read these as an upper bound. No 12 GB card was tested.
+
+| Context filled | K/V | reading it | first answer | next answer | peak RAM |
+| --- | --- | ---: | ---: | ---: | ---: |
+| short chats | int8 | | 116 / 216 / 193 | | |
+| 99K tokens | int8 | 9 s | 106 | 132 | |
+| 479K tokens | int8 | 87 s | 59 | 83 | 24.5 GiB |
+| 479K tokens | nvfp4 | 47 s | 75 | 91 | 22.8 GiB |
+
 
 ## Quality
 
