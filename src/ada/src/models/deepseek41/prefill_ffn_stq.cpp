@@ -133,17 +133,24 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             other.push_back(ae);
     }
     int32_t tok_n = 0;
-    auto assign_rows = [&](std::vector<ActiveExp>& list) {
+    // `which` of a chunk with few side rows: 0 the experts that need them, 1 those that add their rows to the output (small: no)
+    auto assign_rows = [&](std::vector<ActiveExp>& list, int which = -1) {
         for (ActiveExp& ae : list) {
+            if (which >= 0 && ae.small == (which == 1)) continue;
             ae.pos = tok_n;
             for (int32_t p : by[(size_t) ae.e]) {
-                map_h[(size_t) p] = tok_n;
+                map_h[(size_t) p] = which == 1 ? -1 : tok_n;
+                if (which == 1) h_pair_[buf][tok_n] = p;
                 tok_h[tok_n++] = p / K;
             }
         }
     };
+    if (side_ && !unique_tok) {
+        err = "deepseek41: a token chose an expert twice";
+        return false;
+    }
     int64_t peer_pos = 0;
-    const bool use_reduce = (sp != nullptr && can_reduce && unique_tok && peer_list.empty());
+    const bool use_reduce = (sp != nullptr && !side_ && can_reduce && unique_tok && peer_list.empty());
     if (sp && (!ram_list.empty() || !peer_list.empty())) {
         // Pull tiny fused experts (ne <= kStqFusedRows) out of peer_list to unlock half-size FP16 x_copy
         // only when the FP16 x_copy byte savings strictly outweigh the extra peer blob copies.
@@ -248,9 +255,22 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             other.insert(other.end(), ram_list.begin(), ram_list.end());
         }
     }
+    PromptHost& host = m_.prompt_host();
+    if (side_) {   // the second card's rows wait in the side rows, beside the small experts' and the CPU's: what does not fit runs here
+        int64_t left = (int64_t) prefillp::kSideRows - host.share_rows;
+        for (const auto* l : {&res_small, &other})
+            for (const ActiveExp& ae : *l)
+                if (ae.small) left -= ae.ne;
+        for (const ActiveExp& ae : peer_list) left -= ae.ne;
+        while (left < 0 && !peer_list.empty()) {
+            const auto most = std::max_element(peer_list.begin(), peer_list.end(), [](const ActiveExp& a, const ActiveExp& b) { return a.ne < b.ne; });
+            left += most->small ? 0 : most->ne;
+            other.push_back(*most);
+            peer_list.erase(most);
+        }
+    }
     // The link to the card is what a prompt waits for: the CPU computes the RAM experts that the fewest tokens chose, as many as it
     // finishes while the link brings the others.
-    PromptHost& host = m_.prompt_host();
     Share share;
     std::vector<ActiveExp> on_cpu;
     if (tier_ && tier_->pool() && m_.cards() == 1 && cpu_scale() > 0) {
@@ -355,7 +375,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         feed();
     }
     assign_rows(res_small);
-    assign_rows(other);
+    assign_rows(other, side_ ? 0 : -1);
     share.cpu_at = tok_n;
     assign_rows(on_cpu);   // in the order of the CPU's outputs
     int64_t peer_rows = 0;
@@ -378,6 +398,16 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         } else {
             assign_rows(peer_list);
         }
+    }
+    if (side_) {
+        if (tok_n > prefillp::kSideRows) {
+            err = "deepseek41: a chunk's side rows do not fit";
+            return false;
+        }
+        const int32_t at = tok_n;
+        assign_rows(other, 1);
+        if (tok_n > at) cudaMemcpyAsync(pair_all_ + at, h_pair_[buf] + at, (size_t) (tok_n - at) * 4, cudaMemcpyHostToDevice, st);
+        cudaMemsetAsync(out, 0, (size_t) T * (size_t) n * 4, st);
     }
     if (tok_n > 0) cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
     if (T * K > 0) cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
@@ -632,11 +662,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             }
             swiglu_interleaved_clamped_f16(gu_, h_f16, nc, ff, limit, st);
             if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[d], CUDA_R_16F, ff,
-                             h_f16, CUDA_R_16F, ff, &zero, rows_ + (size_t) (pos + r0) * (size_t) n, CUDA_R_32F, n,
+                             h_f16, CUDA_R_16F, ff, &zero, side_ ? gu_ : rows_ + (size_t) (pos + r0) * (size_t) n, CUDA_R_32F, n,
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
                 err = "deepseek41: STQ prefill down GEMM failed";
                 return false;
             }
+            if (side_) add_weighted_rows(gu_, tok_all_ + pos + r0, pair_all_ + pos + r0, w, nc, n, out, st);
         }
         cudaEventRecord(dq_free_[d], st);
     }
@@ -659,7 +690,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         cudaStreamSynchronize(copy_);
         cudaStreamSynchronize(dq_st_);
     }
-    weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, peer_acc_dev);
+    weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, side_ ? out : peer_acc_dev);
     stq_times_.host += now_ms() - t_host;
     if (il == tier_lo_ + run_layers_ - 1) {
         const StqTimes& t = stq_times_;

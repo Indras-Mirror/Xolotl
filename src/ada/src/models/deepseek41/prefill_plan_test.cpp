@@ -48,7 +48,7 @@ int main() {
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
-    CHECK(f.chunk == kMaxChunk && f.error.empty());
+    CHECK(f.chunk == kTierChunk && f.error.empty());
     // less memory: a smaller power-of-two fraction whose workspaces, staged groups and margin fit
     const uint64_t w4096 = chunk_bytes(d, 4096, kLong) + kMargin;
     f = plan_chunk(d, w4096, kMargin, kLong);
@@ -66,8 +66,21 @@ int main() {
     // a prompt a smaller chunk holds takes that one
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 33).chunk == kMinChunk);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
-    CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
-    CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
+    CHECK(plan_chunk(d, 24 * GiB, kMargin, kTierChunk / 2).chunk == kTierChunk / 2);
+    CHECK(plan_chunk(d, 24 * GiB, kMargin, kTierChunk / 2 + 1).chunk == kTierChunk);
+    {
+        // a pack that reads in wider chunks: the fewest chunks the memory allows, and of those the smallest
+        Dims w = d;
+        w.max_chunk = kMaxChunk;
+        w.stq_dq_bytes = 1;
+        CHECK(smaller_chunk(24576) == 16384 && smaller_chunk(16384) == 8192 && smaller_chunk(512) == 256);
+        const auto chunk = [&](int tokens, uint64_t room) { return plan_chunk(w, room, kMargin, tokens).chunk; };
+        CHECK(chunk(kLong, 24 * GiB) == 24576 && chunk(9000, 24 * GiB) == 16384 && chunk(16385, 24 * GiB) == 24576);
+        CHECK(chunk(32768, 24 * GiB) == 16384 && chunk(32769, 24 * GiB) == 24576 && chunk(49153, 24 * GiB) == 24576);
+        CHECK(chunk(kLong, workspace_bytes(w, 24576) + kMargin - 1) == 16384);
+        // its experts' rows are kSideRows of the pairs', the rest of it grows with the tokens
+        CHECK(workspace_bytes(w, 24576) == fixed_bytes(w, 24576) + 24576 * (per_token_bytes(w) - 4ull * w.n_used * (w.n_embd - 1)) + 4ull * kSideRows * w.n_embd);
+    }
     // the staged groups count from the pairs a chunk of this prompt holds
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
@@ -177,8 +190,8 @@ int main() {
         StqPeerDims sp;
         sp.n_embd = 5120;
         sp.n_ff = 1536;
-        sp.max_tokens = kMaxChunk;
-        sp.max_rows = (int64_t) kMaxChunk * 8;
+        sp.max_tokens = kTierChunk;
+        sp.max_rows = (int64_t) kTierChunk * 8;
         sp.max_blob_bytes = 10ull << 20;
         sp.fused_scratch_bytes = 2ull << 20;
         sp.fused_plan_bytes = 64;

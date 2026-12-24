@@ -353,6 +353,16 @@ private:
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
     bool (*overlap_fn_)(void*) = nullptr;
     void* overlap_ctx_ = nullptr;
+    uint64_t launched_sum_[2] = {}, launched_overlap_[2] = {};   // window sizes whose sum / overlap kernels were launched before
+    // Whether a window of T rows launches its sum, or its overlap work, for the first time.
+    bool first_launches(int T, bool overlap) {
+        const int w = std::min(T >> 6, 1);
+        const uint64_t bit = 1ull << (T & 63);
+        const bool first = !(launched_sum_[w] & bit) || (overlap && !(launched_overlap_[w] & bit));
+        launched_sum_[w] |= bit;
+        if (overlap) launched_overlap_[w] |= bit;
+        return first;
+    }
 };
 
 }  // namespace xolotl::models::deepseek41

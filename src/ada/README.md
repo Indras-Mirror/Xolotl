@@ -24,17 +24,31 @@ x4), 22 Dec 2026, one run each, 300 tokens generated:
 ## Speed (DeepSeek V4.1 Flash 1214)
 
 552B parameters, our XQ-EXL3 mix (127 GiB of experts), 512K context, FP8 caches, DSpark drafts, ablation and vision on, `--route-prior 0.7` and
-[Xolotl Direct](../../docs/XOLOTL_DIRECT.md) on (`XOLOTL_NVME_DIRECT=512 XOLOTL_NVME_DECODE=96`, card to card). The same PC, 110 GB of usable RAM, pack on a PCIe
-4.0 NVMe drive, RTX 4090 + RTX 3060, 22 Dec 2026, mean of two runs, 300 tokens generated:
+[Xolotl Direct](../../docs/XOLOTL_DIRECT.md) on (`XOLOTL_NVME_DIRECT=512 XOLOTL_NVME_DECODE=96`, card to card). One PC, 110 GB of usable RAM, pack on a PCIe
+4.0 NVMe drive, RTX 4090 + RTX 3060 (PCIe 3.0 x4), **24 Dec 2026**:
 
-| Prompt | Prompt / decode | Next turn (~150 to 220 new tokens) | Xolotl's previous engine |
-| ---: | ---: | ---: | ---: |
-| 7.3K, first request | 806 / 29.9 tok/s | 2.6 s | 248 / 15.2 tok/s, 4.5 s |
-| 19.7K | 1,226 / 37.4 tok/s | 2.4 s | 728 / 27.2 tok/s, 4.4 s |
+| Prompt | Prompt / decode | Next turn (~190 to 220 new tokens) | 22 Dec 2026 | Our engine before it (`ds41_generate`) |
+| ---: | ---: | ---: | ---: | ---: |
+| 7.3K, first request | 1,072 / 58 tok/s | about 2 s | 806 / 29.9 tok/s, 2.6 s | 248 / 15.2 tok/s, 4.5 s |
+| 19.7K | 1,573 / 59 tok/s | about 2 s | 1,226 / 37.4 tok/s, 2.4 s | 728 / 27.2 tok/s, 4.4 s |
+| 37.2K | 1,948 / 58 tok/s | about 2 s | | |
 
-One reply of 300 tokens moves by several tok/s with what it is about; the two runs of the rows above gave 29.1 to 30.7 and 37.0 to 37.8 tok/s.
+Mean of two runs, 300 tokens written in each; writing differs from run to run (56 to 61 tok/s here). The replies are code; a short story, measured earlier on 24 Dec, came at 44 tok/s. With `XOLOTL_PROMPT_CHUNK=24576 XOLOTL_ENGRAM_CUBLAS=1` in front of the
+command the same prompts are read at 1,066, 1,959 and 2,267 tok/s. Both switches are off by default, because the answers move slightly more than between two runs of the same thing:
+[numbers](https://github.com/Indras-Mirror/Xolotl/blob/main/src/ada/docs/models/deepseek41.md#long-prompts).
 
-**24 Dec, about 1.3x faster decode:** the bus now takes a share of the RAM experts the CPU used to compute alone. The table above and the `--route-prior`
+### What changed on 24 Dec
+
+Each step was measured against the build before it, so the numbers in this section are older than the table above.
+
+**Fixed: a freeze with drafting off.** With `--spec 0` a one-shot run could hang after a long prompt, before the first token, with the main card at 100 %. CUDA loads a kernel at its first launch
+and may wait for the card to finish first; the card was waiting for the program. The first launch now goes out with nothing to wait for. The same 40K prompt froze 3 times out of 3 before and ran 4 times out of 4 after.
+
+**Two switches for long prompts, off by default:** nearly all experts cross the link once per chunk, so fewer chunks are faster. `XOLOTL_PROMPT_CHUNK=24576` reads up to 24,576 tokens at a
+time instead of 16,384 when the pack is all EXL3 and one card computes it, and `XOLOTL_ENGRAM_CUBLAS=1` computes the Engram layer's keys and values in one BF16 product. What they do to the answers:
+[numbers](docs/models/deepseek41.md#long-prompts).
+
+**24 Dec, about 1.3x faster decode:** the bus now takes a share of the RAM experts the CPU used to compute alone. The `--route-prior`
 speeds below are from before that. The same chats before / after, 300 to 350 tokens each, sampled, one run:
 
 | Chat | Before | After |

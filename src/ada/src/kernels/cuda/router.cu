@@ -222,7 +222,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     if (e < n_expert) {
         s = score(logits[e], gate);
         b = bias ? s + bias[e] : s;
-        if (kPrior && held.held(e)) b += prior;
+        if (kPrior) b += held.lean(e, prior);
         if (isnan(b)) { b = -INFINITY; s = 0.f; }
     }
     float m = b;

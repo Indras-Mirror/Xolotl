@@ -118,6 +118,7 @@ public:
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
+    bool dense_rows_bf16(const uint16_t* w, int rows, int cols, const float* x, int T, float* out, void* stream) override;
 private:
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
@@ -260,6 +261,9 @@ private:
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
+    // A chunk past kTierChunk: rows_ holds kSideRows rows, and the experts with more than a few add theirs to the output themselves.
+    bool side_ = false;
+    int32_t *pair_all_ = nullptr, *h_pair_[2] = {nullptr, nullptr};   // [row] its (token, slot) pair, as tok_all_ has its token
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t h_done_[2] = {nullptr, nullptr};

@@ -11,6 +11,7 @@
 #include "xolotl/log.hpp"
 #include "xolotl/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/layer_ops.hpp"
 
 #include "xolotl/artifact/dequant.hpp"
 #include "xolotl/artifact/gguf_reader.hpp"
@@ -340,7 +341,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
-    s.share_max_tokens = prefillp::kMaxChunk;
+    s.share_max_tokens = prefillp::kTierChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
     uint64_t max_stq_blob = 0;
@@ -423,6 +424,13 @@ prefillp::Dims DsModel::prompt_dims() const {
     if (has_stq) {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
+    }
+    // XOLOTL_PROMPT_CHUNK=24576: one card reads an EXL3 / STQ pack in wider chunks. Each chunk brings nearly all the experts over the link again,
+    // whatever its length, so fewer are faster; the answers move a little more than between two runs, so it is asked for.
+    if (std::all_of(pack_.experts.begin(), pack_.experts.end(), [](const ExpertLayer& e) { return layer_is_exl3(e); }) && cards() == 1 && g.n_embd % 4 == 0) {
+        static const int most = [] { const char* e = std::getenv("XOLOTL_PROMPT_CHUNK"); return e && *e ? std::atoi(e) : prefillp::kTierChunk; }();
+        d.max_chunk = prefillp::kMaxChunk;
+        while (d.max_chunk > most && prefillp::smaller_chunk(d.max_chunk) >= prefillp::kGridChunk) d.max_chunk = prefillp::smaller_chunk(d.max_chunk);
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();

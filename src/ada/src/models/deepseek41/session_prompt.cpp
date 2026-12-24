@@ -320,7 +320,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
     void*& holder = m_.short_prompt_holder();
     if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
-    const prefillp::Dims d = m_.prompt_dims();
+    const prefillp::Dims d = prompt_dims();
     // what every card holds is what the chunk gets: a split sizes to the tighter card
     uint64_t free_b = ~0ull, total_b = 0;
     std::string why;
@@ -348,11 +348,15 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     }
+    if (!beside)
+        xolotl::log::info("xolotl deepseek41", "a prompt of %d tokens reads in chunks of %d: %llu MiB of workspaces (%llu bytes a token), %llu MiB free, %llu of them kept\n",
+                          tokens, fit.chunk, (unsigned long long) (prefillp::workspace_bytes(d, fit.chunk) >> 20),
+                          (unsigned long long) prefillp::per_token_bytes(d), (unsigned long long) (free_b >> 20), (unsigned long long) (margin >> 20));
     if (!fit.chunk) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = prefillp::smaller_chunk(cap)) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
@@ -376,10 +380,21 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     return false;
 }
 
+// The model's, with the chunk no wider than a second card on a fast link shares: such a card computes its part of a chunk.
+prefillp::Dims Session::prompt_dims() const {
+    prefillp::Dims d = m_.prompt_dims();
+    std::string e;
+    if (d.max_chunk > prefillp::kTierChunk && op_[0])
+        if (const core::ExpertTier* t = op_[0]->expert_tier(e))
+            for (int l = 0; l < m_.geo().n_layers; ++l)
+                if (const prefill::ShareRates* r = t->share_rates_for(l); r && r->link1 * 2 >= r->link0) d.max_chunk = prefillp::kTierChunk;
+    return d;
+}
+
 uint64_t Session::prefill_lend_bytes(int tokens) const {
-    const prefillp::Dims d = m_.prompt_dims();
-    int c = prefillp::kMaxChunk;
-    while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
+    const prefillp::Dims d = prompt_dims();
+    int c = d.max_chunk;
+    while (prefillp::smaller_does(c, tokens)) c = prefillp::smaller_chunk(c);
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
 }
 

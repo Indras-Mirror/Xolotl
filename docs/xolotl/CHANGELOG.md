@@ -2,6 +2,16 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 24 Dec 2026: DeepSeek: a freeze is fixed, two switches for long prompts
+
+- Fixed: with drafting off (`--spec 0`) a one-shot run could hang after a long prompt, before the first token. CUDA loads a kernel at its first launch and may wait for the card, and the
+  card was waiting for the program. It froze 3 times out of 3 before and ran 4 times out of 4 after.
+- Xolotl-Ada, RTX 4090 + RTX 3060: a 19.7K prompt reads at 1,573 tok/s and 37.2K at 1,948, replies come at 58 to 59 tok/s: [numbers](../../src/ada/README.md#speed-deepseek-v41-flash-1214).
+- New, off by default: `XOLOTL_PROMPT_CHUNK=24576` reads an all-EXL3 pack's prompts in wider chunks, `XOLOTL_ENGRAM_CUBLAS=1` computes the Engram layer's keys and values in one BF16
+  product. With both, 37.2K tokens read at 2,267 tok/s. The answers move slightly more than between two runs of the same thing: [table](../../src/ada/docs/models/deepseek41.md#long-prompts).
+- `XOLOTL_PROMPT_PRIOR` (off by default) changes the output more than the one text we had measured said: on six texts the same top token in 92.4 % of the places at 0.5, 87.6 % on the worst.
+  `XOLOTL_PROMPT_PRIOR_CARDS=N` is new and costs more still: [table](../../src/ada/docs/models/deepseek41.md#lossy-flags).
+
 ## 24 Dec 2026: xol-lease checks a job before the model steps off
 
 - A command that does not parse, a script or JSON file that is missing or broken, a full disk or a failed `--check CMD` is refused within a second, with the model still loaded.
@@ -15,7 +25,7 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 - The main card's expert slots follow the last few dozen tokens: look-ups fade to a half every 8 decode windows instead of being halved every 256 tokens (`XOLOTL_KEEP_WINDOWS`, `XOLOTL_KEEP_MARGIN`).
 - The next layer's experts are guessed while a layer computes, and the best two that no card holds are copied, or read from the drive, before they are asked for
   (`XOLOTL_AHEAD`, `XOLOTL_DRIVE_AHEAD`): [how](../../src/ada/docs/models/deepseek41.md#memory).
-- `XOLOTL_PROMPT_PRIOR=0.5` (off by default, changes the output slightly): prompts lean away from experts that only the drive holds, messages of 0.5K to 3.2K tokens
+- `XOLOTL_PROMPT_PRIOR=0.5` (off by default, changes the output): prompts lean away from experts that only the drive holds, messages of 0.5K to 3.2K tokens
   are read in 14 % less time: [numbers](../../src/ada/docs/models/deepseek41.md#lossy-flags).
 - `XOLOTL_WINDOW_TAIL=N` times the last N tokens of a one-shot prompt as decode windows, `XOLOTL_WINDOW_LOGITS=FILE` writes their logits: two builds compared on the same text.
 

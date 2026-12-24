@@ -76,6 +76,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     slot_ = host.slot;   // the products step from expert to expert in whole blocks of the layer's two formats
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
     max_rows_ = prefillp::stage_rows(K, cap_);
+    side_ = all_stq_ && cap_ > prefillp::kTierChunk && n % 4 == 0;
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
@@ -90,7 +91,7 @@ bool PrefillFfnImpl::init(std::string& err) {
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
     const size_t gu_bytes = R * 2 * ff * 4;
     ok = ok && dev(gu_, gu_bytes);
-    ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
+    ok = ok && dev(ident_, E * 4) && dev(rows_, (side_ ? (size_t) prefillp::kSideRows : E) * n * 4) && (!side_ || dev(pair_all_, E * 4)) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
          dev(bnd_all_, bnd_cap * 4);
     if (has_stq_) {
         stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
@@ -123,7 +124,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     ok = ok && pin(h_ids_, E * 4);
     for (int i = 0; i < 2; ++i) {
-        ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
+        ok = ok && pin(h_tok_[i], E * 4) && (!side_ || pin(h_pair_[i], E * 4)) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
     const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
@@ -194,8 +195,9 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.peer_device = tier_->peers()[c]->device();
             dims.n_embd = g_.n_embd;
             dims.n_ff = g_.n_ff_exp;
-            dims.max_tokens = cap_;
-            dims.max_rows = (int64_t) cap_ * g_.n_used;
+            // a wider chunk is the main card's alone; the last layers of a prompt, whose chunks are short, still share
+            dims.max_tokens = std::min(cap_, prefillp::kTierChunk);
+            dims.max_rows = (int64_t) dims.max_tokens * g_.n_used;
             dims.max_blob_bytes = max_blob;
             dims.window = m_.card_window(dims.peer_device);
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
@@ -497,6 +499,29 @@ void PrefillFfnImpl::set_split_share(prefill::PeerShare* share, const prefill::S
 void PrefillFfnImpl::set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) {
     split_stq_ = peer;
     split_stq_rates_ = rates;
+}
+
+bool PrefillFfnImpl::dense_rows_bf16(const uint16_t* w, int rows, int cols, const float* x, int T, float* out, void* stream) {
+    // XOLOTL_ENGRAM_CUBLAS=1: one BF16 product, its input rounded to BF16 (faster; off: the answers move a little more than between two runs)
+    static const bool on = [] { const char* e = std::getenv("XOLOTL_ENGRAM_CUBLAS"); return e && std::atoi(e) != 0; }();
+    if (!on || !blas_ || !gu_) return false;
+    core::OnDevice here(device_);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) return false;
+    // gu_ is the layer's scratch and free before its experts run: the rows it holds as BF16 go at once
+    const int64_t piece = std::min<int64_t>(T, max_rows_ * g_.n_ff_exp * 4 / (int64_t) cols);
+    const float one = 1.0f, zero = 0.0f;
+    if (piece < 1) return false;
+    for (int64_t t0 = 0; t0 < T; t0 += piece) {
+        const int nc = (int) std::min<int64_t>(piece, T - t0);
+        auto* const xb = reinterpret_cast<uint16_t*>(gu_);
+        cast_f32_to_bf16(x + (size_t) t0 * cols, xb, (int64_t) nc * cols, st);
+        // a piece that fails leaves nothing behind that the caller's own product does not write again
+        if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, rows, nc, cols, &one, w, CUDA_R_16BF, cols, xb, CUDA_R_16BF, cols, &zero,
+                         out + (size_t) t0 * rows, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS)
+            return false;
+    }
+    return true;
 }
 
 bool PrefillFfnImpl::dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) {

@@ -43,6 +43,12 @@ void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_
 /// dst[i] = fp16(x[i]) for i < total (round-to-nearest-even, bitwise identical to gather_f32_to_f16).
 void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream);
 
+/// dst[i] = bf16(x[i]) for i < total (round to nearest, ties to even).
+void cast_f32_to_bf16(const float* x, uint16_t* dst, int64_t total, void* stream);
+
+/// out[tok[r]][i] += w[pair[r]] * rows[r][i] for r < n_rows, i < n. No token may come twice.
+void add_weighted_rows(const float* rows, const int32_t* tok, const int32_t* pair, const float* w, int64_t n_rows, int n, float* out, void* stream);
+
 /// Reads one word at `src` into `dst`: run by the card that wrote `src` on another card, the read pushes those writes ahead of it.
 void read_word(const void* src, uint32_t* dst, void* stream);
 
@@ -85,6 +91,8 @@ public:
     /// instead of a matrix-vector product per 8 tokens. False, with nothing done, when MMQ does not cover W's format.
     virtual bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int n_tokens, float* out,
                             void* stream) = 0;
+    /// The same for a BF16 W on the tensor cores, x rounded to BF16. False, with nothing done, without a cuBLAS handle.
+    virtual bool dense_rows_bf16(const uint16_t* w, int rows, int cols, const float* x, int n_tokens, float* out, void* stream) = 0;
 };
 
 /// FFN built over `ops`' expert tier (layer_ops.hpp). With gpu-mode split, `card` says which card's layers it runs: its

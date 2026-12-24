@@ -268,22 +268,29 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     WindowRowPtrs rp{};
     for (int r = 0; r < T * K; ++r)
         rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
-    if (cpu || reading || on_peer) {
+    // CUDA loads a kernel at its first launch and may wait for the card to finish first. A card that waits for this thread
+    // never does, so a window size's first sum and first overlap work go out once the rows are here, with nothing to wait for
+    const bool waits = cpu || reading || on_peer;
+    const bool cold = waits && first_launches(T, overlap_fn_ != nullptr);
+    bool overlap_ok = true;
+    const auto sum_and_overlap = [&] {
+        weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+        // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
+        if (overlap_fn_) {
+            auto fn = overlap_fn_;
+            void* ctx = overlap_ctx_;
+            overlap_fn_ = nullptr;
+            overlap_ctx_ = nullptr;
+            overlap_ok = fn(ctx);
+        }
+    };
+    if (waits && !cold) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
     }
-    weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
-    // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
-    bool overlap_ok = true;
-    if (overlap_fn_) {
-        auto fn = overlap_fn_;
-        void* ctx = overlap_ctx_;
-        overlap_fn_ = nullptr;
-        overlap_ctx_ = nullptr;
-        overlap_ok = fn(ctx);
-    }
+    if (!cold) sum_and_overlap();
     // the CPU's share ran while the GPU works; its rows land in their rows
     if (cpu) join.now();
     if (reading) {
@@ -301,6 +308,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (!peer->finish(nullptr, err)) return false;
     }
     jw.raise();
+    if (cold) sum_and_overlap();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
@@ -589,21 +597,29 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     RowPtrs rp{};
     for (int k = 0; k < K; ++k)
         rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
-    if (cpu || reading || on_peer) {
+    // CUDA loads a kernel at its first launch and may wait for the card to finish first. A card that waits for this thread
+    // never does, so a window size's first sum and first overlap work go out once the rows are here, with nothing to wait for
+    const bool waits = cpu || reading || on_peer;
+    const bool cold = waits && first_launches(1, overlap_fn_ != nullptr);
+    bool overlap_ok = true;
+    const auto sum_and_overlap = [&] {
+        weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+        // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
+        if (overlap_fn_) {
+            auto fn = overlap_fn_;
+            void* ctx = overlap_ctx_;
+            overlap_fn_ = nullptr;
+            overlap_ctx_ = nullptr;
+            overlap_ok = fn(ctx);
+        }
+    };
+    if (waits && !cold) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
     }
-    weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
-    bool overlap_ok = true;
-    if (overlap_fn_) {
-        auto fn = overlap_fn_;
-        void* ctx = overlap_ctx_;
-        overlap_fn_ = nullptr;
-        overlap_ctx_ = nullptr;
-        overlap_ok = fn(ctx);
-    }
+    if (!cold) sum_and_overlap();
     // the CPU's share ran while the GPU works; its rows land in the router index's row
     if (cpu) join.now();
     if (reading) {
@@ -621,6 +637,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         if (!peer->finish(nullptr, err)) return false;
     }
     jw.raise();
+    if (cold) sum_and_overlap();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;

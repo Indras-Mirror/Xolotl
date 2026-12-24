@@ -46,6 +46,29 @@ __global__ void k_wsum_tokens(const float* rows, const int32_t* map, const float
     out[t * n + i] = s;
 }
 
+__global__ void k_cast_f32_to_bf16(const uint32_t* __restrict__ x, uint16_t* __restrict__ dst, int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const uint32_t b = x[i];
+    dst[i] = (uint16_t) ((b + 0x7fffu + ((b >> 16) & 1u)) >> 16);
+}
+
+__global__ void k_add_weighted_rows(const float* __restrict__ rows, const int32_t* __restrict__ tok, const int32_t* __restrict__ pair,
+                                    const float* __restrict__ w, int n4, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const size_t r = blockIdx.y;
+    const float a = w[pair[r]];
+    const float4 v = ((const float4*) rows)[r * n4 + i];
+    float4* const o = (float4*) out + (size_t) tok[r] * n4 + i;
+    float4 s = *o;
+    s.x += a * v.x;
+    s.y += a * v.y;
+    s.z += a * v.z;
+    s.w += a * v.w;
+    *o = s;
+}
+
 __global__ void k_read_word(const volatile uint32_t* src, uint32_t* dst) { *dst = *src; }
 
 __global__ void k_gather_f32_to_f16(const float* __restrict__ x, const int32_t* __restrict__ tok,
@@ -129,6 +152,17 @@ void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream)
     } else {
         k_cast_f32_to_f16<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dst, total);
     }
+}
+
+void cast_f32_to_bf16(const float* x, uint16_t* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    k_cast_f32_to_bf16<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint32_t*) x, dst, total);
+}
+
+void add_weighted_rows(const float* rows, const int32_t* tok, const int32_t* pair, const float* w, int64_t n_rows, int n, float* out, void* stream) {
+    if (n_rows <= 0) return;
+    const int n4 = n / 4;
+    k_add_weighted_rows<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(rows, tok, pair, w, n4, out);
 }
 
 void read_word(const void* src, uint32_t* dst, void* stream) {

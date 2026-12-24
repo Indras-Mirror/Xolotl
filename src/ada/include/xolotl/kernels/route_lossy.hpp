@@ -20,12 +20,15 @@ struct ResidentTabs {
     static constexpr int kMax = 4;
     const int32_t* t[kMax] = {};
     int n = 0;
+    /// Optional [n_expert]: how many times the lean a held expert gets (a prompt leans more to the cards' than to the RAM's).
+    const int32_t* level = nullptr;
     void add(const int32_t* tab) { if (tab != nullptr && n < kMax) t[n++] = tab; }
     ROUTE_LOSSY_HD bool held(int32_t e) const {
         bool in = false;
         for (int q = 0; q < n; ++q) in |= t[q][e] >= 0;
         return in;
     }
+    ROUTE_LOSSY_HD float lean(int32_t e, float prior) const { return !held(e) ? 0.0f : level ? prior * (float) level[e] : prior; }
 };
 
 /// The most window entries (tokens x k) one route_tail_skip call takes.

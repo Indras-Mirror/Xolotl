@@ -255,6 +255,7 @@ public:
 private:
     // session_prompt.cpp
     bool make_prefill_fit(int tokens, std::string& err);
+    prefillp::Dims prompt_dims() const;
     uint64_t prefill_lend_bytes(int tokens) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);

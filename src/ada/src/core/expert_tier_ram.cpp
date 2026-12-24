@@ -378,7 +378,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
     cudaEventRecord(held_ev_, stream);
 }
 
-bool ExpertTier::publish_near(cudaStream_t stream) {
+bool ExpertTier::publish_near(cudaStream_t stream, int cards) {
     if (homes_.file <= 0) return false;
     const size_t n = (size_t) n_layers_ * n_expert_;
     if (!near_ev_) {
@@ -391,7 +391,7 @@ bool ExpertTier::publish_near(cudaStream_t stream) {
     }
     cudaEventSynchronize(near_ev_);
     for (int l = 0; l < n_layers_; ++l)
-        for (int e = 0; e < n_expert_; ++e) near_pin_[(size_t) l * n_expert_ + e] = held(l, e) || pinned(l, e) ? 0 : -1;
+        for (int e = 0; e < n_expert_; ++e) near_pin_[(size_t) l * n_expert_ + e] = held(l, e) ? cards : pinned(l, e) ? 1 : -1;
     return cudaMemcpyAsync(near_dev_, near_pin_, n * 4, cudaMemcpyHostToDevice, stream) == cudaSuccess && cudaEventRecord(near_ev_, stream) == cudaSuccess;
 }
 

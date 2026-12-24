@@ -834,9 +834,11 @@ private:
         if (near_prior > 0 && nc_ == 1) {
             std::string ne;
             lean = op_[0]->expert_tier(ne);
-            if (lean && !lean->publish_near(st_[0])) lean = nullptr;
+            // XOLOTL_PROMPT_PRIOR_CARDS=N: the cards' experts get N times the RAM's lean
+            static const int cards = [] { const char* e = std::getenv("XOLOTL_PROMPT_PRIOR_CARDS"); return e ? std::clamp(std::atoi(e), 1, 8) : 1; }();
+            if (lean && !lean->publish_near(st_[0], cards)) lean = nullptr;
             static bool told = false;
-            if (lean && !told) xolotl::log::warn("xolotl deepseek41", "XOLOTL_PROMPT_PRIOR=%g: prompts lean away from the experts only the drive has; this changes the output slightly", near_prior);
+            if (lean && !told) xolotl::log::warn("xolotl deepseek41", "XOLOTL_PROMPT_PRIOR=%g: prompts lean away from the experts only the drive has; this changes the output", near_prior);
             told = true;
         }
 
@@ -871,7 +873,8 @@ private:
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
                 if (!kvw || !gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 const int in = n_cols * 256;
-                if (kvw->type == kTypeBF16 && T > 8 && in % 32 == 0)   // one product: eight rows at a time read all of W for each eight
+                if (kvw->type == kTypeBF16 && T >= 256 && cd.ffn && cd.ffn->dense_rows_bf16((const uint16_t*) kvw->ptr, (int) (5 * n), in, cd.rows_all, T, cd.kv_dev, st)) {
+                } else if (kvw->type == kTypeBF16 && T > 8 && in % 32 == 0)   // one product: eight rows at a time read all of W for each eight
                     gemm_bf16((const uint16_t*) kvw->ptr, cd.rows_all, T, in, (int) (5 * n), cd.kv_dev, st);
                 else if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, cd.rows_all, T, cd.kv_dev, st)))
                 for (int t0 = 0; t0 < T; t0 += 8) {

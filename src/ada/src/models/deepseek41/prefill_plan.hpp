@@ -11,7 +11,10 @@
 
 namespace xolotl::models::deepseek41::prefillp {
 
-constexpr int kMaxChunk = 16384;
+constexpr int kMaxChunk = 24576;
+constexpr int kTierChunk = 16384;                  // the largest chunk the expert tier and the second card's buffers are planned for; a longer
+                                                   // one borrows the rest while it reads
+constexpr int kSideRows = 16384;                   // (token, slot) expert rows a chunk past kTierChunk keeps; its other experts add theirs to the output
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
@@ -58,6 +61,7 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    int max_chunk = kTierChunk;       // the largest chunk of this pack on these cards
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
 };
 
@@ -89,7 +93,12 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
            d.stq_dq_bytes + (d.stq_dq_bytes > 0 ? kStqStages * d.expert_blob_bytes : 0);
 }
 
-inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
+inline uint64_t workspace_bytes(const Dims& d, int chunk) {
+    const uint64_t all = fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk;
+    if (chunk <= kTierChunk) return all;
+    const uint64_t pairs = (uint64_t) chunk * (uint64_t) d.n_used;   // kSideRows of their rows, and each one's pair index
+    return all - (pairs - (uint64_t) kSideRows) * (uint64_t) d.n_embd * 4 + pairs * 4;
+}
 
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products.
 inline uint64_t ahead_bytes(const Dims& d) { return kAheadSlots * d.expert_blob_bytes * kStageExperts; }
@@ -110,11 +119,21 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
 /// reads however few tokens it has, so there a prompt past one short chunk goes the long way, which reads it in one pass.
 inline int short_prompt(const Dims& d) { return d.stq_dq_bytes > 0 ? kShortChunk : kShortPrompt; }
 
-/// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
-inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
+/// The next smaller chunk (24576, 16384, 8192, ...).
+inline int smaller_chunk(int c) { return c > kTierChunk ? kTierChunk : c / 2; }
+
+/// Whether a prompt of `tokens` takes no more chunks of the next smaller size than of `c`: every chunk crosses the link with nearly all
+/// the experts again, so only their number counts and the smaller one leaves the tier more.
+inline bool smaller_does(int c, int tokens, int min_chunk = kMinChunk) {
+    const int s = smaller_chunk(c);
+    return s >= min_chunk && (tokens + s - 1) / s <= (tokens + c - 1) / c;
+}
+
+/// The largest chunk a prompt of `tokens` can use (from `max_chunk` down, 0 = the pack's largest, never below `min_chunk`) that leaves `margin` free.
+inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = 0, int min_chunk = kMinChunk) {
     Fit f;
-    for (int c = max_chunk; c >= min_chunk; c /= 2) {
-        if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt
+    for (int c = max_chunk > 0 ? max_chunk : d.max_chunk; c >= min_chunk; c = smaller_chunk(c)) {
+        if (smaller_does(c, tokens, min_chunk)) continue;
         if (chunk_bytes(d, c, tokens) + margin <= free_bytes) {
             f.chunk = c;
             return f;

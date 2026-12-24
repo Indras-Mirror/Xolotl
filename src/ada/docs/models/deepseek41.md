@@ -135,6 +135,19 @@ modes it runs.
 ## Long prompts
 
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
+- Two switches read long prompts faster and move the answers slightly more than running the same thing twice does, so both are off by default:
+  - `XOLOTL_PROMPT_CHUNK=24576`: an EXL3 pack on one card, alone or with a peer in a slow slot, reads a prompt in chunks of up to 24,576 tokens. Every chunk brings nearly all the experts over
+    the link again, so fewer chunks are faster. Its large experts add their rows straight to the output instead of keeping them, so it needs 0.5 GiB more than 16,384 tokens do, not 3.
+  - `XOLOTL_ENGRAM_CUBLAS=1`: the Engram layer's keys and values come from one cuBLAS BF16 product, its input rounded to BF16.
+
+  A 34K prompt that ends in text that is hard to predict, its last 900 tokens, `--route-prior` as good as off. KL and same top token are the means over the pairs with the three runs without the switches:
+
+  | | KL | Same top token | Loss on the text |
+  | --- | ---: | ---: | ---: |
+  | without them, run against run | 0.0105 | 94.5 % | 2.601 |
+  | `XOLOTL_PROMPT_CHUNK=24576` (two runs) | 0.0129 | 94.5 % | 2.602 |
+  | `XOLOTL_ENGRAM_CUBLAS=1` (two runs) | 0.0134 | 93.6 % | 2.595 |
+  | both (one run) | 0.0130 | 93.4 % | 2.602 |
 - A read of more than 2,048 tokens gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
   order; if the card can no longer hold them, that is an error, not a smaller tier.
@@ -233,14 +246,24 @@ every MoE model: [quality](../precision/quality.md#lossy-routing-flags); what th
 different RAM tier size can change the text ([precision](../precision/deepseek41.md#experts-and-placement)).
 
 `XOLOTL_PROMPT_PRIOR=LAMBDA` (off by default, named in a warning at the first prompt) is the same idea for reading, for packs whose last experts stay on the drive: a prompt's rows
-choose as if every expert on a card or in RAM had LAMBDA more, so fewer are read from the drive. RTX 4090 + RTX 3060, 94 of 384 experts a layer only on the drive. The
-KL is that of the 900 tokens after a 4.5K prompt, against the same run without it:
+choose as if every expert on a card or in RAM had LAMBDA more, so fewer are read from the drive. `XOLOTL_PROMPT_PRIOR_CARDS=N` (1 to 8, default 1) gives the experts on a card N times
+the lean of those in RAM, so fewer cross the link as well. **It changes the answers**, and gains little: RTX 4090 + RTX 3060, 94 of 384 experts a layer only on the drive, one chat:
 
-| `XOLOTL_PROMPT_PRIOR` | From the drive, 7 messages | First message, 9.7K tokens | Six next messages, 0.5K to 3.2K tokens | KL | Same top token |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| off | 99 GiB | 7.8 s | 23.6 s | | |
-| 0.2 | 38 GiB | 7.2 s | 21.2 s | 0.006 | 96.9 % |
-| 0.5 | 20 GiB | 7.0 s | 20.3 s | 0.007 | 97.8 % |
+| `XOLOTL_PROMPT_PRIOR` | From the drive, 7 messages | First message, 9.7K tokens | Six next messages, 0.5K to 3.2K tokens |
+| ---: | ---: | ---: | ---: |
+| off | 99 GiB | 7.8 s | 23.6 s |
+| 0.2 | 38 GiB | 7.2 s | 21.2 s |
+| 0.5 | 20 GiB | 7.0 s | 20.3 s |
+| 0.3, cards 2 | 21 GiB | 6.7 s | 18.8 s |
+| 0.3, cards 3 | 14 GiB | 6.1 s | 17.1 s |
+
+What it does to the output, against the same run without it: six texts (code, prose, two agent sessions, a mix, a long file; 1.5K to 8.1K tokens), the last 900 tokens or so of each, with 24 GB less
+RAM for experts than above, so that more of them were on the drive:
+
+| `XOLOTL_PROMPT_PRIOR` | Same top token, mean | Worst text | Mean loss on the texts (off: 1.840) |
+| ---: | ---: | ---: | ---: |
+| 0.5 | 92.4 % | 87.6 % | 1.857 |
+| 0.3, cards 2 | 89.8 % | 79.7 % | 1.864 |
 
 ## Limits
 

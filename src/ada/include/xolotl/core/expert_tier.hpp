@@ -451,10 +451,11 @@ public:
     float route_prior() const { return route_prior_; }
     /// The experts a prompt reads without the drive (every one but the file's): published on `stream` ahead of a chunk, for a
     /// prompt that leans to them (XOLOTL_PROMPT_PRIOR). False when the file holds none or the tables do not fit.
-    bool publish_near(cudaStream_t stream);
+    /// `cards`: how many times the RAM's lean the cards' experts get.
+    bool publish_near(cudaStream_t stream, int cards);
     kernels::ResidentTabs near_tabs(int layer) const {
         kernels::ResidentTabs t;
-        if (near_dev_ != nullptr) t.add(near_dev_ + (size_t) layer * n_expert_);
+        if (near_dev_ != nullptr) t.add(t.level = near_dev_ + (size_t) layer * n_expert_);
         return t;
     }
     bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f; }
@@ -792,7 +793,7 @@ private:
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
-    int32_t* near_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a card or the RAM tier holds it, -1 when only the file does (device)
+    int32_t* near_dev_ = nullptr;            ///< [layer * n_expert + e] the lean's multiple: 1 in the RAM tier, more on a card, -1 only in the file (device)
     int32_t* near_pin_ = nullptr;            ///< its staging (pinned host)
     cudaEvent_t near_ev_ = nullptr;          ///< behind the last publish_near's copy
     unsigned long long* route_counts_ = nullptr;
