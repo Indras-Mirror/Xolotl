@@ -16,14 +16,15 @@ target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
+# Built when asked for: cmake --build BUILD --target exl3_gateless_parity
+add_executable(exl3_gateless_parity EXCLUDE_FROM_ALL src/models/mistral5/exl3_gateless_parity.cpp)
+target_link_libraries(exl3_gateless_parity PRIVATE model_mistral5)
+
 if(BUILD_TESTING)
   add_executable(mistral5_prompt_iq_test src/models/mistral5/prompt_iq_test.cpp)
   target_include_directories(mistral5_prompt_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   xolotl_cpu_test(NAME mistral5_prompt_iq_test COMMAND mistral5_prompt_iq_test)
 
-  add_executable(exl3_gateless_parity src/models/mistral5/exl3_gateless_parity.cpp)
-  target_link_libraries(exl3_gateless_parity PRIVATE model_mistral5)
-  xolotl_gpu_test(NAME exl3_gateless_parity COMMAND exl3_gateless_parity)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})

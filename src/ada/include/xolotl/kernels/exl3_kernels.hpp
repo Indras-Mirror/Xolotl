@@ -67,15 +67,18 @@ struct Exl3ExpertDesc {
 
 /// Build one `Exl3ExpertDesc` for a PAIR1 (gu_type, d_type) expert at geometry `(n_embd, n_ff)`.
 Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+/// The same for a mul1 EXL3 expert: gu_n / d_n are twice its bits, the pair fields stay 0. The rates exl3_gateless_supported takes.
+Exl3ExpertDesc exl3_expert_desc_mul1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 
 /// Device-planned, CUDA-graph-capturable multi-rate v8 PAIR1 grouped dispatch: reads each active group's
 /// descriptor via `expert_descs[ent_expert_ids[ent_dst[grp_start[g]]]]` with no host sync and block-uniform rate dispatch.
+/// `mul1`: the layer's experts are mul1 EXL3 (exl3_expert_desc_mul1), else PAIR1; a layer holds one family.
 void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
                                 const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
-                                float swiglu_limit = 0.f);
+                                float swiglu_limit = 0.f, bool mul1 = false);
 
 // ---- Gateless experts ([up | down], h = relu(c tanh(u / c))^2), their bitrates mixed inside one layer.
 

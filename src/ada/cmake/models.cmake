@@ -2,14 +2,14 @@
 # src/models/<arch> (named model_<arch>, in the namespace xolotl::models::<arch>, with make_adapter()), gated by
 # `if(XOLOTL_MODEL_<ARCH>)`. A model left out is not compiled, not linked and not registered.
 
-# This tree carries mistral5 and deepseek41; the list stays whole because the flag table numbers its models by it.
+# This tree carries mistral5, deepseek41 and qwen4exp; the list stays whole because the flag table numbers its models by it.
 # Every model upstream ships: the architecture ids, as `general.architecture` names them.
 set(XOLOTL_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next mistral5 museglimmer)
 
 # XOLOTL_MODELS defaults to "all", which follows XOLOTL_BUILTIN_MODELS, so a build folder picks up a model added later. The
 # cache keeps the word, not the list: a list would stay in the folder and leave every newer model out. A folder that
 # already holds a value keeps it.
-set(XOLOTL_MODELS "mistral5;deepseek41" CACHE STRING
+set(XOLOTL_MODELS "mistral5;deepseek41;qwen4exp" CACHE STRING
     "Models to build: all (the default), or a semicolon list from: ${XOLOTL_BUILTIN_MODELS}")
 string(REPLACE ";" ", " _xolotl_valid "${XOLOTL_BUILTIN_MODELS}")
 if(NOT XOLOTL_MODELS)

@@ -104,6 +104,58 @@ __global__ void __launch_bounds__(kHad) exl3_gateless_out_kernel(GatelessArgs a,
     out[(size_t) a.ent_dst[e] * ne + i] = fwht128(a.out[(size_t) e * ne + i], sm, threadIdx.x) * __half2float(svh[i]);
 }
 
+// The rows products of gated experts ([gate | up | down]) whose mul1 bitrates differ inside a layer: PairV8DevArgs's plan
+// and grid (exl3_pair_rows_v8_dev_kernel), the rate a block's switch as above.
+template<int NWARP>
+__global__ void __launch_bounds__(32 * NWARP) exl3_mul1_rows_v8_dev_kernel(PairV8DevArgs a) {
+    __shared__ float part[NWARP][8][16];
+    const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
+    const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
+                    a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
+    float* om = a.out + (size_t) m * a.cap * a.n_out;
+    const auto expert = [&](int g) {   // group g's expert, or -1
+        const int e0 = a.grp_start[g];
+        return e0 < a.grp_start[g + 1] ? a.ent_expert_ids[a.ent_dst[e0]] : -1;
+    };
+    const auto matrix = [&](const Exl3ExpertDesc& d, int g) {
+        return (const uint32_t*) (a.grp_ptr[g] + (a.is_down ? (size_t) d.down_off : (size_t) m * (size_t) d.up_off));
+    };
+    pdl_launch_dependents();
+    // the first group's band into L2 while the input stage finishes; the plan and the descriptors stand by then
+    if ((int) blockIdx.y < *a.n_groups) {
+        const int ex = expert((int) blockIdx.y);
+        if (ex >= 0) {
+            const Exl3ExpertDesc& d = a.descs[ex];
+            const int bytes = kt_n * 16 * (a.is_down ? d.d_n : d.gu_n);   // 256 weights a tile, k2 / 2 bits each
+            const char* t0 = (const char*) matrix(d, (int) blockIdx.y) + (size_t) band * (size_t) bytes;
+            for (int o = 128 * threadIdx.x; o < bytes; o += 128 * blockDim.x)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+        }
+    }
+    pdl_wait();
+    const int ng = *a.n_groups;
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const int ex = expert(g);
+        if (ex < 0) continue;
+        const Exl3ExpertDesc& d = a.descs[ex];
+        const uint32_t* w = matrix(d, g);
+        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
+        switch (a.is_down ? d.d_n : d.gu_n) {
+#define X(K2)                                                                                                         \
+    case K2: {                                                                                                        \
+        const uint32_t* tiles = w + band_words<K2, 0>(band, kt_n);                                                    \
+        for (int e = e0; e < e1; e += 8)                                                                              \
+            band_entries<K2, 0, NWARP>(tiles, xm, (size_t) e, min(8, e1 - e), a.n_in, om + (size_t) e * a.n_out,      \
+                                       a.n_out, band, part);                                                          \
+        break;                                                                                                        \
+    }
+            EXL3_GATELESS_RATES(X)
+#undef X
+            default: break;   // refused when the pack opens (exl3_gateless_supported)
+        }
+    }
+}
+
 // ---- the prompt path: trellis -> MXFP8 ------------------------------------------------------------------------------
 
 // The power-of-two scale (UE8M0 byte) of 32 values of largest magnitude m: the smallest that brings m within 448.

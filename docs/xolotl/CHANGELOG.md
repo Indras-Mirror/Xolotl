@@ -2,6 +2,14 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 25 Dec 2026: Qwen4-35B-A3B on Xolotl-Ada, with a bitrate per expert
+
+- Xolotl-Ada runs `qwen4exp` packs on one RTX 40 card: Basalt-Ada's Qwen4 code of 24 December, part of the default build. Basalt's own packs open as they are.
+- EXL3 experts of one layer may have different bitrates (1.5 to 6 bits, gate and up one, down its own). `tools/convert/qwen4_exl3.py` makes such a pack from a `qwen4exp` pack and an EXL3 sidecar.
+- [Two packs](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3), RTX 4090: 341 / 769 / 285 tok/s (conversation / structured output / prose) with 15.4 GiB of experts, 319 / 697 / 280 with 19.0 GiB. KL to Q8_0 0.134 and 0.130 where Basalt's NVFP4 file has
+  0.151: [numbers](../../src/ada/docs/models/qwen4-35b-a3b.md).
+- `exl3_gateless_parity` and `exl3_mixed_parity` build without `-DBUILD_TESTING=ON`, which does not configure in this tree because most of upstream's tests are not in it.
+
 ## 24 Dec 2026: DeepSeek: a freeze is fixed, long prompts read faster
 
 - Fixed: with drafting off (`--spec 0`) a one-shot run could hang after a long prompt, before the first token. CUDA loads a kernel at its first launch and may wait for the card, and the

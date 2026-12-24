@@ -1,4 +1,4 @@
-# Xolotl-Ada: one engine for Mistral 5 Nano and DeepSeek V4.1 on RTX 40 cards
+# Xolotl-Ada: one engine for Mistral 5 Nano, DeepSeek V4.1 and Qwen4-35B-A3B on RTX 40 cards
 
 `xolotl-ada serve PACK.xolotl` reads the model from the pack. The main card is an RTX 40 series (`sm_89`). It runs alone, or with a second
 card that helps by holding experts: any RTX 30 or RTX 40 card (`sm_80`, `sm_86`, `sm_89`; a 3060, a 3090 ...). Measured on a 4090 with a 3060 as the helper.
@@ -7,6 +7,7 @@ card that helps by holding experts: any RTX 30 or RTX 40 card (`sm_80`, `sm_86`,
 | --- | --- |
 | **Mistral 5 Nano** (NemoChonk-Nano-95B-A7B) | our XQ-EXL3 mixes and the original MXFP4 experts, MTP drafting, vision, run-time ablation, up to 1M context |
 | **DeepSeek V4.1 Flash** | our [XQ-EXL3 1214 mix](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) (experts in EXL3, Q2_0, Q3_K and MXFP4 side by side), DSpark drafting, vision, run-time ablation, 512K context; upstream's packs |
+| **Qwen4-35B-A3B** | our [XQ-EXL3 packs](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3) (a bitrate per expert), Basalt's packs, DFlash 2 drafting, vision, one card. [Notes and speeds](docs/models/qwen4-35b-a3b.md) |
 
 RTX 30 as the main card, the Flash-422B model and Mistral's own safetensors: [`src/mistral5_hf`](../mistral5_hf/README.md).
 
@@ -185,7 +186,7 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 - `XOLOTL_DRAFTER=FILE` (DeepSeek): another DSpark drafter than the pack's, also one that holds only some of its experts or has them at 2 bits.
 - `--ablate FILE[:SCALE]`: an ablation sidecar (ABLQ, ABL2 or ABL3), applied while the engine runs.
 - `--spec N`: rows a decode window may hold with the MTP drafter (default 4, 1 for no drafts).
-- APIs: OpenAI chat completions and responses, Anthropic messages. More: [Nano](docs/models/mistral5.md), [DeepSeek](docs/models/deepseek41.md),
+- APIs: OpenAI chat completions and responses, Anthropic messages. More: [Nano](docs/models/mistral5.md), [DeepSeek](docs/models/deepseek41.md), [Qwen4](docs/models/qwen4-35b-a3b.md),
   [all options](docs/configuration/index.md).
 
 ## Packs
@@ -194,14 +195,15 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 .venv/bin/python tools/convert/convert.py --help             # Mistral's checkpoint -> an MXFP4 pack
 .venv/bin/python tools/convert/mistral5_exl3.py --help       # that pack + EXL3 experts -> a mixed pack
 .venv/bin/python tools/convert/deepseek41_exl3.py --help     # DeepSeek V4.1: our XQ-EXL3 GGUF + sidecar -> a pack
+.venv/bin/python tools/convert/qwen4_exl3.py --help          # Qwen4: a qwen4exp pack + EXL3 experts -> a mixed pack
 ```
 
-A mixed pack lists each expert's own format (`experts.layout` v8); `exl3_gateless_parity` (`-DBUILD_TESTING=ON`) checks the card's, the
-CPU's and the prompt path's arithmetic against a double-precision reference.
+A mixed pack lists each expert's own format (`experts.layout` v8); `exl3_gateless_parity` (and `exl3_mixed_parity` for Qwen4;
+`cmake --build build-ada --target exl3_gateless_parity exl3_mixed_parity`) checks the card's, the CPU's and the prompt path's arithmetic against a double-precision reference.
 
 ## Origin and licence
 
 Built on [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) at `349ca9f799`, the RTX 40 fork of
-[Basalt](https://github.com/jesdga95/basalt) (MIT; [LICENSE](LICENSE), [third-party licences](THIRD_PARTY_LICENSES)). Only what these
-two models need is here. Names are Xolotl's; packs written by Basalt's own converter still open. Xolotl added: per-expert mixes of EXL3 and MXFP4 on the card, a second card and the CPU, the trellis-to-MXFP8 prompt path, run-time
+[Basalt](https://github.com/jesdga95/basalt) (MIT; [LICENSE](LICENSE), [third-party licences](THIRD_PARTY_LICENSES)). The Qwen4 code is Basalt-Ada's of 24 December 2026
+(`6ba3be40ce`). Only what these three models need is here. Names are Xolotl's; packs written by Basalt's own converter still open. Xolotl added: per-expert mixes of EXL3 and MXFP4 on the card, a second card and the CPU, the trellis-to-MXFP8 prompt path, run-time
 ablation, and the RAM copy of a second card's experts.
