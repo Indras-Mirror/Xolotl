@@ -1172,8 +1172,10 @@ def _is_our_server(pid: int) -> bool:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
-    cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
-    return "serve.server" in cmdline or "xolotl" in cmdline.lower()
+    argv = raw.decode("utf-8", errors="replace").split("\x00")
+    # the program or the script itself: a folder called Xolotl in some path says nothing about what runs
+    names = [os.path.basename(x).lower() for x in argv[:4]]
+    return "serve.server" in argv or any(n.startswith(("xolotl", "serve_")) for n in names)
 
 
 def _port_open(port: int | None) -> bool:
