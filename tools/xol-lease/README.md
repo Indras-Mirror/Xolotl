@@ -50,6 +50,10 @@ says why a command was left alone. An agent that moves a long command to the bac
 
 ## What it takes care of
 
+- **Jobs that cannot work.** Before the model steps off, the command is checked: it parses, the scripts and JSON files it names exist and parse, there is disk space, and your own
+  `--check CMD` succeeds. Otherwise it is refused within a second and the model stays. The same job is also refused after it failed twice in two hours without a change. `--force` overrides both.
+- **Jobs that fail quietly.** A script that swallows its error ends with 0. The report names the errors seen in the output, a failed ComfyUI node with its reason, and the new files.
+  With errors and no file it says `PROBABLY FAILED`.
 - **Killed jobs and closed windows.** Agents stop a command with SIGKILL, so a trap would never run. A guard in a systemd unit of its own brings the model back.
 - **Things left behind.** The job runs in a systemd scope, so everything it started is known. A ComfyUI with an empty queue is stopped; one that was
   open before stays and only drops its models; work in the background is
@@ -64,7 +68,9 @@ Services a job starts with `systemd-run` are outside its scope: name them `somet
 
 ```bash
 python3 tools/xol-lease/tests/test_hook.py          # seconds
-python3 tools/xol-lease/tests/test_frames.py        # about two minutes, against a fake engine; run it while nothing else uses the cards
+python3 tools/xol-lease/tests/test_back.py          # half a minute: bringing the model back by hand
+python3 tools/xol-lease/tests/test_checks.py        # a minute: what is refused, and what the report says
+python3 tools/xol-lease/tests/test_frames.py        # a minute; all of them run against fakes and leave the cards alone
 ```
 
 MIT, like the rest of Xolotl.

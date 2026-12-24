@@ -28,6 +28,11 @@ You cannot think while a frame is open. Write the whole job into the command, wi
 
 ## The frame's conditions
 
+**Before you step off, the command is looked at** (a second, you are still there): does it parse, do the scripts and JSON files it names exist and parse, is there disk
+space. What fails is refused with exit 2 and the reason; nothing was unloaded, fix it and run it again. Add your own test with `--check CMD`, repeatable: anything that
+needs no card, such as `--check 'ls in/*.png'`, a `--dry-run`, a download. The same job that failed twice in two hours and was not changed is refused too: find
+the cause, or show the user the error. `--force` runs it all the same; use it only when the cause was outside the job and is gone.
+
 Always on: a stall ends it (15 min without output, GPU, CPU or disk work), a time limit (`--ttl`, 4 h), and what the job leaves running is
 waited for while it works, then stopped (servers too; `--leave` keeps what is off the cards). The rest is yours to set, any that fit:
 
@@ -37,7 +42,7 @@ waited for while it works, then stopped (servers too; `--leave` keeps what is of
 | `--done-when CMD` | your own test succeeds: the goal is reached, even if the program hangs or never exits. Use it instead of `timeout`: you are back within seconds. If it is true before the job starts (old results), the command is refused |
 | `--while CMD` | your own test stops succeeding |
 | `--fail-on REGEX` | the output contains it |
-| `--about S` | how long you think the job takes (the Bash `timeout` you give is used for it). Past three times that, 2 min without any work ends it; a job that still works goes on |
+| `--about S` | how long you think the job takes (the Bash `timeout` you give is used for it). Past three times that, 2 min without any work ends it; a job that still works goes on. A job that is over in under a tenth of it with exit 0 and no `--expect` file is pointed out with its last lines: read them, it probably failed |
 | `--stall S`, `--ttl S`, `--every S` | other times: stall, limit, how often your tests run |
 | `--goal TEXT` | (closes nothing) your note to yourself: what this is for and what comes next. You get it back |
 
@@ -56,10 +61,14 @@ Whatever runs inside can change the frame: `xol-lease tell done`, `tell fail "no
 ## When you are back
 
 The end of the tool result says how it closed: `done`, `STALLED`, `CONDITION BROKEN`, `FAILED` or `TIME LIMIT`, with the reason, the files written,
-the job's last lines and your goal. `done`: check the files and go on. Anything else: read the reason, fix the cause, run it again once. Do not
+the job's last lines and your goal. **An exit code of 0 proves nothing.** The report also lists the errors it saw in the output or that ComfyUI recorded (node and reason), the new files with
+their sizes, and how long the cards really worked. `PROBABLY FAILED` = it ended with 0, showed errors and made no file: treat it as failed. `done, but LOOK AT THESE
+ERRORS` = files came out and something broke on the way: check them. Read the errors before you say anything to the user.
+
+`done`: check the files and go on. Anything else: read the reason, fix the cause, run it again once. Do not
 repeat the same command unchanged, and tell the user what happened.
 
-Exit codes: the job's own; 75 stalled, 76 a condition broke, 77 expected file missing, 124 time limit, 3 no local engine, 4 the model did not come
+Exit codes: the job's own; 2 refused before the start, 75 stalled, 76 a condition broke, 77 expected file missing, 124 time limit, 3 no local engine, 4 the model did not come
 back, 5 the cards were not released (a turn or another frame kept them).
 
 ## Recipes

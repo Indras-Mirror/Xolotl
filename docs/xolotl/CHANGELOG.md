@@ -2,6 +2,13 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 24 Dec 2026: xol-lease checks a job before the model steps off
+
+- A command that does not parse, a script or JSON file that is missing or broken, a full disk or a failed `--check CMD` is refused within a second, with the model still loaded.
+- The same job is refused after it failed twice in two hours and nothing in it or the scripts it starts was changed. `--force` overrides both.
+- The report names what an exit code of 0 hides: error lines in the output, the ComfyUI node that failed and why, the new files, how long the cards worked.
+- The frame tests use a fake `nvidia-smi` and run in three parts at once, so they no longer need an idle PC. [Tool and skill](../../tools/xol-lease/README.md)
+
 ## 24 Dec 2026: DeepSeek writes about 7 % faster
 
 - Xolotl-Ada, RTX 4090 + RTX 3060, two chats through the server: 54.3 -> 59.2 and 57.7 -> 60.3 tok/s, no more drift from the model than before: [numbers](../../src/ada/README.md#speed-deepseek-v41-flash-1214).

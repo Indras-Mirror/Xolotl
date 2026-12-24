@@ -19,6 +19,11 @@
                        a job that still works goes on, up to --ttl
   --ttl S              stop the job after this long (default 14400)
 
+  Before the model steps off, the command is looked at: does it parse, do its scripts and JSON files exist and parse, is there disk space.
+  What fails here is refused with exit 2 in a second, and the model stays. So is a job that failed twice in two hours and was not changed.
+  --check CMD          your own test that needs no card: inputs, a dry run, a download (repeatable). It runs first; when it fails, nothing starts
+  --force              run it whatever these say
+
   Conditions of the frame (the job and everything it starts). When one breaks, the frame is closed: the job is stopped, the model comes
   back and is told why, with the job's last lines.
   Several jobs, one swap: put xol-lease in front of each inside the frame. An inner one is a step with conditions of its own, no second swap.
@@ -38,9 +43,9 @@ What it guarantees: requests cannot reload the model while the job runs (Xolotl-
 everything the job leaves running is waited for while it works, then stopped; the ComfyUI queue is drained; the memory is free before the
 model loads; a guard outside the session restores it when this process is killed.
 
-exit: the job's own status; 3 = no Xolotl engine; 4 = restore failed; 5 = not released (a turn kept running, or another lease);
+exit: the job's own status; 2 = refused before the start (the model stayed); 3 = no Xolotl engine; 4 = restore failed; 5 = not released (a turn kept running, or another lease);
 75 = stalled; 76 = a condition broke; 77 = an expected file is missing; 124 = time limit."""
-import collections, fcntl, glob, json, os, re, shlex, signal, subprocess, sys, threading, time, urllib.error, urllib.request
+import collections, fcntl, glob, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request
 
 RUN = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp', 'xol-lease')
 COMFY = ['http://127.0.0.1:' + p for p in dict.fromkeys([os.environ.get('COMFYUI_PORT', '8188')] + os.environ.get('XOL_COMFY_PORTS', '8188').split(',')) if p]
@@ -348,7 +353,7 @@ def start_guard(L):
     """A process outside the session's tree: agents kill a stopped command with SIGKILL, so no trap would run."""
     u = 'xol-lease-guard-' + L['id']
     r = subprocess.run(['systemd-run', '--user', '--collect', '--quiet', '--unit', u, '--setenv=PATH=' + os.environ.get('PATH', ''),
-                        '--setenv=XOL_LEASE_IDLE_S=%g' % IDLE_S, *(['--setenv=XDG_RUNTIME_DIR=' + os.environ['XDG_RUNTIME_DIR']] if os.environ.get('XDG_RUNTIME_DIR') else []), '--setenv=XOL_COMFY_PORTS=' + ','.join(u.rsplit(':', 1)[1] for u in COMFY),
+                        '--setenv=XOL_LEASE_IDLE_S=%g' % IDLE_S, '--setenv=XOL_LEASE_MEM_WAIT_S=' + (os.environ.get('XOL_LEASE_MEM_WAIT_S') or '45'), *(['--setenv=XDG_RUNTIME_DIR=' + os.environ['XDG_RUNTIME_DIR']] if os.environ.get('XDG_RUNTIME_DIR') else []), '--setenv=XOL_COMFY_PORTS=' + ','.join(u.rsplit(':', 1)[1] for u in COMFY),
                         sys.executable, SELF, '__guard', L['id']], capture_output=True, text=True)
     if r.returncode:
         say('no guard (%s): if this process is killed, run: xol-lease release' % r.stderr.strip()[:120])
@@ -482,6 +487,7 @@ def settle(L, until):
     told, idle, t0, used = False, None, time.time(), None
     while time.time() < until and not back_asked(L):
         q, left, rest = comfy_queue(), gpu_pids() & scope_pids(L), leftovers(L)
+        comfy_errors()
         if q:
             idle = None
             if not told:
@@ -530,7 +536,7 @@ def settle(L, until):
         if http(u + '/free', {'unload_models': True, 'free_memory': True}, timeout=20)[0] == 200:
             say('ComfyUI on %s was up before: its models are unloaded' % u.rsplit(':', 1)[1])
     clean(L)
-    end = time.time() + 45          # the driver gives memory back a moment after a process ends
+    end = time.time() + float(os.environ.get('XOL_LEASE_MEM_WAIT_S') or 45)     # the driver gives memory back a moment after a process ends
     while time.time() < end and L.get('free_vram_mib') is not None:
         if vram() <= L['free_vram_mib'] + 1536 and ram() >= L['free_ram_gib'] - 12:
             return
@@ -568,6 +574,210 @@ def give_back(L, timeout, until):
     return ok
 
 
+# ------------------------------------------------------------------------------------------- before the model steps off
+SCRIPT = re.compile(r'(?:^|/)(?:ba|da|z)?sh$|(?:^|/)python[\d.]*$')
+OUT_OPT = re.compile(r'^(>+|--?(o|out|output|save|log|report|dest)\w*)$')
+
+
+def words(text):
+    """A shell line as words, operators apart; None when only a shell can read it."""
+    try:
+        lx = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lx.whitespace_split, lx.commenters = True, ''
+        return list(lx)
+    except ValueError:
+        return None
+
+
+def broken(interp, f):
+    """What the script's own interpreter says against it, '' when it reads it."""
+    if re.search(r'python[\d.]*$', interp):
+        cmd = [interp, '-I', '-c', 'import sys\ntry: compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")\nexcept SyntaxError as e: print("%s, line %s: %s" % (e.msg, e.lineno, (e.text or "").strip())); sys.exit(9)', f]
+    else:
+        cmd = [interp, '-n', f]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ''                                           # no such interpreter here (a venv made by the job itself): the job will tell
+    return (r.stdout + r.stderr).strip()[:600] if r.returncode in ((9,) if '-I' in cmd else (1, 2)) else ''
+
+
+def interp_of(w, k):
+    """The interpreter that runs word k as its script: python -u x.py; None when it is no script."""
+    j = k - 1
+    while j > 0 and w[j].startswith('-') and not re.fullmatch(r'-\w*[cm]', w[j]):
+        j -= 1
+    return w[j] if j >= 0 and SCRIPT.search(w[j]) else None
+
+
+def known(cmd, shell):
+    """Whether this program can be started: for a shell line its builtins, functions and keywords count too."""
+    if not shell:
+        return bool(shutil.which(cmd))
+    try:
+        return bool(subprocess.run(['bash', '-c', 'type -t -- "$0"', os.path.expanduser(cmd)], capture_output=True, timeout=20, stdin=subprocess.DEVNULL).stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
+def used_by(files, deep=2):
+    """These files and the ones their text names (a script that starts another one): what makes the job what it is."""
+    r = {}
+    for f in files:
+        try:
+            if os.path.getsize(f) > 5 << 20:
+                r[f] = b'%d %d' % (os.path.getsize(f), os.path.getmtime(f))
+                continue
+            with open(f, 'rb') as g:
+                r[f] = g.read()
+        except OSError:
+            continue
+        if deep and not f.endswith('.json'):
+            named = {os.path.expanduser(x) for x in re.findall(r'[\w./~+-]+\.(?:py|sh|json|ya?ml|toml|js|txt)\b', r[f].decode(errors='replace'))[:300]}
+            named = {os.path.join(d, x) for x in named for d in (os.getcwd(), os.path.dirname(os.path.abspath(f)))}
+            r.update(used_by({x for x in named if x not in r and os.path.isfile(x)} - set(files), deep - 1))
+    return r
+
+
+def job_files(job):
+    """(problems, files): what is wrong with the command that can be seen without a card, and the scripts it runs."""
+    bad, files, text = [], [], None
+    if len(job) >= 3 and SCRIPT.search(job[0]) and 'python' not in job[0] and re.fullmatch(r'-\w*c', job[1]):
+        text = job[2]
+        r = subprocess.run([job[0], '-n', '-c', text], capture_output=True, text=True, stdin=subprocess.DEVNULL) if shutil.which(job[0]) else None
+        if r and r.returncode:
+            return ['the command does not parse: ' + r.stderr.strip()[:600]], files
+    w = words(text) if text is not None else list(job)
+    if w is None:
+        return bad, files
+    # one plain command: what it names must exist. In a longer one an earlier part may make it, or go to another folder
+    login = text is not None and re.search(r'[li]', job[1])     # its profile may add to the PATH
+    plain = text is None or not (re.search(r'[\n`$*?]|<<', text) or any(re.fullmatch(r'[();<>|&]+', x) for x in w))
+    while plain and w and (re.match(r'\w+=', w[0]) or w[0] in ('env', 'nice', 'time', 'exec')):
+        w = w[1:]
+    if plain and w and not login and not known(w[0], text is not None):
+        bad.append('%s is not executable (chmod +x, or put its interpreter in front)' % w[0] if os.path.isfile(os.path.expanduser(w[0])) else 'there is no command %s' % w[0])
+    moved = not plain and any(x in ('cd', 'pushd') for x in w)
+    for k, x in enumerate(w):
+        by = interp_of(w, k) if k else None
+        kind = 'script' if by and re.search(r'\.\w+$', x) else 'json' if x.endswith('.json') and k and not OUT_OPT.match(w[k - 1]) else None
+        if not kind or x.startswith('-') or re.search(r'[$*?{]', x):
+            continue
+        f = os.path.expanduser(x)
+        if any(x in y or os.path.basename(x) in y for y in w[:k]) or (moved and not os.path.isabs(f)):
+            continue                                        # this command writes it first, or it lies somewhere else
+        if not os.path.exists(f):
+            if plain and (kind == 'script' or os.path.sep in x):
+                bad.append('%s does not exist (from %s)' % (x, os.getcwd()))
+            continue
+        files.append(f)
+        if kind == 'script':
+            e = broken(by, f)
+            if e:
+                bad.append('%s does not parse: %s' % (x, e))
+        elif os.path.getsize(f) < 50 << 20:
+            try:
+                with open(f, encoding='utf-8') as h:
+                    json.load(h)
+            except ValueError as e:
+                bad.append('%s is no valid JSON: %s' % (x, e))
+            except OSError as e:
+                bad.append(str(e))
+    return bad, files
+
+
+def checks(o):
+    """What the caller's own --check commands say against the start."""
+    bad = []
+    for c in o['check']:
+        try:
+            r = subprocess.run(['bash', '-c', c], capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+            if r.returncode:
+                bad.append('--check failed (exit %d): %s\n    %s' % (r.returncode, c, '\n    '.join((r.stdout + r.stderr).strip().split('\n')[-12:])))
+        except subprocess.SubprocessError:
+            bad.append('--check took more than 300 s: ' + c)
+    return bad
+
+
+def preflight(o):
+    """Everything that can go wrong without a card goes wrong here, with the model still there to read it. Refuses with 2."""
+    bad, files = job_files(o['job'])
+    for d in {os.getcwd()} | {os.path.dirname(os.path.abspath(os.path.expanduser(x))) for x in o['expect']}:
+        while not os.path.isdir(d):
+            d = os.path.dirname(d)
+        s = os.statvfs(d)
+        if s.f_bavail * s.f_frsize < 300 << 20:
+            bad.append('only %d MB are free on the disk of %s' % (s.f_bavail * s.f_frsize >> 20, d))
+    bad = [] if o['force'] else bad or checks(o)
+    if bad:
+        die('not started, the model stayed: ' + '\n  '.join(bad) + '\n  Fix it and run it again (as it is: xol-lease --force -- COMMAND).', 2)
+    h = hashlib.sha256(json.dumps([os.getcwd(), o['job'], *(o[x] for x in ('ttl', 'stall', 'about', 'need', 'expect', 'while', 'done-when', 'fail-on', 'check'))]).encode())
+    for f, text in sorted(used_by(set(files)).items()):     # an edited script is another job, also one that a script starts
+        h.update(f.encode() + hashlib.sha256(text).digest())
+    o['key'] = h.hexdigest()[:24]
+    old = failures().get(o['key'])
+    if old and old['n'] >= 2 and not o['force']:
+        die('not started, the model stayed: this very job failed the last %d times, %d min ago with: %s\n  Nothing in it changed since. Find the cause and change '
+            'something, or tell the user what goes wrong. (If the cause was outside it and is gone: xol-lease --force -- COMMAND)' % (old['n'], (time.time() - old['at']) / 60, old['why']), 2)
+
+
+def failures(key=None, why=None):
+    """The jobs that failed in the last two hours, by what they run. With a key: one more failure (why), or none any more ('')."""
+    f = os.path.join(RUN, 'failed')
+    try:
+        with open(f) as h:
+            d = {k: v for k, v in json.load(h).items() if time.time() - v['at'] < 7200}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        d = {}
+    if key:
+        n = d.pop(key, {'n': 0})['n']
+        if why:
+            d[key] = dict(n=n + 1, at=time.time(), why=why[:400])
+        os.makedirs(RUN, exist_ok=True)
+        with open(f + '.tmp', 'w') as h:
+            json.dump(d, h)
+        os.replace(f + '.tmp', f)
+    return d
+
+
+# ------------------------------------------------------------------------------------- what the model could not watch
+ERROR = re.compile(r'^\s*(?:[\w.]*(?:Error|Exception)\b\s*(?::(?!\s*[-+\d.e]+\s*%?\s*$)|$)|(?:\S+: )?(?:line \d+: )?.{0,160}(?:command not found|Segmentation fault|core dumped|No space left on device)|(?:fatal|panic)\b.{0,20}:)'
+                   r'|CUDA (?:error|out of memory)|OutOfMemoryError|\bKilled$')
+SKIP_DIRS = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', '.cache'}
+
+
+def written(places, since, limit=2.0):
+    """Files under these folders that are newer than `since`, newest last. Looks for two seconds at most."""
+    end, found = time.time() + limit, {}
+    for p in places:
+        for d, sub, names in os.walk(p):
+            deep = d[len(p):].count(os.sep)
+            sub[:] = [] if deep >= (1 if p == os.path.expanduser('~') else 3) else [s for s in sub if s not in SKIP_DIRS and not s.startswith('.')]
+            for n in names:
+                try:
+                    s = os.stat(os.path.join(d, n))
+                except OSError:
+                    continue
+                if s.st_mtime >= since and not n.startswith('.'):
+                    found[os.path.join(d, n)] = (s.st_mtime, s.st_size)
+            if time.time() > end:
+                break
+    return sorted(((t, f, z) for f, (t, z) in found.items()))
+
+
+def comfy_errors(first=False):
+    """Fills BROKE {prompt id: what broke}: the node and the reason, from ComfyUI's own history. What had failed before the job is not its fault."""
+    for u in COMFY:
+        code, h = http(u + '/history?max_items=20', timeout=2)
+        for i, e in (h.items() if code == 200 else ()):
+            s = e.get('status') if isinstance(e, dict) else None
+            for m in (s.get('messages') or []) if isinstance(s, dict) and s.get('status_str') == 'error' and i not in BROKE else []:
+                if m[0] == 'execution_error':
+                    BROKE[i] = '' if first else 'ComfyUI, node %s (%s): %s: %s' % (m[1].get('node_id'), m[1].get('node_type'), m[1].get('exception_type'), ' '.join(str(m[1].get('exception_message')).split())[:300])
+
+
+BROKE = {}
+
 # ------------------------------------------------------------------------------------------------- the frame's conditions
 class Frame:
     """Runs the job in its scope, passes its output through, and watches the conditions the caller set."""
@@ -576,13 +786,15 @@ class Frame:
         self.L, self.o, self.t0 = L, o, time.time()
         self.last, self.moved, self.why, self.code = collections.deque(maxlen=25), time.time(), None, None
         self.bad = [re.compile(x) for x in o['fail-on']]
+        comfy_errors(True)
         self.child = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=L.get('enter'))
         self.readers = [threading.Thread(target=self.pump, args=(a, b), daemon=True) for a, b in ((self.child.stdout, sys.stdout.buffer), (self.child.stderr, sys.stderr.buffer))]
         for t in self.readers:
             t.start()
         self.told, self.notes = 0, []
-        self.use, self.next_look, self.next_check = None, 0, time.time() + o['every']
+        self.use, self.next_look, self.next_comfy, self.next_check = None, 0, 0, time.time() + o['every']
         self.gpu, self.mem = False, 0.0
+        self.errors, self.busy, self.peak = [], 0.0, 0
 
     def pump(self, src, dst):
         tail = b''
@@ -598,6 +810,8 @@ class Frame:
                 pass                                        # nobody reads any more: the job goes on
             lines = re.split(rb'[\r\n]', tail + b)
             tail = lines.pop()[-4000:]
+            for l in lines:
+                self.mistake(l.decode(errors='replace'))
             for l in lines + [tail]:
                 t = l.decode(errors='replace')
                 for x in self.bad:
@@ -605,7 +819,13 @@ class Frame:
                         self.close(76, 'its output matched --fail-on %s: %s' % (x.pattern, t.strip()[:200]))
             self.last.extend(l.decode(errors='replace')[:300] for l in lines if l.strip())
         if tail.strip():
+            self.mistake(tail.decode(errors='replace'))
             self.last.append(tail.decode(errors='replace')[:300])
+
+    def mistake(self, t):
+        """Keeps the lines that say something broke, whatever the exit code will be."""
+        if ERROR.search(t) and len(t) < 2000 and t.strip()[:300] not in self.errors and len(self.errors) < 40:
+            self.errors.append(t.strip()[:300])
 
     def close(self, code, why):
         if self.why is None:
@@ -630,6 +850,7 @@ class Frame:
     def needs(self):
         """What the job takes of the machine: whether anything was on the cards, and its RAM without the file cache."""
         free = self.L.get('free_vram_mib')
+        self.peak = max(self.peak, vram() - (free or 0))
         self.gpu = self.gpu or bool(gpu_pids() & scope_pids(self.L)) or (free is not None and vram() > free + 1024) or bool(comfy_queue())
         try:
             with open('/sys/fs/cgroup' + cgroup(self.L) + '/memory.stat') as f:
@@ -685,6 +906,9 @@ class Frame:
     def look(self):
         now, o = time.time(), self.o
         self.hear()
+        if now >= self.next_comfy:                          # often: a job may stop its ComfyUI right after the error
+            self.next_comfy = now + 1
+            comfy_errors()
         if o['ttl'] and now - self.t0 > o['ttl']:
             return self.close(124, 'it reached its limit of %d s' % o['ttl'])
         if now >= self.next_look:
@@ -694,9 +918,11 @@ class Frame:
             if not self.L.get('cgroup') and not self.L.get('rejoined') and self.L.get('beside') != self.beside():
                 self.L['beside'] = self.beside()            # the window says what bringing the model back would do to the job
                 save(self.L)
+            util = gpu_util()
             if self.use:
                 dt = max(u[2] - self.use[2], 0.1)
-                if (u[0] - self.use[0]) / 1e6 / dt > 0.05 or u[1] - self.use[1] > 1 << 20 or gpu_util() > 5:
+                self.busy += dt if util > 5 else 0
+                if (u[0] - self.use[0]) / 1e6 / dt > 0.05 or u[1] - self.use[1] > 1 << 20 or util > 5:
                     self.moved = now
             self.use = u
             quiet = min(o['stall'], 120) if o['about'] and now - self.t0 > max(3 * o['about'], 180) else o['stall']
@@ -718,6 +944,7 @@ class Frame:
         if self.why is not None:
             stop_scope(self.L)
         rc = self.child.wait()
+        self.took = time.time() - self.t0                   # the job alone, not the model's way back
         self.hear()
         for t in self.readers:
             t.join(2)                                       # a server left behind keeps the pipe open: do not wait for it
@@ -726,6 +953,12 @@ class Frame:
             rc = self.code
         self.rc = rc
         return rc
+
+    def places(self):
+        """Where its results may lie: the folder it ran in and the folders it was given."""
+        w = [x for a in self.o['job'] for x in (words(a) or [])] + self.o['expect']
+        p = {os.getcwd()} | {os.path.abspath(os.path.expanduser(x if os.path.isdir(os.path.expanduser(x)) else os.path.dirname(x))) for x in w if os.path.sep in x and not re.search(r'[$*?]', x)}
+        return [x for x in sorted(p) if os.path.isdir(x) and x.count(os.sep) > 1 and not re.match(r'/(proc|sys|dev|usr|bin|lib|etc|run)(/|$)', x)][:12]
 
     def report(self):
         """What the model reads when it is back. Expected files count once the work the job left behind has ended too."""
@@ -736,18 +969,40 @@ class Frame:
         if miss and self.rc == 0:
             self.rc = 77
         state = {0: 'done', 75: 'STALLED', 76: 'CONDITION BROKEN', 77: 'FAILED', 130: 'STOPPED', 124: 'TIME LIMIT'}.get(self.rc if (self.why or self.rc in (0, 77)) else -1, 'FAILED (exit %d)' % self.rc)
-        say(('step' if self.L.get('cgroup') else 'frame') + ' closed: %s after %.0f s%s' % (state, time.time() - self.t0, ' - ' + self.why if self.why else ''))
+        broke = [x for x in BROKE.values() if x] + self.errors
+        new = [x for x in written(self.places(), self.t0 - 1) if x[1] not in have]
+        made = have or o['done-when'] or [x for x in new if not re.search(r'\.(log|txt|out|err|tmp|pid|lock)$', x[1])]
+        failed = bool(self.rc) or bool(broke and not made)
+        if broke and state == 'done':
+            state = 'PROBABLY FAILED (it ended with 0, but its output shows errors and it made no file)' if failed else 'done, but LOOK AT THESE ERRORS'
+        say(('step' if self.L.get('cgroup') else 'frame') + ' closed: %s after %.0f s%s' % (state, self.took, ' - ' + self.why if self.why else ''))
+        for x in broke[:3] + broke[max(3, len(broke) - 5):]:
+            say('  error: ' + x)
         for x in self.notes[-20:]:
             say('  note from the job: ' + x)
         for f in have[:20]:
             say('  written: %s (%.1f MB)' % (f, os.path.getsize(f) / 1e6))
+        if not self.L.get('cgroup'):
+            for t, f, z in new[-8:]:
+                say('  new file: %s (%s)' % (f, '%.1f MB' % (z / 1e6) if z >= 1e5 else '%d bytes' % z))
+            if len(new) > 8:
+                say('  and %d more new files' % (len(new) - 8))
+            if self.gpu:
+                say('  the cards worked for about %.0f of %.0f s and held up to %.1f GiB, the job took %.0f GB of RAM' % (min(self.busy, self.took), self.took, self.peak / 1024, self.mem))
         for x in miss:
             say('  MISSING: %s' % x)
-        if self.rc and self.last:
+        if o['key'] and self.rc not in (130, 143, 137):     # stopped by hand is no failure of the job
+            failures(o['key'], (self.why or (broke or list(self.last) or ['exit %d' % self.rc])[-1]) if failed else '')
+        # exit 0 after a sliver of the time it was meant to take: a script that swallowed its error looks the same as one that worked
+        early = not self.rc and not self.why and not made and o['about'] >= 120 and self.took < o['about'] / 10
+        if early:
+            say('  over early: %.0f s of the %.0f s you expected, exit 0 and no --expect file to prove it. Check the result before you call it done' % (self.took, o['about']))
+        early = early and not broke
+        if (failed or early) and self.last:
             say('  its last lines:\n    ' + '\n    '.join(list(self.last)[-12:]))
         if o['goal']:
             say('  your goal was: ' + o['goal'])
-        if self.beside() and not self.L.get('rejoined') and time.time() - self.t0 > 20:
+        if self.beside() and not self.L.get('rejoined') and self.took > 20:
             say('  it used no graphics card and %.1f GB of RAM, and %.0f GB were free with you loaded: work like this runs beside you, without a frame'
                 % (self.mem, self.L['ram_before']))
         return self.rc
@@ -834,8 +1089,8 @@ def parse(argv):
     o = dict(sub='run', url=None, also=[], how='auto', what='', about=float(os.environ.pop('XOL_LEASE_ABOUT_S', 0) or 0), need=0.0, wait=120, queue=1800, ttl=14400, restore=600, cleanup=[], goal='', every=5, stall=float(os.environ.get('XOL_LEASE_STALL_S') or 900), expect=[], no_restore=False, leave=False, status=False, dry=False, job=[])
     if argv and argv[0] in ('acquire', 'release', 'holder'):
         o['sub'], argv = argv[0], argv[1:]
-    o.update({'while': [], 'done-when': [], 'fail-on': []})
-    many = ('--also', '--cleanup', '--expect', '--while', '--done-when', '--fail-on')
+    o.update({'while': [], 'done-when': [], 'fail-on': [], 'check': [], 'force': False, 'key': None})
+    many = ('--check', '--also', '--cleanup', '--expect', '--while', '--done-when', '--fail-on')
     val = {'--goal': 'goal', '--what': 'what', '--about': 'about', '--every': 'every', '--stall': 'stall', '--url': 'url', '--need-ram': 'need', '--wait': 'wait', '--queue': 'queue', '--ttl': 'ttl', '--restore-timeout': 'restore', '--mode': 'how'}
     i = 0
     while i < len(argv):
@@ -862,6 +1117,8 @@ def parse(argv):
             o['how'] = a[2:]
         elif a == '--no-restore':
             o['no_restore'] = True
+        elif a == '--force':
+            o['force'] = True
         elif a == '--leave':
             o['leave'] = True
         elif a == '--status':
@@ -931,7 +1188,13 @@ def main():
         L = load(a)
         if L and o['sub'] == 'run' and any(e['url'] == url for e in L['engines']):
             if not (o['goal'] or o['expect'] or o['while'] or o['done-when'] or o['fail-on'] or o['cleanup'] or {'--ttl', '--stall'} & set(sys.argv[1:-len(o['job'])])):
+                bad = checks(o)
+                if bad:
+                    die('not started: ' + '\n  '.join(bad), 2)
                 os.execvp(o['job'][0], o['job'])
+            bad = checks(o)
+            if bad:
+                die('step not started: ' + '\n  '.join(bad), 2)
             already_true(o)
             return step(o)
 
@@ -953,6 +1216,8 @@ def main():
         print(json.dumps(dict(engines=engines, vram_gib=round(vram() / 1024, 1), ram_free_gib=round(ram()), ttl=o['ttl'], job=o['job']), indent=1))
         return 0
 
+    if not L['hold']:
+        preflight(o)
     already_true(o)
     if L['hold']:                                           # acquire: this process is the owner until the cards are free
         L['owner'] = [os.getpid(), born(os.getpid())]
