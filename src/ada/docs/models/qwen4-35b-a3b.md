@@ -104,7 +104,36 @@ CPU (Ryzen 7 5700X, DDR4). A real 12 GB card is slower than a 4090, so read thes
 KL and top token against Q8_0 on our main engine, 32,752 positions of held-out text, all three files scored on this engine. Three of the 16 texts are agent transcripts that Q8_0 itself predicts badly; they
 make up most of the average over all 16. Q8_0 on two different cards already differs by 0.087 there.
 
-[Gauntlet](../../../../tools/gauntlet) v3-small, sampled, 128K context, three runs each: 4.24 of 6 for the 15 GiB pack (4.01, 4.89, 3.83), 4.72 for the 19 GiB pack (4.74, 4.41, 5.00). Three runs are too few to be sure of the difference.
+[Gauntlet](../../../../tools/gauntlet) v3-small, sampled at temperature 1.0, each run a score of 6, 25 December 2026. "Everything loaded" is the ablation file and the three fine-tunes above, `--max-context 524288`:
+
+| | runs | mean | tasks solved | decode in the runs (tok/s) |
+|---|---|---:|---:|---:|
+| 19 GiB, everything loaded | 4.86, 4.81, 4.47, 4.97, 5.47, 4.50, 3.69, 4.73 | 4.69 | 25 of 48 | 396 |
+| 15 GiB, everything loaded | 4.39, 4.79, 4.58, 4.85, 4.69, 4.36, 3.68, 4.89 | 4.53 | 22 of 48 | 441 |
+| 19 GiB, plain model, 128K | 4.74, 4.41, 5.00 | 4.72 | 11 of 18 | 321-356 |
+| 15 GiB, plain model, 128K | 4.01, 4.89, 3.83 | 4.24 | 8 of 18 | 353-378 |
+
+The runs of one pack differ by more than the two packs do, so these scores do not separate them.
+
+## A film and a picture in one prompt
+
+Qwen4 points well at a picture alone. With a film in the same prompt, such as the last seconds of a screen beside its current screenshot, it often gives the right x and a wrong y. The test: a drawn
+3440x1440 screen sent at 1536x643, 12 film frames beside it, "click the Save button in the Orders window" and the like, the answer on a 0 to 1000 scale, temperature 0.1, 96 targets a run, Swift, Sparkle and
+Unbound loaded. 25 December 2026:
+
+| | Right button | Clicks |
+|---|---:|---:|
+| Picture alone, 19 GiB pack | 92 % | 288 |
+| Film beside it, 19 GiB pack, before | 57 % | 384 |
+| Film beside it, 19 GiB pack, now | 78 % | 384 |
+| Film beside it, Q8_0 on our main engine | 81 % | 192 |
+| Film beside it, our 29 GB GGUF on our main engine | 85 % | 192 |
+
+So most of the loss is the model's own. What was ours: the prompt path rounded the rows between the layers and the attention's K, V and q rows to BF16. A conversation that holds a picture or a film now reads its prompts with these
+rows in FP32; one without keeps BF16. On text the two are equal: KL to Q8_0 over the 512 tokens after a 1,536-token prompt is 0.155 with BF16 and 0.167 with FP32 rows (two builds with BF16 rows: 0.160 and 0.155), and 105K tokens are read in 10.0 to 10.9 s either way.
+`--exp prompt_fine=0` turns it off, `=1` uses it for text too.
+
+One run of 96 clicks swings by about 10 points when it is repeated, so compare several. To click reliably, ask about the film in one request and point at the picture in another.
 
 ## Make a pack
 
