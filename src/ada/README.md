@@ -169,6 +169,10 @@ VRAM and two cards reach each other's memory. Needs the kernel modules in `kerne
 or `cmake --build build --target xolotl-ada` in a Xolotl build folder, which runs the same two steps. Leave `-DPEER_AMPERE=ON` out without
 an RTX 30 card.
 
+In a public checkout, leave `BUILD_TESTING` off (the default). The full suite needs files missing from this tree,
+including `tests/platform/memory_test.cpp`. If you enabled it, rerun the configure command with `-DBUILD_TESTING=OFF`.
+You can still run the [EXL3 parity checks](#exl3-parity-checks).
+
 ## Run
 
 ```sh
@@ -199,8 +203,23 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 .venv/bin/python tools/convert/qwen4_exl3.py --help          # Qwen4: a qwen4exp pack + EXL3 experts -> a mixed pack
 ```
 
-A mixed pack lists each expert's own format (`experts.layout` v8); `exl3_gateless_parity` (and `exl3_mixed_parity` for Qwen4;
-`cmake --build build-ada --target exl3_gateless_parity exl3_mixed_parity`) checks the card's, the CPU's and the prompt path's arithmetic against a double-precision reference.
+A mixed pack lists each expert's own format (`experts.layout` v8).
+
+## EXL3 parity checks
+
+These programs generate their own inputs and compare the CPU and GPU results against a double-precision reference.
+The gateless check also covers the prompt path. Both need a CUDA GPU. Neither needs a model pack.
+
+After [configuring with Ninja](#build) and the default models, run these commands from the repository root.
+
+```sh
+cmake --build build-ada --target exl3_gateless_parity exl3_mixed_parity
+./build-ada/exl3_gateless_parity
+./build-ada/exl3_mixed_parity
+```
+
+Each prints `all passed` on success. If you set `XOLOTL_MODELS`, `mistral5` provides `exl3_gateless_parity`
+and `qwen4exp` provides `exl3_mixed_parity`.
 
 ## Origin and licence
 
