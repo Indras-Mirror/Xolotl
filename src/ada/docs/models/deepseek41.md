@@ -262,10 +262,10 @@ RTX 4090 + RTX 3060, `--route-prior 0.7`, ablation on. Gauntlet v3-small is six 
 | Gauntlet v3-small, time | 1,251 s | 729 s | 554 s | |
 | AIME 2025, problems 1 to 15, right | 15 | 14 | 13 | 15 |
 | the same, tokens a problem | 3,032 | 2,606 | 5,114 | 2,952 |
-| AIME 2025, problems 16 to 30, right | not run yet | 15 | 15 | 15 |
-| the same, tokens a problem | not run yet | 7,578 | 6,086 | 7,144 |
+| AIME 2025, problems 16 to 30, right | 13 | 15 | 15 | 15 |
+| the same, tokens a problem | 11,435 | 7,578 | 6,086 | 7,144 |
 
-Agent work lost nothing at either strength. On hard maths the two files got one and two problems of 30 less, which is too few to tell from chance, and one problem ran to 49,888 tokens with Strong. Pictures and tool calls work with it (one check each).
+Agent work lost nothing at either strength. Over all 30 AIME problems Off got 28 right, Medium 29, Strong 28 and the API 30, one run each, which is too close to tell from chance. Tokens a problem over all 30: 7,233, 5,092, 5,600 and 5,048. Single problems that ran to about 50,000 tokens move these averages: two with Off, one with Strong. Problems 16 to 30 with Off ran with 24 GiB of RAM kept free, the other AIME runs without that. Pictures and tool calls work with it (one check each).
 
 To make a file for another checkpoint: `tools/focus/capture.py` reads finished answers through an engine started with `XOLOTL_STATE_MEANS=FILE:OPEN,CLOSE` (the token ids of `<think>` and `</think>`: 128821 and
 128822), and `tools/focus/fit.py` writes the file. 200 answers from DeepSeek's API (455,287 thinking tokens) took a few minutes. The direction, the last thinking tokens minus the rest, is Concept's method
