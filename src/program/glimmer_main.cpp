@@ -27,8 +27,10 @@
 //
 // State: K/V for the 13 global layers over the whole context, K/V for the 39 sliding layers in a ring of window +
 // ubatch cells (padded to 256).  A request that only appends to what the state has read resumes where it stopped;
-// otherwise the state resumes from the checkpoint taken one token before the end of the previous prompt (the sliding
-// rings, ~100 MiB; global K/V is positional and append-only), or restarts from token 0.
+// otherwise the state resumes from the last checkpoint before the first changed token (a copy of the sliding rings in
+// RAM; global K/V is positional and append-only), or restarts from token 0.  Checkpoints (Ckpts) are taken one token
+// before the end of a prompt, just before its newest pictures (an agent sends the last screenshot once and then a
+// placeholder for it), and where an earlier prompt left the state's text (the end of a shared system prompt).
 //
 // EXL3 projections (XQ/EXL3 builds): a sidecar directory <model stem>.exl3/ next to the GGUF (or XOLOTL_GLIMMER_EXL3=<dir>;
 // =0 turns it off) holding dense.exl3 + dense_exl3.txt in DS4.1's dense-EXL3 format (tools/v41/engine/ds41_exl3_dense.hpp)
@@ -1170,6 +1172,37 @@ void ckpt_restore(Model& m, const Ckpt& c) {
         } else std::fill(d.ring_pos.begin(), d.ring_pos.end(), -1);   // drafts get worse for a window, never wrong
     }
 }
+// The checkpoints of the current state, every one a prefix of what it has read.  The one unused for longest makes room.
+struct Ckpts {
+    static constexpr size_t kKeep = 6;
+    static constexpr int64_t kApart = 64;      // closer than this to one we have: not worth another copy
+    std::vector<Ckpt> all;
+    std::vector<uint64_t> used;
+    uint64_t clock = 0;
+
+    void clear() { cut(0); }
+    // the state goes back to `pos` tokens: what was taken after it is about text that is gone (its memory is kept for the next one)
+    void cut(int64_t pos) { for (auto& c : all) if (c.pos > pos) c.pos = -1; }
+    // the last checkpoint at or before `common`, or null
+    Ckpt* best(int64_t common) {
+        size_t at = all.size();
+        for (size_t i = 0; i < all.size(); ++i) if (all[i].pos > 0 && all[i].pos <= common && (at == all.size() || all[i].pos > all[at].pos)) at = i;
+        if (at == all.size()) return nullptr;
+        used[at] = ++clock;
+        return &all[at];
+    }
+    bool near(int64_t pos) const { for (const auto& c : all) if (c.pos > 0 && c.pos <= pos && pos - c.pos < kApart) return true; return false; }
+    void take(Model& m, int64_t pos) {
+        size_t at = all.size();
+        for (size_t i = 0; i < all.size(); ++i) if (all[i].pos == pos) { used[i] = ++clock; return; }
+        for (size_t i = 0; i < all.size() && at == all.size(); ++i) if (all[i].pos < 0) at = i;
+        if (at == all.size() && all.size() < kKeep) { all.emplace_back(); used.push_back(0); }
+        else if (at == all.size()) at = (size_t) (std::min_element(used.begin(), used.end()) - used.begin());
+        all[at].pos = -1;                      // a copy that fails half way must not count
+        ckpt_take(m, all[at], pos);
+        used[at] = ++clock;
+    }
+};
 void state_reset(Model& m) {
     std::fill(m.ring_pos.begin(), m.ring_pos.end(), -1);
     if (m.dft) std::fill(m.dft->ring_pos.begin(), m.dft->ring_pos.end(), -1);
@@ -1772,7 +1805,7 @@ int main(int argc, char** argv) {
     const bool has_gate = !m.abl.gate.empty();
     bool fed_abl = false;         // the state (and its checkpoint) was read with the switched projection on
     AblKeepOff keep_off;
-    Ckpt ck;                      // the state one token before the end of the last prompt
+    Ckpts ck;                     // where a prompt that changes earlier text can start from
     std::vector<float> lg;
     std::string line;
     const size_t need_mib = (m.weight_bytes >> 20) + (m.state_bytes >> 20) + 1200;
@@ -1903,7 +1936,7 @@ int main(int argc, char** argv) {
 
         // ---- what of the state can be kept
         const bool off = has_gate && keep_off(m, ids);
-        if (off && fed_abl) { fed.clear(); ck.pos = -1; }
+        if (off && fed_abl) { fed.clear(); ck.clear(); }
         if (off) std::fprintf(stderr, "xolotl-glimmer: ablation switch kept off (%zu tokens)\n", ids.size());
         size_t common = 0;
         {
@@ -1913,10 +1946,23 @@ int main(int argc, char** argv) {
         size_t resume = 0;
         try {
             if (!fed.empty() && fed.size() < ids.size() && common == fed.size()) resume = fed.size();
-            else if (ck.pos > 0 && (size_t) ck.pos <= common && (size_t) ck.pos < ids.size()) { ckpt_restore(m, ck); resume = (size_t) ck.pos; }
+            else if (const Ckpt* c = ck.best((int64_t) std::min(common, ids.size() - 1))) { ckpt_restore(m, *c); resume = (size_t) c->pos; }
             else state_reset(m);
         } catch (const std::exception& e) { std::printf("ERR %s\n", e.what()); std::fflush(stdout); continue; }
+        const bool left = common < fed.size();   // this prompt is not simply longer than what the state has read
         fed.assign(ids.begin(), ids.begin() + (long) resume);
+        ck.cut((int64_t) resume);
+        // where to take checkpoints on the way: before the last two pictures, and where this prompt left the old text.  A few tokens
+        // early: the token that borders on a picture can come out differently once other text stands there.
+        std::vector<size_t> cuts;
+        {
+            constexpr size_t kEarly = 8;
+            int seen = 0;
+            for (size_t i = ids.size(); i-- > resume + 1 && seen < 2;)
+                if (media_row[i] >= 0 && media_row[i - 1] < 0) { ++seen; if (i > resume + kEarly) cuts.push_back(i - kEarly); }
+            if (left && common > resume + (size_t) Ckpts::kApart) cuts.push_back(common - kEarly);
+            std::sort(cuts.begin(), cuts.end());
+        }
         // the switch: a conversation that has it on keeps it on (its K/V was written that way); every other prompt starts on the plain weights
         if (has_gate) { fed_abl = fed_abl && resume > 0; m.abl.on = fed_abl; }
 
@@ -1954,20 +2000,23 @@ int main(int argc, char** argv) {
         m.abl.score = 0.0f;
         try {
             while (p < ids.size()) {
-                const int T = (int) std::min<size_t>(m.ubatch, ids.size() - p);
+                size_t next = ids.size();
+                for (const size_t c : cuts) if (c > p) { next = c; break; }
+                if (std::find(cuts.begin(), cuts.end(), p) != cuts.end() && !ck.near((int64_t) p)) ck.take(m, (int64_t) p);
+                const int T = (int) std::min<size_t>(m.ubatch, next - p);
                 const bool last = p + T == ids.size();
                 if (last && T > 1) {
                     // the checkpoint sits one token before the end: everything but the final token, then that token
                     run(p, T - 1);
                     fed.insert(fed.end(), ids.begin() + (long) p, ids.begin() + (long) (p + T - 1));
                     p += T - 1;
-                    ckpt_take(m, ck, (int64_t) p);
+                    ck.take(m, (int64_t) p);
                     m.abl.gate_read = has_gate && !m.abl.on && !off;
                     run(p, 1);
                     fed.push_back(ids[p]);
                     p += 1;
                 } else {
-                    if (last) { ckpt_take(m, ck, (int64_t) p); m.abl.gate_read = has_gate && !m.abl.on && !off; }
+                    if (last) { ck.take(m, (int64_t) p); m.abl.gate_read = has_gate && !m.abl.on && !off; }
                     run(p, T);
                     fed.insert(fed.end(), ids.begin() + (long) p, ids.begin() + (long) (p + T));
                     p += T;
@@ -1976,7 +2025,7 @@ int main(int argc, char** argv) {
                     m.abl.gate_read = false;
                     std::fprintf(stderr, "xolotl-glimmer: ablation switch %s (score %.3f, %zu tokens)\n", m.abl.score > 0.0f ? "ON" : "off", m.abl.score, ids.size());
                     if (m.abl.score > 0.0f && !in.stop.load()) {      // read it all again with the projection on
-                        state_reset(m); fed.clear(); ck.pos = -1; p = resume = 0;
+                        state_reset(m); fed.clear(); ck.clear(); p = resume = 0;
                         m.abl.on = fed_abl = true;
                         continue;
                     }
@@ -1989,7 +2038,7 @@ int main(int argc, char** argv) {
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xolotl-glimmer: %s\n", e.what());
             std::printf("ERR %s\n", e.what()); std::fflush(stdout);
-            fed.clear(); ck.pos = -1; m.abl.gate_read = false;
+            fed.clear(); ck.clear(); m.abl.gate_read = false;
             failed = true;
         }
         if (failed) continue;
@@ -2126,7 +2175,7 @@ int main(int argc, char** argv) {
                                        n_verify, n_drafted, n_kept, 100.0 * n_kept / std::max(1LL, n_drafted), 1.0 + (double) n_kept / n_verify, dft.draft_ms, ms_since(t_dec));
         } catch (const std::exception& e) {
             std::fprintf(stderr, "xolotl-glimmer: %s\n", e.what());
-            fed.clear(); ck.pos = -1;
+            fed.clear(); ck.clear();
             why = "cancel";
         }
         std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu\n", gen, ids.size(), prompt_ms, ms_since(t_dec), why, resume);

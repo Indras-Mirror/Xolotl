@@ -52,8 +52,12 @@ first window, 2.7e-3 after it wraps), so the ring is not the cause either.
   sliding layers hold a ring of window + ubatch cells (3,072 at `--ubatch 1024`). Long context needs no RoPE scaling: the global layers have
   no positions, and llama.cpp gives the sliding layers their trained scale whatever `--rope-scaling` says, so a YaRN
   setting changes nothing for this model.
-- **Prefix reuse**: a request that extends the last one reads only the new tokens; a divergent turn resumes from the
-  checkpoint taken one token before the end of the previous prompt (the sliding rings, ~100 MB).
+- **Prefix reuse**: a request that extends the last one reads only the new tokens. When earlier text changed, it resumes from the last
+  checkpoint before the first changed token. Up to six are kept in RAM (a copy of the sliding rings, ~100 MB each), taken one token before the
+  end of a prompt, just before its last two pictures, and where a prompt left the old text, such as the end of a shared system prompt. 25 December 2026, RTX 4090, 11
+  requests on a 12K-token chat where each turn replaces the last screenshot with a line of text, then three chats that share the system
+  prompt: 126,063 tokens read in 37.8 s before, 31,142 in 11.1 s now, all 11 answers right both times. A turn with a new screenshot went from about
+  6.3 to 3.0 s. A chat's first prompt and the writing speed are the same.
   Pictures and video are reused too: the engine keeps a fingerprint of every picture row, so an unchanged picture is not read again and a changed one is.
 - **Turn format**: Glimmer answers in messages to channels - `to=self` (its reasoning), `to=user` (the answer),
   `to=<tool>` (a tool call in ATEM markup, `<atem:invoke name="...">`). `serve/atem.py` reads them as the reasoning,
