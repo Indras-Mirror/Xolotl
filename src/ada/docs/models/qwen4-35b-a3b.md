@@ -104,6 +104,15 @@ CPU (Ryzen 7 5700X, DDR4). A real 12 GB card is slower than a 4090, so read thes
 KL and top token against Q8_0 on our main engine, 32,752 positions of held-out text, all three files scored on this engine. Three of the 16 texts are agent transcripts that Q8_0 itself predicts badly; they
 make up most of the average over all 16. Q8_0 on two different cards already differs by 0.087 there.
 
+The uncensor file (`--ablate`) changes the model on purpose, so it moves away from Q8_0:
+
+| Same test, 13 texts | KL, plain | KL, with the uncensor file | Same top token, plain | with it |
+|---|---:|---:|---:|---:|
+| 15 GiB | 0.039 | 0.051 | 94.4 % | 93.5 % |
+| 19 GiB | 0.036 | 0.044 | 94.7 % | 93.8 % |
+
+Over all 16 texts: 0.134 and 0.162 for 15 GiB, 0.134 and 0.154 for 19 GiB. All four runs kept 1,700 MiB of the card free; the 0.032 for the plain 19 GiB file in the table above was measured without that. 25 December 2026.
+
 [Gauntlet](../../../../tools/gauntlet) v3-small, sampled at temperature 1.0, each run a score of 6, 25 December 2026. "Everything loaded" is the ablation file and the three fine-tunes above, `--max-context 524288`:
 
 | | runs | mean | tasks solved | decode in the runs (tok/s) |
