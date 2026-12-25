@@ -215,7 +215,7 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
     // the rows by position, for the prompt path; the tokens are pads (the path takes the rows in their place)
     row_ptr.assign((size_t) (pos + n_rows), nullptr);
     for (int j = 0; j < n_rows; ++j) row_ptr[(size_t) (pos + j)] = rows + (size_t) j * (size_t) g.n_embd;
-    std::vector<int32_t> pads((size_t) (pos + n_rows + 1), (int32_t) o.image_pad_id);
+    std::vector<int32_t> pads((size_t) (pos + n_rows + 1), grid.pad_id >= 0 ? grid.pad_id : (int32_t) o.image_pad_id);
     xolotl::model::PrefillRequest r;
     r.tokens = pads.data() + pos;
     r.n_tokens = n_rows;

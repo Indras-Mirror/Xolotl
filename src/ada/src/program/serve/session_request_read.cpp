@@ -96,6 +96,7 @@ Flow SessionRequest::prepare_image() {
             b.hash = fnv1a(rows->data(), rows->size() * sizeof(float), b.hash);
             b.rows = std::move(rows);
         }
+        b.grid.pad_id = ids[(size_t) i];   // a film's rows are hashed as the film's token, not the picture's
         runtime_.req_imgs.push_back({i, b.hash});
         blocks_.push_back(std::move(b));
         i += run;

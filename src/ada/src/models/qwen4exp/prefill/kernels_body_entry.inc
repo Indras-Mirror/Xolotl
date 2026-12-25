@@ -93,8 +93,12 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
     gr_silu_q_kernel<F8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, lq, ls, T);
     check("gr_silu_q");
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
-    gr_up_mix_q_kernel<F8><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16,
-                                                                          mixed_h, T);
+    if (r_f32())
+        gr_up_mix_q_kernel<F8, float><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, (const float*) R, rs, w_norm,
+                                                                                     mixed, mixed16, mixed_h, T);
+    else
+        gr_up_mix_q_kernel<F8, uint16_t><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed,
+                                                                                        mixed16, mixed_h, T);
     check("gr_up_mix_q");
 }
 void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const float* ws, const uint16_t* R, const float* rs,
@@ -106,26 +110,28 @@ void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, co
                   void* stream) {
     gr_up_mix_q_t<true>(lo, (int8_t*) lq, ls, (const int8_t*) wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
 }
-template <bool F8>
-void hc_read_t(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
+template <bool F8, class RT>
+void hc_read_t(RT* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
                uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
     if (T <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     if (cb != nullptr)
-        hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
+        hc_read_kernel<true, true, F8, RT><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
     else if (bo != nullptr)
-        hc_read_kernel<true, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<true, false, F8, RT><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
     else
-        hc_read_kernel<false, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<false, false, F8, RT><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
     check("hc_read");
 }
 void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
              uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
-    hc_read_t<false>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
+    if (r_f32()) hc_read_t<false>((float*) R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
+    else hc_read_t<false>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
 }
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps,
                 float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
-    hc_read_t<true>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, (int8_t*) xq, xs, T, stream, cb);
+    if (r_f32()) hc_read_t<true>((float*) R, bo, inj, w_norm, w_inj, eps, rs, nullptr, (int8_t*) xq, xs, T, stream, cb);
+    else hc_read_t<true>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, (int8_t*) xq, xs, T, stream, cb);
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR);
@@ -137,22 +143,24 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
     check("gr_mix");
 }
 void gr_write(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream) {
-    gr_write_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, T);
+    if (r_f32()) gr_write_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>((float*) R, bo, inj, T);
+    else gr_write_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, T);
     check("gr_write");
 }
 void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream) {
-    gr_broadcast_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(e, R, T);
+    if (r_f32()) gr_broadcast_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(e, (float*) R, T);
+    else gr_broadcast_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(e, R, T);
     check("gr_broadcast");
 }
 void r_widen(uint16_t* R, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || r_f32()) return;
     int64_t b = n;
     for (; b > 1; b = (b + 1) / 2) r_widen_kernel<<<blocks_for(b - (b + 1) / 2), 256, 0, (cudaStream_t) stream>>>(R, (b + 1) / 2, b);
     r_widen_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(R, 0, 1);
     check("r_widen");
 }
 void r_narrow(uint16_t* R, int64_t n, void* stream) {
-    if (n <= 0) return;
+    if (n <= 0 || r_f32()) return;
     r_narrow_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(R, 0, 1);
     for (int64_t a = 1; a < n; a *= 2) {
         const int64_t b = std::min(2 * a, n);

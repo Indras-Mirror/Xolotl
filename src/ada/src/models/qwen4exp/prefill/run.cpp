@@ -44,6 +44,11 @@ bool Prefill::Run::execute() {
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
+    // --exp prompt_fine=1 / 0: every run with FP32 rows / none (not given: the runs with pictures)
+    static const int forced = (int) xolotl::core::exp_flag("prompt_fine", -1);
+    const bool fine = forced >= 0 ? forced != 0 : owner.fine;
+    if (m.qsa_places[1].held) m.use_rows(!fine);
+    set_r_f32(fine);
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)

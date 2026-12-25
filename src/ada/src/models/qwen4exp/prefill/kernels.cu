@@ -26,6 +26,11 @@
 #include "xolotl/kernels/q8_1_finite.hpp"
 
 namespace xolotl::prefill {
+static thread_local bool g_r_f32 = false;   // a run and its launches are one thread's
+bool r_f32() {
+    return g_r_f32;
+}
+void set_r_f32(bool on) { g_r_f32 = on; }
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
@@ -191,7 +196,7 @@ void h_to_f(const uint16_t* x, float* y, int64_t n, void* stream) {
 void warm_prompt_kernels() {
 
     cudaFuncAttributes a;
-    (void) cudaFuncGetAttributes(&a, prefill_a3b::gr_broadcast_kernel);   // this file's kernels, every shape's copy
+    (void) cudaFuncGetAttributes(&a, prefill_a3b::gr_broadcast_kernel<uint16_t>);   // this file's kernels, every shape's copy
     (void) cudaGetLastError();
     xolotl::kernels::gdn_prompt_warm();
     xolotl::kernels::native_qsa_indexer_warm();

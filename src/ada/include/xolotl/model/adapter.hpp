@@ -152,6 +152,7 @@ struct DecodeRequest {
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
 struct ImageGrid {
     int nx = 0, ny = 0;
+    int32_t pad_id = -1;   ///< the prompt token that stands for the rows (a video group's own), -1 for the picture's
 };
 
 /// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.

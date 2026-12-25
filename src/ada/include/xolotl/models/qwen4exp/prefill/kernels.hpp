@@ -12,6 +12,10 @@
 #include <cstdint>
 
 namespace xolotl::prefill {
+/// Whether a chunk's running rows R stay FP32 between the layers (their pointers are passed as uint16_t* either way).
+bool r_f32();
+/// Set at a run's start, for the calling thread (a run launches from one thread).
+void set_r_f32(bool on);
 
 // ---- hyper-connection (n_embd 2560, hc 4, hc_lr 320)
 /// xn[t, c*2560 + d] = R[t,c,d] * rsqrt(mean_d R[t,c,:]^2 + eps) * w_norm[c*2560 + d]; also its BF16 image.

@@ -236,10 +236,10 @@ __device__ __forceinline__ int um_col(int g) {
     return (g & 16) + 4 * (c >> 1) + 2 * db + (c & 1);
 }
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
-template <bool F8>
+template <bool F8, class RT>
 __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __restrict__ lq, const float* __restrict__ ls,
                                                             const int8_t* __restrict__ wq, const void* __restrict__ ws_,
-                                                            const uint16_t* __restrict__ R, const float* __restrict__ rs,
+                                                            const RT* __restrict__ R, const float* __restrict__ rs,
                                                             const float* __restrict__ w, float* __restrict__ mixed,
                                                             uint16_t* __restrict__ mixed16,
                                                             uint16_t* __restrict__ mixed_h, int64_t T) {
@@ -326,7 +326,6 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
             float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
-                const uint2 ru = *reinterpret_cast<const uint2*>(R + t * D + c * N + d);
                 const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
                 float sw[4];
                 if constexpr (F8) {
@@ -339,8 +338,8 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                     const float4 f4 = *reinterpret_cast<const float4*>((const float*) ws_ + c * N + d);
                     sw[0] = f4.x; sw[1] = f4.y; sw[2] = f4.z; sw[3] = f4.w;
                 }
-                const float rv4[4] = {__uint_as_float(ru.x << 16), __uint_as_float(ru.x & 0xffff0000u),
-                                      __uint_as_float(ru.y << 16), __uint_as_float(ru.y & 0xffff0000u)};
+                float rv4[4];
+                r_load4(R + t * D + c * N + d, rv4);
                 const float wv4[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -407,8 +406,8 @@ constexpr int HR_V = N / 8, HR_P = (HR_V + 255) / 256;
 static_assert(N % 8 == 0 && HC * 8 == 32, "hc_read groups");
 // COMB: bo is not stored but summed here, once per token into shared memory, from the routed experts' BF16 rows and
 // the shared expert's gated output, element for element as moe_combine16_kernel sums them (the same bits).
-template <bool WRITE, bool COMB, bool F8>
-__global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo,
+template <bool WRITE, bool COMB, bool F8, class RT>
+__global__ void __launch_bounds__(256 * HC) hc_read_kernel(RT* __restrict__ R, const uint16_t* __restrict__ bo,
                                                            float* inj, const float* __restrict__ w,
                                                            const uint16_t* __restrict__ wi, float eps,
                                                            float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
@@ -419,13 +418,13 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     const int64_t t = blockIdx.x;
     const int c = threadIdx.x >> 8, gt = threadIdx.x & 255, lane = threadIdx.x & 31, wg = threadIdx.x >> 5;
     const int64_t row = t * HC + c;
-    uint16_t* r = R + row * N;
+    RT* r = R + row * N;
     // this thread's R chunks are read before the combine runs, so their latency overlaps the pick reads
-    uint4 ur[HR_P];
+    float v[HR_P][8];
 #pragma unroll
     for (int p = 0; p < HR_P; ++p) {
         const int i = gt + p * 256;
-        if (i < HR_V) ur[p] = *reinterpret_cast<const uint4*>(r + i * 8);
+        if (i < HR_V) { r_load4(r + i * 8, v[p]); r_load4(r + i * 8 + 4, v[p] + 4); }
     }
     if (COMB) {
         // two values a thread (one 4-byte read of each pick's row), every pick's read in flight at once; the sum over
@@ -454,16 +453,11 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     }
     float sc = 0.0f;
     if (WRITE) sc = 2.0f * sigm(inj[t * HC + c] / (float) HC);
-    float v[HR_P][8];
     float ss = 0.0f;
 #pragma unroll
     for (int p = 0; p < HR_P; ++p) {
         const int i = gt + p * 256;
         if (i >= HR_V) continue;
-        const uint4 u = ur[p];
-        const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
-#pragma unroll
-        for (int e = 0; e < 8; ++e) v[p][e] = bfv((uint16_t) (uw[e >> 1] >> ((e & 1) * 16)));
         if (WRITE) {
             float bb[8];
             if (COMB) {
@@ -476,14 +470,10 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
 #pragma unroll
                 for (int e = 0; e < 8; ++e) bb[e] = bfv((uint16_t) (bw[e >> 1] >> ((e & 1) * 16)));
             }
-            uint32_t o[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const uint16_t h = bf(fmaf(bb[e], sc, v[p][e]));
-                v[p][e] = bfv(h);
-                o[e >> 1] |= (uint32_t) h << ((e & 1) * 16);
-            }
-            *reinterpret_cast<uint4*>(r + i * 8) = make_uint4(o[0], o[1], o[2], o[3]);
+            for (int e = 0; e < 8; ++e) v[p][e] = r_round<RT>(fmaf(bb[e], sc, v[p][e]));
+            r_store4(r + i * 8, v[p]);
+            r_store4(r + i * 8 + 4, v[p] + 4);
         }
 #pragma unroll
         for (int e = 0; e < 8; ++e) ss = fmaf(v[p][e], v[p][e], ss);
@@ -600,18 +590,20 @@ __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restr
     if (mixed_h) mixed_h[i] = hf(s);
 }
 // hc_read_kernel's write alone
-__global__ void gr_write_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo, const float* __restrict__ inj,
+template <class RT>
+__global__ void gr_write_kernel(RT* __restrict__ R, const uint16_t* __restrict__ bo, const float* __restrict__ inj,
                                 int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * D) return;
     const int64_t t = i / D, c = (i % D) / N, d = i % N;
-    R[i] = bf(fmaf(bfv(bo[t * N + d]), 2.0f * sigm(inj[t * HC + c] / (float) HC), bfv(R[i])));
+    r_put(R + i, fmaf(bfv(bo[t * N + d]), 2.0f * sigm(inj[t * HC + c] / (float) HC), rv(R[i])));
 }
-__global__ void gr_broadcast_kernel(const float* __restrict__ e, uint16_t* __restrict__ R, int64_t T) {
+template <class RT>
+__global__ void gr_broadcast_kernel(const float* __restrict__ e, RT* __restrict__ R, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * D) return;
     const int64_t t = i / D, d = i % N;
-    R[i] = bf(e[t * N + d]);
+    r_put(R + i, e[t * N + d]);
 }
 // The rows between their BF16 form (the first half of the FP32 allocation) and FP32, in place: elements [a, b) with
 // b <= 2a read and write disjoint bytes, so widening runs the ranges from the top down and narrowing from the bottom up.

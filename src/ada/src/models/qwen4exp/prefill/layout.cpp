@@ -41,6 +41,7 @@ namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
+bool g_fine_rows = false;   // Prefill::set_fine_rows
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
     if (!fused::enabled()) return false;
@@ -423,10 +424,16 @@ bool Prefill::carve(size_t T, void* alloc) {
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
         const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
-        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
+        uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
+        // the FP32 form's bytes with the scores of as many queries as the BF16 form ends up with
+        const auto fine_bytes = [&](int64_t sel) {
+            return g_fine_rows && m.qsa_bf16 ? qsa_set_bytes(T, m.cap, m.max_blocks, sel, m.attn_batch, s, false) : 0;
+        };
+        others = std::max(others, fine_bytes(256));
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
-               qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
+               qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others &&
+               fine_bytes(m.sel_batch * 2) <= others)
             m.sel_batch *= 2;
         const uint64_t region = std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, m.qsa_bf16));
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
@@ -457,23 +464,31 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (m.g->native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
+        const bool both = m.qsa_bf16 && g_fine_rows;
+        for (Impl::QsaPlaces& p : m.qsa_places) p = {};
+        const auto places = [&](Alloc& z, bool bf) {
+            Impl::QsaPlaces& p = m.qsa_places[bf ? 1 : 0];
+            p.held = true;
+            p.idx_raw = z.take<float>(T * IDXD, ok); p.q_idx = z.take<float>(T * IDXQ, ok);
+            p.attn_bytes = qsa_attn_bytes(T, m.max_blocks, bf);
+            p.attn = (float*) z.take<uint8_t>(p.attn_bytes, ok); p.attn_h = z.take<uint16_t>(T * ZV, ok);
+            p.sel_ids = z.take<int32_t>(T * (size_t) m.cap, ok);
+            p.sel_scores = z.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
+        };
         if (m.qsa_bf16) {
             m.Kb = b.take<uint16_t>(T * 512, ok); m.Vb = b.take<uint16_t>(T * 512, ok);
             m.Qfb = b.take<uint16_t>(T * 2 * ZV, ok); m.qb = b.take<uint16_t>(T * ZV, ok);
-            m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
-            m.attn_bytes = qsa_attn_bytes(T, m.max_blocks, true);
-            m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
-            m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
-            m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-        } else {
-            m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
-            m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
-            m.attn_bytes = qsa_attn_bytes(T, m.max_blocks, false);
-            m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
-            m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
-            m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-            m.attn_scratch = b.take<float>((size_t) m.attn_batch * xolotl::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+            places(b, true);
         }
+        if (!m.qsa_bf16 || both) {   // the two forms over the same bytes: a run uses one
+            Alloc f;
+            f.base = base; f.cap = region; f.owned = &m.owned;
+            m.Kc = f.take<float>(T * 512, ok); m.Vc = f.take<float>(T * 512, ok); m.Qf = f.take<float>(T * 2 * ZV, ok);
+            m.q = f.take<float>(T * ZV, ok);
+            places(f, false);
+            m.attn_scratch = f.take<float>((size_t) m.attn_batch * xolotl::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+        }
+        m.use_rows(m.qsa_bf16);
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
@@ -553,6 +568,7 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 }
 
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+void Prefill::set_fine_rows(bool available) { g_fine_rows = available; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
 void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
@@ -584,7 +600,9 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = xolotl::kernels::qsa_selection_width(xolotl::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
+    const bool bf_rows = qsa_bf16_layout(ss, s, cap);
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, bf_rows),
+                                       bf_rows && g_fine_rows ? qsa_set_bytes(T, cap, max_blocks, 256, 32, s, false) : 0,
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }

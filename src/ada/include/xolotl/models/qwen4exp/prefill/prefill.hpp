@@ -126,6 +126,14 @@ public:
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
 
+    /// Whether this run may read pictures (set before the prompt buffers are sized): the layouts then hold the attention's
+    /// rows in FP32 as well as in BF16, and `fine` picks per run.
+    static void set_fine_rows(bool available);
+    /// The next runs keep the running rows between the layers and the attention's K, V and q rows in FP32, where BF16
+    /// ones are faster: a prompt with several nearly equal pictures (the frames of a film beside a screenshot) is read
+    /// wrong with BF16 rows, a text is not (docs/models/qwen4-35b-a3b.md).
+    bool fine = false;
+
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
     static void set_ring_depth(int slots);

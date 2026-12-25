@@ -117,8 +117,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         if (bf)
-            up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
-                   (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
+            r_f32() ? up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const float*) m.R, m.grs,
+                             (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs)
+                    : up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
+                             (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
         else if (f8)
             gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
                          (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb, m.grs, (const float*) wn->data,
@@ -129,7 +131,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            if (owner.df_tap_hc_mean_)
+            if (owner.df_tap_hc_mean_ && r_f32())
+                xolotl::kernels::hc_mean_f32_strided(m.R + (size_t) (T - nt) * D, owner.df_taps_ + (size_t) tap * N,
+                                                     owner.df_ld_, N, (int) HC, (int) nt, m.cs);
+            else if (owner.df_tap_hc_mean_)
                 xolotl::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
                                                              owner.df_taps_ + (size_t) tap * N,
                                                              owner.df_ld_, N, (int) HC, (int) nt, m.cs);
@@ -197,7 +202,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if ((int) k == last_layer_tap_slot(l, g.n_layers, owner.df_layers_)) {
                 const int64_t nt = owner.dflash2_tap_rows(T);
                 if (nt > 0 && owner.df_tap_hc_mean_) {
-                    xolotl::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
+                    if (r_f32())
+                        xolotl::kernels::hc_mean_f32_strided(m.R + (size_t) (T - nt) * D, owner.df_taps_ + (size_t) k * N,
+                                                             owner.df_ld_, N, (int) HC, (int) nt, m.cs);
+                    else xolotl::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
                                                                  owner.df_taps_ + (size_t) k * N,
                                                                  owner.df_ld_, N, (int) HC, (int) nt, m.cs);
                     break;
@@ -206,7 +214,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                                       *hu = m.wt->find("output_hc_up.weight");
                 if (nt > 0 && hn && hd && hu) {
                     const int64_t off = (T - nt) * D;
-                    uint16_t* rb = m.Rb + off;
+                    uint16_t* rb = r_f32() ? (uint16_t*) (m.R + off) : m.Rb + off;
                     const bool f8 = hd->fp8_scales != nullptr;
                     const bool bf = !f8 && hd->i8 == nullptr;
                     // a pack with int8 or FP8 layer hc but BF16 output_hc has no bf16 scratch (g.hc_bf16 is false)
@@ -244,7 +252,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     }
                     if (down_ok) {
                         float* mx = m.mixed + (T - nt) * N;
-                        if (bf)
+                        if (bf && r_f32())
+                            up_mix(m.gemm, (const uint16_t*) hu->data, m.lo16, m.gated, (const float*) rb, m.grs,
+                                   (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                        else if (bf)
                             up_mix(m.gemm, (const uint16_t*) hu->data, m.lo16, m.gated, (const uint16_t*) rb, m.grs,
                                    (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
                         else if (f8)

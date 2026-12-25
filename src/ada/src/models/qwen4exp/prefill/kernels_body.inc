@@ -32,6 +32,29 @@ __device__ __forceinline__ float2 rv2(const uint16_t* p) {
     const uint32_t u = *reinterpret_cast<const uint32_t*>(p);
     return make_float2(bfv((uint16_t) (u & 0xffffu)), bfv((uint16_t) (u >> 16)));
 }
+// four adjacent values of R (16-byte aligned pairs: 8 bytes of BF16, 16 of FP32) read and written, and a value as R keeps it
+__device__ __forceinline__ void r_load4(const uint16_t* p, float* v) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    v[0] = __uint_as_float(u.x << 16); v[1] = __uint_as_float(u.x & 0xffff0000u);
+    v[2] = __uint_as_float(u.y << 16); v[3] = __uint_as_float(u.y & 0xffff0000u);
+}
+__device__ __forceinline__ void r_load4(const float* p, float* v) {
+    const float4 u = *reinterpret_cast<const float4*>(p);
+    v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
+}
+__device__ __forceinline__ void r_put(uint16_t* p, float v) { *p = bf(v); }
+__device__ __forceinline__ void r_put(float* p, float v) { *p = v; }
+__device__ __forceinline__ void r_store4(uint16_t* p, const float* v) {   // v already rounded (r_round)
+    *reinterpret_cast<uint2*>(p) = make_uint2((__float_as_uint(v[0]) >> 16) | (__float_as_uint(v[1]) & 0xffff0000u),
+                                              (__float_as_uint(v[2]) >> 16) | (__float_as_uint(v[3]) & 0xffff0000u));
+}
+__device__ __forceinline__ void r_store4(float* p, const float* v) {
+    *reinterpret_cast<float4*>(p) = make_float4(v[0], v[1], v[2], v[3]);
+}
+template <class RT> __device__ __forceinline__ float r_round(float v) {
+    if constexpr (sizeof(RT) == 2) return bfv(bf(v));
+    else return v;
+}
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }
 // A SwiGLU product for an FP16 GEMM: saturated, so a token with a massive activation cannot turn into inf and then

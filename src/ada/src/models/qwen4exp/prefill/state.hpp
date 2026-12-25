@@ -68,6 +68,22 @@ struct Prefill::Impl {
     /// the FP32 ones above, which stay null then.  `attn` is then only the union and selection scratch (attn_bytes).
     uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
     bool qsa_bf16 = false;
+    /// The buffers whose place depends on the rows' form, for [0] FP32 and [1] BF16 rows; `use_rows` points the ones above
+    /// and below at one of them.  A layout holds the forms it may be asked for (Prefill::set_fine_rows).
+    struct QsaPlaces {
+        bool held = false;
+        float *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr, *sel_scores = nullptr;
+        uint64_t attn_bytes = 0;
+        uint16_t* attn_h = nullptr;
+        int32_t* sel_ids = nullptr;
+    } qsa_places[2];
+    void use_rows(bool bf16) {
+        const QsaPlaces& p = qsa_places[bf16 ? 1 : 0];
+        if (!p.held) return;
+        qsa_bf16 = bf16;
+        idx_raw = p.idx_raw; q_idx = p.q_idx; attn = p.attn; sel_scores = p.sel_scores;
+        attn_bytes = p.attn_bytes; attn_h = p.attn_h; sel_ids = p.sel_ids;
+    }
     uint64_t attn_bytes = 0;
     uint16_t* attn_h = nullptr;
     int32_t* steps_dev = nullptr;
