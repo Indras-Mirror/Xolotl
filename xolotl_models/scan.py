@@ -111,9 +111,14 @@ def find_existing(catalog: dict, budget_s: float = 20.0, roots=None) -> list[dic
                 except OSError:
                     continue
                 for m, v in wanted[name]:
-                    want = float(v.get("size_gb") or 0)
-                    if want and abs(size / 1e9 - want) > max(0.02 * want, 0.06):   # catalog sizes are rounded
-                        continue          # same name, different file (an old release or a partial download)
+                    # size_gb can include large companion files. Match the joined main file when its size is known.
+                    if "model_file_bytes" in v:
+                        if size != v["model_file_bytes"]:
+                            continue
+                    else:
+                        want = float(v.get("size_gb") or 0)
+                        if want and abs(size / 1e9 - want) > max(0.02 * want, 0.06):   # catalog sizes are rounded
+                            continue
                     folder = _model_dir(e.path, v["model_file"], key)
                     if folder is None:
                         continue

@@ -42,7 +42,7 @@ _NOTES = {"about", "notes", "license", "name", "label", "offload_note", "kv_basi
           "tokenizer_note", "ctx_note", "no_fit_hint", "why"}
 _MODEL_KEYS = {"id", "name", "repo", "engine", "status", "license", "about", "variants", "extras", "tuning", "hidden", "needs_xolotl"}
 _VARIANT_KEYS = {"id", "default", "files", "model_file", "size_gb", "weights_gb", "needs", "needs_by_class", "classes", "notes", "dense_vram_gb",
-                 "dense_vram_basis", "arena_gib", "arena_basis"}
+                 "dense_vram_basis", "arena_gib", "arena_basis", "model_file_bytes"}
 _EXTRA_KEYS = {"id", "label", "about", "default", "files", "adds", "needs", "classes", "repo", "downloads"}
 _ADDS_KEYS = {"args", "env", "vision", "vision_mmproj"}
 
@@ -309,6 +309,7 @@ def draft(repo: str, cat: dict | None = None) -> tuple[dict, list[str]]:
     v = copy.deepcopy(catalog.default_variant(near))
     size, name = weights[main], repo.split("/")[1]
     keep = [f for f in v["files"] if f in files and f != main and f not in weights]
+    v.pop("model_file_bytes", None)  # the template's main file belongs to another repo
     v.update(id="main", default=True, files=[main] + keep, model_file=main, size_gb=round(size / 1e9, 1), weights_gb=round(size / catalog.hwmod.GIB, 2),
              notes="TODO: bits per weight and what was measured")
     v["needs"]["disk_gb"] = round(size / 1e9 * 1.1 + 2)

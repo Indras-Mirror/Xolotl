@@ -121,6 +121,16 @@ class HubTests(unittest.TestCase):
             self.assertIsNone(hub.too_old({"name": "N", "needs_xolotl": "2026-12-24"}, Path("/x")))
             self.assertIsNone(hub.too_old({"name": "N"}, Path("/x")))
 
+    def test_draft_drops_the_main_file_size_of_the_template(self):
+        near = catalog.model_by_id("deepseek", self.cat)
+        catalog.default_variant(near)["model_file_bytes"] = 10**9
+        files = {"new.gguf": {"size": 5 * 10**9}}
+        with mock.patch.object(fetch, "repo_files", return_value=("c", files)):
+            entry, _ = hub.draft(near["repo"] + "-v2", self.cat)
+        variant = catalog.default_variant(entry)
+        self.assertEqual(variant["model_file"], "new.gguf")
+        self.assertNotIn("model_file_bytes", variant)
+
     def test_draft_passes_its_own_check(self):
         near = catalog.model_by_id("nemochonk", self.cat)
         files = {f: {"size": 5 * 10**9, "sha256": None} for f in catalog.default_variant(near)["files"]}
