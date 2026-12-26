@@ -347,10 +347,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     break
                                 think_stagnated = watch.stagnated(piece, parser.state == "reasoning",
                                                                   self.thinking_max_codeblocks)
-                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
+                                think_looped = think_stagnated or watch.looped(self.thinking_loop_tokens)
+                                if (think_looped
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
+                                    loop_reason = think_looped
                                     watch.reset_fences()
                                     break
                                 if reopen_force:

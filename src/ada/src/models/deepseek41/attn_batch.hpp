@@ -23,6 +23,7 @@ struct AttnCaches {
     std::vector<float*>* st_sc = nullptr;
     const float* freq[2] = {nullptr, nullptr};   ///< rotary tables of the two layer kinds
     const RopeTable* rope = nullptr;             ///< [2]
+    const float* steer_k = nullptr;              ///< the session's steering strength on the card (null: no steering)
 };
 
 class AttnBatch {

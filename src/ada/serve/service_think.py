@@ -24,10 +24,16 @@ def phase_sampling(sampling, thinking: bool, in_thinking: bool):
 
 
 class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token repeated, or code blocks piling up."""
+    """Reads a reply's thinking for a loop: one token or a longer passage repeated exactly, or code blocks piling up."""
+
+    GRAM = 6                                    # tokens that must match an earlier place before a distance is tried
+    COPIES = 2                                  # whole further copies before a repeated passage counts as a loop
 
     def __init__(self):
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
+        self.ids: list[int] = []                # the thinking's tokens so far
+        self.seen: dict[int, int] = {}          # hash of GRAM tokens -> where they last ended
+        self.period, self.same = 0, 0           # the distance the text repeats itself at, and for how many tokens
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
 
     def token(self, t, reasoning: bool) -> None:
@@ -35,8 +41,37 @@ class ThinkWatch:
         if reasoning:
             self.run_n = self.run_n + 1 if t == self.run_id else 1
             self.run_id = t
+            self._repeat(int(t))
+        elif self.ids:
+            self.run_n = 0
+            self.ids, self.seen, self.period, self.same = [], {}, 0, 0
         else:
             self.run_n = 0
+
+    def _repeat(self, t: int) -> None:
+        """Follow the text against itself `period` tokens earlier. At a mismatch the distance is looked up again, from
+        the last place the same GRAM tokens stood; a hash that meets by chance only gives a distance that fails next."""
+        ids, i = self.ids, len(self.ids)
+        ids.append(t)
+        key = hash(tuple(ids[-self.GRAM:])) if i + 1 >= self.GRAM else None
+        if self.period and t == ids[i - self.period]:
+            self.same += 1
+        else:
+            at = self.seen.get(key) if key is not None else None
+            self.period, self.same = (i - at if at is not None else 0), 0
+        if key is not None:
+            self.seen[key] = i
+
+    def looped(self, limit: int) -> str:
+        """Why the thinking counts as a loop ("" when it does not; `limit` 0: never): one token `limit` times in a
+        row, or a passage repeated word for word for at least `limit` tokens and COPIES whole copies."""
+        if not limit:
+            return ""
+        if self.run_n >= limit:
+            return f"repeated one token {self.run_n} times"
+        if self.period and self.same >= max(limit, self.COPIES * self.period):
+            return f"repeated the same {self.period} tokens for {self.same} tokens"
+        return ""
 
     def stagnated(self, piece: str, reasoning: bool, max_codeblocks: int) -> str:
         """Why the thinking has stalled on code blocks ("" when it has not) after this piece of text."""

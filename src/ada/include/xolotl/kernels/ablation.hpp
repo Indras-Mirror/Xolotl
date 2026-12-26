@@ -43,7 +43,8 @@ bool abl_bank_here(std::string& err);
 bool abl_bank_covers(int64_t layer);
 Abl abl_bank(int64_t layer);
 
-/// u[r] += v for `rows` rows of n values: a steering vector on a write.
-void steer_add(float* u, int rows, int n, const float* v, void* stream);
+/// u[r] += *k * v for `rows` rows of n values: a steering vector on a write. `k` is one float on the card, read when the
+/// kernel runs, so a captured graph follows it.
+void steer_add(float* u, int rows, int n, const float* v, const float* k, void* stream);
 
 }  // namespace xolotl::kernels

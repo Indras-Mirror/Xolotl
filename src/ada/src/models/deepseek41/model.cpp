@@ -220,7 +220,7 @@ bool DsModel::load_ablation(const std::string& file, std::string& err) {
     return true;
 }
 
-// FILE[:SCALE]: "STR1", int32 n_embd, int32 n_layers, then per layer int32 on and, when on, n_embd floats.
+// FILE[:SCALE] (SCALE: the strength of a request that names none, 1 when absent): "STR1", int32 n_embd, int32 n_layers, then per layer int32 on and, when on, n_embd floats.
 bool DsModel::load_steering(const std::string& spec, std::string& err) {
     const Geometry& g = pack_.geo;
     std::string path = spec;
@@ -247,8 +247,7 @@ bool DsModel::load_steering(const std::string& spec, std::string& err) {
             err = path + ": ends inside layer " + std::to_string(l);
             return false;
         }
-        if (!on || scale == 0.0f) continue;
-        for (float& x : v) x *= scale;
+        if (!on) continue;
         core::OnDevice here(card_device(card_of(l)));
         void* p = nullptr;
         if (cudaMalloc(&p, v.size() * 4) != cudaSuccess || cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -258,6 +257,7 @@ bool DsModel::load_steering(const std::string& spec, std::string& err) {
         steer_[(size_t) l] = (const float*) p;
         ++count;
     }
+    steer_scale_ = scale;
     xolotl::log::info("xolotl deepseek41", "steering: %s x%g on %d of %d layers' attention output", path.c_str(), scale, count, nl);
     return true;
 }

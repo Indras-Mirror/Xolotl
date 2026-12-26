@@ -230,7 +230,15 @@ Flow SessionRequest::set_sampling() {
         std::printf("ERR %s\n", r.message.c_str());
         return Flow::next;
     }
+    if (const xolotl::model::Result s = set_steering(rt_.session()); !s.ok()) {
+        std::printf("ERR %s\n", s.message.c_str());
+        return Flow::next;
+    }
     return Flow::proceed;
+}
+
+xolotl::model::Result SessionRequest::set_steering(xolotl::model::ModelSession& session) const {
+    return session.set_steering(req_steer >= 0.0f ? &req_steer : nullptr);
 }
 
 // a slot's prompt lookup history: the conversation, then the token its first window feeds

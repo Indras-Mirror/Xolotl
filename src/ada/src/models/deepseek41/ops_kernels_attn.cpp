@@ -218,7 +218,9 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type, g_.attn_out_fp8};
     attn_out(attn_, ow, R, xq_, oa_, out, stream);
     if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out, nullptr, R, kAttnEmbd, a.q, a.k, a.s0, stream);
-    kernels::steer_add(out, R, kAttnEmbd, m_.steer(il), stream);
+    if (m_.steer(il))   // each session's rows at its own strength
+        for (int i = 0; i < n_segs; ++i)
+            kernels::steer_add(out + (size_t) row0[i] * kAttnEmbd, nr[i], kAttnEmbd, m_.steer(il), seg[i]->steer_k_, stream);
     return true;
 }
 

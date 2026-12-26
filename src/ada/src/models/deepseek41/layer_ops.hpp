@@ -127,6 +127,8 @@ public:
         (void) pos; (void) n_tokens; (void) stream; (void) err;
         return true;
     }
+    /// The strength of the model's steering vectors in what this session runs from now on (no effect without them).
+    virtual bool set_steering(float scale, void* stream) { (void) scale; (void) stream; return true; }
     /// The rows of the last window before `next_pos` join the carried state; the rest leave no trace.
     virtual void commit_window(int64_t next_pos, void* stream) { (void) next_pos; (void) stream; }
     /// What waits for an idle bus goes now, once a token's or window's last launches went out: its copies yield to the

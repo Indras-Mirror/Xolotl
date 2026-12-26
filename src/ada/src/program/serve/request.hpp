@@ -55,6 +55,7 @@ protected:
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};
+    float req_steer = -1.0f;
     int req_ppl{};
     int req_ppl_t{};
     int req_ppl_score{};   ///< ppl_score=0: force the same windows without scoring or writing rows (a timing mode)

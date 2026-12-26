@@ -785,6 +785,12 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             keys += " relax=0"
         elif _number(rd):
             keys += f" relax={float(rd)!r}"
+        # focus: the strength of the loaded steering file for this request (XOLOTL_STEER), 0 or false for none
+        focus = sampling.get("focus")
+        if isinstance(focus, bool):
+            keys += f" steer={int(focus)}"
+        elif _number(focus):
+            keys += f" steer={float(focus)!r}"
         gram = grammar_key(sampling.get(GRAMMAR_KEY))
         gp = gprompt_key(sampling.get(GPROMPT_KEY)) if gram else ""
         reply = sampling.get(REPLY_KEY)

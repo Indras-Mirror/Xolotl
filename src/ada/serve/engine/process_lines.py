@@ -147,7 +147,7 @@ def stamped_writer(log):
 
 
 # Engine ERR texts that are the request's fault (a 400); any other ERR of a request is an engine failure (a 500).
-REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
+REQUEST_ERRS = ("focus: ", "prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
                 "a token id is outside the vocabulary", "this engine was started without --vision",
                 "the prompt cannot end in an image")
 

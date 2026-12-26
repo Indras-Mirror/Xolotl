@@ -189,6 +189,14 @@ model::Result Session::set_logit_bias(const float* bias) {
     return {};
 }
 
+model::Result Session::set_steering(const float* scale) {
+    if (!m_.steers()) return BatchSession::set_steering(scale);
+    const float k = scale ? *scale : m_.steer_scale();
+    for (int c = 0; c < nc_; ++c)
+        if (op_[(size_t) c] && !op_[(size_t) c]->set_steering(k, stream_on(c))) return {model::Status::Error, "the steering strength could not be copied to the card"};
+    return {};
+}
+
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) {
     std::string err;
     core::OnDevice here(m_.card_device(0));   // the encoder runs on the run's first card

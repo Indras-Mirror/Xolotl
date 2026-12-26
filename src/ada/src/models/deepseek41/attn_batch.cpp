@@ -273,7 +273,7 @@ private:
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
         if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out, nullptr, S, kAttnEmbd, a.q, a.k, a.s0, stream);
-        kernels::steer_add(out, S, kAttnEmbd, m_.steer(il), stream);
+        kernels::steer_add(out, S, kAttnEmbd, m_.steer(il), c_.steer_k, stream);
         return true;
     }
 

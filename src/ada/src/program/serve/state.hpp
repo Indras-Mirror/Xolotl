@@ -216,8 +216,8 @@ public:
     /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the
     /// writer.  The disk tier's index may change.  `verdict` gets the last check, as capture_admit's.
     bool admit_streamed(uint64_t need, uint64_t floor, xolotl::core::Admission* verdict = nullptr);
-    /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
-    /// starts. The disk tier keeps a GiB above that floor either way.
+    /// From READY on the RAM guard watches MemAvailable against its line (ram_guard_line of --ram-reserve-mib); with 0
+    /// it never starts. The disk tier keeps a GiB above the reserve either way.
     void start_guard();
     virtual int64_t slot_context(int slot) const = 0;
     virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
@@ -636,7 +636,7 @@ public:
         return idle_expired_at(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now(), o.conversation_idle_seconds);
     }
     /// RAM stayed below the guard's floor through a whole admission wait: low is where it sits, not another program's
-    /// peak, so the next requests start without waiting until the guard reads it back above the floor
+    /// peak, so the next requests start without waiting until it is clearly back above the floor
     bool ram_low_steady{};
     int park_keep = -1;                  ///< the slot whose conversation the request being admitted continues
     // the busy clock: seconds some request or batch slot ran (dispatch counts them)

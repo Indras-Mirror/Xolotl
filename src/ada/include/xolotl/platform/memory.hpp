@@ -219,7 +219,7 @@ uint64_t pinnable_memory();
 std::string commit_headroom_note();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
-/// RAM guard holds that line.  0: nothing is kept and the guard is off.
+/// RAM guard acts a little below it (ram_guard_line).  0: nothing is kept and the guard is off.
 uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
@@ -276,6 +276,16 @@ inline uint64_t ram_hard_floor(uint64_t floor) {
 /// reclaiming into compressed swap stays below them, even when it is the only task running and so stalls `full` too.
 inline constexpr double kStallSomePct = 60.0;
 inline constexpr double kStallFullPct = 40.0;
+/// The guard's line while serving, for a RAM reserve (--ram-reserve-mib). The reserve is what the plan leaves free at the
+/// start; other programs move around it, and a machine a little below it is in no trouble. So the guard acts from a
+/// quarter of what the reserve has above 2 GiB below it, 4 GiB at most: 16 GiB for a 20 GiB reserve, 12.5 for 16.
+/// Reserves up to 2 GiB keep the line they name.
+inline uint64_t ram_guard_line(uint64_t reserve) {
+    constexpr uint64_t gib = 1ull << 30;
+    if (reserve <= 2 * gib) return reserve;
+    const uint64_t slack = (reserve - 2 * gib) / 4;
+    return reserve - (slack < 4 * gib ? slack : 4 * gib);
+}
 /// How long a request that arrives below the guard's floor waits for RAM to come back before it starts.
 inline constexpr uint64_t kRamAdmitWaitMs = 30000;
 
@@ -286,6 +296,21 @@ inline constexpr int64_t kRamContinueTokens = 256;
 /// conversation) skips the admission wait: it adds little RAM and is part of a reply already streaming.
 inline bool ram_continues_live(bool from_live, int64_t fresh) {
     return from_live && fresh >= 0 && fresh <= kRamContinueTokens;
+}
+
+/// Prompt tokens to read up to which a request adds so little RAM that it waits only when RAM is really short.
+inline constexpr int64_t kRamSmallTokens = 4096;
+/// Whether a request that reads `fresh` tokens skips the admission wait at `avail` free below `floor`: it is small, and
+/// half the floor (and a GiB above the hard floor) is still free.
+inline bool ram_small_request(int64_t fresh, uint64_t avail, uint64_t floor) {
+    const uint64_t least = ram_hard_floor(floor) + (1ull << 30);
+    return fresh >= 0 && fresh <= kRamSmallTokens && avail >= (floor / 2 > least ? floor / 2 : least);
+}
+/// Whether RAM that stayed low through a whole admission wait has come back for good: clearly above the floor (an
+/// eighth of it, a GiB at most), not a reading that crosses it and falls again. An unknown reading (0) counts as back.
+inline bool ram_low_over(uint64_t avail, uint64_t floor) {
+    const uint64_t eighth = floor / 8;
+    return avail == 0 || avail >= floor + (eighth < (1ull << 30) ? eighth : 1ull << 30);
 }
 
 /// The OS's memory-stall shares over the last ten seconds, in percent. `known` is false where the OS keeps none.

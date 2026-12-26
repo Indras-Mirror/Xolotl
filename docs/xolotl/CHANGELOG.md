@@ -2,6 +2,17 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 27 Dec 2026: Xolotl-Ada: thinking loops, waits for free RAM, Focus per request
+
+From trojy13's two days of agent work on Windows 11 with one RTX 4090 ([#250](https://github.com/Indras-Mirror/Xolotl/issues/250)).
+
+- A thinking that repeats the same passage word for word is closed and answered, not only one that repeats a single token. The passage has to repeat over at least 256 tokens (`thinking-loop-tokens`) and two
+  whole further copies. On 2,829 saved thinking texts it stopped 125, and two of those would have got out by themselves.
+- The serving RAM guard acts a little below `--ram-reserve-mib` instead of at it: 16 GiB for a reserve of 20, 12.5 for 16, unchanged up to 2. What the experts leave free at the start is the same as before.
+- Below that line a prompt of up to 4,096 new tokens starts at once while half of it is still free, and one short rise of the free RAM no longer brings the 30 second wait back for the next request.
+- DeepSeek with [Xolotl Focus](../../src/ada/docs/models/deepseek41.md#xolotl-focus-shorter-thinking): `"focus"` in a request sets the strength for that answer, `0` to `2`, `false` for off. `XOLOTL_STEER=FILE:0` loads the file and leaves it off until a request asks.
+- DeepSeek: a second `</think>` in the visible answer, after a thinking that closed too early, is no longer sent as text.
+
 ## 25 Dec 2026: Xolotl Focus, shorter thinking for DeepSeek 1214
 
 - [Xolotl Focus](../../src/ada/docs/models/deepseek41.md#xolotl-focus-shorter-thinking) is a 120 KB file that Xolotl-Ada applies while the model runs (`XOLOTL_STEER=FILE[:SCALE]`, off by default, changes the answers). Six agent

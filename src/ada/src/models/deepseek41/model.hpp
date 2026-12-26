@@ -106,8 +106,11 @@ public:
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
     /// The layer's ablation (--ablate; q null: none): site 0 its attention's output, site 1 its shared expert's.
     kernels::Abl abl(int il) const { return abl_.empty() ? kernels::Abl{} : abl_[(size_t) il]; }
-    /// What is added to the layer's attention output (XOLOTL_STEER=FILE[:SCALE]; null: nothing).
+    /// What is added to the layer's attention output, times the session's strength (XOLOTL_STEER=FILE[:SCALE]; null: nothing).
     const float* steer(int il) const { return steer_.empty() ? nullptr : steer_[(size_t) il]; }
+    bool steers() const { return !steer_.empty(); }
+    /// The strength of a request that names none.
+    float steer_scale() const { return steer_scale_; }
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
@@ -237,7 +240,8 @@ private:
     bool load_ablation(const std::string& file, std::string& err);
     std::vector<kernels::Abl> abl_;          ///< [layer], each Q on the layer's card
     bool load_steering(const std::string& spec, std::string& err);
-    std::vector<const float*> steer_;        ///< [layer] n_embd values on the layer's card, scaled; null: none
+    std::vector<const float*> steer_;        ///< [layer] n_embd values on the layer's card; null: none
+    float steer_scale_ = 1.0f;
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;

@@ -347,7 +347,11 @@ private:
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
-    void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
+    void slot_set_sampling(int slot) override {
+        rt_.set_slot_sampling(slot, req_sp);
+        (void) set_steering(rt_.slot_session(slot));   // checked by set_sampling already
+    }
+    xolotl::model::Result set_steering(xolotl::model::ModelSession& session) const;
     Flow prompt_end() override;
     bool turn_checkpoint_at_last_token() const override { return true; }
     DoneCounts done_counts() override;

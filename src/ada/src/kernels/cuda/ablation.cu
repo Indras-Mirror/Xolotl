@@ -64,16 +64,18 @@ __global__ void __launch_bounds__(256) abl_project_kernel(E* __restrict__ u, con
     }
 }
 
-__global__ void steer_add_kernel(float* __restrict__ u, long long total, int n, const float* __restrict__ v) {
+__global__ void steer_add_kernel(float* __restrict__ u, long long total, int n, const float* __restrict__ v, const float* __restrict__ k) {
     pdl_wait();
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) u[i] += v[i % n];
+    const float s = *k;
+    if (s == 0.0f) return;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) u[i] += s * v[i % n];
 }
 }  // namespace
 
-void steer_add(float* u, int rows, int n, const float* v, void* stream) {
-    if (rows <= 0 || !v) return;
+void steer_add(float* u, int rows, int n, const float* v, const float* k, void* stream) {
+    if (rows <= 0 || !v || !k) return;
     const long long total = (long long) rows * n;
-    launch_pdl(steer_add_kernel, dim3((unsigned) std::min<long long>((total + 255) / 256, 65535)), dim3(256), 0, (cudaStream_t) stream, u, total, n, v);
+    launch_pdl(steer_add_kernel, dim3((unsigned) std::min<long long>((total + 255) / 256, 65535)), dim3(256), 0, (cudaStream_t) stream, u, total, n, v, k);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("steer_add: ") + cudaGetErrorString(e));
 }

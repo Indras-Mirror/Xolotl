@@ -317,6 +317,12 @@ public:
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
     /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
     virtual void set_control_vector(bool on) { (void) on; }
+    /// The strength of the loaded steering vectors for the requests from here on; null: the one the engine started with.
+    /// Called between requests, before the prompt is read. A model without any refuses every strength but 0.
+    virtual Result set_steering(const float* scale) {
+        if (scale == nullptr || *scale == 0.0f) return {};
+        return {Status::NotImplemented, "focus: the engine was started without a steering file (XOLOTL_STEER)"};
+    }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`

@@ -186,6 +186,7 @@ public:
     // session_prompt.cpp
     void end_prompt() override;
     model::Result set_logit_bias(const float* bias) override;
+    model::Result set_steering(const float* scale) override;
     // session_decode.cpp
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;

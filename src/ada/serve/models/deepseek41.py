@@ -15,6 +15,7 @@ from serve import frontend
 from serve.frontend import Event, ToolCall
 from serve.models import Dialect
 from serve.models import deepseek41_encoding as enc
+from serve.output_parser import CodeTracker
 
 EOS = enc.eos_token
 THINK_END = enc.thinking_end_token
@@ -32,6 +33,7 @@ PARAM_PREFIX = PARAM_START + ' name="'
 DSML_MARK = "\U000F2000"                # stands for the DSML marker while a message is rendered
 _REASONING_HOLD = (THINK_END, CALLS_GAP + CALLS_START, CALLS_START)
 _CONTENT_HOLD = (CALLS_GAP + CALLS_START, CALLS_START)
+_CONTENT_HOLD_THINK = (THINK_END, *_CONTENT_HOLD)
 _VALUE_HOLD = (PARAM_END,)
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
@@ -89,6 +91,8 @@ class DeepseekParser:
         self.pname, self.pstring = "", True
         self._pvalue_parts: list[str] = []
         self.block_called = False
+        self.stray = bool(thinking)     # a second `</think>` in the answer is still to be dropped (see _stray_close)
+        self.code = CodeTracker()       # what the answer leaves open: a tag quoted in code is text
 
     @property
     def pvalue(self) -> str:
@@ -132,24 +136,47 @@ class DeepseekParser:
             self.buf = buf[len(buf) - keep:]
         return False
 
+    def _say(self, text: str) -> Event:
+        """An answer event; its text is followed while a stray close may still come."""
+        if self.stray:
+            self.code._track(text)
+        return Event("content", text)
+
+    def _stray_close(self, out: list, end: int) -> None:
+        """A thinking that closed too early goes on in the answer and is closed there a second time. That tag is markup,
+        not text: it is dropped, once a reply. One inside code or after a quote character is the model's subject."""
+        before = self.buf[:end]
+        if before:
+            out.append(self._say(before))
+        self.buf = self.buf[end + len(THINK_END):]
+        line = self.code.line
+        if self.code._in_code() or line.endswith(('"', "'", "`", "\u201c", "\u2018")):
+            out.append(self._say(THINK_END))
+        else:
+            self.stray = False
+
     def _content(self, out: list) -> bool:
         buf = self.buf
         if not buf:
             return False
         if "<" not in buf and not buf.endswith("\n"):
-            out.append(Event("content", buf))
+            out.append(self._say(buf))
             self.buf = ""
             return False
         calls = buf.find(CALLS_START)
+        end = buf.find(THINK_END) if self.stray else -1
+        if end >= 0 and (calls < 0 or end < calls):
+            self._stray_close(out, end)
+            return True
         if calls >= 0:
             text = buf[:calls].rstrip("\n")
             if text:
-                out.append(Event("content", text))
+                out.append(self._say(text))
             self.buf, self.state, self.sub, self.block_called = buf[calls + len(CALLS_START):], "call", "between", False
             return True
-        keep = frontend.hold_back(buf, _CONTENT_HOLD)
+        keep = frontend.hold_back(buf, _CONTENT_HOLD_THINK if self.stray else _CONTENT_HOLD)
         if len(buf) > keep:
-            out.append(Event("content", buf[:len(buf) - keep]))
+            out.append(self._say(buf[:len(buf) - keep]))
             self.buf = buf[len(buf) - keep:]
         return False
 
@@ -265,7 +292,7 @@ class DeepseekParser:
                         return [Event("tool_args", _encode_str(delta)[1:-1], self.call)]
                     return []
             elif not delta.endswith("\n"):
-                return [Event(self.state, delta)]
+                return [Event(self.state, delta) if self.state == "reasoning" else self._say(delta)]
         self.buf += delta
         out: list[Event] = []
         while True:

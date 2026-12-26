@@ -20,6 +20,7 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 | `penalty_last_n` | 0..4096 | Window for the penalties (default 64). |
 | `seed` | integer | Fixes the draw for a reproducible sampled reply on Qwen3.8-27B; on Flash-Next the same seeded request repeats run to run for the same session history (the same requests in the same order, one at a time; see [adaptive tier](adaptive.md)). Without one, a request with `top_k` 1 to 64 on a model with a block drafter (Qwen3.8-27B) draws its drafts and keeps them by speculative sampling ([precision](../precision/qwen38-27b.md#sampling-with-drafts)): the same distribution, more drafts kept, but the text then depends on the windows the draft policy picks. |
 | `relaxed_drafting` | [0, 1] or `false` | This request's relaxed-drafting threshold. `false` or `0` forces exact sampling. |
+| `focus` | `true`, `false` or [0, 2] | DeepSeek with [Xolotl Focus](../models/deepseek41.md#xolotl-focus-shorter-thinking) loaded: the strength for this request. `false` or `0` is off, `true` or `1` the file as it is. Without a loaded file, anything but off is an error. |
 | `tfs` | [0, 1] | Tail-free sampling (koboldcpp's `sample_tail_free`): cut the list where its normalized second-derivative mass passes `tfs`. `0` or `1` is off. Needs `top_k` 1..64. |
 | `typical` | [0, 1] | Locally typical sampling: keep the smallest set of tokens whose shifted score holds `typical` of the mass. `0` or `1` is off. Needs `top_k` 1..64. |
 | `top_a` | [0, 1] | Keep tokens with p >= `top_a` * p_max². `0` is off. Needs `top_k` 1..64. |
@@ -167,8 +168,10 @@ generated token.
 
 ## Thinking loops
 
-- **Single-token loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
-  (`thinking-loop-tokens`, `0` turns it off). Only the thinking is watched. `finish_reason` stays honest.
+- **Repeated text:** when one token repeats 256 times inside the thinking, or a passage repeats word for word over at least 256
+  tokens and two whole further copies, the server closes the thinking and the model answers (`thinking-loop-tokens`, `0` turns
+  it off). A phrase of 12 tokens is caught after about 270, a passage of 1,000 after its fourth copy. A loop that changes a
+  word or a number each time is not caught. Only the thinking is watched. `finish_reason` stays honest.
 - **Repeated code-block drafts:** `thinking-max-codeblocks` (default `0`, off; e.g. `6` to `8`) closes the thinking once it completes
   that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
   the thinking state.

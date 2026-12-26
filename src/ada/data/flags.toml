@@ -180,8 +180,8 @@ conversation-cache-min-free-mib.flag = {value = "N", type = "count", limit = "mi
 conversation-cache-min-free-mib.help = "--serve: physical RAM floor when parking (default {default})"
 conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "Physical RAM kept free when parking."}
 ram-reserve-mib.flag = {value = "N", type = "count", limit = "mib", default = 2048}
-ram-reserve-mib.help = "RAM left free for the rest of the system (default {default}); the expert tiers leave\nit and the --serve RAM guard holds it (0 = keep nothing, guard off)"
-ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"}
+ram-reserve-mib.help = "RAM left free for the rest of the system (default {default}); the expert tiers leave\nit and the --serve RAM guard acts a little below it (0 = keep nothing, guard off)"
+ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers. While serving, the RAM guard acts below a line under it: the reserve less a quarter of what it has above 2 GiB, 4 GiB at most (20 GiB: 16, 16 GiB: 12.5). `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"}
 conversation-cache-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = 0}
 conversation-cache-min-tokens.help = "--serve: park only conversations of at least N tokens (default {default} = park every one)"
 conversation-cache-min-tokens.doc = {type = "tokens", default = "0", text = "Park only conversations of at least this many tokens."}
@@ -280,8 +280,8 @@ cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-l
 cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
 cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
 ablate.flag = {value = "FILE", type = "string", models = ["mistral5", "deepseek41", "qwen4exp"]}
-ablate.help = "project the post-MoE residual stream away from an external direction bank\n(a controlvector GGUF of direction.<layer> unit rows; Mistral 5 and DeepSeek:\nan ABLQ, ABL2 or ABL3 sidecar, FILE[:SCALE], projected out of the layers' writes).\nOff by default"
-ablate.doc = {type = "file", default = "off", text = "Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`). Mistral 5 Nano: an ABLQ, ABL2 or ABL3 sidecar (up to 8 directions a layer), `FILE[:SCALE]`, projected out of what each mixer, MLP and expert layer writes. DeepSeek V4.1: the same files, projected out of each layer's attention and shared expert outputs."}
+ablate.help = "project the post-MoE residual stream away from an external direction bank\n(a controlvector GGUF of direction.<layer> unit rows; Mistral 5, DeepSeek\nand Qwen4: an ABLQ, ABL2 or ABL3 sidecar, FILE[:SCALE], projected out of the layers' writes).\nOff by default"
+ablate.doc = {type = "file", default = "off", text = "Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`), or an ABLQ, ABL2 or ABL3 sidecar, projected out of what each mixer and each expert layer writes. Mistral 5 Nano: an ABLQ, ABL2 or ABL3 sidecar (up to 8 directions a layer), `FILE[:SCALE]`, projected out of what each mixer, MLP and expert layer writes. DeepSeek V4.1: the same files, projected out of each layer's attention and shared expert outputs."}
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
 prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}
@@ -661,8 +661,8 @@ reasoning-wrap-up.flag = {choices = ["model", "bare"], default = "model", scope 
 reasoning-wrap-up.help = "how a thinking budget closes: model uses the model's wrap-up (default), bare writes only its close"
 reasoning-wrap-up.doc = {type = "`model` or `bare`", default = "`model`", text = "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."}
 thinking-loop-tokens.flag = {value = "N", type = "budget", default = 256, scope = "entry"}
-thinking-loop-tokens.help = "end the thinking and let the model answer when it repeats one token this many times in a row inside the thinking (0 = never)"
-thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thinking when one token repeats this many times in a row; `0` turns it off."}
+thinking-loop-tokens.help = "end the thinking and let the model answer when the thinking repeats one token this many times in a row,\nor the same passage word for word over at least this many tokens and two whole further copies (0 = never)"
+thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thinking when one token repeats this many times in a row, or the same passage repeats word for word over at least this many tokens and two whole further copies; `0` turns it off."}
 thinking-max-codeblocks.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
 thinking-max-codeblocks.help = "end the thinking and let the model answer once it completes N fenced code blocks inside the thinking (0 = off; e.g. 6-8 stops runaway draft-rewrite loops)"
 thinking-max-codeblocks.doc = {type = "integer", default = "`0`", text = "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."}

@@ -63,7 +63,7 @@ class RawRoutes:
         for k in ("temperature", "top_p", "min_p", "top_k", "presence_penalty", "frequency_penalty",
                   "repetition_penalty", "penalty_last_n", "seed", "tfs", "typical", "top_a",
                   "xtc_threshold", "xtc_probability", "dynatemp_min", "dynatemp_max", "dynatemp_exponent",
-                  "smoothing_factor", "smoothing_curve", "thinking_temperature"):
+                  "smoothing_factor", "smoothing_curve", "thinking_temperature", "focus"):
             v = g(k)
             if v is not None:
                 s[k] = v

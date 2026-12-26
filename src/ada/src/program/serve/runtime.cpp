@@ -239,9 +239,10 @@ int Runtime::next_idle_line(int ms) {
 
 void Runtime::start_guard() {
     xolotl::platform::stop_memory_watchdog();
-    guard_floor = xolotl::platform::ram_reserve();
+    const uint64_t reserve = xolotl::platform::ram_reserve();
+    guard_floor = xolotl::platform::ram_guard_line(reserve);
     if (guard_floor > 0) xolotl::platform::start_ram_guard(guard_floor);
-    disk_floor = guard_floor + (1ull << 30);
+    disk_floor = reserve + (1ull << 30);
     shed_drop = 0;
     // Shed stale RAM right after the start when the load left the box below its floor, so the
     // RAM guard does not flag a dip that the load itself caused: parked conversations,

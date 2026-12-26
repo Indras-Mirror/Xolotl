@@ -74,6 +74,11 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
                                g_.yarn_orig_ctx}, tab);
     if (!alloc((void**) &freq_[1], sizeof(tab))) return oom(err);
     xolotl::core::device_copy(freq_[1], tab, sizeof(tab), cudaMemcpyHostToDevice);
+    if (m_.steers()) {
+        if (!alloc((void**) &steer_k_, sizeof(float))) return oom(err);
+        steer_ = m_.steer_scale();
+        xolotl::core::device_copy(steer_k_, &steer_, sizeof(float), cudaMemcpyHostToDevice);
+    }
     rope_[0] = rope_table_window();
     rope_[1] = rope_table_compressed(g_.comp_rope_base, g_.yarn_factor, g_.yarn_beta_fast, g_.yarn_beta_slow, g_.yarn_orig_ctx);
 
@@ -247,8 +252,19 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[0] = freq_[0];
     c.freq[1] = freq_[1];
     c.rope = rope_;
+    c.steer_k = steer_k_;
     batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
     return batch_ != nullptr;
+}
+
+bool KernelOps::set_steering(float scale, void* stream) {
+    if (!steer_k_ || scale == steer_) return true;
+    core::OnDevice here(dev_);
+    // behind the windows queued so far: they ran with the strength they were asked for
+    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess ||
+        cudaMemcpy(steer_k_, &scale, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    steer_ = scale;
+    return true;
 }
 
 void KernelOps::close_batch() {

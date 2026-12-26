@@ -239,19 +239,25 @@ Flow Request::restore() {
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
     // few tokens (the server's wrap-up after a thinking budget) is part of a reply already streaming: no wait.
+    // A small prompt adds little RAM and waits only when RAM is really short.
     // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
-    // at once, until the guard reads RAM back above its floor.
+    // at once, until the guard reads RAM clearly back above its floor.
     mark_first_phase(FirstTokenTiming::Match);
-    const xolotl::platform::RamLevel ram_at_start = xolotl::platform::ram_guard_level();
-    if (ram_at_start == xolotl::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
+    uint64_t avail_at_start = 0, floor_at_start = 0;
+    const xolotl::platform::RamLevel ram_at_start = xolotl::platform::ram_guard_level(&avail_at_start, &floor_at_start);
+    if (ram_at_start == xolotl::platform::RamLevel::Ok && xolotl::platform::ram_low_over(avail_at_start, floor_at_start))
+        runtime_.ram_low_steady = false;
     if (!runtime_.batch_on() && ram_at_start != xolotl::platform::RamLevel::Ok) {
         runtime_.shed_if_low();
         if (runtime_.ram_low_steady) {
-            uint64_t avail = 0, floor = 0;
-            (void) xolotl::platform::ram_guard_level(&avail, &floor);
             xolotl::log::info("xolotl serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
-                              "the request starts without waiting", (unsigned long long) (avail >> 20),
-                              (unsigned long long) (floor >> 20));
+                              "the request starts without waiting", (unsigned long long) (avail_at_start >> 20),
+                              (unsigned long long) (floor_at_start >> 20));
+        } else if (!from_disk && xolotl::platform::ram_small_request(n - std::max({resume, slot_tokens, in_tokens}),
+                                                                     avail_at_start, floor_at_start)) {
+            xolotl::log::info("xolotl serve", "RAM low (%llu MiB free < %llu MiB guard): a small request, it starts "
+                              "without waiting", (unsigned long long) (avail_at_start >> 20),
+                              (unsigned long long) (floor_at_start >> 20));
         } else if (!xolotl::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
                                                           n - resume)) {
             uint64_t avail = 0, floor = 0;

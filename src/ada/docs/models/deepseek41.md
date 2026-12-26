@@ -248,7 +248,8 @@ XOLOTL_STEER=focus/ds41-1214-focus-strong.str xolotl-ada serve MODEL.xolotl ...
 ```
 
 `XOLOTL_STEER=FILE[:SCALE]` (off by default) adds one vector to the attention output of six layers, 20 to 30, every second one. The vector is the model's mean state over the last 48 thinking tokens before it stops
-thinking, minus its mean state over the rest of the thinking, times a strength. **It changes the answers.** Both files (120 KB) are in
+thinking, minus its mean state over the rest of the thinking, times a strength. **It changes the answers.**
+`SCALE` multiplies it (1 when left out). Both files (120 KB) are in
 [the model's repo](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored/tree/main/focus). They are made for 1214 and refused by a model of another shape.
 
 RTX 4090 + RTX 3060, `--route-prior 0.7`, ablation on. Gauntlet v3-small is six agent tasks at temperature 1, the mean of three runs; AIME 2025 is greedy at effort high.
@@ -266,6 +267,14 @@ RTX 4090 + RTX 3060, `--route-prior 0.7`, ablation on. Gauntlet v3-small is six 
 | the same, tokens a problem | 11,435 | 7,578 | 6,086 | 7,144 |
 
 Agent work lost nothing at either strength. Over all 30 AIME problems Off got 28 right, Medium 29, Strong 28 and the API 30, one run each, which is too close to tell from chance. Tokens a problem over all 30: 7,233, 5,092, 5,600 and 5,048. Single problems that ran to about 50,000 tokens move these averages: two with Off, one with Strong. Problems 16 to 30 with Off ran with 24 GiB of RAM kept free, the other AIME runs without that. Pictures and tool calls work with it (one check each).
+
+**Per request:** `"focus"` in the request body sets the strength for that answer: `false` or `0` is off, `1` is the file as it is, and with the strong file `0.62` is medium. A request without
+it gets the `SCALE` the server was started with, so `XOLOTL_STEER=focus/ds41-1214-focus-strong.str:0` loads the file and leaves it off until a request asks for it. A chat keeps its cache when the
+strength changes: the older turns stay as they were read.
+
+```json
+{"messages": [...], "focus": 0.62}
+```
 
 To make a file for another checkpoint: `tools/focus/capture.py` reads finished answers through an engine started with `XOLOTL_STATE_MEANS=FILE:OPEN,CLOSE` (the token ids of `<think>` and `</think>`: 128821 and
 128822), and `tools/focus/fit.py` writes the file. 200 answers from DeepSeek's API (455,287 thinking tokens) took a few minutes. The direction, the last thinking tokens minus the rest, is Concept's method

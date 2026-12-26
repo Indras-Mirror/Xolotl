@@ -471,5 +471,29 @@ class Seam(unittest.TestCase):
             httpd.server_close()
 
 
+class StrayClose(unittest.TestCase):
+    """A thinking closed too early goes on in the answer and is closed again there: the second tag is no text."""
+
+    def test_the_second_close_is_dropped_once(self):
+        text = "a</think>So it is B.\n</think>\n\nANSWER: B"
+        for cuts in (None, [12], [30, 33], list(range(1, len(text)))):
+            self.assertEqual(parse(text, True, cuts)[:2], ("a", "So it is B.\n\n\nANSWER: B"), cuts)
+        self.assertEqual(parse("a</think>b</think>c</think>d", True)[1], "bc</think>d")
+
+    def test_a_quoted_tag_stays(self):
+        for body in ("The tag `</think>` ends it.", "It writes \"</think>\" there.", "```\nx</think>\n```\nend",
+                     "Send:\n\n    </think>\n"):
+            for cuts in (None, list(range(1, len("a</think>" + body)))):
+                self.assertEqual(parse("a</think>" + body, True, cuts)[1], body)
+
+    def test_without_thinking_the_tag_is_text(self):
+        self.assertEqual(parse("b</think>c", False)[1], "b</think>c")
+
+    def test_calls_after_it(self):
+        text = "a</think>more</think>\n\n" + CALLS + invoke("f", x="1") + CALLS_END
+        got = parse(text, True, list(range(1, len(text))), tools=[{"name": "f"}])
+        self.assertEqual((got[1], [c.name for c in got[2]]), ("more", ["f"]))
+
+
 if __name__ == "__main__":
     unittest.main()
