@@ -47,6 +47,28 @@ def _roots() -> list[tuple[Path, int]]:
     return roots
 
 
+def _model_dir(path: str, model_file: str, real_dir: str) -> Path | None:
+    folder = Path(path).parent
+    levels = len(Path(model_file).parent.parts)
+    if not levels:
+        return folder
+    # Prefer the catalog layout. Keep the current directory for a shortcut beside a linked subfolder.
+    roots = [folder]
+    if levels <= len(folder.parents):
+        roots.insert(0, folder.parents[levels - 1])
+        # A search root can be a symlink. seen_dirs will skip its target later.
+        physical = Path(real_dir)
+        if physical != folder and levels <= len(physical.parents):
+            roots.append(physical.parents[levels - 1])
+    for root in roots:
+        try:
+            if (root / model_file).samefile(path):
+                return root
+        except OSError:
+            continue
+    return None
+
+
 def find_existing(catalog: dict, budget_s: float = 20.0, roots=None) -> list[dict]:
     wanted = _wanted(catalog)
     if not wanted:
@@ -92,8 +114,11 @@ def find_existing(catalog: dict, budget_s: float = 20.0, roots=None) -> list[dic
                     want = float(v.get("size_gb") or 0)
                     if want and abs(size / 1e9 - want) > max(0.02 * want, 0.06):   # catalog sizes are rounded
                         continue          # same name, different file (an old release or a partial download)
+                    folder = _model_dir(e.path, v["model_file"], key)
+                    if folder is None:
+                        continue
                     seen_files.add(real)
-                    hits.append({"model": m["id"], "variant": v["id"], "path": e.path, "dir": str(Path(e.path).parent),
+                    hits.append({"model": m["id"], "variant": v["id"], "path": e.path, "dir": str(folder),
                                  "size_gb": round(size / 1e9, 2)})
     return hits
 
