@@ -30,6 +30,7 @@ class FakeStrata(ThreadingHTTPServer):
     def __init__(self, ctx=32768, fail_after=None):
         super().__init__(("127.0.0.1", 0), Handler)
         self.ctx, self.prev, self.requests, self.fail_after = ctx, "", 0, fail_after
+        self.stream_error_after = None
         self.lock = threading.Lock()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -99,6 +100,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"data: " + json.dumps(d).encode() + b"\n\n")
             self.wfile.flush()
         chunk({"role": "assistant"})
+        if s.stream_error_after is not None and n > s.stream_error_after:
+            chunk({"content": "partial"})
+            error = {"error": {"type": "server_error", "message": "generation failed"}}
+            self.wfile.write(b"data: " + json.dumps(error).encode() + b"\n\ndata: [DONE]\n\n")
+            return
         for _ in range(gen):
             chunk({"content": "word "})
         chunk({}, "stop", usage={"prompt_tokens": prompt, "completion_tokens": gen, "total_tokens": prompt + gen,
@@ -164,6 +170,42 @@ class SuiteTests(unittest.TestCase):
         self.assertTrue(out["failures"])
         self.assertTrue(all("HTTP 500" in f["error"] for f in out["failures"]))
         self.assertIsNone(out["chat"]["decode_tps"])
+
+    def test_clients_exclude_partial_replies_after_stream_errors(self):
+        self.srv.stream_error_after = 1
+        suite = self.suite(runs=2)
+        suite.run_clients(2)
+        clients = suite.out["clients"]
+        mixed, failed = clients["rounds"]
+        self.assertEqual(clients["errors"], 3)
+        self.assertIn("generation failed", mixed["errors"][0])
+        self.assertEqual(mixed["tokens"], 12)
+        self.assertEqual(len(mixed["first_s"]), 1)
+        self.assertEqual(len(mixed["latency_s"]), 1)
+        self.assertEqual(failed["tokens"], 0)
+        self.assertIsNone(failed["total_tps"])
+        self.assertEqual(clients["total_tps"]["n"], 1)
+
+    def test_failed_burst_has_no_percentiles_in_report(self):
+        self.srv.stream_error_after = 0
+        suite = self.suite(runs=1)
+        suite.run_clients(2)
+        params = dict(runs=1, think=False, command="bench", started_server=False)
+        report = B.render_readme(dict(results=suite.out, params=params, machine={}, date="test", elapsed_s=1))
+        self.assertIn("Request latency not measured", report)
+        self.assertNotIn("None s", report)
+
+    def test_load_generator_reports_a_failed_burst_without_speed_samples(self):
+        self.srv.stream_error_after = 0
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(d) / "rates.json"
+            args = ["serve_load.py", self.srv.base, "--clients", "2", "--rounds", "1", "--json", str(path)]
+            with mock.patch.object(sys, "argv", args):
+                B.serve_load.main()
+            row, = json.loads(path.read_text())
+        self.assertEqual(row["errors"], 2)
+        for key in ("total_tps", "per_req_tps", "first_p50", "first_p95", "lat_p50", "lat_p95"):
+            self.assertIsNone(row[key], key)
 
 
 class RedactionTests(unittest.TestCase):

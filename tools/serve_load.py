@@ -4,14 +4,14 @@
     python3 tools/serve_load.py http://127.0.0.1:8080 --clients 1,2,4,8 --rounds 3 --max-tokens 256
 
 For every client count it sends C streamed chat requests at the same moment (each prompt starts with its own nonce, so
-the prompt cache cannot help), and reports per round and as medians: total tokens/s (all generated tokens over the
-wall time of the burst), per-request tokens/s, time to first token (p50 / p95 over all requests of that count), and
+the prompt cache cannot help), and reports per round and as medians: total tokens/s (tokens from successful requests over the
+wall time of the burst), per-request tokens/s, time to first token (p50 / p95 over successful requests), and
 the request latency (p50 / p95).  With --save DIR it writes every answer, so a later run can be compared byte for
 byte with `--compare DIR` (greedy answers of a request must not depend on who else ran).
 
 Standard library only.  The prompts are fixed texts, so two runs of the tool send the same requests.
 """
-import argparse, json, os, statistics, sys, threading, time, urllib.request
+import argparse, json, math, os, statistics, sys, threading, time, urllib.request
 
 TOPICS = [
     "the history of lighthouses and how their lenses worked",
@@ -56,6 +56,9 @@ def one(url, key, model, i, words, max_tokens, res, extra, think, nonce=""):
                 try:
                     j = json.loads(d)
                 except ValueError:
+                    continue
+                if j.get("error"):
+                    err = str(j["error"])[:300]
                     continue
                 for ch in j.get("choices", []):
                     dl = ch.get("delta", {})
@@ -115,12 +118,13 @@ def main():
             for t in th:
                 t.join()
             wall = time.perf_counter() - t0
-            toks = sum(r["tokens"] for r in res.values())
+            good = [r for r in res.values() if not r["err"]]
+            toks = sum(r["tokens"] for r in good)
             errs = [r["err"] for r in res.values() if r["err"]]
-            firsts = [r["first"] for r in res.values() if r["first"] is not None]
-            tot = [r["total"] for r in res.values()]
-            per = [r["tokens"] / max(r["total"] - (r["first"] or 0), 1e-6) for r in res.values()]
-            rows.append({"wall": wall, "toks": toks, "tps": toks / wall, "first": firsts, "lat": tot, "per": per, "err": errs})
+            firsts = [r["first"] for r in good if r["first"] is not None]
+            tot = [r["total"] for r in good]
+            per = [r["tokens"] / max(r["total"] - (r["first"] or 0), 1e-6) for r in good]
+            rows.append({"wall": wall, "toks": toks, "tps": toks / wall if good else None, "first": firsts, "lat": tot, "per": per, "err": errs})
             if a.save:
                 d = os.path.join(a.save, f"c{c}", f"r{rd}")
                 os.makedirs(d, exist_ok=True)
@@ -140,7 +144,8 @@ def main():
         allf = [x for r in rows for x in r["first"]]
         alll = [x for r in rows for x in r["lat"]]
         allp = [x for r in rows for x in r["per"]]
-        s = {"clients": c, "total_tps": statistics.median(r["tps"] for r in rows),
+        rates = [r["tps"] for r in rows if r["tps"] is not None]
+        s = {"clients": c, "total_tps": statistics.median(rates) if rates else float("nan"),
              "per_req_tps": statistics.median(allp) if allp else float("nan"),
              "first_p50": pct(allf, .5), "first_p95": pct(allf, .95),
              "lat_p50": pct(alll, .5), "lat_p95": pct(alll, .95), "errors": sum(len(r["err"]) for r in rows)}
@@ -150,7 +155,9 @@ def main():
         print(f"{s['clients']:>7}  {s['total_tps']:>11.1f}  {s['per_req_tps']:>13.1f}  "
               f"{s['first_p50']:>7.2f}/{s['first_p95']:<7.2f}  {s['lat_p50']:>8.2f}/{s['lat_p95']:<8.2f}  {s['errors']}")
     if a.json:
-        json.dump(out, open(a.json, "w"), indent=1)
+        # A burst with no successful requests has no timing samples. JSON has no NaN.
+        with open(a.json, "w") as f:
+            json.dump([{k: v if math.isfinite(v) else None for k, v in row.items()} for row in out], f, indent=1)
     if a.compare:
         print("compare:", "ALL IDENTICAL" if not bad else f"{bad} DIFFERENT")
     return 1 if bad else 0

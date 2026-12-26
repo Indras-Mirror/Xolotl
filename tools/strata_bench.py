@@ -384,11 +384,12 @@ class Suite:
             for t in th:
                 t.join()
             wall = time.perf_counter() - t0
-            toks = sum(r["tokens"] for r in res.values())
+            good = [r for r in res.values() if not r["err"]]
+            toks = sum(r["tokens"] for r in good)
             errs = [r["err"] for r in res.values() if r["err"]]
-            rows.append({"round": rd, "wall_s": round(wall, 2), "tokens": toks, "total_tps": round(toks / wall, 2),
-                         "first_s": [r["first"] for r in res.values() if r["first"] is not None],
-                         "latency_s": [r["total"] for r in res.values()], "errors": errs[:3], "error_count": len(errs)})
+            rows.append({"round": rd, "wall_s": round(wall, 2), "tokens": toks, "total_tps": round(toks / wall, 2) if good else None,
+                         "first_s": [r["first"] for r in good if r["first"] is not None],
+                         "latency_s": [r["total"] for r in good], "errors": errs[:3], "error_count": len(errs)})
             self.log(f"  round {rd + 1}: {toks} tokens in {wall:.1f} s = {toks / wall:.1f} tok/s total"
                      + (f"  ERRORS {errs[:1]}" if errs else ""))
         firsts = [x for r in rows for x in r["first_s"]]
@@ -932,8 +933,8 @@ def render_readme(res: dict) -> str:
           f"- agent session: system prompt and four tools, then {AGENT_TURNS} turns that each add about {AGENT_WORDS} words of a project file "
           f"and continue from the model's own earlier answers (the way agent clients resend a conversation), {AGENT_MAX_TOKENS} new tokens per turn, "
           f"{p['runs']} sessions; the cache numbers come from the answer's usage (`cached_tokens`) and timings (`prompt_n`)",
-          "- concurrency (when run): N requests sent at the same moment, total tokens over the wall time of the burst, "
-          "latency over all requests", "",
+          "- concurrency (when run): N simultaneous requests. Count tokens from successful requests over the full wall time "
+          "of the burst. Exclude failed requests from latency and bursts with no successes from the throughput median.", "",
           "## Results", ""]
     L += results_table(out)
     L += ["", "Ranges are the lowest and highest of the runs; `Runs` counts requests that returned a token."]
@@ -948,9 +949,13 @@ def render_readme(res: dict) -> str:
                 L.append(f"| {d['turn']} | {d['prompt_tokens']} | {d['reused_tokens']} | {d['read_tokens']} | {d['prompt_tps'] or '-'} | {d['ttft_s']} | {d['decode_tps'] or '-'} |")
     cl = out["clients"]
     if cl:
+        def percentiles(metric):
+            p50, p95 = cl.get(metric + "_p50_s"), cl.get(metric + "_p95_s")
+            return f"p50 {p50} s, p95 {p95} s" if p50 is not None and p95 is not None else "not measured"
+
         L += ["", f"### Concurrency: {cl['clients']} clients", "",
-              f"Total {fmt(cl.get('total_tps'), 1, ' tok/s')}; first token p50 {cl.get('ttft_p50_s')} s, p95 {cl.get('ttft_p95_s')} s; "
-              f"request latency p50 {cl.get('latency_p50_s')} s, p95 {cl.get('latency_p95_s')} s; errors {cl.get('errors')}. "
+              f"Total {fmt(cl.get('total_tps'), 1, ' tok/s')}. First token {percentiles('ttft')}. "
+              f"Request latency {percentiles('latency')}. Errors {cl.get('errors')}. "
               f"Server parallel slots: {mc.get('parallel_slots') or 1} (requests beyond that wait their turn)."]
     if out["skipped"] or out["failures"]:
         L += ["", "### Skipped and failed", ""]
