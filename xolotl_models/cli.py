@@ -911,7 +911,9 @@ def cmd_run(args, p: _Prompt) -> int:
         files_dir = str(base.absolute() / args.id)
 
     eid = model["engine"]
-    engine_dir = args.engine_dir or entry.get("engine_dir")
+    engine_dir = entry.get("engine_dir")
+    if args.engine_dir:
+        engine_dir = str(Path(os.path.expanduser(args.engine_dir)).absolute())
     if not engine_dir:
         found = engines.locate(eid, os_name=_osn())
         engine_dir = str(found.parent) if found else str(engines.default_build_dir(eid, _osn()))

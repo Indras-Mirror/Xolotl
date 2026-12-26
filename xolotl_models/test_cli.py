@@ -457,6 +457,29 @@ class TestRun(CliBase):
         self.assertNotIn("--speech-mmproj", cfg["args"])
         self.assertIn("vision + speech off", out.splitlines()[0])
 
+    def test_run_anchors_engine_dir_before_tuning_and_saving(self):
+        engine_dir = Path.cwd() / "sdk" / "bin"
+        with mock.patch.object(cli, "_exec_serve") as serve:
+            rc, out = self.run_cli(["run", "lfm3", "--engine-dir", "sdk/bin"], hw_data=HW_3060)
+        self.assertEqual(rc, 0, out)
+        argv, _ = serve.call_args.args
+        cfg = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
+        self.assertEqual(Path(cfg["cwd"]), engine_dir.parent)
+        self.assertEqual(Path(cfg["exe"]), engine_dir / "xolotl-lfm3")
+        self.assertEqual(Path(cfg["vision"]["exe"]), engine_dir / "xolotl-lfm3-vision")
+        args = cfg["args"]
+        self.assertEqual(Path(args[args.index("--speech-exe") + 1]), engine_dir / "xolotl-lfm3-speech")
+        self.assertEqual(Path(self.state()["models"]["lfm3"]["engine_dir"]), engine_dir)
+
+    def test_run_accepts_a_literal_tilde_in_an_engine_folder_name(self):
+        folder = "~" + self.root.name
+        if os.path.expanduser(folder) != folder:
+            self.skipTest("The platform resolves this name as a home directory")
+        rc, out = self.run_cli(["run", "lfm3", "--engine-dir", folder, "--dry-run"], hw_data=HW_3060)
+        self.assertEqual(rc, 0, out)
+        cfg = json.loads(out[out.index("{"):])
+        self.assertEqual(Path(cfg["exe"]).parent, Path.cwd() / folder)
+
     def test_run_ada_starts_the_engine_itself(self):
         calls = []
         files = self.root / "models" / "nemochonk"
