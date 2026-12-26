@@ -74,6 +74,20 @@ class PrepareTests(unittest.TestCase):
 
 
 class ScanTests(unittest.TestCase):
+    def test_match_the_main_file_separately_from_the_bundle(self):
+        from xolotl_models import scan
+        variant = {"id": "v", "model_file": "pack/model.gguf", "model_file_bytes": 4, "size_gb": 258.1}
+        cat = {"models": [{"id": "m", "variants": [variant]}]}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "pack").mkdir()
+            main = root / variant["model_file"]
+            main.write_bytes(b"abc")
+            self.assertEqual(scan.find_existing(cat, roots=[(root, 1)]), [])
+            main.write_bytes(b"abcd")
+            hits = scan.find_existing(cat, roots=[(root, 1)])
+            self.assertEqual([hit["dir"] for hit in hits], [str(root)])
+
     def test_finds_by_name_and_size_and_skips_wrong_size(self):
         from xolotl_models import scan
         cat = {"models": [{"id": "m", "variants": [{"id": "v", "model_file": "Big.gguf", "size_gb": 2.0}]}]}

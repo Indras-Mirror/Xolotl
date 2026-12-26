@@ -20,6 +20,7 @@
       "V41-1214-Engram-IQ4NL/engram-L1-iq4nl.gguf",
       "V41-1214-Engram-IQ4NL/engram-L14-iq4nl.gguf"
      ],
+     "model_file_bytes": 155395125744,
      "size_gb": 266.0,
      "weights_gb": 155.4,
      "needs": {
@@ -164,6 +165,7 @@
       "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/tokenizer/token_type.json",
       "DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/tokenizer/chat_template.jinja"
      ],
+     "model_file_bytes": 39186841600,
      "size_gb": 258.1,
      "weights_gb": 38.98,
      "needs": {

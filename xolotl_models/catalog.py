@@ -167,6 +167,8 @@ def validate(cat: dict | None = None, online: bool = False, token: str | None = 
                 errors.append(f"{vw}: model_file {mf!r} is not in files")
             if status != "in_progress" and not mf:
                 errors.append(f"{vw}: model_file is required")
+            if "model_file_bytes" in v and (type(v["model_file_bytes"]) is not int or v["model_file_bytes"] <= 0):
+                errors.append(f"{vw}: model_file_bytes must be a positive integer")
             if not _is_num(v.get("size_gb")) or v["size_gb"] <= 0:
                 errors.append(f"{vw}: size_gb must be a positive number")
             if not _is_num(v.get("weights_gb")) or v["weights_gb"] <= 0:
