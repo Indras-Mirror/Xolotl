@@ -120,6 +120,34 @@ class OpenCodeTests(unittest.TestCase):
             data = json.loads(p.read_text())
             self.assertEqual(set(data["provider"]["xolotl"]["models"]), {"Qwen4-35B-A3B-Xolotl", "Other-Model"})
 
+    def test_add_model_keeps_provider_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "opencode.json"
+            provider = {"blacklist": ["unused"], "options": {"timeout": False},
+                        "models": {"First": {"name": "First model"}}}
+            p.write_text(json.dumps({"provider": {"xolotl": provider}}))
+            cli.write_opencode(p, "Second", 8164, 8192)
+            saved = json.loads(p.read_text())["provider"]["xolotl"]
+            self.assertIs(saved["options"]["timeout"], False)
+            self.assertEqual(saved["blacklist"], ["unused"])
+            self.assertEqual(saved["models"]["First"], provider["models"]["First"])
+            self.assertIn("Second", saved["models"])
+
+    def test_retune_keeps_model_settings_and_updates_generated_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "opencode.json"
+            provider = cli.opencode_entry("Demo", 8164, 8192)
+            model = provider["models"]["Demo"]
+            model["limit"]["input"] = 6000
+            model["options"] = {"topP": 0.9}
+            p.write_text(json.dumps({"provider": {"xolotl": provider}}))
+            cli.write_opencode(p, "Demo", 8200, 16384)
+            saved = json.loads(p.read_text())["provider"]["xolotl"]
+            self.assertEqual(saved["options"]["baseURL"], "http://127.0.0.1:8200/v1")
+            updated = saved["models"]["Demo"]
+            self.assertEqual(updated["limit"], {"context": 16384, "output": 8192, "input": 6000})
+            self.assertEqual(updated["options"], model["options"])
+
     def test_merge_preserves_commas_in_prompt_strings(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "opencode.json"

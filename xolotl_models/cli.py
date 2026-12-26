@@ -1059,6 +1059,15 @@ def opencode_entry(model_name: str, port: int, ctx: int, output: int = 32768) ->
                                     "limit": {"context": int(ctx), "output": int(min(output, ctx // 2))}}}}
 
 
+def _update_opencode(settings: dict, generated: dict) -> None:
+    """Only overwrite fields supplied by the launcher, down to individual model limits."""
+    for key, value in generated.items():
+        if isinstance(value, dict) and isinstance(settings.get(key), dict):
+            _update_opencode(settings[key], value)
+        else:
+            settings[key] = value
+
+
 def write_opencode(path: Path, model_name: str, port: int, ctx: int, make_default: bool = False) -> Path | None:
     """Merge the Xolotl provider into OpenCode's config (other providers/settings kept; a .bak-xolotl copy first).
     Returns the backup path (None when the file did not exist)."""
@@ -1072,11 +1081,7 @@ def write_opencode(path: Path, model_name: str, port: int, ctx: int, make_defaul
     data.setdefault("$schema", "https://opencode.ai/config.json")
     prov = data.setdefault("provider", {})
     entry = opencode_entry(model_name, port, ctx)
-    old = prov.get("xolotl") or {}
-    models = dict(old.get("models") or {})
-    models.update(entry["models"])
-    entry["models"] = models
-    prov["xolotl"] = entry
+    _update_opencode(prov, {"xolotl": entry})
     if make_default:
         data["model"] = f"xolotl/{model_name}"
     path.parent.mkdir(parents=True, exist_ok=True)
