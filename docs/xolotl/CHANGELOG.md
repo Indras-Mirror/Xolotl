@@ -6,6 +6,8 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 - **[Xolotl Focus v2](../../src/ada/docs/models/deepseek41.md#xolotl-focus-shorter-thinking)** (`focus/ds41-1214-focus-v2.str`, 160 KB, 8 layers 18–32): combines the end-of-thinking direction with a second orthogonalised direction that pushes down post-answer sanity loops (captured from 18 of 1214's own long traces). Six agent tasks (Gauntlet v3-small, mean of three runs): **5.42 score** (including a 6/6 run) and **28.0K tokens** against 4.83 / 37.0K for v1 Strong and 4.83 / 84.9K with Focus off; 593 s vs 767 s on the same engine split (23 % faster). On 60 unseen maths problems: `0.838x` the tokens of a plain end-of-thinking push (58/60 vs 57/60 right). Selected by `xolotl setup`'s optional `focus` extra; off by default.
 - Fixed a rare prompt-reading error in DeepSeek-V4.1 (`"an STQ expert blob does not fit the read ring"`): a wrong ahead-guess whose SSD read was still running kept its slot in the ring until the read finished, and the next requested expert failed instead of waiting (`FileAhead::wait_dropped()`).
+- Xolotl-Ada no longer plans its RAM experts into the disk metadata Linux holds in RAM. After programs had walked over 2.4 million files that was 8 GiB, counted as available. The model filled it, Linux swapped 20 GiB of the
+  model out, and the load hung. The engine now leaves out all but 1 GiB of it. On that PC (110 GiB) DeepSeek 1214 loads in 44 s with 35 MiB of it in swap, with 238 instead of 257 of 384 experts a layer in RAM. With less than 1 GiB of metadata the plan is as before.
 
 From trojy13's two days of agent work on Windows 11 with one RTX 4090 ([#250](https://github.com/Indras-Mirror/Xolotl/issues/250)).
 

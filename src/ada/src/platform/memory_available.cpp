@@ -151,8 +151,15 @@ struct LoadMemorySample {
     }
 };
 
+// The disk metadata (block buffers, inode and dentry caches) a plan counts as free. MemAvailable counts all of it, but
+// the kernel gives it back slowly: after a walk over millions of files it held 8 GiB, a tier planned into it, and the
+// kernel swapped the tier's own pages out instead.
+constexpr uint64_t kPlanMetadataBytes = 1ull << 30;
+
+// `plan`: a size is chosen from the reading, so the metadata above kPlanMetadataBytes is not free. The guards read
+// without it: they act on the RAM as it is, and metadata that grows later must not stop a request.
 bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
-                                const std::string& cgroup_root_arg, LoadMemorySample* sample = nullptr) {
+                                const std::string& cgroup_root_arg, bool plan, LoadMemorySample* sample = nullptr) {
     m = HostMemory{};
     const std::string meminfo = meminfo_arg.empty() ? xolotl::platform::meminfo_path() : meminfo_arg;
     const std::string self_cgroup = self_cgroup_arg.empty() ? xolotl::platform::self_cgroup_path() : self_cgroup_arg;
@@ -170,7 +177,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES.
     std::ifstream info(meminfo);
     std::string line;
-    uint64_t bytes = 0, cma_free = 0, cma_total = 0, mem_free = 0;
+    uint64_t bytes = 0, cma_free = 0, cma_total = 0, mem_free = 0, metadata = 0;
     while (std::getline(info, line)) {
         std::istringstream fields(line);
         std::string key, unit;
@@ -180,9 +187,13 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
             else if (key == "CmaFree:") cma_free = value * 1024;
             else if (key == "CmaTotal:") cma_total = value * 1024;
             else if (key == "MemFree:") mem_free = value * 1024;
+            else if (key == "Buffers:" || key == "SReclaimable:") metadata += value * 1024;
         }
     }
     if (bytes == 0) return false;
+    // never below MemFree: free pages are free whatever the caches hold
+    if (plan && metadata > kPlanMetadataBytes)
+        bytes = std::max(std::min(bytes, mem_free), bytes - std::min(bytes, metadata - kPlanMetadataBytes));
     if (sample) {
         sample->source = "MemAvailable";
         sample->host_available = bytes;
@@ -278,7 +289,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
 
 uint64_t sample_available_memory(LoadMemorySample* sample = nullptr) {
     HostMemory m;
-    if (read_host_available_memory(m, "", "", "", sample)) return m.available;
+    if (read_host_available_memory(m, "", "", "", false, sample)) return m.available;
     const uint64_t available = os_available_memory();
     if (sample) *sample = {sample->floor, available, "OS fallback", {}};
     return available;
@@ -287,7 +298,7 @@ uint64_t sample_available_memory(LoadMemorySample* sample = nullptr) {
 
 bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                            const std::string& cgroup_root_arg) {
-    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg);
+    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg, true);
 }
 
 uint64_t available_memory() { return sample_available_memory(); }

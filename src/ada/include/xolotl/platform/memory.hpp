@@ -204,6 +204,8 @@ struct HostMemory {
 /// v2 reads `<root>/<path>` (memory.max, memory.current, memory.stat).  A group not visible here is read at the mount's
 /// root (a container's own namespace); groups without a readable limit add none; no cgroup file or line is MemAvailable
 /// alone.  False when MemAvailable is missing or a visible v2 limit or its memory.stat is malformed.
+/// Sizes are planned from it, so disk metadata (Buffers and SReclaimable) above 1 GiB is not counted as available: the
+/// kernel gives it back slowly.  available_memory(), which the guards poll, counts it.
 bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const std::string& self_cgroup = "",
                            const std::string& cgroup_root = "");
 
