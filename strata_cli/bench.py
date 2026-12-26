@@ -256,9 +256,9 @@ def _request(root: str, credential: str | None, prompt: str, max_tokens: int,
                     received += len(line)
                     if len(line) > MAX_EVENT_BYTES or received > MAX_RESPONSE_BYTES:
                         raise ValueError("stream exceeded the benchmark size limit")
-                    if not line.startswith(b"data: "):
+                    if not line.startswith(b"data:"):
                         continue
-                    data = line[6:].strip()
+                    data = line[5:].strip()
                     if data == b"[DONE]":
                         done = True
                         break
@@ -341,8 +341,8 @@ def _cancellable_request(root: str, credential: str | None, prompt: str, timeout
                         if len(line) > MAX_EVENT_BYTES:
                             result["error_code"] = "stream_too_large"
                             return
-                        if line.startswith(b"data: "):
-                            data = line[6:].strip()
+                        if line.startswith(b"data:"):
+                            data = line[5:].strip()
                             if data == b"[DONE]":
                                 result["error_code"] = "ended_before_cancel"
                                 return
