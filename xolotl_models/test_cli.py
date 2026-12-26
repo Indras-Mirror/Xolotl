@@ -522,6 +522,17 @@ class TestRun(CliBase):
         cfg = json.loads(out[out.index("{"):])
         self.assertEqual(Path(cfg["exe"]).parent, Path.cwd() / folder)
 
+    def test_missing_extras_still_fetch_other_groups_after_a_failure(self):
+        extras = [{"repo": name, "files": [name]} for name in ("first", "second", "third")]
+        plans = [self.fake_fetch.plan(name, [name], self.root) for name in ("first", "second")]
+        with mock.patch.object(fetch, "plan", side_effect=[*plans, fetch.FetchError("offline")]), \
+                mock.patch.object(fetch, "_disk_free", side_effect=[0, fetch.DISK_HEADROOM + 1024]), \
+                mock.patch.object(fetch, "fetch", side_effect=self.fake_fetch.fetch):
+            err = cli._fetch_missing({"repo": "base"}, {}, extras, self.root, io.StringIO())
+        self.assertEqual([pl.repo for pl in self.fake_fetch.fetched], ["second"])
+        self.assertIn("not enough disk space", err)
+        self.assertIn("offline", err)
+
     def test_run_skips_an_unavailable_drafter_only_for_this_launch(self):
         model = catalog.model_by_id("deepseek-ada")
         dest = self.root / "models" / model["id"]

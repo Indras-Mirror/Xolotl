@@ -286,6 +286,7 @@ def _plan_downloads(model: dict, variant: dict, extras: list[dict], dest: Path):
 
 def _fetch_missing(model: dict, variant: dict, extras: list[dict], dest: Path, out) -> str | None:
     """Download only what is missing (an install that predates an extra, or an extra switched on later)."""
+    errors = []
     for (repo, sub), files in _missing_groups(model, variant, extras, dest).items():
         try:
             pl = fetch.plan(repo, files, str(dest / sub if sub else dest))
@@ -293,8 +294,9 @@ def _fetch_missing(model: dict, variant: dict, extras: list[dict], dest: Path, o
             print(f"fetching {len(files)} missing file(s) from {repo}: {', '.join(files)}", file=out, flush=True)
             fetch.fetch(pl, progress=_ProgressPrinter(out, pl))
         except (fetch.FetchError, fetch.DiskError) as e:
-            return str(e)
-    return None
+            # Other optional groups may still fit or come from a different repo.
+            errors.append(f"{repo}: {e}")
+    return "; ".join(errors) or None
 
 
 def _prepare(model: dict, variant: dict, dest, extras: list[dict], p) -> bool:
@@ -932,7 +934,7 @@ def cmd_run(args, p: _Prompt) -> int:
         if miss and not main_missing:          # extras added since the install (e.g. the DFlash2 drafter): fetch them
             err = _fetch_missing(model, variant, run_extras, Path(files_dir), p.out)
             if err:
-                p.say(f"warning: could not fetch extras ({err}); starting without them")
+                p.say(f"warning: could not fetch extras ({err})")
         if not main_missing:
             if not _prepare(model, variant, files_dir, [], p):
                 return 1
