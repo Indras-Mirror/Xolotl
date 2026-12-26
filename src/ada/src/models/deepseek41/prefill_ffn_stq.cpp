@@ -751,11 +751,12 @@ bool PrefillFfnImpl::file_blob(size_t i, const size_t& asked_to, int64_t id, con
                                std::string& err) {
     double t0 = now_ms();
     while (i >= asked_to) {   // the ring is full of blobs that are still in use
-        if (file_out_.empty()) {
+        if (!file_out_.empty()) {
+            file_release(true);
+        } else if (!file_ahead_.wait_dropped()) {   // a wrong guess keeps its room until its read ends
             err = "deepseek41: an STQ expert blob does not fit the read ring";
             return false;
         }
-        file_release(true);
         feed();
     }
     stq_times_.room += now_ms() - t0;

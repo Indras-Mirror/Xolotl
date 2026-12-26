@@ -244,36 +244,39 @@ Our 1214 pack thinks longer than DeepSeek's API does: 1.32 to 1.43 times the tok
 switched off and are not the cause, which leaves the quantisation. Focus is a small file that shortens the thinking again while the model runs. Nothing is trained and no weight changes.
 
 ```sh
-XOLOTL_STEER=focus/ds41-1214-focus-strong.str xolotl-ada serve MODEL.xolotl ...
+XOLOTL_STEER=focus/ds41-1214-focus-v2.str xolotl-ada serve MODEL.xolotl ...
 ```
 
-`XOLOTL_STEER=FILE[:SCALE]` (off by default) adds one vector to the attention output of six layers, 20 to 30, every second one. The vector is the model's mean state over the last 48 thinking tokens before it stops
-thinking, minus its mean state over the rest of the thinking, times a strength. **It changes the answers.**
-`SCALE` multiplies it (1 when left out). Both files (120 KB) are in
+`XOLOTL_STEER=FILE[:SCALE]` (off by default) adds one vector per steered layer to the layer's attention output. **It changes the answers.** `SCALE` multiplies it (1 when left out). All files are in
 [the model's repo](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored/tree/main/focus). They are made for 1214 and refused by a model of another shape.
+
+- **Focus v2 (`focus/ds41-1214-focus-v2.str`, 160 KB, 27 Dec 2026, recommended):** eight layers (18 to 32, every second one). Adds the end-of-thinking direction (`+0.4`) while pushing down a second direction (`-0.4`, orthogonalised against the end-of-thinking direction) captured from 1214's own post-answer sanity loops across 18 long maths traces.
+- **Focus v1 (`focus/ds41-1214-focus-{medium,strong}.str`, 120 KB, 25 Dec 2026):** six layers (20 to 30, every second one), end-of-thinking direction only (the model's mean state over the last 48 thinking tokens minus the rest of the thinking). Kept in the repo for compatibility.
 
 RTX 4090 + RTX 3060, `--route-prior 0.7`, ablation on. Gauntlet v3-small is six agent tasks at temperature 1, the mean of three runs; AIME 2025 is greedy at effort high.
 
-| | Off | Medium (0.28) | Strong (0.45) | DeepSeek's API |
-| --- | ---: | ---: | ---: | ---: |
-| 40 maths problems, tokens against the API | 1.37 | 1.11 | 0.98 | 1 |
-| 40 maths problems, right | 39.5 (mean of 4 runs) | 40 | 39 | 40 |
-| Gauntlet v3-small, score | 4.83 | 4.73 | 4.83 | 4.50 (one run) |
-| Gauntlet v3-small, tokens | 84.9K | 50.1K | 37.0K | 62.5K |
-| Gauntlet v3-small, time | 1,251 s | 729 s | 554 s | |
-| AIME 2025, problems 1 to 15, right | 15 | 14 | 13 | 15 |
-| the same, tokens a problem | 3,032 | 2,606 | 5,114 | 2,952 |
-| AIME 2025, problems 16 to 30, right | 13 | 15 | 15 | 15 |
-| the same, tokens a problem | 11,435 | 7,578 | 6,086 | 7,144 |
+| | Off | v1 Medium (0.28) | v1 Strong (0.45) | **v2** | DeepSeek's API |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 40 maths problems, tokens against the API | 1.37 | 1.11 | 0.98 | not run | 1 |
+| 40 maths problems, right | 39.5 (mean of 4 runs) | 40 | 39 | not run | 40 |
+| Gauntlet v3-small, score | 4.83 | 4.73 | 4.83 | **5.42** | 4.50 (one run) |
+| Gauntlet v3-small, tokens | 84.9K | 50.1K | 37.0K | **28.0K** | 62.5K |
+| Gauntlet v3-small, time (25 Dec / 27 Dec split) | 1,251 s / — | 729 s / — | 554 s / 767 s | — / **593 s** | |
+| AIME 2025, problems 1 to 15, right | 15 | 14 | 13 | not run | 15 |
+| the same, tokens a problem | 3,032 | 2,606 | 5,114 | not run | 2,952 |
+| AIME 2025, problems 16 to 30, right | 13 | 15 | 15 | not run | 15 |
+| the same, tokens a problem | 11,435 | 7,578 | 6,086 | not run | 7,144 |
 
-Agent work lost nothing at either strength. Over all 30 AIME problems Off got 28 right, Medium 29, Strong 28 and the API 30, one run each, which is too close to tell from chance. Tokens a problem over all 30: 7,233, 5,092, 5,600 and 5,048. Single problems that ran to about 50,000 tokens move these averages: two with Off, one with Strong. Problems 16 to 30 with Off ran with 24 GiB of RAM kept free, the other AIME runs without that. Pictures and tool calls work with it (one check each).
+On Gauntlet v3-small, Focus v2 scored `5.39`, `4.88` and `6.00` (a 6/6 run, 0 truncations), averaging 28.0K tokens (a third of Off and 24 % below v1 Strong). On the exact same engine build and RAM split (27 Dec), v1 Strong ran once at score `4.50`, `36.6K` tokens and `767 s` against v2's `593 s` mean (23 % faster wall time). On 60 unseen maths problems (greedy, effort high), v2 used `0.838x` the tokens of a plain end-of-thinking push on the same 8 layers (`58/60` vs `57/60` right), `0.870x` a self-explained multi-habit edit (`58` vs `58`) and `0.815x` a random-moments control (`58` vs `56`). AIME 2025 has not been run on v2 yet.
 
-**Per request:** `"focus"` in the request body sets the strength for that answer: `false` or `0` is off, `1` is the file as it is, and with the strong file `0.62` is medium. A request without
-it gets the `SCALE` the server was started with, so `XOLOTL_STEER=focus/ds41-1214-focus-strong.str:0` loads the file and leaves it off until a request asks for it. A chat keeps its cache when the
+For v1: over all 30 AIME problems Off got 28 right, Medium 29, Strong 28 and the API 30, one run each, which is too close to tell from chance. Tokens a problem over all 30: 7,233, 5,092, 5,600 and 5,048. Single problems that ran to about 50,000 tokens move these averages: two with Off, one with Strong. Problems 16 to 30 with Off ran with 24 GiB of RAM kept free, the other AIME runs without that. Pictures and tool calls work with it (one check each).
+
+**Per request:** `"focus"` in the request body sets the strength for that answer: `false` or `0` is off, `1` is the file as it is (with v1 Strong, `0.62` is medium). A request without
+it gets the `SCALE` the server was started with, so `XOLOTL_STEER=focus/ds41-1214-focus-v2.str:0` loads the file and leaves it off until a request asks for it. A chat keeps its cache when the
 strength changes: the older turns stay as they were read.
 
 ```json
-{"messages": [...], "focus": 0.62}
+{"messages": [...], "focus": 1}
 ```
 
 To make a file for another checkpoint: `tools/focus/capture.py` reads finished answers through an engine started with `XOLOTL_STATE_MEANS=FILE:OPEN,CLOSE` (the token ids of `<think>` and `</think>`: 128821 and

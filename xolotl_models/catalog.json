@@ -84,13 +84,13 @@
      "id": "focus",
      "label": "Xolotl Focus",
      "default": false,
-     "about": "Shorter thinking (120 KB): about half the tokens on agent tasks at the same score; for hard maths leave it off. It changes the answers",
+     "about": "Shorter thinking (v2, 160 KB): about a third of the tokens on agent tasks (28.0K vs 84.9K, score 5.42 vs 4.83); off by default because it changes the answers",
      "files": [
-      "focus/ds41-1214-focus-strong.str"
+      "focus/ds41-1214-focus-v2.str"
      ],
      "adds": {
       "env": {
-       "XOLOTL_STEER": "{dir}/focus/ds41-1214-focus-strong.str"
+       "XOLOTL_STEER": "{dir}/focus/ds41-1214-focus-v2.str"
       }
      }
     },

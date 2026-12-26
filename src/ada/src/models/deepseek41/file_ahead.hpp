@@ -114,6 +114,15 @@ public:
         by_id_.erase(f);
         trim();
     }
+    /// Waits until a dropped blob's read under way ends, which gives its room back. False: there is none.
+    bool wait_dropped() {
+        std::unique_lock<std::mutex> lk(mu_);
+        const auto reading = [&] { return std::count_if(items_.begin(), items_.end(), [](const Item& it) { return it.released && it.state < kRead; }); };
+        const auto n = reading();
+        if (n == 0) return false;
+        done_cv_.wait(lk, [&] { return reading() < n; });
+        return true;
+    }
     /// Drops everything and waits for the reads under way.
     void clear() {
         std::unique_lock<std::mutex> lk(mu_);
