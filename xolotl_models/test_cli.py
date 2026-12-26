@@ -372,6 +372,19 @@ class TestList(CliBase):
 
 
 class TestGet(CliBase):
+    def test_get_relative_models_dir_survives_a_change_of_directory(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
+        dest = Path.cwd() / "weights" / "lfm3"
+        rc, out = self.run_cli(["get", "lfm3", "--models-dir", "weights"])
+        self.assertEqual(rc, 0, out)
+
+        os.chdir(self.root.parent)
+        rc, out = self.run_cli(["run", "lfm3", "--dry-run"])
+        self.assertEqual(rc, 0, out)
+        args = json.loads(out[out.index("{"):])["args"]
+        self.assertEqual(Path(args[args.index("--native") + 1]).parent, dest)
+
     def test_get_downloads_and_records_state(self):
         rc, out = self.run_cli(["get", "lfm3", "--models-dir", str(self.root / "models")])
         self.assertEqual(rc, 0, out)
@@ -415,6 +428,12 @@ class TestBuild(CliBase):
 
 
 class TestRun(CliBase):
+    def test_first_run_anchors_relative_models_dir_to_the_caller(self):
+        rc, out = self.run_cli(["run", "lfm3", "--models-dir", "weights", "--dry-run"])
+        self.assertEqual(rc, 0, out)
+        args = json.loads(out[out.index("{"):])["args"]
+        self.assertEqual(Path(args[args.index("--native") + 1]).parent, Path.cwd() / "weights" / "lfm3")
+
     def test_run_dry_run_prints_config_and_explain(self):
         rc, out = self.run_cli(["run", "lfm3", "--dry-run", "--models-dir", str(self.root / "models")],
                                hw_data=HW_3060)

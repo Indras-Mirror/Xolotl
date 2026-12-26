@@ -802,7 +802,7 @@ def cmd_get(args, p: _Prompt) -> int:
     if model is None:
         return 1
     base = Path(args.models_dir).expanduser() if args.models_dir else Path(_auto_models_dir(variant, p))
-    dest = base / model["id"]
+    dest = base.absolute() / model["id"]
     no_extras = list(args.no_extras or [])
     extras_off = sorted(e["id"] for e in model.get("extras") or [] if e["id"] in set(no_extras))
     selected = _extras_for_download(model, extras_off, [])
@@ -908,7 +908,7 @@ def cmd_run(args, p: _Prompt) -> int:
         files_dir = entry["files_dir"]
     else:
         base = Path(args.models_dir).expanduser() if args.models_dir else default_models_dir()
-        files_dir = str(base / args.id)
+        files_dir = str(base.absolute() / args.id)
 
     eid = model["engine"]
     engine_dir = args.engine_dir or entry.get("engine_dir")
