@@ -158,6 +158,48 @@ class TestHelp(CliBase):
 
 
 class TestSetup(CliBase):
+    def test_reuse_nested_model_from_the_catalog_root(self):
+        cat = catalog.load()
+        variant = catalog.default_variant(catalog.model_by_id("deepseek-1017", cat))
+        variant["size_gb"] = 0.001  # use a 1 MB stand-in for the v4 GGUF
+        root = self.root / "snapshot"
+        for name in variant["files"]:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        main = root / variant["model_file"]
+        main.write_bytes(b"x" * 1_000_000)
+        # A matching basename outside v4/ cannot be opened with the catalog path.
+        loose = self.root / "other" / "flat"
+        loose.mkdir(parents=True)
+        (loose / main.name).write_bytes(main.read_bytes())
+        with mock.patch.dict(os.environ, XOLOTL_NO_SCAN=""), \
+                mock.patch.object(cli, "_catalog", return_value=cat), \
+                mock.patch.object(cli.scan, "_roots", return_value=[(loose, 1), (root, 2)]):
+            rc, out = self.run_cli(["setup", "--model", "deepseek-1017", "--yes", "--skip-build",
+                                    "--no-vision-dspark"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.state()["models"]["deepseek-1017"]["files_dir"], str(root))
+        self.assertEqual(self.fake_fetch.plans, [])
+
+    def test_nested_model_directory_aliases(self):
+        cat = {"models": [{"id": "m", "variants": [{"id": "v", "model_file": "v4/model.gguf"}]}]}
+        root, linked, shortcut = self.root / "snapshot", self.root / "linked", self.root / "shortcut"
+        (root / "v4").mkdir(parents=True)
+        (root / "v4/model.gguf").touch()
+        linked.mkdir()
+        try:
+            (linked / "v4").symlink_to(root / "v4", target_is_directory=True)
+            (linked / "model.gguf").symlink_to(root / "v4/model.gguf")
+            shortcut.symlink_to(root / "v4", target_is_directory=True)
+        except (NotImplementedError, OSError) as e:
+            self.skipTest(f"symlinks unavailable: {e}")
+
+        for expected, roots in [(linked, [(linked, 1)]), (root, [(shortcut, 0), (root, 1)])]:
+            with self.subTest(expected=expected):
+                hits = cli.scan.find_existing(cat, roots=roots)
+                self.assertEqual([h["dir"] for h in hits], [str(expected)])
+
     def test_disk_check_combines_repos_before_downloading(self):
         # FakeFetch gives each file 1 KiB. Each repo fits alone, but both write to the same drive.
         groups = {("org/model", ""): ["model.bin"], ("org/draft", "draft"): ["draft.bin"]}
