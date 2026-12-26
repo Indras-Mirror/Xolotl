@@ -286,6 +286,7 @@ def _plan_downloads(model: dict, variant: dict, extras: list[dict], dest: Path):
 
 def _fetch_missing(model: dict, variant: dict, extras: list[dict], dest: Path, out) -> str | None:
     """Download only what is missing (an install that predates an extra, or an extra switched on later)."""
+    errors = []
     for (repo, sub), files in _missing_groups(model, variant, extras, dest).items():
         try:
             pl = fetch.plan(repo, files, str(dest / sub if sub else dest))
@@ -293,8 +294,9 @@ def _fetch_missing(model: dict, variant: dict, extras: list[dict], dest: Path, o
             print(f"fetching {len(files)} missing file(s) from {repo}: {', '.join(files)}", file=out, flush=True)
             fetch.fetch(pl, progress=_ProgressPrinter(out, pl))
         except (fetch.FetchError, fetch.DiskError) as e:
-            return str(e)
-    return None
+            # Other optional groups may still fit or come from a different repo.
+            errors.append(f"{repo}: {e}")
+    return "; ".join(errors) or None
 
 
 def _prepare(model: dict, variant: dict, dest, extras: list[dict], p) -> bool:
@@ -919,6 +921,7 @@ def cmd_run(args, p: _Prompt) -> int:
         engine_dir = str(found.parent) if found else str(engines.default_build_dir(eid, _osn()))
 
     run_extras = _extras_for_download(model, extras_off, extras_on)
+    unavailable = set()
     dry_notes: list[str] = []
     if args.dry_run:
         for st in prepare.pending(model, variant, files_dir, [e["id"] for e in run_extras]):
@@ -931,20 +934,21 @@ def cmd_run(args, p: _Prompt) -> int:
         if miss and not main_missing:          # extras added since the install (e.g. the DFlash2 drafter): fetch them
             err = _fetch_missing(model, variant, run_extras, Path(files_dir), p.out)
             if err:
-                p.say(f"warning: could not fetch extras ({err}); starting without them")
+                p.say(f"warning: could not fetch extras ({err})")
         if not main_missing:
             if not _prepare(model, variant, files_dir, [], p):
                 return 1
-            for ex in run_extras:            # an extra that cannot be prepared is switched off for this run
-                if prepare.pending(model, variant, files_dir, [ex["id"]]) and \
-                        (_missing_groups(model, variant, [ex], Path(files_dir)) or
-                         not _prepare({**model, "prepare": []}, variant, files_dir, [ex], p)):
+            for ex in run_extras:
+                if ex.get("prepare") and not prepare.pending(model, variant, files_dir, [ex["id"]]):
+                    continue  # an already built extra can run without its source files
+                if (miss and _missing_groups(model, variant, [ex], Path(files_dir))) or (
+                        ex.get("prepare") and not _prepare({**model, "prepare": []}, variant, files_dir, [ex], p)):
                     p.say(f"warning: extra {ex['id']} is not ready; starting without it")
-                    extras_off.add(ex["id"])
-                    extras_on.discard(ex["id"])
+                    unavailable.add(ex["id"])
 
     hw_data = hw.probe(files_dir)
-    opts: dict = {"engine_dir": engine_dir, "extras_off": sorted(extras_off), "extras_on": sorted(extras_on)}
+    opts: dict = {"engine_dir": engine_dir, "extras_off": sorted(extras_off | unavailable),
+                  "extras_on": sorted(extras_on - unavailable)}
     for k in ("ctx", "kv", "card", "port"):
         if overrides.get(k) is not None:
             opts[k] = overrides[k]
