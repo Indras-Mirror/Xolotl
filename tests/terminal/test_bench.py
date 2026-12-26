@@ -38,6 +38,42 @@ class _NoGpu:
         return {}
 
 
+class BenchStreamTests(unittest.TestCase):
+    def stream(self, body):
+        response = io.BytesIO(body)
+        response.status = 200
+        response.headers = {"Content-Type": "text/event-stream"}
+        opener = mock.Mock()
+        opener.open.return_value = response
+        return mock.patch("urllib.request.build_opener", return_value=opener)
+
+    def test_compact_data_records_first_content_usage_and_done(self):
+        with self.stream(b'data:{"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                         b'data:{"choices":[],"usage":{"completion_tokens":7}}\n\n'
+                         b'data:[DONE]\n\n'):
+            result = bench._request("http://127.0.0.1", None, "test", 8, 1, "serial")
+        self.assertTrue(result["ok"])
+        self.assertIsNotNone(result["ttft_s"])
+        self.assertEqual(result["completion_tokens"], 7)
+
+    def test_compact_error_before_spaced_done_fails_request(self):
+        with self.stream(b'data:{"error":{"code":"generation_failed"}}\n\ndata: [DONE]\n\n'):
+            result = bench._request("http://127.0.0.1", None, "test", 8, 1, "serial")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error_code"], "generation_failed")
+
+    def test_compact_content_allows_client_cancel(self):
+        close_now = threading.Event()
+        close_now.set()
+        result = {}
+        with self.stream(b'data:{"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'):
+            bench._cancellable_request("http://127.0.0.1", None, "test", 1, True, threading.Event(),
+                                       threading.Event(), close_now, result)
+        self.assertIsNone(result["error_code"])
+        self.assertTrue(result["first_content_seen"])
+        self.assertTrue(result["client_closed"])
+
+
 class BenchTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
