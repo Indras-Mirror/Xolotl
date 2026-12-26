@@ -522,6 +522,26 @@ class TestRun(CliBase):
         cfg = json.loads(out[out.index("{"):])
         self.assertEqual(Path(cfg["exe"]).parent, Path.cwd() / folder)
 
+    def test_run_skips_an_unavailable_drafter_only_for_this_launch(self):
+        model = catalog.model_by_id("deepseek-ada")
+        dest = self.root / "models" / model["id"]
+        drafter = next(e for e in model["extras"] if e["id"] == "drafter")
+        paths = cli._wanted_groups(model, catalog.default_variant(model), cli._extras_for_download(model, [], []))
+        for path in paths[model["repo"], ""]:
+            if path not in drafter["files"]:
+                (dest / path).parent.mkdir(parents=True, exist_ok=True)
+                (dest / path).touch()
+
+        with mock.patch.object(fetch, "_disk_free", return_value=0), mock.patch.object(cli, "_exec_serve"):
+            rc, out = self.run_cli(["run", model["id"], "--port", "9002"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("could not fetch extras", out)
+        self.assertEqual(self.fake_fetch.plans[0][1], drafter["files"])
+        cfg = json.loads(cli._run_config_path(model["id"]).read_text())
+        self.assertNotIn("XOLOTL_DRAFTER", cfg.get("env", {}))
+        self.assertIn("--vision", cfg["args"])
+        self.assertNotIn("drafter", self.state()["models"][model["id"]]["extras_off"])
+
     def test_run_ada_starts_the_engine_itself(self):
         calls = []
         files = self.root / "models" / "nemochonk"
