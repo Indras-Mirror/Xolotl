@@ -21,6 +21,7 @@ SOURCE = r'''
 #include "strata/kernels/cpu/ptq1_0.hpp"
 #include "strata/core/exl3_ops.hpp"
 #include "strata/kernels/abl_proj.hpp"
+#include "strata/kernels/exl3.hpp"
 #include "strata/kernels/expert_keep.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/lora_stack.hpp"
@@ -44,7 +45,8 @@ int main(int argc, char** argv) {
                                 nullptr, nullptr, 0, 0, nullptr); break;
     case 8: native_router_topk(nullptr, nullptr, nullptr, 0, 0, 0, nullptr); break;
     case 9: cpu::iq256_rows(0, nullptr, 0, 0, nullptr, 0, nullptr, 0, 0); break;
-    case 10: {
+    case 10: exl3::decode_matrix(nullptr, 0, 0, 0, 0, nullptr, nullptr, true); break;
+    case 11: {
         // generate constructs the model and probes optional hooks even without an adapter.
         strata::core::Exl3Model model;
         if (strata::core::exl3_active() || strata::core::exl3ops::ready() || loop_adapter().loaded()) return 3;
@@ -59,7 +61,7 @@ int main(int argc, char** argv) {
             steps[1].materialize_after || steps[2].gdn_slot != 4 || !steps[2].materialize_after) return 7;
         return 0;
     }
-    case 11: {
+    case 12: {
         std::string summary, err;
         return !lora_stack_load_env(6, summary, err) && !err.empty() ? 0 : 8;
     }
@@ -70,7 +72,8 @@ int main(int argc, char** argv) {
 '''
 NAMES = ["qwen35_gdn_out_norm", "native_expert_grouped", "cpu::iq256_gu_rows",
          "cpu::iq512_gu_rows", "cpu::q2_0_rows_q8_0", "cpu::ptq1_0_rows_q8_0",
-         "cpu::ptq1_0_vec_dot_q8_0", "shared_expert_multi", "native_router_topk", "cpu::iq256_rows"]
+         "cpu::ptq1_0_vec_dot_q8_0", "shared_expert_multi", "native_router_topk", "cpu::iq256_rows",
+         "exl3::decode_matrix"]
 
 
 def main():
@@ -112,8 +115,8 @@ def main():
                 raise AssertionError((name, diagnostic.returncode, diagnostic.stdout, diagnostic.stderr))
         for key in ("STRATA_EXPERT_KEEP", "XOLOTL_HEAD_LORA", "STRATA_HEAD_LORA", "XOLOTL_LORA_STACK", "STRATA_LORA_STACK"):
             env.pop(key, None)
-        subprocess.run([str(binary), "10"], env=env, check=True)
-        subprocess.run([str(binary), "11"], env={**env, "XOLOTL_LORA_STACK": "requested"}, check=True)
+        subprocess.run([str(binary), "11"], env=env, check=True)
+        subprocess.run([str(binary), "12"], env={**env, "XOLOTL_LORA_STACK": "requested"}, check=True)
         print(f"Metal fallback ABI, exit 86 and log mode passed for {len(NAMES)} calls. Host checks passed.")
 
 
