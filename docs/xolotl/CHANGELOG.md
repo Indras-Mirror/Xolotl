@@ -2,6 +2,14 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 27 Dec 2026: Glimmer 1.5 on Xolotl-Ada
+
+- Xolotl-Ada runs Muse Glimmer 1.5, our XQ-EXL3 file included, with its DFlash 2 drafter and pictures: 232 tok/s on code and 103 on chat on a 4090, where `xolotl-glimmer` does 226 and 81 on the same
+  chats. How to make the pack, the numbers and what is missing: [docs/GLIMMER.md](../GLIMMER.md#on-xolotl-ada). The EXL3 kernels are the same source file as the main engine's.
+- `STRATA_DSPARK_COST=1` (off by default) learns the costs of all three context lengths, not only the shortest. Found by @NektoDron ([#120](https://github.com/Indras-Mirror/Xolotl/issues/120)).
+- `/v1/messages`: `chat_template_kwargs` with `enable_thinking: false` switches thinking off for one request.
+- `xolotl-pointer` reads screens larger than one prompt batch, and `tools/pointer/point_server.py` answers "where is it" over HTTP: [docs/POINTER.md](../POINTER.md).
+
 ## 27 Dec 2026: Xolotl Focus v2, thinking loops, waits for free RAM, Focus per request
 
 - **[Xolotl Focus v2](../../src/ada/docs/models/deepseek41.md#xolotl-focus-shorter-thinking)** (`focus/ds41-1214-focus-v2.str`, 160 KB, 8 layers 18–32): combines the end-of-thinking direction with a second orthogonalised direction that pushes down post-answer sanity loops (captured from 18 of 1214's own long traces). Six agent tasks (Gauntlet v3-small, mean of three runs): **5.42 score** (including a 6/6 run) and **28.0K tokens** against 4.83 / 37.0K for v1 Strong and 4.83 / 84.9K with Focus off; 593 s vs 767 s on the same engine split (23 % faster). On 60 unseen maths problems: `0.838x` the tokens of a plain end-of-thinking push (58/60 vs 57/60 right). Selected by `xolotl setup`'s optional `focus` extra; off by default.

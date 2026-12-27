@@ -107,6 +107,33 @@ python -m serve.server --engine strata --config my-glimmer.json --port 8133
 or `xolotl setup` and pick `glimmer-1.5`. The tokenizer folder in the release has the chat template with the picture and video markers. For
 another GGUF, `tools/strata_tokenizer.py --gguf <file> --out <dir>` writes one; there a picture must be `<|image_start|><|patch|><|image_end|>`.
 
+## On Xolotl-Ada
+
+Xolotl-Ada (`src/ada`, RTX 40 and 50) runs the same EXL3 file. It reads a `.xolotl` pack, made once from the release's files:
+
+```bash
+python3 src/ada/tools/convert/convert.py --gguf glimmer15/Muse-Glimmer-1.5-30B-XQ-EXL3-4.45.gguf \
+    --drafter glimmer15/Muse-Glimmer-1.5-DFlash2-drafter-Q3.gguf --mmproj glimmer15/mmproj-Muse-Glimmer-1.5-30B-f16.gguf \
+    --out glimmer15.xolotl
+xolotl-ada serve glimmer15.xolotl --max-context 524288 --kv int8 --vision dynamic --port 8133
+```
+
+The converter takes the `.exl3` folder beside the GGUF by itself. `--verify glimmer15.xolotl` with the same files compares every tensor. The
+drafter is on by default for an EXL3 pack (`--spec 0` turns it off). Pictures are read on the main card, there is no second card in use.
+
+Same five chats on both engines, RTX 4090, temperature 0, drafter on, 900 tokens each, one run, 27 Dec 2026, tok/s:
+
+| | code | JSON | chat | story | after a 10.8K prompt |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `xolotl-glimmer` | 226 | 211 | 81 | 79 | 183 |
+| Xolotl-Ada | 232 | 215 | 103 | 94 | 197 |
+
+Prompts read at about 3,000 to 3,200 tok/s on both. On 768 positions of long text Xolotl-Ada picks the BF16 model's top word 97.4 % of the
+time and `xolotl-glimmer` 97.0 %; the two agree on 99.4 %.
+
+What Xolotl-Ada does not have for Glimmer: the per-prompt ablation switch (the pack runs as the plain model), prompt lookup drafts beside the
+block drafter (`--ngram`), and `--lora`. Not tried: RTX 50 cards, a split over two cards (EXL3 packs run on one), several chats at once.
+
 ## Credits
 
 Muse Glimmer by Meta Superintelligence Labs. The engine follows llama.cpp's Muse Glimmer support (graph, chat parser,

@@ -1,6 +1,7 @@
 """Pack Muse Glimmer 1.5 GGUFs. Keep the text and draft projections in their source block formats."""
 import hashlib
 import json
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,8 @@ from gguf_reader import GGUFFile
 from model_file import ModelFile, Stream
 
 TEXT = {6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 40}
-DRAFT = {2, 8, 12, 13, 14, 30}
+DRAFT = {2, 8, 10, 11, 12, 13, 14, 30}
+EXL3 = 160   # an EXL3 record's type id: EXL3 + 2 K
 A = "museglimmer."
 
 
@@ -26,11 +28,33 @@ def neox(x, hd):
     return x.reshape(-1, hd // 2, 2, *x.shape[1:]).swapaxes(1, 2).reshape(x.shape)
 
 
+class Exl3:
+    """An XQ/EXL3 build's projections: <model>.exl3/dense.exl3 and its table beside the GGUF, which lacks those tensors."""
+    def __init__(self, folder):
+        self.path = folder / "dense.exl3"
+        self.recs = {}
+        size = self.path.stat().st_size
+        with open(self.path, "rb") as f:
+            for line in open(folder / "dense_exl3.txt"):
+                if line.startswith("#") or not line.strip():
+                    continue
+                name, off, n, groups = line.split()
+                off, n = int(off), int(n)
+                f.seek(off)
+                magic, k2, cb, cols, rows = struct.unpack("<4sHHII", f.read(16))
+                want = (16 + 2*cols + 2*rows + cols*rows*k2//16 + 255) & ~255
+                check(magic == b"EXL3" and cb == 2 and 2 <= k2 <= 13 and groups == "1" and n == want and off + n <= size,
+                      f"{self.path}: {name}: an EXL3 record this engine does not run")
+                self.recs[name] = (off, n, k2, cols, rows)
+
+
 class Source:
     def __init__(self, path, arch):
         g = GGUFFile(Path(path))
         self.path, self.kv, self.start = g.path, g.metadata, g.data_start
         self.ts = {t.name: t for t in g.tensors}
+        side = self.path.with_suffix(".exl3")
+        self.exl3 = Exl3(side) if (side / "dense_exl3.txt").exists() else None
         check(self.kv.get("general.architecture") == arch and len(self.ts) == len(g.tensors),
               f"{path}: expected {arch} with unique tensor names")
         size = self.path.stat().st_size
@@ -83,6 +107,8 @@ class Plan:
         for key in ("token_embd", "output"):
             self.matrix(src, key+".weight", E, V)
         self.norm(src, "output_norm.weight", E)
+        if src.exl3:
+            kv[A+"exl3"] = True
         for i in range(52):
             b = f"blk.{i}."
             for k in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
@@ -96,6 +122,12 @@ class Plan:
                 x = src.values(t)
                 scale = kv.setdefault(A+"attention.q_scale", float(x[0])) if k == "q" else 1.
                 check(scale > 0 and np.isfinite(scale) and np.all(x == scale), f"{t.name}: expected uniform Q/K scales")
+        if src.exl3:
+            self.check_exl3(src)
+
+    def check_exl3(self, src):
+        lost = set(src.exl3.recs) - {i[0] for i in self.items}
+        check(not lost, f"{src.exl3.path}: records of no known tensor: {sorted(lost)[:3]}")
 
     def add(self, name, ty, tid, shape, size, read, how):
         def chunks():
@@ -108,6 +140,13 @@ class Plan:
         self.add(key, "F32", 0, [width], width*4, lambda: src.raw(t).tobytes(), "as_stored")
 
     def matrix(self, src, key, cols, rows, rotary=False, draft=False, part=None):
+        if src.exl3 and key in src.exl3.recs:
+            off, n, k2, c, r = src.exl3.recs[key]
+            check((c, r) == (cols, rows) and not draft and key.startswith("blk."), f"{key}: EXL3 record of [{r}][{c}]")
+            # a trellis cannot be reordered: the engine puts the rotary rows in its order as it writes a product
+            self.add(key, f"EXL3_{k2/2:g}", EXL3 + k2, [cols, rows], n,
+                     lambda: np.memmap(src.exl3.path, 'u1', 'r', offset=off, shape=(n,)).tobytes(), "exl3_record")
+            return
         t = src.need(key, cols if part is None else cols*5, rows)
         check(t.type_id in (DRAFT if draft else TEXT), f"{key}: unsupported {t.type_name}")
         n = t.expected_bytes() // (5 if part is not None else 1)
@@ -254,7 +293,8 @@ def build(a, Job, fingerprint, die):
         if a.mmproj:
             plan.vision(Source(a.mmproj, "clip"))
         sources = [{"path": s.path.name, "size": s.path.stat().st_size,
-                    "fingerprint_sha256_first_last_64mib_and_size": fingerprint(s.path)} for s in plan.sources]
+                    "fingerprint_sha256_first_last_64mib_and_size": fingerprint(s.path)}
+                   for s in [x for p in plan.sources for x in (p, p.exl3) if x]]
         meta = {"format": "xolotl", "version": 2, "name": name, "arch": "museglimmer",
                 "converter": {"tool": "tools/convert/convert.py"}, "sources": sources, "gguf_kv": plan.kv}
         if a.verify:

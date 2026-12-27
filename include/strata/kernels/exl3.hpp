@@ -15,15 +15,17 @@ namespace strata::kernels::exl3 {
 
 /// Head-order map between a checkpoint layout and the engine's: inside [off, off + nk*r*d) index (k*r + j)*d + e (V heads
 /// grouped by K head, the HF order EXL3 records were quantized in) maps to (j*nk + k)*d + e (tiled, llama.cpp's
-/// _reorder_v_heads order the engine uses); identity elsewhere and when off < 0.
+/// _reorder_v_heads order the engine uses); identity elsewhere and when off < 0.  reps > 1: the same map in each of `reps`
+/// runs of nk*r*d from off (rotary pairs of a 128-wide head to its two halves: {0, 64, 2, 1, heads}).
 struct HeadMap {
-    int off = -1, nk = 0, r = 0, d = 0;
+    int off = -1, nk = 0, r = 0, d = 0, reps = 1;
     __host__ __device__ __forceinline__ int operator()(int i) const {
         if (off < 0 || i < off) return i;
-        const int t = i - off;
-        if (t >= nk * r * d) return i;
+        const int run = nk * r * d, at = i - off;
+        if (at >= run * reps) return i;
+        const int t = at % run;
         const int e = t % d, h = t / d, k = h / r, j = h % r;
-        return off + (j * nk + k) * d + e;
+        return off + (at - t) + (j * nk + k) * d + e;
     }
 };
 
