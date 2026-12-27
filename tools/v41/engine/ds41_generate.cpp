@@ -4654,6 +4654,7 @@ int main(int argc, char ** argv) {
                     if (cost_window_on) {
                         // DSpark's own width first (its drafts' confidences through the learned acceptance curve), then
                         // the copy against it: both are capped by the cuts above - the policy only narrows them.
+                        cost_pol.set_context(P + 1);   // the context band this round's costs are read from and learned into
                         strata::spec::DraftPolicy::ChainState st;
                         const int cap_rows = std::min(kVerify, k + 1);
                         for (int i = 0; i < k; ++i) {
