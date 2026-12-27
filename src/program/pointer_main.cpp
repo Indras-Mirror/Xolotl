@@ -30,6 +30,8 @@ constexpr int32_t kMagic = 0x31545058;   // 'XPT1'
 using strata::core::DenseModel;
 using Clock = std::chrono::steady_clock;
 
+static_assert(DenseModel::kTapRing >= DenseModel::kPrefillMaxCols, "a piece must fit the ring its hidden rows are read from");
+
 struct Pointer {
     DenseModel model;
     int E = 0;
@@ -64,10 +66,15 @@ struct Pointer {
         return true;
     }
 
-    // rows [from, to) through the model, their hidden rows to `dst`
+    // rows [from, to) through the model, their hidden rows to `dst`; a big screen goes in pieces of kPrefillMaxCols rows (the state carries on)
     bool feed(int64_t from, int64_t to, float* dst, std::string& err) {
-        const int64_t n = to - from;
-        if (n <= 0) return true;
+        for (int64_t a = from; a < to; a += DenseModel::kPrefillMaxCols)
+            if (!feed_piece(a, std::min(to, a + DenseModel::kPrefillMaxCols), dst + (size_t) (a - from) * E, err)) return false;
+        return true;
+    }
+
+    bool feed_piece(int64_t from, int64_t to, float* dst, std::string& err) {
+        const int64_t n = to - from, R = DenseModel::kTapRing;
         ptr.assign((size_t) to, nullptr);
         for (int64_t i = from; i < to; ++i) if (at[(size_t) i] >= 0) ptr[(size_t) i] = rows.data() + (size_t) at[(size_t) i] * E;
         std::vector<int32_t> tok(ids.begin() + from, ids.begin() + to);
@@ -76,7 +83,11 @@ struct Pointer {
         const bool ok = model.prefill(tok.data(), n, strata::core::Logits::None, err) && model.sync(err);
         model.set_embd_rows(nullptr, 0);
         if (!ok) return false;
-        if (cudaMemcpy(dst, model.ring_taps() + (size_t) from * E, (size_t) n * E * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "reading the hidden rows"; return false; }
+        for (int64_t i = 0; i < n;) {        // row p lies at p % R
+            const int64_t at_ring = (from + i) % R, len = std::min(n - i, R - at_ring);
+            if (cudaMemcpy(dst + (size_t) i * E, model.ring_taps() + (size_t) at_ring * E, (size_t) len * E * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "reading the hidden rows"; return false; }
+            i += len;
+        }
         for (int64_t i = 0; i < n; ++i) {
             float* h = dst + (size_t) i * E;
             double ss = 0;
@@ -92,7 +103,7 @@ struct Pointer {
         if (!f) { err = "cannot read " + in; return false; }
         int32_t h[4];
         size_t kept_given = 0;               // how many given rows lie in [0, keep)
-        bool ok = std::fread(h, 4, 4, f) == 4 && h[0] == kMagic && h[3] == E && h[1] > 0 && h[1] <= DenseModel::kPrefillMaxCols && h[1] <= model.max_context() && h[2] >= 0 && h[2] < h[1];
+        bool ok = std::fread(h, 4, 4, f) == 4 && h[0] == kMagic && h[3] == E && h[1] > 0 && h[1] <= model.max_context() && h[2] >= 0 && h[2] < h[1];
         if (ok) {
             pos.resize((size_t) h[1] * 3); ids.resize((size_t) h[1]); at.assign((size_t) h[1], -1);
             ok = std::fread(pos.data(), 4, pos.size(), f) == pos.size() && std::fread(ids.data(), 4, ids.size(), f) == ids.size();

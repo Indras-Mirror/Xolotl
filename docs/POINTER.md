@@ -56,6 +56,25 @@ Against the authors' server in torch, same tests, same card. The tests are two f
 What does not work well, with either server: dragging a slider to a value (0 of 6), and a double click as the first action (1 to 2 of 3).
 Wording matters: "the menu button showing Open" was pressed 3 of 3 times, "the Status menu button" 0 of 3, because it pressed the label.
 
+## Only "where is it": a pointer of our own, and Sky-JEPA
+
+`tools/pointer/point_server.py` answers one question over HTTP: where on this picture is the thing the instruction means? It reads the whole screen
+at 32 px a token (a 3440x1440 screen is about 4,900 tokens) and does not move the mouse. The model is the first 20 layers of Dexter-1 with weights
+trained further on Linux desktops and web pages, and a small head that gives a point and a box. The weights are not published yet.
+
+```bash
+python tools/pointer/trained_checkpoint.py model/hf point.pt pointer                                  # needs torch; model/hf from split_checkpoint.py
+python third_party/llama.cpp/convert_hf_to_gguf.py pointer/hf --no-mtp --outtype q8_0 --outfile pointer/pointer-Q8_0.gguf
+cp model/mmproj-Dexter-1-0.8B-Q8_0.gguf pointer/mmproj-Q8_0.gguf
+python tools/pointer/point_server.py --model pointer --engine build-xolotl/xolotl-pointer --vision build-vision/bin/strata-vision
+curl 127.0.0.1:8766/point -d '{"path": "/tmp/screen.png", "do": ["Click the Save button"]}'
+```
+
+**Sky-JEPA** is an encoder trained from scratch on Linux desktops: one vector for every 16x16 pixels that says what is there. `xolotl-sky`
+(`tools/vision/sky_eye.cpp`, `ninja -C build-vision xolotl-sky`) runs it on ggml, on the CPU or with `--gpu`. `sky_checkpoint.py` writes its file.
+With `--sky FILE --sky-engine build-vision/bin/xolotl-sky` the server above also answers `POST /sky` with those vectors. Nothing in the desktop
+agent uses them yet. On five desktop pictures the vectors match torch with a cosine of 1.0000 (CPU).
+
 ## Credits
 
 The model, its input layout, readout and session code are Steelman Labs' work ([github.com/Steelman-Labs/dexter](https://github.com/Steelman-Labs/dexter),

@@ -94,6 +94,11 @@ endif()
 add_subdirectory(${LLAMA_DIR} llama EXCLUDE_FROM_ALL)
 
 add_executable(strata-vision strata_vision.cpp)
+# xolotl-sky: the Sky-JEPA encoder (docs/POINTER.md); ggml alone, built only when asked for
+add_executable(xolotl-sky EXCLUDE_FROM_ALL sky_eye.cpp)
+target_link_libraries(xolotl-sky PRIVATE ggml)
+target_compile_features(xolotl-sky PRIVATE cxx_std_17)
+set_target_properties(xolotl-sky PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 if(MSVC)   # #3202: the ANSI code page of the process is UTF-8, so a Cyrillic model folder reaches the reader intact (see ../../CMakeLists.txt)
   target_sources(strata-vision PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/strata-utf8.manifest)
 endif()
