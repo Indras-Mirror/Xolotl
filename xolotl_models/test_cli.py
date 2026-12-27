@@ -743,6 +743,39 @@ class TestUpdate(CliBase):
         self.assertIn("No engine rebuild needed.", out)
         self.assertEqual(self.builds, [])
 
+    def test_update_ada_sources_only_rebuild_ada(self):
+        cli.save_state({"version": 1, "models": {
+            "lfm3": {"id": "lfm3", "engine": "lfm3"},
+            "nemochonk": {"id": "nemochonk", "engine": "ada"},
+        }})
+        src = self.root / "src"
+        (src / ".git").mkdir(parents=True)
+        changed = ["src/ada/src/platform/memory_available.cpp", "docs/xolotl/CHANGELOG.md"]
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa", "bbbb", changed, [])):
+            rc, out = self.run_cli(["update", "--src", str(src)])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.builds, ["ada"])
+
+    def test_update_without_ada_still_checks_shared_sources(self):
+        cli.save_state({"version": 1, "models": {
+            "lfm3": {"id": "lfm3", "engine": "lfm3"},
+            "qwen3": {"id": "qwen3", "engine": "strata"},
+        }})
+        src = self.root / "src"
+        (src / ".git").mkdir(parents=True)
+        changed = ["src/ada/CMakeLists.txt"]
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa", "bbbb", changed, [])):
+            rc, out = self.run_cli(["update", "--src", str(src)])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("No engine rebuild needed.", out)
+        self.assertEqual(self.builds, [])
+
+        changed.append("src/core/arch_defaults.cpp")
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("bbbb", "cccc", changed, [])):
+            rc, out = self.run_cli(["update", "--src", str(src)])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.builds, ["lfm3", "strata"])
+
     def test_update_rebuilds_ada_for_picked_main_card(self):
         hw_mix = make_hw([
             _card(0, "NVIDIA GeForce RTX 4070", 12.0, cap="8.9"),

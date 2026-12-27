@@ -1344,6 +1344,9 @@ _ENGINE_PATHS = {
 def _engine_changed(engine_id: str, changed: list[str]) -> bool:
     prefixes = _ENGINE_PATHS.get(engine_id, ("src/", "include/", "CMakeLists.txt"))
     for f in changed:
+        # Ada is a standalone CMake project nested under the shared src/ prefix.
+        if engine_id != "ada" and f.startswith(_ENGINE_PATHS["ada"]):
+            continue
         for pre in prefixes:
             if f == pre or f.startswith(pre):
                 return True
