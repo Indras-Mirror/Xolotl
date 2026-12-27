@@ -31,17 +31,19 @@ public:
 
     /// `ring` (pinned, `ring_bytes`) stays the caller's; `fd` reads through the file cache when the direct open or a read fails.
     /// With `direct` the ring is memory the CPU must not touch (FileWindow) and only it fills the ring: a read that fails stays failed.
+    /// `around_cache` is for Windows, where the cache's pages count as used RAM: false reads through it. Linux always goes around it.
     void open(const std::string& path, int fd, uint8_t* ring, uint64_t ring_bytes,
-              std::function<bool(uint64_t off, uint64_t len, uint8_t* page)> direct = nullptr) {
+              std::function<bool(uint64_t off, uint64_t len, uint8_t* page)> direct = nullptr, bool around_cache = false) {
         reader_ = std::move(direct);
         fd_ = fd;
         const uint64_t lead = (kPage - (uint64_t) (uintptr_t) ring % kPage) % kPage;
         ring_ = ring + lead;
         room_ = ring_bytes > lead ? (ring_bytes - lead) / kPage * kPage : 0;
 #if defined(__linux__)
+        (void) around_cache;
         direct_ = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
 #else
-        (void) path;
+        if (around_cache && !reader_) direct_ = platform::open_unbuffered(path);
 #endif
         for (int i = 0; i < kReaders; ++i) th_.emplace_back([this] { run(); });
     }
@@ -59,9 +61,7 @@ public:
         }
         cv_.notify_all();
         for (std::thread& t : th_) t.join();
-#if defined(__linux__)
-        if (direct_ >= 0) ::close(direct_);
-#endif
+        platform::close_fd(direct_);
     }
 
     /// Queues the read of blob `id`; `asked`: a layer waits for it, so it goes before the guesses. False: the ring has no room yet.
@@ -160,18 +160,16 @@ private:
     bool read(uint64_t off, uint64_t bytes, uint8_t* page) const {
         const uint64_t skip = off % kPage;
         if (reader_) return reader_(off - skip, (skip + bytes + kPage - 1) / kPage * kPage, page);
-#if defined(__linux__)
         if (direct_ >= 0) {
             const uint64_t len = (skip + bytes + kPage - 1) / kPage * kPage;
             uint64_t got = 0;
             while (got < skip + bytes) {   // the file's last page may be short
-                const ssize_t n = ::pread(direct_, page + got, (size_t) (len - got), (off_t) (off - skip + got));
-                if (n <= 0 || (n % (ssize_t) kPage && got + (uint64_t) n < skip + bytes)) break;
+                const int64_t n = platform::pread(direct_, page + got, (size_t) (len - got), off - skip + got);
+                if (n <= 0 || (n % (int64_t) kPage && got + (uint64_t) n < skip + bytes)) break;
                 got += (uint64_t) n;
             }
             if (got >= skip + bytes) return true;
         }
-#endif
         return platform::pread_all(fd_, page + skip, (size_t) bytes, off);
     }
     void run() {

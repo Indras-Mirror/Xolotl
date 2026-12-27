@@ -15,7 +15,13 @@ constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
 constexpr int kDepth = 32;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
-constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
+// Around the file cache on Windows: NTFS runs the unbuffered reads of a mapped file one at a time, and a long read keeps
+// the drive as busy as many short ones. The staging buffers take the same memory.
+constexpr uint32_t kLongPiece = 8u << 20;
+constexpr int kLongDepth = 4;
+static_assert(kLongDepth <= kDepth);
+
+constexpr size_t stage_bytes(uint32_t piece) { return piece + kAlign; }   // a piece and the alignment its ends round out to
 
 }  // namespace
 
@@ -38,7 +44,14 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, bool map
     fd_ = fd;
     std::string why;
     if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+#if defined(_WIN32)
+        const bool one_at_a_time = direct_.bypasses_cache();
+#else
+        constexpr bool one_at_a_time = false;
+#endif
+        piece_ = one_at_a_time ? kLongPiece : kPiece;
+        depth_ = one_at_a_time ? kLongDepth : kDepth;
+        stage_ = (uint8_t*) platform::alloc_aligned(stage_bytes(piece_) * depth_, kAlign);
         if (stage_ == nullptr) {
             err = "cannot allocate the file read buffers";
             return false;
@@ -104,8 +117,8 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     pieces_.clear();
     for (const Blob& b : blobs) {
         const uint64_t end = b.off + b.bytes;
-        for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
-            const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
+        for (uint64_t at = b.off / kAlign * kAlign; at < end; at += piece_) {
+            const uint64_t lo = std::max(at, b.off), hi = std::min(at + piece_, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = b.dst + (lo - b.off);
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
@@ -124,7 +137,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         while (next < pieces_.size()) {
             const size_t i = next++;
             const Piece& pc = pieces_[i];
-            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * stage_bytes(piece_);
             if (direct_.submit(pc.at, into, pc.length, (uint64_t) buf, err)) {
                 piece_of[buf] = (int) i;
                 active[buf] = true;
@@ -134,13 +147,13 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             by_cache(pieces_[i]);
         }
     };
-    for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+    for (int buf = 0; buf < depth_; ++buf) submit(buf);
     platform::Completion done[kDepth];
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);
         if (n <= 0) {
             direct_.close();
-            for (int buf = 0; buf < kDepth; ++buf) {
+            for (int buf = 0; buf < depth_; ++buf) {
                 if (active[buf]) {
                     by_cache(pieces_[(size_t) piece_of[buf]]);
                     active[buf] = false;
@@ -159,7 +172,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             --in_flight;
             if (done[c].ok && p.direct && done[c].bytes == p.length) { /* landed in the slot */ }
             else if (done[c].ok && done[c].bytes >= p.skip + p.copy)
-                std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
+                std::memcpy(p.dst, stage_ + (size_t) buf * stage_bytes(piece_) + p.skip, p.copy);
             else by_cache(p);
             submit(buf);
         }
