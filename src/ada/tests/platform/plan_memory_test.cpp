@@ -1,5 +1,6 @@
 // tests/platform/plan_memory_test.cpp - the free RAM a plan sizes itself against (no GPU): disk metadata the kernel gives
 // back slowly is not counted, free pages always are, and a cgroup limit still lowers the result.
+#include "xolotl/core/tier_policy.hpp"
 #include "xolotl/platform/memory.hpp"
 
 #include <cstdio>
@@ -35,6 +36,13 @@ int main() {
     std::ofstream(dir / "cg" / "unit" / "memory.current") << (2000 * mib);
     std::ofstream(dir / "cg" / "unit" / "memory.stat") << "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n";
     CHECK(plan(93400, 102796, 4288, 4042, true) == 88000);     // the cgroup's room is the tighter one
+    // room for another program on the card: what it took is not kept free a second time
+    using xolotl::core::policy::floor_beside_others;
+    CHECK(floor_beside_others(6144, 600, 600, 512) == 6144);
+    CHECK(floor_beside_others(6144, 600, 3000, 512) == 3744);
+    CHECK(floor_beside_others(6144, 600, 7341, 512) == 512);      // it took more than its room: some spare stays
+    CHECK(floor_beside_others(6144, 600, 100, 512) == 6144);      // another one closed
+    CHECK(floor_beside_others(300, 600, 3000, 512) == 300 && floor_beside_others(0, 600, 3000, 512) == 0);
     std::error_code ec;
     fs::remove_all(dir, ec);
     std::printf("%s\n", failed ? "plan memory: FAILED" : "plan memory: OK");

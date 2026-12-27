@@ -170,6 +170,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
     if (!unified && main_homes < s_.least_homes && copies >= std::max(s_.top_k, main_homes) && s_.lend_segment > 0 && core::vmm::supported()) main_homes = 0;
     start_floor_ = free_floor_ = vram_floor;
+    others_known_ = !unified && core::nvml_others_bytes(others_);
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
         exact_per_layer_ = std::min<int64_t>(cap_per_layer_, n_expert_);   // honoured or refused (plan_ext), never trimmed

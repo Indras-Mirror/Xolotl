@@ -5,6 +5,7 @@
 #include "xolotl/core/device.hpp"
 #include "xolotl/core/device_copy.hpp"
 #include "xolotl/core/exact_slots.hpp"
+#include "xolotl/core/gpu_mem_info.hpp"
 #include "xolotl/core/route_report.hpp"
 #include "xolotl/core/vmm.hpp"
 #include "xolotl/kernels/cpu/pool.hpp"
@@ -467,6 +468,7 @@ bool ExpertTier::lend(uint64_t bytes) {
     if (!partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
+    follow_others();
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     const int64_t tail = cache_.shared_tail_mapped();   // its owner's while a prompt reads, and no free memory of the card
     if (free_b >= bytes + free_floor_ && tail == 0) return true;
@@ -510,6 +512,7 @@ bool ExpertTier::lend(uint64_t bytes) {
 bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
+    follow_others();
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
     // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
     // graph capture or kernel module loading when vram-reserve-mib is 0. On v8 tiered caches, once decode has started
@@ -772,7 +775,21 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
 }
 
-void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
+void ExpertTier::set_free_floor(int64_t mib) {
+    free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20;
+    floor_set_ = mib >= 0;
+}
+
+void ExpertTier::follow_others() {
+    constexpr uint64_t kSpare = 512ull << 20;   // the program may still grow a little
+    uint64_t now = 0;
+    if (!others_known_ || floor_set_ || start_floor_ <= kSpare || !core::nvml_others_bytes(now)) return;
+    const uint64_t floor = core::policy::floor_beside_others(start_floor_, others_, now, kSpare);
+    if (floor > free_floor_ + (256ull << 20) || floor + (256ull << 20) < free_floor_)
+        xolotl::log::info(s_.area.c_str(), "other programs took %llu MiB of the card since the start: %llu of the %llu MiB reserve stay free",
+                          (unsigned long long) ((now > others_ ? now - others_ : 0) >> 20), (unsigned long long) (floor >> 20), (unsigned long long) (start_floor_ >> 20));
+    free_floor_ = floor;
+}
 
 void ExpertTier::report(const char* tag) const {
     const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_ + ahead_hits_;

@@ -16,6 +16,14 @@ constexpr uint64_t kPeerMoveAge = 1280;         // lookups (~32 windows) the sec
 constexpr int kPromoteUses = 12;                // CPU uses that earn a VRAM slot when the RAM tier caches the file
 constexpr int kUseHalfLife = 128;               // tokens after which those counts halve
 
+/// The part of a `reserve` for other programs that must still stay free when they hold `now` bytes of the card and held
+/// `start` as it was planned: less what they took since, never under `spare`.
+inline uint64_t floor_beside_others(uint64_t reserve, uint64_t start, uint64_t now, uint64_t spare) {
+    const uint64_t took = now > start ? now - start : 0;
+    const uint64_t left = reserve > took ? reserve - took : 0;
+    return left > spare ? left : spare < reserve ? spare : reserve;
+}
+
 /// One more CPU use of an expert: true, and the count starts over, when it reaches `threshold` (1: every use admits).
 inline bool count_use(uint16_t& uses, int threshold = kPromoteUses) {
     if (++uses < threshold) return false;

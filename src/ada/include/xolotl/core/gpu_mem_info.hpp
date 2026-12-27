@@ -48,6 +48,36 @@ inline bool nvml_device_memory(size_t& free_bytes, size_t& total_bytes) {
     return true;
 }
 
+/// What other processes hold on the current device: NVML's used memory less this process's own. False where NVML does not
+/// list this process (in a container, on Windows).
+inline bool nvml_others_bytes(uint64_t& bytes) {
+    static const xolotl::platform::DynLib lib = xolotl::platform::DynLib::open_nvml();
+    static const auto init = lib.sym<int (*)()>("nvmlInit_v2");
+    static const bool ready = init != nullptr && init() == 0;
+    struct Process { unsigned pid; unsigned long long used; unsigned gpu_instance, compute_instance; };   // nvmlProcessInfo_t
+    const auto by_bus = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
+    const auto mem = lib.sym<int (*)(void*, unsigned long long*)>("nvmlDeviceGetMemoryInfo");
+    const auto list = lib.sym<int (*)(void*, unsigned*, Process*)>("nvmlDeviceGetComputeRunningProcesses_v3");
+    int d = 0;
+    char bus[32] = {};
+    void* h = nullptr;
+    unsigned long long m[3] = {};   // nvmlMemory_t: total, free, used
+    Process p[128] = {};
+    unsigned n = 128;
+    if (!ready || !by_bus || !mem || !list || cudaGetDevice(&d) != cudaSuccess || cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (by_bus(bus, &h) != 0 || list(h, &n, p) != 0 || mem(h, m) != 0) return false;
+    const unsigned me = (unsigned) xolotl::platform::process_id();
+    for (unsigned i = 0; i < n && i < 128; ++i)
+        if (p[i].pid == me && p[i].used > 0 && p[i].used <= m[2]) {
+            bytes = m[2] - p[i].used;
+            return true;
+        }
+    return false;
+}
+
 /// An integrated GPU's free memory: the RAM this process can get (`host_available`, platform::available_memory), at
 /// most the total; the runtime's own reading where the host gives none (0).
 ///
