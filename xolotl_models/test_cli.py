@@ -17,9 +17,9 @@ from unittest import mock
 from xolotl_models import catalog, cli, engines, fetch
 
 
-def _card(index: int, name: str, total: float, free: float | None = None) -> dict:
+def _card(index: int, name: str, total: float, free: float | None = None, cap: str = "8.9") -> dict:
     return {"index": index, "name": name, "vram_total_gb": total,
-            "vram_free_gb": total if free is None else free, "compute_cap": "8.9", "pci_bus": f"00000000:0{index}:00.0"}
+            "vram_free_gb": total if free is None else free, "compute_cap": cap, "pci_bus": f"00000000:0{index}:00.0"}
 
 
 def _disk(free: float = 900.0, nvme: bool = True) -> dict:
@@ -105,11 +105,13 @@ class CliBase(unittest.TestCase):
         self.toolchain = ok_toolchain()
         self.fake_fetch = FakeFetch()
         self.builds: list[str] = []
+        self.build_archs: list[tuple[str, object]] = []
         self.located = None
 
     def fake_build(self, engine_id, archs=None, src_dir=None, build_dir=None, os_name=None, jobs=6,
                    progress=None, **kw):
         self.builds.append(engine_id)
+        self.build_archs.append((engine_id, archs))
         bdir = Path(build_dir) if build_dir else engines.default_build_dir(engine_id, os_name or "linux")
         bdir.mkdir(parents=True, exist_ok=True)
         binary = bdir / (engines.ENGINES[engine_id].binaries[0] + (".exe" if os_name == "windows" else ""))
@@ -468,6 +470,31 @@ class TestBuild(CliBase):
         self.assertIn("cmake", out)
         self.assertIn("xolotl-lfm3", out)
 
+    def test_build_honours_saved_card_override_for_ada(self):
+        hw_mix = make_hw([
+            _card(0, "NVIDIA GeForce RTX 4090", 24.0, cap="8.9"),
+            _card(1, "NVIDIA GeForce RTX 5090", 32.0, cap="12.0"),
+        ])
+        cli.save_state({"version": 1, "models": {
+            "nemochonk": {"id": "nemochonk", "engine": "ada", "overrides": {"card": 1}},
+        }})
+        rc, out = self.run_cli(["build", "nemochonk", "--dry-run"], hw_data=hw_mix)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=120", out)
+        self.assertIn("-DPEER_ADA=ON", out)
+
+        rc, out = self.run_cli(["build", "nemochonk"], hw_data=hw_mix)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.build_archs, [("ada", "120")])
+
+        rc, out = self.run_cli(["build", "nemochonk", "--archs", "89"], hw_data=hw_mix)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.build_archs[-1], ("ada", "89"))
+
+        rc, out = self.run_cli(["setup", "--model", "nemochonk", "--yes", "--no-download"], hw_data=hw_mix)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.build_archs[-1], ("ada", "120"))
+
 
 class TestRun(CliBase):
     def test_first_run_anchors_relative_models_dir_to_the_caller(self):
@@ -715,6 +742,53 @@ class TestUpdate(CliBase):
         self.assertEqual(rc, 0, out)
         self.assertIn("No engine rebuild needed.", out)
         self.assertEqual(self.builds, [])
+
+    def test_update_rebuilds_ada_for_picked_main_card(self):
+        hw_mix = make_hw([
+            _card(0, "NVIDIA GeForce RTX 4070", 12.0, cap="8.9"),
+            _card(1, "NVIDIA GeForce RTX 5090", 32.0, cap="12.0"),
+        ])
+        rc, out = self.run_cli(["setup", "--model", "nemochonk", "--yes", "--skip-build", "--no-download"], hw_data=hw_mix)
+        self.assertEqual(rc, 0, out)
+        src = self.root / "src"
+        (src / ".git").mkdir(parents=True)
+        record = []
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa1111", "bbbb2222", ["src/ada/src/main.cpp"], record)):
+            rc, out = self.run_cli(["update", "--src", str(src)], hw_data=hw_mix)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.build_archs, [("ada", "120")])
+        cfg = engines.plan_build("ada", self.build_archs[0][1], src, self.root / "b", os_name="linux")[0]
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=120", cfg)
+        self.assertIn("-DPEER_ADA=ON", cfg)
+
+    def test_update_rebuilds_ada_using_saved_card_override(self):
+        hw_mix = make_hw([
+            _card(0, "NVIDIA GeForce RTX 4090", 24.0, cap="8.9"),
+            _card(1, "NVIDIA GeForce RTX 5090", 32.0, cap="12.0"),
+        ])
+        cli.save_state({"version": 1, "models": {
+            "nemochonk": {"id": "nemochonk", "engine": "ada", "variant": "xq-exl3-3.0", "overrides": {"card": 1}},
+        }})
+        src = self.root / "src"
+        (src / ".git").mkdir(parents=True)
+        record = []
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa1111", "bbbb2222", ["src/ada/src/main.cpp"], record)):
+            rc, out = self.run_cli(["update", "--src", str(src)], hw_data=hw_mix)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.build_archs, [("ada", "120")])
+
+    def test_update_ada_falls_back_when_no_card_fits(self):
+        cli.save_state({"version": 1, "models": {
+            "nemochonk": {"id": "nemochonk", "engine": "ada", "variant": "xq-exl3-3.0"},
+        }})
+        src = self.root / "src"
+        (src / ".git").mkdir(parents=True)
+        record = []
+        hw_ampere = make_hw([_card(0, "NVIDIA GeForce RTX 3060", 12.0, cap="8.6")], ram_total=64.0)
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa1111", "bbbb2222", ["src/ada/src/main.cpp"], record)):
+            rc, out = self.run_cli(["update", "--src", str(src)], hw_data=hw_ampere)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.build_archs, [("ada", None)])
 
 
 class TestWrapCommand(CliBase):
