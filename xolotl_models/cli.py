@@ -349,15 +349,62 @@ def _print_hw(p: _Prompt, hw_data: dict) -> None:
             p.say(f"  Found {g['name']}. {hw.OTHER_SETUP[g['vendor']]}")
 
 
-def _archs(args, model: dict, hw_data: dict) -> str | None:
-    """--archs, or for an engine built for one kind of main card the card the tuner will pick (None = every card in the PC)."""
-    if args.archs or model.get("engine") not in cards.ENGINE_CARDS:
-        return args.archs
+def _entry_variant(model: dict, entry: dict) -> dict | None:
+    vid = entry.get("variant") if isinstance(entry, dict) else None
+    if vid:
+        found = catalog.variant_by_id(model, vid)
+        if found is not None:
+            return found
+    return catalog.default_variant(model)
+
+
+def _entry_card(entry: dict) -> int | None:
+    ov = entry.get("overrides") if isinstance(entry, dict) else None
+    card = ov.get("card") if isinstance(ov, dict) else None
+    if card is None or isinstance(card, bool):
+        return None
     try:
-        main = cards.pick(model, catalog.default_variant(model), hw_data)["main"]
+        return int(card)
+    except (TypeError, ValueError):
+        return None
+
+
+def _picked_arch(model: dict, hw_data: dict, variant: dict | None = None, card: int | None = None) -> str | None:
+    """CUDA arch (e.g. '89', '120') of the main card cards.pick chooses for this model, or None if none fits."""
+    if model.get("engine") not in cards.ENGINE_CARDS:
+        return None
+    v = variant or catalog.default_variant(model)
+    if v is None:
+        return None
+    try:
+        main = cards.pick(model, v, hw_data, card=card)["main"]
     except cards.NoCards:
         return None
     return (hw.compute_cap(main) or "").replace(".", "") or None
+
+
+def _archs(args, model: dict, hw_data: dict, variant: dict | None = None, card: int | None = None) -> str | None:
+    """--archs, or for an engine built for one kind of main card the card the tuner will pick (None = every card in the PC)."""
+    if args.archs or model.get("engine") not in cards.ENGINE_CARDS:
+        return args.archs
+    return _picked_arch(model, hw_data, variant=variant, card=card)
+
+
+def _update_archs(eid: str, models: dict, cat: dict, hw_data: dict) -> str | None:
+    """For an engine built for one kind of main card, the CUDA arch of the main card its installed model(s) will use."""
+    if eid not in cards.ENGINE_CARDS:
+        return None
+    picked: list[str] = []
+    for mid, entry in models.items():
+        if not isinstance(entry, dict) or entry.get("engine") != eid:
+            continue
+        model = catalog.model_by_id(entry.get("id") or mid, cat)
+        if model is None:
+            continue
+        arch = _picked_arch(model, hw_data, variant=_entry_variant(model, entry), card=_entry_card(entry))
+        if arch and arch not in picked:
+            picked.append(arch)
+    return cards.main_arch(eid, picked) if picked else None
 
 
 def _ask_choice(p: _Prompt, question: str, count: int, default: int) -> int:
@@ -646,7 +693,12 @@ def cmd_setup(args, p: _Prompt) -> int:
         p.say("")
         p.say(f"Building engine {eid} ({binary_name}) ...")
         try:
-            binary = engines.build(eid, archs=_archs(args, model, hw_data), src_dir=args.src_dir, build_dir=args.build_dir,
+            card = None
+            if eid in cards.ENGINE_CARDS and not args.archs:
+                saved = (load_state().get("models") or {}).get(model["id"]) or {}
+                card = _entry_card(saved)
+            binary = engines.build(eid, archs=_archs(args, model, hw_data, variant=variant, card=card),
+                                   src_dir=args.src_dir, build_dir=args.build_dir,
                                    jobs=args.jobs, os_name=_osn(), progress=lambda line: p.say(line))
         except (engines.EngineError, ValueError) as e:
             p.say(f"error: build failed: {e}")
@@ -835,7 +887,11 @@ def cmd_build(args, p: _Prompt) -> int:
         return 1
     eid = model["engine"]
     osn = _osn()
-    archs = _archs(args, model, hw.probe()) if eid in cards.ENGINE_CARDS else args.archs
+    if eid in cards.ENGINE_CARDS and not args.archs:
+        saved = (load_state().get("models") or {}).get(model["id"]) or {}
+        archs = _archs(args, model, hw.probe(), variant=_entry_variant(model, saved), card=_entry_card(saved))
+    else:
+        archs = args.archs
     if args.dry_run:
         try:
             steps = engines.plan_build(eid, archs, args.src_dir, args.build_dir, os_name=osn, jobs=args.jobs)
@@ -1328,6 +1384,8 @@ def cmd_update(args, p: _Prompt) -> int:
     state = load_state()
     models = state.get("models") or {}
     engines_used = sorted({e.get("engine") for e in models.values() if isinstance(e, dict) and e.get("engine")})
+    cat: dict | None = None
+    hw_data: dict | None = None
     rebuilt: list[str] = []
     for eid in engines_used:
         if not _engine_changed(eid, changed):
@@ -1335,9 +1393,16 @@ def cmd_update(args, p: _Prompt) -> int:
         if args.dry_run:
             p.say(f"would rebuild engine {eid}")
             continue
+        archs: str | None = None
+        if eid in cards.ENGINE_CARDS:
+            if cat is None:
+                cat = _catalog()
+            if hw_data is None:
+                hw_data = hw.probe()
+            archs = _update_archs(eid, models, cat, hw_data)
         p.say(f"Rebuilding engine {eid} ...")
         try:
-            binary = engines.build(eid, src_dir=src, progress=lambda line: p.say(line))
+            binary = engines.build(eid, archs=archs, src_dir=src, progress=lambda line: p.say(line))
         except (engines.EngineError, ValueError) as e:
             p.say(f"error: rebuild of {eid} failed: {e}")
             return 1
