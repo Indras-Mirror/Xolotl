@@ -15,11 +15,21 @@ struct AblFile {
         float s0 = 0, s1 = 0;     ///< the sites' strengths
         std::vector<float> q;     ///< [n_embd][k]
     };
+    /// A linear probe of the per-prompt switch ("GATE", int32 n, then n x {int32 layer, float bias, float w[n_embd]} behind
+    /// the layers): w . x + bias of the residual x that enters `layer` at the prompt's last token, taken with the projection
+    /// off. The mean over the probes is the score; above 0 the prompt is read again with the projection on.
+    struct Gate {
+        int layer = 0;
+        float bias = 0;
+        std::vector<float> w;     ///< [n_embd]
+    };
     std::vector<Layer> layers;    ///< a mixer each, with the feed-forward behind it
+    std::vector<Gate> gates;      ///< empty: the projection is always on
     std::string summary;
 };
-/// Reads FILE[:SCALE] for a model of `n_layers` mixers `n_embd` wide.
-bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, std::string& err);
+/// Reads FILE[:SCALE] for a model of `n_layers` mixers `n_embd` wide. A file with a switch is refused unless the caller
+/// runs switches (`switched`): applied to every prompt it would lose the switch and what keeps it off.
+bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, std::string& err, bool switched = false);
 
 /// A block's projection on the card.
 struct Abl {

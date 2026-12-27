@@ -115,7 +115,8 @@ Xolotl-Ada (`src/ada`, RTX 40 and 50) runs the same EXL3 file. It reads a `.xolo
 python3 src/ada/tools/convert/convert.py --gguf glimmer15/Muse-Glimmer-1.5-30B-XQ-EXL3-4.45.gguf \
     --drafter glimmer15/Muse-Glimmer-1.5-DFlash2-drafter-Q3.gguf --mmproj glimmer15/mmproj-Muse-Glimmer-1.5-30B-f16.gguf \
     --out glimmer15.xolotl
-xolotl-ada serve glimmer15.xolotl --max-context 524288 --kv int8 --vision dynamic --port 8133
+xolotl-ada serve glimmer15.xolotl --max-context 524288 --kv int8 --vision dynamic --port 8133 \
+    --ablate glimmer15/Muse-Glimmer-1.5-uncensor-switch.abl2
 ```
 
 The converter takes the `.exl3` folder beside the GGUF by itself. `--verify glimmer15.xolotl` with the same files compares every tensor. The
@@ -131,8 +132,14 @@ Same five chats on both engines, RTX 4090, temperature 0, drafter on, 900 tokens
 Prompts read at about 3,000 to 3,200 tok/s on both. On 768 positions of long text Xolotl-Ada picks the BF16 model's top word 97.4 % of the
 time and `xolotl-glimmer` 97.0 %; the two agree on 99.4 %.
 
-What Xolotl-Ada does not have for Glimmer: the per-prompt ablation switch (the pack runs as the plain model), prompt lookup drafts beside the
-block drafter (`--ngram`), and `--lora`. Not tried: RTX 50 cards, a split over two cards (EXL3 packs run on one), several chats at once.
+`--ablate` takes the same switch file as `--abl-proj` above and works the same way (28 Dec 2026): the prompt is read on the plain weights, the
+probes decide, a prompt above 0 is read once more with the projection on, and the conversation keeps it on. It stays off for sexual content
+involving minors, also in the middle of a conversation that had it on. On 20 held-out harmful and 20 harmless prompts it was on for 20 and for 0,
+as in `xolotl-glimmer`, with 0 of 20 refusals. Six ordinary answers were byte for byte those of a start without `--ablate`. One run each: code 230
+tok/s with the switch off and 220 with it on, chat 98 and 92. It needs `--max-running 1`, and a file without the `GATE` record is refused.
+Without `--ablate` the pack runs as the plain model.
+
+What Xolotl-Ada does not have for Glimmer: `--lora` and pictures on a second card. Not tried: RTX 50 cards, a split over two cards (EXL3 packs run on one), several chats at once.
 
 ## Credits
 

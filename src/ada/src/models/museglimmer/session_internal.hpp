@@ -138,6 +138,13 @@ public:
                                      const model::PrefillCallbacks&) override;
     // session_decode.cpp
     model::Result set_logit_bias(const float* bias) override;
+    // the ablation's per-prompt switch (--ablate): on for the rows run from here
+    bool has_prompt_switch() const override { return !m_.switch_probes().empty(); }
+    void set_control_vector(bool on) override {
+        abl_on_ = on && has_prompt_switch();
+        sh_->prompt.set_ablation(abl_on_);
+    }
+    model::Result prompt_switch_score(int32_t token, int64_t pos, float& score) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     std::string info_words() const override;
@@ -254,6 +261,9 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
+    bool abl_on_ = false;                    // the ablation's projection runs (set_control_vector)
+    float* probe_ = nullptr;                 // [probes][E]: while set, layers() copies the residual each probe reads there
+    float* probe_d_ = nullptr;               // its buffer, made by the first score
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

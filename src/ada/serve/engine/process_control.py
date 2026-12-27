@@ -101,6 +101,7 @@ class ProgressDeadline:
         self._read = 0
         self._live = None
         self._pt = None
+        self._read_again = False
 
     def advance(self, allow: float | None = None) -> None:
         """Genuine progress: move the deadline, optionally to the next chunk's allowance."""
@@ -130,9 +131,14 @@ class ProgressDeadline:
         return True
 
     def resume(self, read: int) -> bool:
-        """A RESUME line: the reused prefix, so the first chunk starts after it.  Only a larger prefix is new."""
+        """A RESUME line: the reused prefix, so the first chunk starts after it.  Only a larger prefix is new, or once a
+        request the start of its second read (a model that switches its ablation on for the prompt reads it again): the
+        positions count from there."""
         read = int(read)
-        if read <= self._read:
+        if read < self._read and not self._read_again:
+            self._read_again = True
+            self._live = None
+        elif read <= self._read:
             return False
         self._read = read
         self.advance()

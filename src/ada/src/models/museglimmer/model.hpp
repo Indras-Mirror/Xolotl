@@ -2,6 +2,7 @@
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
 // head), the norms as fp32 factors made from their BF16 weights at load.
 #pragma once
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/kernels/zha.hpp"
 
 #include "xolotl/core/pooled_kv.hpp"
@@ -115,6 +116,9 @@ public:
     std::weak_ptr<void>& shared() { return shared_; }
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
+    /// --ablate: layer `l`'s projection (k 0: none), and the probes that switch it per prompt (host values).
+    const kernels::Abl& ablation(int l) const { return abl_[(size_t) l]; }
+    const std::vector<kernels::AblFile::Gate>& switch_probes() const { return probes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
     int window_rows() const { return museglimmer::window_rows(sessions()); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
@@ -140,6 +144,7 @@ private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
+    bool load_switch(const std::string& spec, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
@@ -161,6 +166,8 @@ private:
     model::ModelDesc desc_;
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
+    std::vector<kernels::Abl> abl_;      ///< [layer]
+    std::vector<kernels::AblFile::Gate> probes_;
     std::vector<Mat*> exl3_;             ///< the EXL3 matrices on the card (attach puts their tiles in reading order)
     std::set<std::string> mapped_;
     std::vector<void*> pinned_;

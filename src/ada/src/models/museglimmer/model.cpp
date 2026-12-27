@@ -521,6 +521,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             return fail(err);
     }
     load_dev_ = device_;
+    abl_.assign((size_t) g.n_layers, {});
+    if (!req.ablate_file.empty()) {
+        if (cut_.split() || req.sessions > 1 || g.hierarchical) return fail("--ablate needs one card, --max-running 1 and no --kv zha");
+        if (!load_switch(req.ablate_file, err)) return fail(err);
+    }
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
     // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
@@ -599,6 +604,31 @@ bool MuseGlimmerModel::restore_projections() const {
     for (const auto& c : vision_copies_)
         if (core::device_copy(shared_region_ + c.offset, c.host, c.bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
     return cudaStreamSynchronize(nullptr) == cudaSuccess;
+}
+
+// --ablate FILE: the projections on the card and the probes that switch them on for a prompt. Only a file with probes: the
+// server's check that keeps the projection off (program/serve/switch_guard.hpp) belongs to the switch.
+bool MuseGlimmerModel::load_switch(const std::string& spec, std::string& err) {
+    const Geometry& g = pack_.geo;
+    kernels::AblFile f;
+    if (!kernels::read_abl(spec, g.n_layers, g.n_embd, f, err, true)) return false;
+    if (f.gates.empty()) {
+        err = "--ablate: " + spec + " has no per-prompt switch (a GATE record), which Muse Glimmer needs";
+        return false;
+    }
+    for (int l = 0; l < g.n_layers; ++l) {
+        const kernels::AblFile::Layer& L = f.layers[(size_t) l];
+        if (L.k <= 0 || (L.s0 == 0.0f && L.s1 == 0.0f)) continue;
+        float* q = (float*) device_buf(L.q.size() * 4);
+        if (!q || core::device_copy(q, L.q.data(), L.q.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "out of device memory for the ablation";
+            return false;
+        }
+        abl_[(size_t) l] = {q, L.k, L.s0, L.s1};
+    }
+    probes_ = std::move(f.gates);
+    xolotl::log::info("xolotl museglimmer", "ablation %s, switched on per prompt by %zu probes", f.summary.c_str(), probes_.size());
+    return true;
 }
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {

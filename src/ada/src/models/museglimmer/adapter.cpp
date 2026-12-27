@@ -4,6 +4,7 @@
 #include "xolotl/core/model_file.hpp"
 #include "xolotl/log.hpp"
 #include "xolotl/model/flags.hpp"
+#include "xolotl/model/flag_table.hpp"
 #include "xolotl/models/museglimmer/kernels.hpp"
 #include "xolotl/program/options.hpp"
 #include "models/museglimmer/adapter.hpp"
@@ -59,6 +60,12 @@ public:
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
+    // --ablate: the ablation sidecar with its per-prompt switch (model.cpp load_switch)
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id != model::Flag::ablate) return false;
+        o.ablate_file = value.text;
+        return true;
+    }
     // --kv: the attention caches
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"zha", true}}; }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
@@ -69,6 +76,10 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "xolotl museglimmer")) return code;
+        if (!o.ablate_file.empty() && (o.max_running > 1 || o.kv == "zha")) {
+            xolotl::log::error("xolotl museglimmer", "--ablate needs --max-running 1 and no --kv zha");
+            return 2;
+        }
         if (o.kv == "zha") {
             if ((o.spec_given && o.spec != 0) || o.max_running > 1) {
                 xolotl::log::error("xolotl museglimmer", "--kv zha requires --spec 0 and --max-running 1");

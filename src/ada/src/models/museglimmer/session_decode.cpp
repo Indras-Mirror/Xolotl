@@ -34,6 +34,43 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     return {};
 }
 
+// The last prompt token's row on the plain weights, with the residual each probe reads: the mean of w . x + bias. Its cells
+// are the ones the first window writes again, the same values; the session's position and the drafter's rings stay.
+model::Result Session::prompt_switch_score(int32_t token, int64_t pos, float& score) {
+    const auto& probes = m_.switch_probes();
+    if (probes.empty() || abl_on_) return {model::Status::Error, "museglimmer: no switch to score"};
+    if (stale_ && pos > 0) return stale();
+    if (pos + 1 > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
+    if (model::Result b = kv_back(pos + 1); !b.ok()) return b;
+    const size_t E = (size_t) g_.n_embd, bytes = probes.size() * E * 4;
+    if (!probe_d_) {
+        bool ok = true;
+        probe_d_ = (float*) alloc(bytes, ok);
+        if (!ok) {
+            cudaGetLastError();
+            probe_d_ = nullptr;
+            return {model::Status::Error, "museglimmer: out of device memory for the switch's probes"};
+        }
+    }
+    const int64_t keys = stage(&token, 1, pos, nullptr);
+    probe_ = probe_d_;
+    body(1, 0, keys, logits_);   // direct: a captured window has no copies in it
+    probe_ = nullptr;
+    std::vector<float> x(probes.size() * E);
+    std::string err;
+    if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess ||
+        core::device_copy(x.data(), probe_d_, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+        return {model::Status::Error, "museglimmer: the switch's score failed" + (err.empty() ? err : ": " + err)};
+    double sum = 0;
+    for (size_t i = 0; i < probes.size(); ++i) {
+        sum += probes[i].bias;
+        for (size_t e = 0; e < E; ++e) sum += (double) probes[i].w[e] * x[i * E + e];
+    }
+    score = (float) (sum / (double) probes.size());
+    if (!std::isfinite(score)) return {model::Status::Error, "museglimmer: the switch's score is not a number"};
+    return {};
+}
+
 // A solo window over the drafter's tree: the request's drafts are the tree's first nodes (draft_end; best-first, so a
 // prefix is a tree), row t node t at position pos + depth(t), its k and v in the cell of pos + t, its keys the cells of its
 // ancestors (attention.hpp's key table), so each row gets the bits of a path window of its own path. Row t draws at its

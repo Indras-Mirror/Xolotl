@@ -317,6 +317,15 @@ public:
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
     /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
     virtual void set_control_vector(bool on) { (void) on; }
+    /// Whether the control vector is a switch the engine sets per prompt: a prompt is read without it, prompt_switch_score at
+    /// its last token decides (above 0: read again with it), and the conversation keeps what was decided.
+    virtual bool has_prompt_switch() const { return false; }
+    /// The switch's score for a prompt that ends in `token` at `pos`, everything before it read without the vector. The
+    /// session stays as it was: the first window runs `token` again.
+    virtual Result prompt_switch_score(int32_t token, int64_t pos, float& score) {
+        (void) token; (void) pos; (void) score;
+        return {Status::NotImplemented, "this model has no per-prompt switch"};
+    }
     /// The strength of the loaded steering vectors for the requests from here on; null: the one the engine started with.
     /// Called between requests, before the prompt is read. A model without any refuses every strength but 0.
     virtual Result set_steering(const float* scale) {

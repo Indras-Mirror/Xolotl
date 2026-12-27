@@ -2,6 +2,12 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 28 Dec 2026: the ablation switch for Glimmer 1.5 on Xolotl-Ada
+
+- `--ablate` with a file that has a `GATE` record (`Muse-Glimmer-1.5-uncensor-switch.abl2`) switches the projection on per prompt, as `xolotl-glimmer --abl-proj` does. It stays off for sexual content
+  involving minors. Everything else runs on the plain weights with the same answers: [docs/GLIMMER.md](../GLIMMER.md#on-xolotl-ada). The other models refuse such a file, because always on it would lose that check.
+- `xolotl update` rebuilds Xolotl-Ada when the EXL3 kernel file it shares with the main engine changes, and leaves the other engines alone when only Ada changed ([#258](https://github.com/Indras-Mirror/Xolotl/pull/258), Pybsama).
+
 ## 27 Dec 2026: Glimmer 1.5 on Xolotl-Ada
 
 - Xolotl-Ada runs Muse Glimmer 1.5, our XQ-EXL3 file included, with its DFlash 2 drafter and pictures: 232 tok/s on code and 103 on chat on a 4090, where `xolotl-glimmer` does 226 and 81 on the same

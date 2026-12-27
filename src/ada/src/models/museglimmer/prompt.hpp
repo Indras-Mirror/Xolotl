@@ -55,6 +55,8 @@ public:
     /// for about one read of the weights.  Borrows the chunk's activation buffers, so only while no prompt can run beside
     /// the caller (one session).  The sums differ from the one-row kernels' in the last bits.
     void window_product(const Mat& m, const void* act, float* y, int rows, cudaStream_t st);
+    /// --ablate: whether the chunks from here project the layers' writes (the per-prompt switch, Session::set_control_vector).
+    void set_ablation(bool on) { abl_on_ = on; }
     bool window_products() const { return win_ != nullptr && mmq_ != nullptr; }
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
     /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
@@ -86,6 +88,7 @@ private:
     int32_t *ids_ = nullptr, *bounds_ = nullptr;
     int32_t* win_ = nullptr;            // window_product's tables: rows 0 .. kRows, then {0, r} for r = 0 .. kRows
     const MuseGlimmerModel* m_ = nullptr;
+    bool abl_on_ = false;
     void* base_ = nullptr;
     Exl3Prompt x3_;                     // an EXL3 pack's buffers and cuBLAS handle
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]

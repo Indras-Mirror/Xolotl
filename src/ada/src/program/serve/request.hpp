@@ -218,7 +218,9 @@ protected:
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
     /// `cvec=0|1`: whether this request runs the control vector the engine loaded (on when the key is absent).
-    virtual bool cvec_wanted() const { return req_cvec != 0; }
+    virtual bool cvec_wanted() { return req_cvec != 0; }
+    /// The prompt is read: whether it is read once more with the vector on (a model that switches it per prompt).
+    virtual bool prompt_reads_again() { return false; }
     /// Switch the loaded vector to `want_cvec` before the prompt is read.
     virtual void set_cvec() {}
     virtual void select_view() {}

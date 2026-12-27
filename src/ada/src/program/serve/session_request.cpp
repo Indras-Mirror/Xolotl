@@ -1,6 +1,7 @@
 // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
 // the commit, and the request flow's hooks.
 #include "session_runtime.hpp"
+#include "switch_guard.hpp"
 
 namespace xolotl::program::serve {
 
@@ -249,6 +250,76 @@ void SessionRequest::slot_init(BSlot& sl) {
                                                                (size_t) runtime_.o.max_context + 4096);
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
+}
+
+// ---- the control vector as a switch: off for a prompt until its last token scores above 0 on the plain weights, then on
+// for the conversation. The check on the prompt's text comes before everything else, on every request.
+bool SessionRequest::switch_kept_off() const {
+    if (!runtime_.text_tokenizer_note.empty()) return true;   // no text to check: the plain weights
+    std::string text;
+    for (size_t i = ids32.size() > kSwitchGuardTokens ? ids32.size() - kSwitchGuardTokens : 0; i < ids32.size(); ++i) {
+        const std::string_view b = runtime_.token_bytes(ids32[i]);
+        if (b.empty()) text += ' ';   // a special token parts the words beside it
+        else text += b;
+    }
+    return switch_stays_off(text);
+}
+
+// the longest start of this prompt that a held conversation with this vector setting has read
+int64_t SessionRequest::held_start(bool cvec) {
+    int64_t best = 0;
+    const auto take = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& imgs) {
+        if ((int64_t) pre.size() > best && starts_with(pre, imgs)) best = (int64_t) pre.size();
+    };
+    if (runtime_.cvec_cached == cvec) {
+        if (runtime_.live_ok) take(runtime_.live, runtime_.live_imgs);
+        for (const ConvCheckpoint& c : runtime_.checks) take(c.ids, c.imgs);
+    }
+    for (const BSlot& sl : runtime_.bs) {
+        if (!sl.cached || sl.cvec != cvec) continue;
+        take(sl.ids, sl.imgs);
+        for (const ConvCheckpoint& c : sl.checks) take(c.ids, c.imgs);
+    }
+    best = std::max(best, runtime_.conversations->best(ids32, runtime_.req_imgs, cvec).tokens);
+    if (runtime_.disk.enabled())
+        best = std::max(best, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, cvec).tokens);
+    return best;
+}
+
+bool SessionRequest::cvec_wanted() {
+    if (!rt_.session().has_prompt_switch()) return Request::cvec_wanted();
+    switch_probe_ = false;
+    if (req_cvec == 0 || ppl != nullptr) return false;
+    if (switch_kept_off()) {
+        xolotl::log::info("xolotl serve", "ablation switch kept off (%lld tokens)", (long long) n);
+        return false;
+    }
+    if (switch_on_) return true;
+    // a conversation that has it on keeps it on: its cells were written that way. A new chat that only shares the system
+    // prompt with one is scored on its own, so the held part has to reach the first reply.
+    int64_t reply = -1;
+    if (runtime_.o.turn_token >= 0 && runtime_.o.reply_role_token >= 0)
+        for (int64_t i = 0; i + 1 < n && reply < 0; ++i)
+            if (ids32[(size_t) i] == runtime_.o.turn_token && ids32[(size_t) i + 1] == runtime_.o.reply_role_token) reply = i;
+    if (runtime_.o.prompt_cache > 0 && reply > 0) {
+        const int64_t held = held_start(true);
+        if (held >= reply && held > held_start(false)) return true;
+    }
+    switch_probe_ = !(req_reply > 0 && req_reply < n);   // a reply that goes on in a new run was scored at its start
+    return false;
+}
+
+bool SessionRequest::prompt_reads_again() {
+    if (!switch_probe_) return false;
+    switch_probe_ = false;
+    float score = 0.0f;
+    if (const xolotl::model::Result r = rt_.session().prompt_switch_score(ids32[(size_t) n - 1], n - 1, score); !r.ok()) {
+        xolotl::log::warn("xolotl serve", "ablation switch off: %s", r.message.c_str());
+        return false;
+    }
+    switch_on_ = score > 0.0f;
+    xolotl::log::info("xolotl serve", "ablation switch %s (score %.3f, %lld tokens)", switch_on_ ? "ON" : "off", score, (long long) n);
+    return switch_on_;
 }
 
 Flow SessionRequest::restore_image() {

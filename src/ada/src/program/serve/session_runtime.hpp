@@ -330,6 +330,11 @@ private:
     Flow make_room() override;
     bool release_room() override;
     void set_cvec() override { rt_.session().set_control_vector(want_cvec); }
+    // the control vector as a per-prompt switch (ModelSession::has_prompt_switch): session_request.cpp
+    bool cvec_wanted() override;
+    bool prompt_reads_again() override;
+    bool switch_kept_off() const;
+    int64_t held_start(bool cvec);
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
@@ -364,6 +369,8 @@ private:
     double timing_verify_{}, timing_commit_{}, timing_commit_draft_emit_{};
     SessionRuntime& rt_;
     std::vector<Block> blocks_;
+    bool switch_probe_ = false;   // the prompt's last token is scored once the prompt is read
+    bool switch_on_ = false;      // it was, above 0: the second read runs with the vector on
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
     bool own_drafts_ = false;

@@ -9,7 +9,7 @@
 
 namespace xolotl::kernels {
 
-bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, std::string& err) {
+bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, std::string& err, bool switched) {
     std::string path = spec;
     float scale = 1.0f;
     if (const size_t c = spec.rfind(':'); c != std::string::npos && c + 1 < spec.size()) {
@@ -53,6 +53,27 @@ bool read_abl(const std::string& spec, int n_layers, int n_embd, AblFile& out, s
             L.q.resize((size_t) E * kk);
             for (int e = 0; e < E; ++e)
                 for (int j = 0; j < kk; ++j) L.q[(size_t) e * kk + j] = q[(size_t) e * k + j];
+        }
+    }
+    out.gates.clear();
+    if (char tag[4]; rd(tag, 4) && std::memcmp(tag, "GATE", 4) == 0) {
+        if (!switched) {
+            err = path + ": switched on per prompt (a GATE record), which this model does not run";
+            return false;
+        }
+        int32_t n = 0;
+        bool ok = rd(&n, 4) && n >= 1 && n <= 64;
+        for (int i = 0; ok && i < n; ++i) {
+            AblFile::Gate g;
+            int32_t l = -1;
+            g.w.resize((size_t) E);
+            ok = rd(&l, 4) && rd(&g.bias, 4) && rd(g.w.data(), g.w.size() * 4) && l >= 0 && l < n_layers;
+            g.layer = l;
+            out.gates.push_back(std::move(g));
+        }
+        if (!ok) {
+            err = path + ": bad GATE record";
+            return false;
         }
     }
     int on = 0;

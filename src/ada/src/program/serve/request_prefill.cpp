@@ -114,6 +114,12 @@ Flow Request::read_prompt() {
     mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     mark_first_phase(FirstTokenTiming::PromptEnd);
+    if (!cancelled && prompt_reads_again()) {
+        const auto began = r0;
+        if (const Flow flow = restore(); flow != Flow::proceed) return flow;
+        r0 = began;   // the prompt's time counts both reads
+        return read_prompt();
+    }
     const auto t_end = Clock::now();
     prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
     read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here

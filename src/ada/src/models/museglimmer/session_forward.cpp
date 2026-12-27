@@ -3,6 +3,8 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "xolotl/core/device_take.hpp"
+#include "xolotl/kernels/ablation.hpp"
+#include "xolotl/kernels/dense_ops.hpp"
 #include "xolotl/kernels/elementwise.hpp"
 
 namespace xolotl::models::museglimmer {
@@ -40,7 +42,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
-    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+    const uint64_t key = ((uint64_t) abl_on_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
@@ -143,6 +145,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
+        const bk::Abl ab = abl_on_ ? m_.ablation(l) : bk::Abl{};
+        for (size_t i = 0; probe_ && i < m_.switch_probes().size(); ++i)
+            if (m_.switch_probes()[i].layer == l)
+                cudaMemcpyAsync(probe_ + i * E, x.x + (size_t) (rows - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
         Prep p;
         p.q = x.qg;
         float* gate = x.qg + qd;
@@ -180,7 +186,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             attn_rows(a, qd, rows, st);
         product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+        if (ab.k > 0) {   // the write on its own, for the projection between its norm and the residual
+            bk::rms_norm_rows(x.tmp, w.post_attn, x.mlp, rows, E, g_.post_eps, st);
+            bk::abl_project(x.mlp, nullptr, rows, E, ab.q, ab.k, ab.s0, st);
+            bk::add_scaled(x.x, x.mlp, nullptr, (int64_t) rows * E, st);
+            wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
+        } else add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
         if (g_.native) {
             native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
@@ -196,14 +207,22 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             wg::gemm(c, x.act, rows, x.ws, st);
         }
         product(x, w.down, x.mlp, E, rows, x.act_h, st);
-        FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+        if (ab.k > 0) {
+            bk::rms_norm_rows(x.mlp, w.post_ffw, x.tmp, rows, E, g_.post_eps, st);
+            bk::abl_project(x.tmp, nullptr, rows, E, ab.q, ab.k, ab.s1, st);
+            bk::add_scaled(x.x, x.tmp, nullptr, (int64_t) rows * E, st);
+            if (l + 1 < g_.n_layers) wg::norm_pack(x.x, m_.layer(l + 1).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
+            else bk::rms_norm_rows(x.x, m_.output_norm(), x.xn, rows, E, g_.rms_eps, st);
         } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            FfnEnd fe;
+            fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
+            ffn_end(fe, rows, E, st);
         }
-        ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);

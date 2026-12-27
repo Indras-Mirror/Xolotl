@@ -3,6 +3,7 @@
 
 #include "xolotl/core/on_device.hpp"
 #include "xolotl/model/beside.hpp"
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/kernels/nvfp4_planes.hpp"
 #include "xolotl/kernels/dense_ops.hpp"
 #include "xolotl/kernels/elementwise.hpp"
@@ -341,7 +342,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         }
-        add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+        const bk::Abl ab = abl_on_ ? m.ablation(l) : bk::Abl{};
+        // a write y whose layer is ablated: its norm into `t`, the projection, then the residual
+        const auto add_ablated = [&](const float* y, const float* norm, float* t, float s1) {
+            bk::rms_norm_rows(y, norm, t, rows, E, g.post_eps, st);
+            bk::abl_project(t, nullptr, rows, E, ab.q, ab.k, s1, st);
+            bk::add_scaled(x_, t, nullptr, (int64_t) rows * E, st);
+        };
+        if (ab.k > 0) add_ablated(tmp_, w.post_attn, mlp_, ab.s0);
+        else add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         // the MLP W4A4 as the release's recipe runs it: its input and the SwiGLU rounded to NVFP4 with the release's
         // static activation scales, gate and up in one product, their SwiGLU in fp32 rounded once
         if (g.native) {
@@ -355,9 +364,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
             fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
         }
-        FfnEnd fe;
-        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-        ffn_end(fe, rows, E, st);
+        if (ab.k > 0) add_ablated(mlp_, w.post_ffw, tmp_, ab.s1);
+        else {
+            FfnEnd fe;
+            fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+            ffn_end(fe, rows, E, st);
+        }
         if (l + 1 < g.n_layers) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
