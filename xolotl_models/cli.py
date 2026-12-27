@@ -1337,7 +1337,8 @@ _ENGINE_PATHS = {
     "lfm3": ("src/", "include/", "CMakeLists.txt", "tools/lfm3/"),
     "hy4": ("src/", "include/", "CMakeLists.txt", "src/hy4f/"),
     "ernie": ("src/", "include/", "CMakeLists.txt"),
-    "ada": ("src/ada/",),
+    # its own project, but Glimmer's EXL3 matrices run on the main engine's kernel file (src/ada/src/models/museglimmer)
+    "ada": ("src/ada/", "src/kernels/cuda/exl3_gemv.cu", "include/strata/kernels/exl3"),
 }
 
 
@@ -1345,7 +1346,7 @@ def _engine_changed(engine_id: str, changed: list[str]) -> bool:
     prefixes = _ENGINE_PATHS.get(engine_id, ("src/", "include/", "CMakeLists.txt"))
     for f in changed:
         # Ada is a standalone CMake project nested under the shared src/ prefix.
-        if engine_id != "ada" and f.startswith(_ENGINE_PATHS["ada"]):
+        if engine_id != "ada" and f.startswith("src/ada/"):
             continue
         for pre in prefixes:
             if f == pre or f.startswith(pre):

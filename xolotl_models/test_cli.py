@@ -756,6 +756,18 @@ class TestUpdate(CliBase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.builds, ["ada"])
 
+    def test_update_shared_exl3_kernel_rebuilds_ada_and_the_others(self):
+        cli.save_state({"version": 1, "models": {
+            "nemochonk": {"id": "nemochonk", "engine": "ada"},
+            "qwen3": {"id": "qwen3", "engine": "strata"},
+        }})
+        src = self.root / "src"
+        (src / ".git").mkdir(parents=True)
+        with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa", "bbbb", ["src/kernels/cuda/exl3_gemv.cu"], [])):
+            rc, out = self.run_cli(["update", "--src", str(src)])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.builds, ["ada", "strata"])
+
     def test_update_without_ada_still_checks_shared_sources(self):
         cli.save_state({"version": 1, "models": {
             "lfm3": {"id": "lfm3", "engine": "lfm3"},
