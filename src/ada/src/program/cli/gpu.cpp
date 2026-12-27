@@ -35,6 +35,13 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
     bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
     if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
+#ifdef XOLOTL_PEER_VOLTA
+    if (choice.error.empty() && adapter && mode == GpuMode::Peer && known) {
+        for (size_t i = 1; i < choice.cards.size(); ++i)
+            if (visible.at(choice.cards[i]).cc_major == 7 && std::string(adapter->arch()) != "deepseek41")
+                choice.error = "Volta peer kernels are built for DeepSeek V4.1 only";
+    }
+#endif
     // the cards the load receives: with several (and for the dry run), each one's free memory before anything is loaded;
     // the shares as given
     auto take_cards = [&](bool read_free) -> bool {

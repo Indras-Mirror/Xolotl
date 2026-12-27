@@ -35,10 +35,31 @@ struct RowsArgs {
 };
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+__device__ __noinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#else
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // Reconstruct m16n8k16 fragments from warp lanes for Volta.
+    unsigned lane;
+    asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+    for (int k = 0; k < 8; ++k) {
+        for (int row = 0; row < 2; ++row) {
+            unsigned av = __shfl_sync(0xffffffffu, a[2*(k/4)+row], (lane & 28)+(k%4));
+            for (int col = 0; col < 2; ++col) {
+                unsigned bv = __shfl_sync(0xffffffffu, k<4 ? b0 : b1, ((lane%4)*2+col)*4+(k%4));
+                for (int h = 0; h < 32; h += 16)
+                    d[2*row+col] += __half2float(__ushort_as_half((unsigned short)(av>>h))) *
+                                    __half2float(__ushort_as_half((unsigned short)(bv>>h)));
+            }
+        }
+    }
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and

@@ -14,17 +14,25 @@ namespace xolotl::kernels {
 namespace {
 
 __device__ __forceinline__ void mxfp4_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(glob_ptr));
+#else
+    *static_cast<uint4*>(smem_ptr) = *static_cast<const uint4*>(glob_ptr);
+#endif
 }
 
 __device__ __forceinline__ void mxfp4_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
 
 template<int N>
 __device__ __forceinline__ void mxfp4_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+#endif
 }
 
 struct Mxfp4Q8Half {

@@ -23,6 +23,9 @@ inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major == kC
 /// Whether this build carries peer cubins for a card of compute capability major.minor.
 inline constexpr bool cuda_cc_peer_compiled(int major, int minor) {
     if (cuda_cc_is_ours(major, minor)) return true;
+#if defined(XOLOTL_PEER_VOLTA)
+    if (major == 7 && minor == 0) return true;
+#endif
 #if defined(XOLOTL_PEER_ADA)
     if (major == 8 && minor == 9) return true;
 #endif
