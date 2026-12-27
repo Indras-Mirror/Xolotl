@@ -1098,7 +1098,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     bt = thinking.get("budget_tokens") if isinstance(thinking, dict) and thinking.get("type") != "disabled" else None
     if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0 and req.get("reasoning_budget_tokens") is None:
         req["reasoning_budget_tokens"] = bt
-    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+    # llama.cpp's per-request override works on this route too, and an explicit "off" wins: Quetza's spoken turns ask
+    # for thinking (the session's setting) and switch it off for the first reply this way
+    template_kw = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
+    off = template_kw.get("thinking", template_kw.get("enable_thinking")) is False
+    if off or isinstance(thinking, dict) and thinking.get("type") == "disabled":
         kwargs["enable_thinking"] = False
     elif effort:
         kwargs.update(effort_kwargs(effort))

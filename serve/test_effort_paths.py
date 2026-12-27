@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate  # noqa: E402
+from serve.frontend import ChatTemplate, anthropic_to_messages  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -188,6 +188,28 @@ class EffortPaths(unittest.TestCase):
         self.assertEqual(self.level("/v1/chat/completions", {**agent, "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"}}), "xhigh")
         # the same flag in the plain (no tools) body the direct chat sends alongside a budget
         self.assertEqual(self.level("/v1/chat/completions", {"messages": MSG, "chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"}), "none")
+
+
+class SpokenTurnThinking(unittest.TestCase):
+    """Quetza asks for thinking (the session's setting) and switches it off for the first reply to a spoken turn with
+    llama.cpp's chat_template_kwargs; /v1/messages dropped that field, so the model thought before it spoke."""
+
+    ASK = {"messages": MSG, "thinking": {"type": "enabled", "budget_tokens": 31999}}
+
+    def kwargs(self, **extra):
+        return anthropic_to_messages({**self.ASK, **extra})[2]
+
+    def test_off_wins_over_thinking_and_effort(self):
+        for kw in ({"enable_thinking": False}, {"thinking": False}):
+            self.assertIs(self.kwargs(chat_template_kwargs=kw)["enable_thinking"], False)
+            got = self.kwargs(chat_template_kwargs=kw, output_config={"effort": "high"})
+            self.assertIs(got["enable_thinking"], False)
+            self.assertNotIn("reasoning_effort", got)
+
+    def test_true_empty_or_wrong_type_changes_nothing(self):
+        plain = self.kwargs()
+        for kw in ({"enable_thinking": True}, {}, None, "off"):
+            self.assertEqual(self.kwargs(chat_template_kwargs=kw), plain)
 
 
 if __name__ == "__main__":
