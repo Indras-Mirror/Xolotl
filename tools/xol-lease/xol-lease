@@ -40,7 +40,7 @@
   --dry-run            show the plan
 
 What it guarantees: requests cannot reload the model while the job runs (Xolotl-Ada is paused);
-everything the job leaves running is waited for while it works, then stopped; the ComfyUI queue is drained; the memory is free before the
+everything the job leaves running is waited for while it works, then stopped, services it started with systemd-run or systemctl too; the ComfyUI queue is drained; the memory is free before the
 model loads; a guard outside the session restores it when this process is killed.
 
 exit: the job's own status; 2 = refused before the start (the model stayed); 3 = no Xolotl engine; 4 = restore failed; 5 = not released (a turn kept running, or another lease);
@@ -255,7 +255,7 @@ def load(i):
 
 
 def drop(L):
-    for p in (path(L['id']), path(L['id'])[:-5] + '.say'):
+    for p in (path(L['id']), path(L['id'])[:-5] + '.say', path(L['id'])[:-5] + '.text'):
         try:
             os.unlink(p)
         except OSError:
@@ -410,6 +410,63 @@ def scope_pids(L):
     return r
 
 
+def units():
+    """The user services that run or start now: {name: (when it started, its cgroup, the program it runs)}."""
+    r = {}
+    names = re.findall(r'^\s*(\S+\.service)', out('systemctl', '--user', 'list-units', '--plain', '--no-legend', '--type=service', '--state=running,activating,reloading'), re.M)
+    if names:
+        for b in out('systemctl', '--user', 'show', '-p', 'Id,ControlGroup,ExecMainStartTimestampMonotonic,ExecStart', '--', *names).split('\n\n'):
+            v = dict(x.split('=', 1) for x in b.strip().split('\n') if '=' in x)
+            m = re.search(r'path=(\S+)', v.get('ExecStart', ''))
+            if v.get('Id'):
+                r[v['Id']] = (int(v.get('ExecMainStartTimestampMonotonic') or 0) / 1e6, v.get('ControlGroup', ''), m.group(1) if m else '')
+    return r
+
+
+def job_text(job):
+    """The command with the text of the scripts and programs it names: which services it starts can only be read there."""
+    t = ' '.join(job)
+    f = {os.path.expanduser(x) for x in re.findall(r'[\w./~+-]+\.(?:py|sh)\b', t)} | {shutil.which(x) or '' for x in set(re.findall(r'[\w.+-]+', t)[:400])}
+    f = {os.path.realpath(x) for x in f if os.path.isfile(x)}
+    small = set()
+    for x in f:
+        try:
+            with open(x, 'rb') as g:
+                if g.read(2) == b'#!' or x.endswith(('.py', '.sh')):
+                    small.add(x)
+        except OSError:
+            pass
+    return '\n'.join([t] + [b.decode(errors='replace') for b in used_by(small, 1).values() if len(b) < 5 << 20])
+
+
+def services(L):
+    """Services the job started (systemd-run, systemctl start): they live outside its scope, so the scope does not show them.
+    {name: pids}. It counts as the job's when it started after the job did and the job's text names it, or its program."""
+    if L.get('cgroup') or not L.get('job_at'):
+        return {}
+    try:
+        with open(path(L['id'])[:-5] + '.text') as f:
+            text = f.read()
+    except OSError:
+        text = ''
+    r = {}
+    for u, (at, g, prog) in units().items():
+        n = u[:-8]
+        if at < L['job_at'] or n.startswith('xol-lease-guard-'):
+            continue
+        key = (os.path.basename(prog) if prog not in ('', '/usr/bin/bash', '/bin/bash', '/bin/sh', '/usr/bin/sh', '/usr/bin/env') else '') if re.fullmatch(r'run-[\w-]+', n) else n
+        if len(key) < 3 or not re.search(r'(?<![\w-])%s(?![\w-])' % re.escape(key), text):
+            continue
+        r[u] = scope_pids({'cgroup': g})
+    on = gpu_pids() if r else set()
+    return {u: p for u, p in r.items() if u not in L.get('had', []) or p & on}       # one that ran before and was only restarted: when it is on the cards
+
+
+def listens(pids):
+    """Whether one of these processes waits for connections: a server, which never ends by itself. A training opens ports too, but ends."""
+    return not any(re.search(r'torchrun|torch\.distributed|accelerate|deepspeed|(^|[^a-z])(re)?train', name_of(p)) for p in pids) and bool(pids & {int(x) for x in re.findall(r'pid=(\d+)', out('ss', '-Hltnp'))})
+
+
 def stop_scope(L):
     if L.get('cgroup'):             # a step: only its own processes, the frame around it goes on
         for sig, n in ((signal.SIGTERM, 40), (signal.SIGKILL, 20)):
@@ -484,10 +541,23 @@ def clean(L):
 
 def settle(L, until):
     """Wait for work the job left running (a submitted render, a training in the background), then clear the cards."""
-    told, idle, t0, used = False, None, time.time(), None
+    told, idle, t0, used, quiet = False, None, time.time(), None, 0
     while time.time() < until and not back_asked(L):
         q, left, rest = comfy_queue(), gpu_pids() & scope_pids(L), leftovers(L)
         comfy_errors()
+        own = services(L)
+        if own and not q:           # a service is ready, or done, or goes on by itself: a server is not waited for once it is up
+            pids = set().union(*own.values())
+            on = pids & gpu_pids()
+            was, used = used, (cpu_s(pids), time.time())
+            quiet = 0 if not was or (used[0] - was[0]) / (used[1] - was[1]) >= 0.2 or (on and gpu_util() > 5) else quiet + 1
+            if not told:
+                say('the job started a service, waiting until it is up or done:', ', '.join(sorted(own)))
+                told = True
+            if (listens(pids) and (on or quiet >= 3)) or quiet >= max(IDLE_S / 2, 3) or (L.get('leave') and not on and quiet >= 3):
+                break
+            time.sleep(2)
+            continue
         if q:
             idle = None
             if not told:
@@ -517,6 +587,11 @@ def settle(L, until):
     for u in re.findall(r'^\s*(\S+-f%s\S*\.service)' % re.escape(L['id']), out('systemctl', '--user', 'list-units', '--plain', '--no-legend', '*-f%s*' % L['id']), re.M):
         say('stopping an engine the job started:', u)
         subprocess.run(['systemctl', '--user', 'stop', u], capture_output=True)
+    for u, p in sorted(services(L).items()):
+        on = p & gpu_pids()
+        if on or not L.get('leave'):
+            say('stopping the service the job started: %s%s. Nothing stays on the cards beside the model: start it, use it and stop it inside ONE frame' % (u, ' (on the cards)' if on else ''))
+            subprocess.run(['systemctl', '--user', 'stop', u], capture_output=True)
     for p in gpu_pids() & scope_pids(L):
         say('stopping what the job left on the cards:', name_of(p))
         end_pid(p)
@@ -779,6 +854,34 @@ def comfy_errors(first=False):
 BROKE = {}
 
 # ------------------------------------------------------------------------------------------------- the frame's conditions
+def learn(pids, gib=0.0):
+    """Programs of the job seen on a card, for xol-release-hook: such a command gets its frame by itself the next time."""
+    f = os.path.expanduser(os.environ.get('XOL_LEARNED') or '~/.local/share/xol-lease/gpu-programs.json')
+    plain = re.compile(r'^(python[\d.]*|bash|sh|zsh|node|bun|ruby|perl|java|xol.*|xolotl.*|.*\.session-.*|main\.py)$')
+    n = set()
+    for p in pids:
+        try:
+            with open('/proc/%d/cmdline' % p, 'rb') as g:
+                w = [x.decode(errors='replace') for x in g.read().split(b'\0') if x]
+        except OSError:
+            continue
+        s = next((x for x in w if x.endswith(('.py', '.sh', '.js'))), '') if w and plain.match(os.path.basename(w[0])) else w[0] if w else ''
+        if s and not plain.match(os.path.basename(s)) and os.path.basename(s) not in ('ffmpeg', 'ffprobe', 'convert', 'magick', 'docker', 'ue'):
+            n.add(os.path.basename(s))
+    try:
+        with open(f) as g:
+            d = json.load(g)
+    except (OSError, ValueError):
+        d = {}
+    new = {x for x in n if x not in d or gib > d[x].get('gib', 0) + 0.2}
+    if new:
+        d.update({x: dict(why='it held a card in a frame', at=int(time.time()), gib=round(max(gib, d.get(x, {}).get('gib', 0)), 1)) for x in new})
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + '.%d' % os.getpid(), 'w') as g:
+            json.dump(d, g, indent=1)
+        os.replace(g.name, f)
+
+
 class Frame:
     """Runs the job in its scope, passes its output through, and watches the conditions the caller set."""
 
@@ -794,7 +897,7 @@ class Frame:
         self.told, self.notes = 0, []
         self.use, self.next_look, self.next_comfy, self.next_check = None, 0, 0, time.time() + o['every']
         self.gpu, self.mem = False, 0.0
-        self.errors, self.busy, self.peak = [], 0.0, 0
+        self.errors, self.busy, self.peak, self.told_peak, self.seen = [], 0.0, 0, 0, set()
 
     def pump(self, src, dst):
         tail = b''
@@ -850,7 +953,12 @@ class Frame:
     def needs(self):
         """What the job takes of the machine: whether anything was on the cards, and its RAM without the file cache."""
         free = self.L.get('free_vram_mib')
+        on = gpu_pids() & (scope_pids(self.L) | set().union(*services(self.L).values()))
         self.peak = max(self.peak, vram() - (free or 0))
+        if on - self.seen or on and self.peak > self.told_peak + 300:
+            self.seen |= on
+            self.told_peak = self.peak
+            learn(on, self.peak / 1024)         # and how much it took: with that much free, the model need not step off for it
         self.gpu = self.gpu or bool(gpu_pids() & scope_pids(self.L)) or (free is not None and vram() > free + 1024) or bool(comfy_queue())
         try:
             with open('/sys/fs/cgroup' + cgroup(self.L) + '/memory.stat') as f:
@@ -1264,6 +1372,9 @@ def main():
             return 0
         env = dict(os.environ, XOL_LEASE_ID=':'.join(ancestors() + [i]), XOL_FRAME=i)
         L['scope'] = 'xol-job-%s.scope' % i
+        with open(path(i)[:-5] + '.text', 'w') as f:
+            f.write(job_text(o['job']))
+        L['had'], L['job_at'] = sorted(units()), time.monotonic()
         stage(L, 'off')
         cap = max(int(ram() - MARGIN_GIB), 4)
         cmd = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit', L['scope'], '-p', 'MemoryMax=%dG' % cap, '-p', 'MemorySwapMax=2G', '--'] + o['job']

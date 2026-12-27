@@ -11,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -159,6 +160,24 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+    }
+    // Making and pinning the pages of 84 GiB takes 10 to 30 s and needs none of the bytes, so it runs beside the reads. The
+    // pin holds the driver's lock and the copies to the cards wait for it, but the drive reads into RAM meanwhile: starting
+    // it once the cards are filled took 37 s in all against 34. A pinned span cannot be swapped out while the rest loads. XOLOTL_PIN_AHEAD=0: after the reads.
+    const char* ahead = std::getenv("XOLOTL_PIN_AHEAD");
+    if (!platform::kBoundHostRegistration && cover_ > 0 && !(ahead && std::string(ahead) == "0")) {
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) device = 0;
+        pin_ahead_ = std::thread([this, device] {
+            (void) cudaSetDevice(device);
+            const auto t0 = std::chrono::steady_clock::now();
+            // the pages are made by threads that run in front of the pin: that is half of its time
+            std::thread pages([this] { core::populate_ram_spans(ram_allocations_, 4); });
+            pin_got_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+            pages.join();
+            xolotl::log::info(s_.area.c_str(), "RAM expert tier: pinned in %.1f s beside the reads",
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        });
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
@@ -408,7 +427,10 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        if (pin_ahead_.joinable()) {
+            pin_ahead_.join();
+            ram_pins_ = std::move(pin_got_);
+        } else ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
         if (host_pinned)
             xolotl::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;

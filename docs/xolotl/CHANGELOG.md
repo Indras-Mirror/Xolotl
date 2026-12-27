@@ -8,6 +8,8 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 - Fixed a rare prompt-reading error in DeepSeek-V4.1 (`"an STQ expert blob does not fit the read ring"`): a wrong ahead-guess whose SSD read was still running kept its slot in the ring until the read finished, and the next requested expert failed instead of waiting (`FileAhead::wait_dropped()`).
 - Xolotl-Ada no longer plans its RAM experts into the disk metadata Linux holds in RAM. After programs had walked over 2.4 million files that was 8 GiB, counted as available. The model filled it, Linux swapped 20 GiB of the
   model out, and the load hung. The engine now leaves out all but 1 GiB of it. On that PC (110 GiB) DeepSeek 1214 loads in 44 s with 35 MiB of it in swap, with 238 instead of 257 of 384 experts a layer in RAM. With less than 1 GiB of metadata the plan is as before.
+- Xolotl-Ada on Linux pins the RAM experts while they are read, not after, and gives their RAM back on four threads. DeepSeek 1214 with 87 to 90 GiB in RAM: loaded in 34 to 35 s, 43 s before; `/unload` takes 6 s. `XOLOTL_PIN_AHEAD=0` pins after the reads.
+- `xol-lease` sees services a job starts with `systemd-run` or `systemctl`: it waits until they are up or done and stops them before the model comes back. It writes down which programs held a card, and how much of it.
 
 From trojy13's two days of agent work on Windows 11 with one RTX 4090 ([#250](https://github.com/Indras-Mirror/Xolotl/issues/250)).
 

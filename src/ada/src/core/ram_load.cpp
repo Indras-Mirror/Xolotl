@@ -12,6 +12,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <thread>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -668,6 +673,43 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
         return p;
     }
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
+}
+
+namespace {
+// Runs f(part of a span, bytes) over all spans, in order, on `threads` threads.
+template <class F>
+void over_spans(const std::vector<RamAllocation>& allocations, int threads, F f) {
+    constexpr uint64_t kPart = 64ull << 20;   // short, so that no call holds the address space for long
+    std::vector<std::pair<uint8_t*, uint64_t>> parts;
+    for (const RamAllocation& a : allocations)
+        if (a.data() && !a.allocation_pinned())
+            for (uint64_t at = 0; at < a.capacity(); at += kPart) parts.emplace_back(a.data() + at, std::min(kPart, a.capacity() - at));
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    for (int i = 0; i < threads; ++i)
+        pool.emplace_back([&] {
+            for (size_t k; (k = next++) < parts.size();)
+                if (!f(parts[k].first, parts[k].second)) next = parts.size();
+        });
+    for (auto& t : pool) t.join();
+}
+}  // namespace
+
+void populate_ram_spans(const std::vector<RamAllocation>& allocations, int threads) {
+#if defined(__linux__)
+    constexpr int kPopulateWrite = 23;   // MADV_POPULATE_WRITE (Linux 5.14), absent from older headers; present pages keep their bytes
+    over_spans(allocations, threads, [](uint8_t* p, uint64_t n) { return madvise(p, (size_t) n, kPopulateWrite) == 0; });
+#else
+    (void) allocations, (void) threads;
+#endif
+}
+
+void drop_ram_spans(const std::vector<RamAllocation>& allocations, int threads) {
+#if defined(__linux__)
+    over_spans(allocations, threads, [](uint8_t* p, uint64_t n) { (void) madvise(p, (size_t) n, MADV_DONTNEED); return true; });
+#else
+    (void) allocations, (void) threads;
+#endif
 }
 
 std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped) {

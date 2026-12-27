@@ -71,6 +71,11 @@ private:
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device = nullptr);
 std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped);
+/// Makes the pages of the spans, in order, on `threads` threads. Pages that exist keep their bytes, so a load may read into
+/// the spans meanwhile. Only a head start: what it does not do, the first touch does. Nothing outside Linux.
+void populate_ram_spans(const std::vector<RamAllocation>& allocations, int threads);
+/// Gives the pages of unpinned spans back on `threads` threads; their bytes are gone. Nothing outside Linux.
+void drop_ram_spans(const std::vector<RamAllocation>& allocations, int threads);
 
 /// Keeps [base, base + bytes) of backed host memory that the CPU reads (an n-gram table: RamTable) in physical memory. Where the driver's registration is unbounded it page-locks the range, which no locked-memory limit
 /// of the process caps; where registration draws on an adapter's shared-memory budget, which the expert tiers are

@@ -60,10 +60,15 @@ ExpertTier::~ExpertTier() {
     if (copy_stream_) cudaStreamDestroy(copy_stream_);
     if (out_stream_) cudaStreamDestroy(out_stream_);
     if (fetch_stream_) cudaStreamDestroy(fetch_stream_);
+    if (pin_ahead_.joinable()) {   // the load failed on its way
+        pin_ahead_.join();
+        ram_pins_ = std::move(pin_got_);
+    }
     for (size_t l = 0; l < ram_.size(); ++l) {
         if (ram_[l] == nullptr) continue;
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
+    core::drop_ram_spans(ram_allocations_, 4);   // one thread takes 7 s for 90 GiB
     ram_allocations_.clear();
     platform::free_aligned(act_);
     if (held_ev_) {

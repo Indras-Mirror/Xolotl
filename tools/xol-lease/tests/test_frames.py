@@ -1,9 +1,9 @@
 """Frames against fake engines, with cards that stand still (a fake nvidia-smi): it does not matter what else the PC does.
-Three parts at the same time, about a minute; one alone: test_frames.py 1"""
+Four parts at the same time, about a minute; one alone: test_frames.py 1"""
 import subprocess,os,time,json,signal,urllib.request,sys,tempfile,shutil
 P=int((sys.argv[1:] or ['0'])[0])
-if not P: sys.exit(max([p.wait() for p in [subprocess.Popen([sys.executable,'-B',os.path.abspath(__file__),str(i)]) for i in(1,2,3)]]))
-N=str(P+6)      # ports, process names and files of this part
+if not P: sys.exit(max([p.wait() for p in [subprocess.Popen([sys.executable,'-B',os.path.abspath(__file__),str(i)]) for i in(1,2,3,4)]]))
+N=str(P+6) if P<4 else '6'      # ports, process names and files of this part
 W=tempfile.mkdtemp(prefix='xl-frames-'); R0=os.environ['XDG_RUNTIME_DIR']; D0=W+'/run'; os.makedirs(D0); os.chmod(D0,0o700); os.makedirs(W+'/bin'); os.makedirs(W+'/job')
 for n in('systemd','bus'): os.path.exists(R0+'/'+n) and os.symlink(R0+'/'+n,D0+'/'+n)
 with open(W+'/bin/nvidia-smi','w') as f: f.write('#!/bin/sh\ncase "$*" in *compute-apps*) ;; *utilization*) echo 0;; *) echo 100;; esac\n')
@@ -65,6 +65,16 @@ def part3():
     r=run('--url',A,'--','bash','-c',X+' tell fail "no input image"; sleep 988'); ok('tell fail: 76 with the reason',r[0]==76 and 'no input image' in r[2],r)
     r=run('--url',A,'--ttl','3','--','bash','-c',X+' tell extend 20; sleep 5; echo made it'); ok('tell extend: past the first limit',r[0]==0 and 'made it' in r[1],r)
     r=run('--url',A,'--','bash','-c','kill %d'%srv[0].pid); ok('server gone: says so, no hang',r[0]==0 and 'gone' in r[2] and nolease(),r)
-try: (part1,part2,part3)[P-1]()
+def part4():
+    """services: systemd-run and systemctl start put them outside the job's scope"""
+    U='xl-svc-%d'%os.getpid(); up=lambda u=U: subprocess.run(['systemctl','--user','is-active','-q',u]).returncode==0; SR='systemd-run --user --quiet --collect --unit='+U
+    r=run('--url',A,'--','bash','-c',SR+' sleep 611'); ok('service: stopped with the frame, and named',r[0]==0 and not up() and 'stopping the service the job started: '+U in r[2] and st(A)[:2]==(True,False),r)
+    with open('up.sh','w') as f: f.write('#!/bin/bash\nexec '+SR+' python3 -m http.server 8%s78 --bind 127.0.0.1\n'%N)
+    os.chmod('up.sh',0o755); r=run('--url',A,'--','bash','-c','./up.sh; echo ready'); ok('service: started by a script of the job, a server',r[0]==0 and not up() and U in r[2],r)
+    F=D0+'/xl-svc-done'; r=run('--url',A,'--','bash','-c',SR+' bash -c "timeout 7 sh -c \'while :; do :; done\'; touch '+F+'"'); ok('service: one that works may finish before the model is back',r[0]==0 and os.path.exists(F) and not up(),r)
+    r=run('--url',A,'--leave','--','bash','-c',SR+' sleep 612'); ok('service: --leave keeps one that is off the cards',r[0]==0 and up(),r); subprocess.run(['systemctl','--user','stop',U])
+    V=U+'-other'; p=subprocess.Popen([X,'--url',A,'--','sleep','3'],stderr=subprocess.PIPE,text=True); time.sleep(1.5); subprocess.run(['systemd-run','--user','--quiet','--collect','--unit='+V,'sleep','613']); e=p.communicate()[1]; ok("service: somebody else's, started meanwhile, is left alone",up(V) and V not in e,e); subprocess.run(['systemctl','--user','stop',V])
+    r=run('--url',A,'--','bash','-c','systemd-run --user --quiet --collect sleep 614'); n=subprocess.run(['pgrep','-f','^/usr/bin/sleep 614$|^sleep 614$'],capture_output=True,text=True).stdout.split(); ok('service: one without a name is found by its program',r[0]==0 and not n,(r,n))
+try: (part1,part2,part3,part4)[P-1]()
 finally: [s.kill() for s in srv]; os.chdir('/'); shutil.rmtree(W,ignore_errors=True)
 print('part %d: '%P+('all passed' if not bad else '%d FAILED'%bad)); sys.exit(bool(bad))
