@@ -77,6 +77,9 @@ public:
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
     bool prompt_begin(cudaStream_t stream, std::string& err);
+    /// While a prompt's chunks are open their tables name the experts' places as they were at the start, and a short read
+    /// between two chunks (the text between two pictures) runs in windows: held, those windows move no expert.
+    void hold_places(bool held);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

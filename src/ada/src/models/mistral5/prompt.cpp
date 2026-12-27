@@ -426,6 +426,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             file_buf_ = nullptr;   // mapped file fallback
         }
         began_ = true;
+        m_.experts()->hold_places(true);
         return true;
     }
     for (int s = 1; s < pass; ++s) {
@@ -490,12 +491,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return false;
     }
     began_ = true;
+    m_.experts()->hold_places(true);   // the tables above are read by every chunk until end()
     return true;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
+    m_.experts()->hold_places(false);
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
     free_all();

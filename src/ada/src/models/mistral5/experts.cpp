@@ -56,6 +56,7 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
+    bool held = false;                   // a prompt's chunks are open: no window's choices move an expert (hold_places)
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
@@ -295,7 +296,7 @@ struct TierExperts::Impl {
     // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's
     // merges, issue_copies).
     bool learn(std::string& err) {
-        if (log_rows <= 0) return true;
+        if (log_rows <= 0 || held) return true;
         // Consecutive prompt windows need not sync between launches. Wait only for the preceding read-back.
         if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
             err = std::string("choice log fence: ") + cudaGetErrorString(ce);
@@ -542,6 +543,8 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     }
     return p.ready(stream, err) && p.learn(err);
 }
+
+void TierExperts::hold_places(bool held) { impl_->held = held; }
 
 bool TierExperts::failed(std::string& err) const {
     if (impl_->pd) {

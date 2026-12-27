@@ -8,6 +8,8 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
   involving minors. Everything else runs on the plain weights with the same answers: [docs/GLIMMER.md](../GLIMMER.md#on-xolotl-ada). The other models refuse such a file, because always on it would lose that check.
 - Xolotl-Ada, `--vram-reserve-mib` as room for a program that stays open beside the model: what other programs take of it after the start is no longer kept free a second time. With 6 GiB of reserve and
   Unreal Engine holding 6.5 GiB, prompts stopped with "not enough free device memory"; now short and 17K-token prompts and follow-ups run beside it, and the reserve comes back when the program closes. Linux only.
+- Xolotl-Ada, Mistral 5 Nano: a prompt with several pictures and a short text between them could answer only `<unk>`. The short text moved experts on the card while the pictures were still read from their old
+  places; the places now hold until the prompt is read. Same speed.
 - `xolotl update` rebuilds Xolotl-Ada when the EXL3 kernel file it shares with the main engine changes, and leaves the other engines alone when only Ada changed ([#258](https://github.com/Indras-Mirror/Xolotl/pull/258), Pybsama).
 
 ## 27 Dec 2026: Glimmer 1.5 on Xolotl-Ada
