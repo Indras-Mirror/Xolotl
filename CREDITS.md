@@ -122,7 +122,7 @@
 - **[exye137](https://github.com/exye137)**: the thread-local CUDA stream leak (#57)
 - **[trojy13](https://github.com/trojy13)**: the Windows CRLF patch failure, its root cause and the workaround (#134); Xolotl-Ada on Windows reading experts around the file
   cache, so that the RAM reserve stays free (#250, #260)
-- **[Aimstrange](https://github.com/Aimstrange)** and **astaradanov**: Tesla V100 decode peers for DeepSeek V4.1 on Xolotl-Ada (`PEER_VOLTA`, #257, #259); the original V100 port is astaradanov's
+- **[Aimstrange](https://github.com/Aimstrange)** and **astaradanov**: Tesla V100 decode peers for DeepSeek V4.1 on Xolotl-Ada (`PEER_VOLTA`, #257, #259) and the V100 kernel for one to four rows (#261); the original V100 port is astaradanov's
 - **[Yoongger](https://github.com/Yoongger)**: the NVIDIA L20 (92-SM Ada) interleaved-row mmvq tables and their A/B on the L20 (#135); the tool-call parser fix for a spaced `<tool_call >` opener and bare MCP `mcp__server__tool` members (#137)
 - **[penink-WH](https://github.com/penink-WH)**: the AC922 rig
 - **[cpacsm75](https://github.com/cpacsm75)**: 192 GB arena tuning on Windows (#77); the RTX 5090 arena and `--kv-q8`

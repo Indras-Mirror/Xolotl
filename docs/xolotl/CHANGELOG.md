@@ -14,8 +14,9 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 - Xolotl-Ada on Windows, DeepSeek with automatic RAM sizing: experts left on the SSD are read around the file cache, so free RAM stays above `--ram-reserve-mib`. On the author's PC (4090, 128 GB, reserve 20 GiB) the lowest
   free RAM went from 17 to 25 GiB, and an 8K-token prompt from 8.7 to 7.0 s. Linux reads as before ([#260](https://github.com/Indras-Mirror/Xolotl/pull/260), trojy13).
-- Xolotl-Ada: a Tesla V100 as a decode peer for DeepSeek V4.1 EXL3 beside an Ada main card, with `-DPEER_VOLTA=ON` and CUDA 12.9. Off by default; the normal build still needs CUDA 13. Experimental: it frees RAM, but
-  decodes at about 34 tok/s on the author's PC (68 with the 4090 alone) until the small-batch kernel follows ([#259](https://github.com/Indras-Mirror/Xolotl/pull/259), Aimstrange, after astaradanov's port).
+- Xolotl-Ada: a Tesla V100 as a decode peer for DeepSeek V4.1 EXL3 beside an Ada main card, with `-DPEER_VOLTA=ON` and CUDA 12.9. Off by default; the normal build still needs CUDA 13. Experimental. On the author's PC
+  (4090 + V100, two rounds of six short requests in total) it takes 13.8 GiB of weights out of RAM and writes 71 tok/s, 68 with the 4090 alone; 34 before the kernel for one to four rows
+  ([#259](https://github.com/Indras-Mirror/Xolotl/pull/259), [#261](https://github.com/Indras-Mirror/Xolotl/pull/261), Aimstrange, after astaradanov's port).
 
 ## 27 Dec 2026: Glimmer 1.5 on Xolotl-Ada
 
