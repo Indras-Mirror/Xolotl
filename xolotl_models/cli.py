@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -919,7 +920,22 @@ def cmd_build(args, p: _Prompt) -> int:
 
 def _exec_serve(argv: list[str], env: dict) -> None:
     """Replace this process with the server (patched in tests)."""
+    if os.name == "nt":
+        sys.exit(_run_and_wait(argv, env))
     os.execvpe(argv[0], argv, env)
+
+
+def _run_and_wait(argv: list[str], env: dict) -> int:
+    """Run the server as a child and return its exit code. For Windows, which has no exec: the C runtime's imitation cuts
+    arguments at their spaces, gives the server a pid nobody recorded and can crash (python/cpython#137934). This process
+    stays until the server ends, so the pid `run` recorded is the one `stop` can use."""
+    print(end="", flush=True)          # in a log, the lines so far come before the server's
+    proc = subprocess.Popen(argv, env=env)
+    while True:
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:      # Ctrl+C reaches the server too: wait until it has closed its engine
+            pass
 
 
 def cmd_run(args, p: _Prompt) -> int:
@@ -1230,15 +1246,25 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _command_line(pid: int) -> list[str]:
+    """The words `pid` was started with, [] when they cannot be read."""
+    if os.name != "nt":
+        try:
+            return Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", errors="replace").split("\x00")
+        except OSError:
+            return []
+    ps = f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, errors="replace",
+                             timeout=30).stdout
+        return [word.strip('"') for word in shlex.split(out, posix=False)]
+    except (OSError, subprocess.SubprocessError, ValueError):      # ValueError: a quote that is never closed
+        return []
+
+
 def _is_our_server(pid: int) -> bool:
     """Best-effort: is `pid` a serve.server / xolotl process (never kill an unrelated one)?"""
-    if os.name == "nt":
-        return True
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return False
-    argv = raw.decode("utf-8", errors="replace").split("\x00")
+    argv = _command_line(pid)
     # the program or the script itself: a folder called Xolotl in some path says nothing about what runs
     names = [os.path.basename(x).lower() for x in argv[:4]]
     return "serve.server" in argv or any(n.startswith(("xolotl", "serve_")) for n in names)
@@ -1309,7 +1335,8 @@ def cmd_stop(args, p: _Prompt) -> int:
         return 1
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/T"], capture_output=True, text=True, timeout=15)
+            # /F: without it taskkill only asks windows to close, and a console program does not hear it. /T: its engine too
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=15)
         else:
             os.kill(pid, signal.SIGTERM)
     except (OSError, subprocess.SubprocessError) as e:
