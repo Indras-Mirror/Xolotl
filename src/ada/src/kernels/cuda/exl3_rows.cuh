@@ -91,6 +91,7 @@ __device__ __forceinline__ void tile_frag(const uint32_t (&st)[8], uint32_t (&a)
     }
 }
 
+#include "fast.cuh"
 // One warp, blocks [b0, b1) of 128 inputs of one band of 16 outputs, entries row0 .. row0 + nc - 1 (nc <= 8) of
 // one expert: a block's tile words and activations are loaded first, then the tensor cores sum its hi and lo parts,
 // and each block's hi and lo sums are scaled into running sums, added at the end.  Up to four entries (NARROW) share
@@ -185,6 +186,16 @@ __device__ __forceinline__ void band_entries(const uint32_t* __restrict__ tiles,
                                              int n_in, float* __restrict__ out, int n_out, int band,
                                              float (*part)[8][16]) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n_in / kHad;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    if constexpr(N==0 && K2>=3 && K2<=7){
+        switch(nc){
+#define V(C) case C: volta_rows<K2,C>(tiles,warp*nb/NWARP,(warp+1)*nb/NWARP,x,row0,n_in,part[warp],lane);break;
+        V(1) V(2) V(3) V(4)
+#undef V
+        default: band_rows<K2,N,false>(tiles,warp*nb/NWARP,(warp+1)*nb/NWARP,x,row0,nc,n_in,part[warp],lane);
+        }
+    }else
+#endif
     if (nc <= 4) band_rows<K2, N, true>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp], lane);
     else band_rows<K2, N, false>(tiles, warp * nb / NWARP, (warp + 1) * nb / NWARP, x, row0, nc, n_in, part[warp], lane);
     __syncthreads();
