@@ -12,6 +12,11 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
   places; the places now hold until the prompt is read. Same speed.
 - `xolotl update` rebuilds Xolotl-Ada when the EXL3 kernel file it shares with the main engine changes, and leaves the other engines alone when only Ada changed ([#258](https://github.com/Indras-Mirror/Xolotl/pull/258), Pybsama).
 
+- Xolotl-Ada on Windows, DeepSeek with automatic RAM sizing: experts left on the SSD are read around the file cache, so free RAM stays above `--ram-reserve-mib`. On the author's PC (4090, 128 GB, reserve 20 GiB) the lowest
+  free RAM went from 17 to 25 GiB, and an 8K-token prompt from 8.7 to 7.0 s. Linux reads as before ([#260](https://github.com/Indras-Mirror/Xolotl/pull/260), trojy13).
+- Xolotl-Ada: a Tesla V100 as a decode peer for DeepSeek V4.1 EXL3 beside an Ada main card, with `-DPEER_VOLTA=ON` and CUDA 12.9. Off by default; the normal build still needs CUDA 13. Experimental: it frees RAM, but
+  decodes at about 34 tok/s on the author's PC (68 with the 4090 alone) until the small-batch kernel follows ([#259](https://github.com/Indras-Mirror/Xolotl/pull/259), Aimstrange, after astaradanov's port).
+
 ## 27 Dec 2026: Glimmer 1.5 on Xolotl-Ada
 
 - Xolotl-Ada runs Muse Glimmer 1.5, our XQ-EXL3 file included, with its DFlash 2 drafter and pictures: 232 tok/s on code and 103 on chat on a 4090, where `xolotl-glimmer` does 226 and 81 on the same
