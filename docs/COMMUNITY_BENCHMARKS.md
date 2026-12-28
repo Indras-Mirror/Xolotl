@@ -23,6 +23,9 @@ and their limits. Report what you actually measured and label estimates separate
 - [2026-12-25: RTX 5090 (sm_120), Ryzen 9 9950X, 123 GiB RAM](../bench/results/2026-12-25-community-rtx-5090-ada-1214/README.md), by [pronard](https://github.com/pronard):
   the first report of [Xolotl-Ada](../src/ada/README.md) on an RTX 50. DeepSeek-V4.1-Flash-1214 XQ-EXL3 at 512K context with the 192x2bit drafter; a 17K prompt is read at 3,978-4,080 tok/s and answered
   at 60.8 tok/s with exact routing, 138.3 with `--route-prior 0.7`; HumanEval 21/21, tool calls 10/10, agent loops 3/3 with thinking on.
+- [2026-12-25: RTX 4090 on Windows 11, Ryzen 7 5800X3D, 128 GB RAM](../bench/results/2026-12-25-community-rtx-4090-windows-ada-1214/README.md), by [trojy13](https://github.com/trojy13):
+  two days of agent work on [Xolotl-Ada](../src/ada/README.md), built natively on Windows. DeepSeek-V4.1-Flash-1214 XQ-EXL3 with 60 % of the experts on the SSD, 209 replies with prompts of up to 207K tokens: written at 39.4 tok/s
+  (median), a follow-up turn starts answering after 7.7 s (median). Not the standard benchmark.
 - [2026-09-30: RTX 5090, Core Ultra 9 285K, 64 GB RAM](../bench/results/2026-09-30-community-rtx-5090/README.md):
   Xolotl 0.1.29, original Flash-Next IQ2_XS, 131,072-token context; three runs
   each at 4,096, 32,768, and 128,000 prompt tokens, plus six recall checks.
