@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -640,6 +641,40 @@ class TestRun(CliBase):
 
 
 class TestStatusStop(CliBase):
+    def test_run_and_wait_keeps_the_words_and_the_exit_code(self):
+        seen = self.root / "argv.json"
+        child = "import json, sys; json.dump(sys.argv[2:], open(sys.argv[1], 'w')); sys.exit(7)"
+        words = ["--alias", "DeepSeek 1214 (Ada)", "", 'a "quoted" word', "C:\\my models\\"]
+        rc = cli._run_and_wait([sys.executable, "-c", child, str(seen), *words], dict(os.environ))
+        self.assertEqual(rc, 7)
+        self.assertEqual(json.loads(seen.read_text()), words)
+
+    def test_stop_ends_the_server_that_run_started(self):
+        # what `run` does last: record its own pid, then _exec_serve
+        run = ("import os, sys; from xolotl_models import cli; f = cli._pid_file('lfm3'); f.parent.mkdir(parents=True); "
+               "f.write_text(str(os.getpid())); cli._exec_serve([sys.executable, '-c', *sys.argv[1:]], dict(os.environ))")
+        server = "import os, sys, time; print(os.getpid(), file=open(sys.argv[1], 'w'), flush=True); time.sleep(30)"
+        up = self.root / "server.pid"
+        proc = subprocess.Popen([sys.executable, "-c", run, server, str(up), "serve.server"],
+                                cwd=Path(cli.__file__).resolve().parents[1])
+        try:
+            deadline = time.monotonic() + 20
+            while not (up.exists() and up.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            server_pid = int(up.read_text())
+            rc, out = self.run_cli(["stop", "lfm3"])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("stopped", out)
+            proc.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while cli._pid_alive(server_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(cli._pid_alive(server_pid))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
     def test_status_and_stop_real_process(self):
         # install state + launcher via setup
         rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])

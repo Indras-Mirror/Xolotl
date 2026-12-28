@@ -49,9 +49,9 @@ shim in `%LOCALAPPDATA%\Xolotl\bin` added to the user `PATH`, then `xolotl setup
 | `xolotl list` | The catalog with fit verdicts for this PC and installed marks. `--online` looks for new models on Hugging Face first, `--markdown` prints the table below. |
 | `xolotl get <id>` | Download the model's files only. |
 | `xolotl build <id>` | Build the model's engine only. |
-| `xolotl run <id> [--ctx N --kv T --card N --port P --no-<extra>] [--dry-run]` | Tune a run config for the current hardware, write it to the state folder and start `serve.server`. `--dry-run` prints the tuned config and the one-line explanation. Overrides are saved per model. |
+| `xolotl run <id> [--ctx N --kv T --card N --port P --no-<extra>] [--dry-run]` | Tune a run config for the current hardware, write it to the state folder and start `serve.server`. `--dry-run` prints the tuned config and the one-line explanation. Overrides are saved per model. On Windows it stays open until the server ends. |
 | `xolotl status` | Installed models, ports, whether they are running. |
-| `xolotl stop <id>` | Stop a server started by `xolotl run` (verified to be that server's process first). |
+| `xolotl stop <id>` | Stop a server started by `xolotl run` (verified to be that server's process first). On Windows this ends it at once; for a clean stop press Ctrl+C in its window. |
 | `xolotl update` | `git pull --ff-only` the source checkout and rebuild the installed engines whose sources changed. |
 | `xolotl wrap <id> [--systemd]` | Write the `xol-<id>` launcher again, or also a `xolotl-<id>.service` systemd user unit. |
 
