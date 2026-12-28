@@ -6,6 +6,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(_xolotl_cuda_arch_default ON)
 endif()
 # The generator, its build tool and nvcc, before project() runs any of them (cmake/requirements.cmake).
+option(PEER_VOLTA "DeepSeek EXL3 decode on a Volta peer (CUDA 12.9)" OFF)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
 xolotl_check_build_tools()
 # Set the default after reading the toolchain and before enabling the languages.

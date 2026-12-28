@@ -60,6 +60,17 @@ endif()
 # so a non-Blackwell card can serve as the expert tier. Both options may be on at once. Must be set
 # BEFORE the targets that compile these files are defined.
 set(XOLOTL_PEER_ARCH_FLAGS "")
+if(PEER_VOLTA)
+  if(NOT XOLOTL_CUDA_CC EQUAL 89 OR CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+    message(FATAL_ERROR "PEER_VOLTA requires an Ada main card and CUDA 12.9")
+  endif()
+  add_compile_definitions(XOLOTL_PEER_VOLTA=1)
+  set_property(SOURCE src/core/device.cu src/core/region_copy.cu
+    src/kernels/cuda/iq_kernels.cu src/kernels/cuda/expert_plan.cu
+    src/kernels/cuda/exl3_kernels.cu src/kernels/cuda/quantize_act.cu
+    src/kernels/cuda/wait_abort.cu src/kernels/cuda/elementwise.cu
+    APPEND PROPERTY COMPILE_OPTIONS "--generate-code=arch=compute_70,code=sm_70")
+endif()
 if(PEER_ADA)
   add_compile_definitions(XOLOTL_PEER_ADA=1)
   list(APPEND XOLOTL_PEER_ARCH_FLAGS "--generate-code=arch=compute_89,code=sm_89")
@@ -70,7 +81,7 @@ if(PEER_AMPERE)
   list(APPEND XOLOTL_PEER_ARCH_FLAGS "--generate-code=arch=compute_80,code=sm_80")
 endif()
 if(XOLOTL_PEER_ARCH_FLAGS)
-  set_source_files_properties(
+  set_property(SOURCE
     src/core/device.cu
     src/core/region_copy.cu
     src/prefill/mmq/quantize_swiglu.cu
@@ -114,7 +125,7 @@ if(XOLOTL_PEER_ARCH_FLAGS)
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
-    PROPERTIES COMPILE_OPTIONS "${XOLOTL_PEER_ARCH_FLAGS}")
+    APPEND PROPERTY COMPILE_OPTIONS ${XOLOTL_PEER_ARCH_FLAGS})
 endif()
 
 # ---- kernels ----

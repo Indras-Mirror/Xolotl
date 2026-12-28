@@ -16,7 +16,11 @@ endfunction()
 
 # XOLOTL_CUDA_MIN: major.minor of release.yml's CUDA_VERSION.
 function(_xolotl_cuda_min)
-  set(XOLOTL_CUDA_MIN "13.0" PARENT_SCOPE)
+  if(PEER_VOLTA)
+    set(XOLOTL_CUDA_MIN "12.9" PARENT_SCOPE)
+  else()
+    set(XOLOTL_CUDA_MIN "13.0" PARENT_SCOPE)
+  endif()
 endfunction()
 
 function(xolotl_check_build_tools)

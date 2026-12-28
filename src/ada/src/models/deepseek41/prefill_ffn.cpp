@@ -193,6 +193,17 @@ bool PrefillFfnImpl::init(std::string& err) {
             StqPeerPrefill::Dims dims;
             dims.main_device = device_;
             dims.peer_device = tier_->peers()[c]->device();
+#ifdef XOLOTL_PEER_VOLTA
+            int major = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dims.peer_device) != cudaSuccess) {
+                err = "cannot determine peer compute capability";
+                return false;
+            }
+            if (major < 8) {
+                xolotl::log::info("xolotl deepseek41", "card %d serves decode only, main card stages prompt experts", dims.peer_device);
+                continue;
+            }
+#endif
             dims.n_embd = g_.n_embd;
             dims.n_ff = g_.n_ff_exp;
             // a wider chunk is the main card's alone; the last layers of a prompt, whose chunks are short, still share

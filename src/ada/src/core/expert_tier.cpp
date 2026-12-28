@@ -782,6 +782,13 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
                 if (is_exl3_or_stq(t)) return true;
         }
     }
+#ifdef XOLOTL_PEER_VOLTA
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, peers_[card]->device()) != cudaSuccess || major < 8) {
+        err = "Volta peer requires an EXL3/STQ pack with prompt staging on the main GPU";
+        return false;
+    }
+#endif
     prefill::PeerShare::Dims d;
     d.n_embd = s_.n_embd;
     d.n_ff = s_.n_ff;
