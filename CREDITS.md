@@ -121,7 +121,8 @@
 - **[kelheor](https://github.com/kelheor)**: the vision `pread` fix (#51); the Windows ds41 build fixes (#94, #118: portable mkdir / 64-bit stat / free space for the dense cache and --build-shadow; #142: the indexer-dump wait in ds41_dense)
 - **[exye137](https://github.com/exye137)**: the thread-local CUDA stream leak (#57)
 - **[trojy13](https://github.com/trojy13)**: the Windows CRLF patch failure, its root cause and the workaround (#134); Xolotl-Ada on Windows reading experts around the file
-  cache, so that the RAM reserve stays free (#250, #260)
+  cache, so that the RAM reserve stays free (#250, #260); `xolotl run` and `xolotl stop` on
+  Windows (#263); two days of measured agent work on Windows (#264)
 - **[Aimstrange](https://github.com/Aimstrange)** and **astaradanov**: Tesla V100 decode peers for DeepSeek V4.1 on Xolotl-Ada (`PEER_VOLTA`, #257, #259) and the V100 kernel for one to four rows (#261); the original V100 port is astaradanov's
 - **[Yoongger](https://github.com/Yoongger)**: the NVIDIA L20 (92-SM Ada) interleaved-row mmvq tables and their A/B on the L20 (#135); the tool-call parser fix for a spaced `<tool_call >` opener and bare MCP `mcp__server__tool` members (#137)
 - **[penink-WH](https://github.com/penink-WH)**: the AC922 rig

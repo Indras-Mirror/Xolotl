@@ -14,6 +14,9 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 - Xolotl-Ada on Windows, DeepSeek with automatic RAM sizing: experts left on the SSD are read around the file cache, so free RAM stays above `--ram-reserve-mib`. On the author's PC (4090, 128 GB, reserve 20 GiB) the lowest
   free RAM went from 17 to 25 GiB, and an 8K-token prompt from 8.7 to 7.0 s. Linux reads as before ([#260](https://github.com/Indras-Mirror/Xolotl/pull/260), trojy13).
+- Windows: `xolotl run` starts the server with its arguments whole and returns its exit code, and `xolotl stop` ends the server that `run` started. Before, names with spaces arrived in pieces and `stop` found no server. `stop` ends it at
+  once there; Ctrl+C in its window is the clean stop. Linux is unchanged ([#263](https://github.com/Indras-Mirror/Xolotl/pull/263), trojy13).
+- Community benchmark: DeepSeek-V4.1-Flash-1214 on Xolotl-Ada on Windows 11, one RTX 4090 and 128 GB of RAM, 209 agent replies, 39.4 tok/s median ([#264](https://github.com/Indras-Mirror/Xolotl/pull/264), trojy13).
 - Xolotl-Ada: a Tesla V100 as a decode peer for DeepSeek V4.1 EXL3 beside an Ada main card, with `-DPEER_VOLTA=ON` and CUDA 12.9. Off by default; the normal build still needs CUDA 13. Experimental. On the author's PC
   (4090 + V100, two rounds of six short requests in total) it takes 13.8 GiB of weights out of RAM and writes 71 tok/s, 68 with the 4090 alone; 34 before the kernel for one to four rows
   ([#259](https://github.com/Indras-Mirror/Xolotl/pull/259), [#261](https://github.com/Indras-Mirror/Xolotl/pull/261), Aimstrange, after astaradanov's port).
