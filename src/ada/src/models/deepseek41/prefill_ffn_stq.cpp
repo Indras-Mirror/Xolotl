@@ -334,7 +334,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         host.file_use.resize(m_.pack().experts.size() * (size_t) NE);
         if (!file_ahead_.is_open()) {
             if (fw) file_ahead_.open(m_.pack().experts_range.path, m_.experts_fd(), fw->dma, fw->bytes, fw->read);
-            else file_ahead_.open(m_.pack().experts_range.path, m_.experts_fd(), host.ring, (uint64_t) host.ring_pieces * host.slot);
+            else file_ahead_.open(m_.pack().experts_range.path, m_.experts_fd(), host.ring, (uint64_t) host.ring_pieces * host.slot, nullptr,
+                                  /*around_cache=*/tier_->reads_unbuffered());
         }
         if (il == tier_lo_) {   // a chunk that failed may have left some behind
             while (!file_out_.empty()) file_release(true);

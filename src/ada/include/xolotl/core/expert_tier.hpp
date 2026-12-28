@@ -413,6 +413,8 @@ public:
     FileReads* prompt_reader() { return reads_open() ? &reads_ : nullptr; }
     bool registered_layer(int layer) const { return cuda_pinned(layer); }
     bool reads_open() const { return reads_.is_open(); }
+    /// Whether they go around the file cache: a prompt's own reads of the file do the same.
+    bool reads_unbuffered() const { return reads_.unbuffered(); }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }

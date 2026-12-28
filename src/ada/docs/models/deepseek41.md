@@ -94,7 +94,8 @@ bin/xolotl serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.xolotl --gpu 0,1 -
 - **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it. A decode step that routes to a file
   expert reads it whole into the place of the layer's pinned expert used longest ago, around the OS file cache, while the CPU
   computes the experts already in RAM; the CPU then computes the ones read. A pinned expert the CPU keeps computing takes a VRAM
-  slot. `TIER final: N experts read into the RAM tier` counts the reads at exit.
+  slot. `TIER final: N experts read into the RAM tier` counts the reads at exit. On Windows with `--resident-budget-gib` the file is
+  read through the OS file cache instead, which takes RAM beside the budget.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.

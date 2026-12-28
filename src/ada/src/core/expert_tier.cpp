@@ -601,12 +601,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && cover_ > 0) {
-        // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
-        // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
-        // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
-        // user's to choose, and the reads stay cached and concurrent.
-        const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
-        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
+        // A tier sized by itself takes the RAM the machine has left beside the reserve: refills read through the file
+        // cache would grow the cache into that reserve between requests (and the RAM guard then holds or stops them), so
+        // they go around it. With an explicit budget the room left is the user's to choose, and the reads stay cached
+        // and concurrent.
+        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/ram_given)) return false;
         if (s_.drive.read) {
             uint64_t most = 0;
             for (int l = 0; l < n_layers_; ++l) most = std::max(most, s_.layers[(size_t) l].blob_bytes);
