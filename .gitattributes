@@ -1,6 +1,9 @@
 # Frozen prompts are hashed byte for byte (manifest sha256): never convert their line endings.
 bench/prompts/** -text
 
+# Ada checks the SHA-256 of this file against flag_table.inc at configure time.
+src/ada/data/flags.toml text eol=lf
+
 # launchers keep their platform line endings wherever the repository is cloned
 *.sh text eol=lf
 *.bat text eol=crlf

@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -484,6 +485,29 @@ class TestBuild(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    @unittest.skipUnless(os.name == "nt", "runs a Windows batch file")
+    def test_windows_build_step_with_spaces(self):
+        vcvars = self.tmp / "Build Tools (x64)" / "vcvars64.bat"
+        vcvars.parent.mkdir()
+        vcvars.write_text('@where vswhere.exe >nul || exit /b 23\n@set "TEST_COMPILER=ready"\n', encoding="ascii")
+        vswhere = _touch_exec(self.tmp / "Installer" / "vswhere.exe")
+        log = io.StringIO()
+        cmd = [sys.executable, "-c", "import os, sys; print(os.environ['TEST_COMPILER'], sys.argv[1])",
+               "build & output"]
+        with mock.patch.object(engines, "_find_vswhere", return_value=vswhere):
+            rc = engines._exec_step(cmd, self.src, log, lambda _: None, "windows", vcvars)
+        self.assertEqual(rc, 0, log.getvalue())
+        self.assertEqual(log.getvalue().strip(), "ready build & output")
+
+    @unittest.skipUnless(os.name == "nt", "runs a Windows batch file")
+    def test_windows_build_stops_on_compiler_setup_failure(self):
+        vcvars = self.tmp / "vcvars64.bat"
+        vcvars.write_text("@exit /b 17\n", encoding="ascii")
+        log = io.StringIO()
+        rc = engines._exec_step([sys.executable, "-V"], self.src, log, lambda _: None, "windows", vcvars)
+        self.assertEqual(rc, 17)
+        self.assertIn("vcvars64.bat", log.getvalue())
 
     def test_build_runs_plan_steps_and_returns_binary(self):
         binary = _touch_exec(self.bdir / "ds41_generate")
