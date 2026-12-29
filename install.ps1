@@ -99,10 +99,17 @@ if (Test-Path $Reqs) {
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $ShimPath = Join-Path $BinDir "xolotl.cmd"
+# An ASCII batch file cannot store a non-ASCII Windows profile name. For the
+# standard layout let cmd resolve the checkout beside the bin folder at run time.
+$SetSource = if (-not $env:XOLOTL_SRC -and -not $env:XOLOTL_BIN_DIR) {
+  'for %%I in ("%~dp0..\src") do set "XOLOTL_SRC=%%~fI"'
+} else {
+  "set `"XOLOTL_SRC=$Src`""
+}
 $Shim = @"
 @echo off
-rem xolotl: written by install.ps1 (source checkout: $Src)
-set "XOLOTL_SRC=$Src"
+rem xolotl: written by install.ps1
+$SetSource
 if defined PYTHONPATH (
   set "PYTHONPATH=%XOLOTL_SRC%;%PYTHONPATH%"
 ) else (
