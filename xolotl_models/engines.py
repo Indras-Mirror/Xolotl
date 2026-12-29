@@ -716,14 +716,20 @@ def _helper_steps(engine: Engine, os_name: str, helper_llama: str) -> list[list[
     raise EngineError(f"unknown helper kind {engine.helper_kind!r}")
 
 
+def _build_dirs(engine_id: str, os_name: str, src_dir, build_dir) -> tuple[Path, Path]:
+    # Build steps run in the checkout, but the log and the binary check run in the caller's directory.
+    src = Path(src_dir) if src_dir else default_src_dir()
+    bdir = Path(build_dir) if build_dir else default_build_dir(engine_id, os_name)
+    return src.absolute(), bdir.absolute()
+
+
 def plan_build(engine_id: str, archs=None, src_dir=None, build_dir=None, *, os_name: str | None = None,
                llama_dir=None, helper_llama=None, jobs: int = 6) -> list[list[str]]:
     """The command steps that configure and build an engine: [fetch llama.cpp], cmake configure, cmake --build,
     [helper build when helper_llama is given].  Pure: runs nothing.  Re-running the steps is incremental."""
     e = _get(engine_id)
     os_name = _norm_os(os_name)
-    src = Path(src_dir) if src_dir else default_src_dir()
-    bdir = Path(build_dir) if build_dir else default_build_dir(engine_id, os_name)
+    src, bdir = _build_dirs(engine_id, os_name, src_dir, build_dir)
     arch_str = _cuda_arch_string(archs)
     steps: list[list[str]] = []
 
@@ -737,7 +743,7 @@ def plan_build(engine_id: str, archs=None, src_dir=None, build_dir=None, *, os_n
 
     ggml_arg: str | None
     if llama_dir is not None:
-        ggml_arg = str(Path(llama_dir))
+        ggml_arg = str(Path(llama_dir).absolute())
     else:
         default_llama = src / "third_party" / "llama.cpp"
         if os_name == "linux":
@@ -766,7 +772,11 @@ def plan_build(engine_id: str, archs=None, src_dir=None, build_dir=None, *, os_n
     steps.append(["cmake", "--build", str(bdir), "--target", *e.targets, "-j", str(int(jobs))])
 
     if helper_llama is not None:
-        steps.extend(_helper_steps(e, os_name, str(helper_llama)))
+        helper = str(helper_llama)
+        # build-helpers-win.bat accepts "clone" in place of a checkout directory.
+        if not (os_name == "windows" and e.helper_kind == "lfm3" and helper.lower() == "clone"):
+            helper = str(Path(helper).absolute())
+        steps.extend(_helper_steps(e, os_name, helper))
     return steps
 
 
@@ -829,8 +839,7 @@ def build(engine_id: str, archs=None, src_dir=None, build_dir=None, *, os_name: 
     path of the engine binary.  Re-running resumes incrementally (the configured CMake build dir is reused)."""
     e = _get(engine_id)
     os_name = _norm_os(os_name)
-    src = Path(src_dir) if src_dir else default_src_dir()
-    bdir = Path(build_dir) if build_dir else default_build_dir(engine_id, os_name)
+    src, bdir = _build_dirs(engine_id, os_name, src_dir, build_dir)
     steps = plan_build(engine_id, archs, src, bdir, os_name=os_name, llama_dir=llama_dir,
                        helper_llama=helper_llama, jobs=jobs)
     progress = progress or _print_line
@@ -895,7 +904,7 @@ def locate(engine_id: str, dirs=None, *, os_name: str | None = None) -> Path | N
         for d in dirs:
             if not d:
                 continue
-            p = Path(d)
+            p = Path(d).absolute()
             candidates += [p, p / "build-xolotl", p / "build-win"]
             if e.source_subdir:
                 candidates.append(p / e.source_subdir / "bin")
