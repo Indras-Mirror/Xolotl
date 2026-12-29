@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-29: DSpark on matched English and Greek prompts, RTX 4090 on Windows 11](../bench/results/2026-12-29-community-rtx-4090-ada-draft-languages/README.md), by [trojy13](https://github.com/trojy13):
+  DeepSeek-V4.1-Flash-1214 on Xolotl-Ada accepted 67.9% of drafts in English and 15.9% in Greek across six tasks, three rounds each. Median decode was 39.5 and 37.8 tok/s respectively, with greedy decoding and thinking off.
 - [2026-12-25: RTX 5090 (sm_120), Ryzen 9 9950X, 123 GiB RAM](../bench/results/2026-12-25-community-rtx-5090-ada-1214/README.md), by [pronard](https://github.com/pronard):
   the first report of [Xolotl-Ada](../src/ada/README.md) on an RTX 50. DeepSeek-V4.1-Flash-1214 XQ-EXL3 at 512K context with the 192x2bit drafter; a 17K prompt is read at 3,978-4,080 tok/s and answered
   at 60.8 tok/s with exact routing, 138.3 with `--route-prior 0.7`; HumanEval 21/21, tool calls 10/10, agent loops 3/3 with thinking on.
