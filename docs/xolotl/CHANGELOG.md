@@ -2,6 +2,14 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 30 Dec 2026
+
+- Installer: `xolotl status` shows the port a running server really has when the usual one was busy ([#271](https://github.com/Indras-Mirror/Xolotl/pull/271), trojy13). Relative paths given to `xolotl build` count from the folder you are in, for the build and for its log ([#272](https://github.com/Indras-Mirror/Xolotl/pull/272), trojy13).
+- Windows: `xolotl.cmd` starts from a profile folder with letters outside ASCII, Greek or Japanese for example. Before, it ended with `No module named xolotl_models` ([#273](https://github.com/Indras-Mirror/Xolotl/pull/273), trojy13). Run `install.ps1` again to get the new one.
+- Xolotl-Ada, `/v1/responses`: a tool call the model started and did not finish is now reported as incomplete, and so is the response. Before, it said completed ([#274](https://github.com/Indras-Mirror/Xolotl/pull/274), trojy13).
+- Xolotl-Ada, `--no-grammar`: `parallel_tool_calls: false` is kept, the reply stops after the first complete call ([#275](https://github.com/Indras-Mirror/Xolotl/pull/275), trojy13).
+- Xolotl-Ada docs: how to keep `--route-prior` off, 0 is not a valid value ([#276](https://github.com/Indras-Mirror/Xolotl/pull/276), trojy13), and four file and memory tests that run on Windows without a model ([#277](https://github.com/Indras-Mirror/Xolotl/pull/277), trojy13).
+
 ## 28 Dec 2026: the ablation switch for Glimmer 1.5 on Xolotl-Ada
 
 - `--ablate` with a file that has a `GATE` record (`Muse-Glimmer-1.5-uncensor-switch.abl2`) switches the projection on per prompt, as `xolotl-glimmer --abl-proj` does. It stays off for sexual content
