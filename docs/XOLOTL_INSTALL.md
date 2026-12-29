@@ -55,6 +55,10 @@ Keep the selected extras in their catalogue folders too. The launcher can fetch 
 xolotl setup --model deepseek-ada --models-dir D:\Models --no-download
 ```
 
+**If CMake says the flag table was not written from `data/flags.toml`**, an older checkout may still have Windows
+line endings. Open `src/ada/data/flags.toml` in your editor. If it shows CRLF, save the same text with LF and run
+`xolotl build deepseek-ada` again. A fresh checkout keeps this file at LF.
+
 The Windows check used an existing 1214 XQ-EXL3 pack with the 192×2-bit drafter and both Engram tables.
 It covered the build, setup, a real reply and stop. The model download and other cards were outside this check.
 See the [earlier manual build and measurements](../bench/results/2026-12-25-community-rtx-4090-windows-ada-1214/README.md).
