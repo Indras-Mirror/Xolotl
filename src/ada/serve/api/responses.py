@@ -714,14 +714,16 @@ class Assembler:
     def index(self) -> int:
         return len(self.response["output"]) - 1
 
-    def close(self, status="completed") -> list[dict]:
+    def close(self, status="completed", *, call_done=False) -> list[dict]:
         if self.item is None:
             return []
         self._flush_text()
         item, call_idx = self.item, self._call_idx
         self.item, self._call_idx = None, None
         at, out = self.index, []
-        item["status"] = status
+        # A parser can abandon a malformed call and resume with text or another call.
+        # Only its matching tool_call event confirms the call was complete.
+        item["status"] = "incomplete" if "call_id" in item and not call_done else status
         if call_idx is not None:
             item["logprobs"] += self.lps_tools.pop(call_idx, [])
         if item["type"] == "message":
@@ -846,7 +848,7 @@ class Assembler:
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
-            out += self.close()
+            out += self.close(call_done=True)
         return out
 
     def _call_item(self, ev: Event) -> dict:
@@ -868,10 +870,7 @@ class Assembler:
     def finish(self, done: dict) -> list[dict]:
         """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
-        # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call",
-                                                                     "tool_search_call")
-        out = self.close("incomplete" if length or unfinished else "completed")
+        out = self.close("incomplete" if length else "completed")
         if self.lps:                                         # held-back answer tokens after the message item closed
             msg = next((o for o in reversed(self.response["output"]) if o["type"] == "message"), None)
             if msg is not None:
@@ -893,7 +892,7 @@ class Assembler:
             "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
             "total_tokens": prompt + n}
-        if length or unfinished:
+        if length or any(item["status"] == "incomplete" for item in self.response["output"]):
             self.response["status"] = "incomplete"
             if length:
                 self.response["incomplete_details"] = {"reason": "max_output_tokens"}

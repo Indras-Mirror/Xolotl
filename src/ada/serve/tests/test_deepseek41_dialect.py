@@ -335,6 +335,26 @@ class Parse(unittest.TestCase):
 
 
 class Seam(unittest.TestCase):
+    def test_responses_does_not_complete_an_abandoned_invoke(self):
+        from serve.api.responses import Assembler, collect
+
+        broken = '<｜DSML｜ invoke name="broken">\n'
+        good = invoke("good", x="1")
+        for reply, first in ((broken + good + CALLS_END, "incomplete"),
+                             (broken + CALLS_END + "After.", "incomplete"),
+                             (good + good + CALLS_END, "completed")):
+            with self.subTest(reply=reply):
+                parser = DeepseekParser(thinking=False)
+                asm = Assembler({}, "ds", 1, {}, encrypted=False)
+                events = asm.start()
+                for event in parser.feed(CALLS + reply) + parser.finish():
+                    events += asm.feed(event)
+                events += asm.finish({"finish": "stop"})
+                items = [e["item"] for e in events if e["type"] == "response.output_item.done"]
+                self.assertEqual([item["status"] for item in items], [first, "completed"])
+                self.assertEqual(events[-1]["type"], "response." + first)
+                self.assertEqual(collect(events)["output"], items)
+
     def test_dialect_choice(self):
         self.assertIsInstance(dialect_for("deepseek41"), DeepSeek41)
         self.assertIsInstance(dialect_for("qwen4exp"), Qwen)
