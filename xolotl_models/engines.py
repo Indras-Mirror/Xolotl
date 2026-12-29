@@ -791,6 +791,10 @@ def _exec_step(cmd: list[str], cwd: Path, log, progress, os_name: str = "linux",
         if env.get("CUDA_PATH"):
             env["PATH"] = os.path.join(env["CUDA_PATH"], "bin") + os.pathsep + env.get("PATH", "")
         if vcvars is not None:
+            # Some Visual Studio setups run vswhere.exe by name inside vcvars64.bat.
+            vswhere = _find_vswhere(env)
+            if vswhere is not None:
+                env["PATH"] = str(vswhere.parent) + os.pathsep + env.get("PATH", "")
             # cmd.exe does not understand list2cmdline's backslash-escaped quotes.
             # Get the compiler environment, then pass the build arguments directly.
             setup = subprocess.run(f'cmd.exe /d /u /s /c "call "{vcvars}" >nul && set"',

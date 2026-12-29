@@ -490,11 +490,13 @@ class TestBuild(unittest.TestCase):
     def test_windows_build_step_with_spaces(self):
         vcvars = self.tmp / "Build Tools (x64)" / "vcvars64.bat"
         vcvars.parent.mkdir()
-        vcvars.write_text('@set "TEST_COMPILER=ready"\n', encoding="ascii")
+        vcvars.write_text('@where vswhere.exe >nul || exit /b 23\n@set "TEST_COMPILER=ready"\n', encoding="ascii")
+        vswhere = _touch_exec(self.tmp / "Installer" / "vswhere.exe")
         log = io.StringIO()
         cmd = [sys.executable, "-c", "import os, sys; print(os.environ['TEST_COMPILER'], sys.argv[1])",
                "build & output"]
-        rc = engines._exec_step(cmd, self.src, log, lambda _: None, "windows", vcvars)
+        with mock.patch.object(engines, "_find_vswhere", return_value=vswhere):
+            rc = engines._exec_step(cmd, self.src, log, lambda _: None, "windows", vcvars)
         self.assertEqual(rc, 0, log.getvalue())
         self.assertEqual(log.getvalue().strip(), "ready build & output")
 
