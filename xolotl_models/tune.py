@@ -96,7 +96,9 @@ def _free_port(preferred: int) -> int:
     for port in range(int(preferred), int(preferred) + 33):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                # On Windows SO_REUSEADDR can bind over a live listener that also allows reuse.
+                if os.name != "nt":
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s.bind(("127.0.0.1", port))
                 return port
         except OSError:
