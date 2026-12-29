@@ -172,7 +172,7 @@ an RTX 30 card.
 
 In a public checkout, leave `BUILD_TESTING` off (the default). The full suite needs files missing from this tree,
 including `tests/platform/memory_test.cpp`. If you enabled it, rerun the configure command with `-DBUILD_TESTING=OFF`.
-You can still run the [EXL3 parity checks](#exl3-parity-checks).
+You can still run the [Windows file and memory checks](#windows-file-and-memory-checks) and the [EXL3 parity checks](#exl3-parity-checks).
 
 ## Run
 
@@ -205,6 +205,28 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 ```
 
 A mixed pack lists each expert's own format (`experts.layout` v8).
+
+## Windows file and memory checks
+
+These four CPU tests check file reads, read-ahead, memory planning and the RAM guard. They need no model or running server.
+After a [Release build with Ninja](#build), open an x64 Developer PowerShell for Visual Studio 2022 at the repository root.
+Set `$build` to the Ada build folder containing `core.lib` and `platform.lib` from the same revision.
+
+```powershell
+$build = '.\build-ada'
+New-Item -ItemType Directory -Force .\build-platform-tests | Out-Null
+foreach ($test in 'file_reads_land_test', 'file_ahead_test', 'plan_memory_test', 'ram_guard_test') {
+    $out = ".\build-platform-tests\$test"
+    cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MT /DNDEBUG /Isrc\ada\include /Isrc\ada\src `
+        "src\ada\tests\platform\$test.cpp" "/Fo$out.obj" "/Fe$out.exe" `
+        "$build\core.lib" "$build\platform.lib" advapi32.lib psapi.lib dxgi.lib
+    if ($LASTEXITCODE) { throw "Could not build $test" }
+    & "$out.exe"
+    if ($LASTEXITCODE) { throw "$test failed" }
+}
+```
+
+Each test prints `ok` or `OK` on success.
 
 ## EXL3 parity checks
 
