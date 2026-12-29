@@ -1,0 +1,20 @@
+XOLOTL_PROMPT_PRIOR off
+12-29 06:07:03 xolotl: warning: --route-prior 0.5 changes expert routing
+12-29 06:07:16 xolotl deepseek41: expert homes of 384 per layer: main card 0, second card 0, RAM 155, file 229; main card copies 24 (11818 MiB free as the tier opened)
+12-29 06:07:16 xolotl: warning: 9160 experts on SSD (67.8 GiB) · free 67.8 GiB RAM, or --gpu 0,1 --gpu-mode peer
+12-29 06:07:16 xolotl deepseek41: VRAM expert tier 10.39 GiB, 24 of 384 experts per layer (6%); CPU pool 7 workers
+12-29 06:07:29 xolotl deepseek41: RAM expert tier 59.8 GiB (155 of 384 experts per layer) loaded in 25.0 s
+
+XOLOTL_PROMPT_PRIOR 0.2
+12-29 06:14:30 xolotl: warning: --route-prior 0.5 changes expert routing
+12-29 06:14:43 xolotl deepseek41: expert homes of 384 per layer: main card 0, second card 0, RAM 155, file 229; main card copies 24 (11818 MiB free as the tier opened)
+12-29 06:14:43 xolotl: warning: 9160 experts on SSD (67.8 GiB) · free 67.8 GiB RAM, or --gpu 0,1 --gpu-mode peer
+12-29 06:14:43 xolotl deepseek41: VRAM expert tier 10.39 GiB, 24 of 384 experts per layer (6%); CPU pool 7 workers
+12-29 06:14:56 xolotl deepseek41: RAM expert tier 59.8 GiB (155 of 384 experts per layer) loaded in 24.4 s
+
+XOLOTL_PROMPT_PRIOR 0.5
+12-29 06:16:21 xolotl: warning: --route-prior 0.5 changes expert routing
+12-29 06:16:34 xolotl deepseek41: expert homes of 384 per layer: main card 0, second card 0, RAM 155, file 229; main card copies 24 (11818 MiB free as the tier opened)
+12-29 06:16:34 xolotl: warning: 9160 experts on SSD (67.8 GiB) · free 67.8 GiB RAM, or --gpu 0,1 --gpu-mode peer
+12-29 06:16:34 xolotl deepseek41: VRAM expert tier 10.39 GiB, 24 of 384 experts per layer (6%); CPU pool 7 workers
+12-29 06:16:47 xolotl deepseek41: RAM expert tier 59.8 GiB (155 of 384 experts per layer) loaded in 24.4 s
