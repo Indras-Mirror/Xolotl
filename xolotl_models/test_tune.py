@@ -1,6 +1,7 @@
 """Tests for xolotl_models.tune: run configs per engine on fixture hardware, memory never exceeded, extras on/off."""
 from __future__ import annotations
 
+import os
 import unittest
 
 from xolotl_models import catalog, hw, tune
@@ -39,6 +40,11 @@ def _arg(args, flag, default=None):
 
 
 class TuneBase(unittest.TestCase):
+    def assertPathEqual(self, actual, expected):
+        # Catalog paths use '/', while locally joined components use the host separator.
+        self.assertIsInstance(actual, str)
+        self.assertEqual(actual.replace(os.sep, "/"), expected)
+
     def setUp(self):
         self.cat = catalog.load()
 
@@ -205,8 +211,8 @@ class DeepSeekTuneTests(TuneBase):
         self.assertEqual(cfg["gpu"], [1, 0])
         self.assertEqual(cfg["gpu_order"], "as_given")
         args = cfg["args"]
-        self.assertEqual(cfg["exe"], "/opt/xolotl/bin/ds41_generate")
-        self.assertEqual(_arg(args, "-m"), "/models/deepseek/DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-XQ-EXL3-1214.gguf")
+        self.assertPathEqual(cfg["exe"], "/opt/xolotl/bin/ds41_generate")
+        self.assertPathEqual(_arg(args, "-m"), "/models/deepseek/DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/V41-XQ-EXL3-1214.gguf")
         self.assertIn("--kv-fp4", args)
         self.assertEqual(_arg(args, "--ctx"), "524288")
         self.assertEqual(_arg(args, "--arena-gib"), "80")
@@ -299,7 +305,7 @@ class DeepSeekTuneTests(TuneBase):
     def test_gsq_and_1017_exl3(self):
         for mid, rank in (("deepseek-gsq", "rank.bin"),
                           ("deepseek-1017-exl3", "rank-1017-v4.bin"),
-                          ("deepseek-1017", "v4/rank-1017-v4.bin")):
+                          ("deepseek-1017", os.path.join("v4", "rank-1017-v4.bin"))):
             cfg, _ = self.run_cfg(mid, HW_BOTH)
             self.assertIsNotNone(cfg, mid)
             self.assertTrue(_arg(cfg["args"], "--rank", "").endswith(rank), mid)
@@ -342,7 +348,8 @@ class AdaTuneTests(TuneBase):
         cfg, _ = self.run_cfg("deepseek-ada", HW_4090)
         a = cfg["args"]
         self.assertTrue(cfg["direct"])
-        self.assertEqual(a[:2], ["serve", "/models/deepseek-ada/DeepSeek-V4.1-Flash-1214-XQ-EXL3.xolotl"])
+        self.assertEqual(a[0], "serve")
+        self.assertPathEqual(a[1], "/models/deepseek-ada/DeepSeek-V4.1-Flash-1214-XQ-EXL3.xolotl")
         self.assertEqual((_arg(a, "--max-context"), _arg(a, "--kv"), _arg(a, "--route-prior"), _arg(a, "--vision")),
                          ("524288", "fp8", "0.7", "dynamic"))
         self.assertEqual(_arg(a, "--ablate"), "/models/deepseek-ada/uncensor/ds41-1214.abl2")
@@ -500,7 +507,7 @@ class DenseTuneTests(TuneBase):
         self.assertEqual(_arg(args, "--lora"), "/models/qwen3.8-27b/think-less/qwen38-27b-concept-r1-lora.gguf")
         self.assertTrue(cfg["vision"]["gpu"])
         self.assertTrue(cfg["vision"]["mmproj"].endswith("mmproj-Qwen3.8-27B-BF16.gguf"))
-        self.assertEqual(cfg["vision"]["exe"], "/opt/xolotl/bin/strata-vision")
+        self.assertPathEqual(cfg["vision"]["exe"], "/opt/xolotl/bin/strata-vision")
         self.assertIn("KV k8v4", lines[0])
         self.assert_within_memory("qwen3.8-27b", v, HW_4090, cfg)
 
@@ -575,12 +582,12 @@ class StrataTuneTests(TuneBase):
         cfg, lines = self.run_cfg("qwen4", HW_BOTH)
         self.assertIsNotNone(cfg)
         args = cfg["args"]
-        self.assertEqual(cfg["exe"], "/opt/xolotl/bin/strata")
+        self.assertPathEqual(cfg["exe"], "/opt/xolotl/bin/strata")
         self.assertEqual(cfg["gpu"], 1)
-        self.assertEqual(_arg(args, "--pack"), "/models/qwen4/pack")
-        self.assertEqual(_arg(args, "--native"), "/models/qwen4/Qwen4-35B-A3B-XQ-24GB.gguf")
-        self.assertEqual(_arg(args, "--ple-gguf"), "/models/qwen4/Qwen4-35B-A3B-XQ-24GB.gguf")
-        self.assertEqual(_arg(args, "--expert-profile"), "/models/qwen4/qwen4exp-40x256.bin")
+        self.assertPathEqual(_arg(args, "--pack"), "/models/qwen4/pack")
+        self.assertPathEqual(_arg(args, "--native"), "/models/qwen4/Qwen4-35B-A3B-XQ-24GB.gguf")
+        self.assertPathEqual(_arg(args, "--ple-gguf"), "/models/qwen4/Qwen4-35B-A3B-XQ-24GB.gguf")
+        self.assertPathEqual(_arg(args, "--expert-profile"), "/models/qwen4/qwen4exp-40x256.bin")
         self.assertEqual(_arg(args, "--max-context"), "1048576")
         self.assertEqual(_arg(args, "--kv"), "int8")
         self.assertEqual(_arg(args, "--kv-resident"), "32768")
@@ -588,7 +595,7 @@ class StrataTuneTests(TuneBase):
         self.assertEqual(_arg(args, "--abl-proj"), "/models/qwen4/Qwen4-35B-A3B-uncensor.abl2")
         self.assertEqual(cfg["env"]["XOLOTL_LORA_STACK"], "/models/qwen4/Qwen4-35B-A3B-Sparkle-Unbound-r64.lst")
         self.assertEqual(cfg["env"]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
-        self.assertEqual(cfg["tokenizer"], "/models/qwen4/pack/tokenizer")
+        self.assertPathEqual(cfg["tokenizer"], "/models/qwen4/pack/tokenizer")
         self.assertTrue(cfg["fit_max_tokens"])
         self.assertIn("KV int8", lines[0])
         self.assertIn("32K on the card, rest in RAM", lines[0])
@@ -598,7 +605,7 @@ class StrataTuneTests(TuneBase):
         v = catalog.variant_by_id(self.model("qwen4"), "xq-29gb")
         self.assertFalse(v["default"])
         cfg, _ = self.run_cfg("qwen4", HW_4090, variant="xq-29gb")
-        self.assertEqual(_arg(cfg["args"], "--native"), "/models/qwen4/Qwen4-35B-A3B-XQ-29GB.gguf")
+        self.assertPathEqual(_arg(cfg["args"], "--native"), "/models/qwen4/Qwen4-35B-A3B-XQ-29GB.gguf")
         self.assert_within_memory("qwen4", v, HW_4090, cfg)
 
     def test_qwen4_12gb_hybrid(self):
@@ -640,11 +647,11 @@ class StrataTuneTests(TuneBase):
         cfg, lines = self.run_cfg("qwen3.8-flash-next", HW_4090, {"data_dir": "/opt/xolotl/data"})
         self.assertIsNotNone(cfg)
         args = cfg["args"]
-        self.assertEqual(_arg(args, "--pack"), "/models/qwen3.8-flash-next/pack-qfn45")
+        self.assertPathEqual(_arg(args, "--pack"), "/models/qwen3.8-flash-next/pack-qfn45")
         self.assertTrue(_arg(args, "--native").endswith("-00001-of-00002.gguf"))
         self.assertEqual(_arg(args, "--ple-io"), "direct")
-        self.assertEqual(_arg(args, "--expert-profile"), "/opt/xolotl/data/expert-profile.bin")
-        self.assertEqual(_arg(args, "--mtp"), "/opt/xolotl/data/mtp/rt")
+        self.assertPathEqual(_arg(args, "--expert-profile"), "/opt/xolotl/data/expert-profile.bin")
+        self.assertPathEqual(_arg(args, "--mtp"), "/opt/xolotl/data/mtp/rt")
         self.assertEqual(_arg(args, "--max-context"), "524288")
         self.assertEqual(_arg(args, "--kv"), "int8")
         self.assertEqual(_arg(args, "--kv-resident"), "32768")
@@ -654,7 +661,7 @@ class StrataTuneTests(TuneBase):
         self.assertIn("--control-vector-scaled", args)
         self.assertEqual(cfg["env"]["STRATA_ROUTE_RESIDENT"], "0.8")
         self.assertTrue(cfg["vram_elastic"])
-        self.assertEqual(cfg["tokenizer"], "/models/qwen3.8-flash-next/pack-qfn45/tokenizer")
+        self.assertPathEqual(cfg["tokenizer"], "/models/qwen3.8-flash-next/pack-qfn45/tokenizer")
         self.assert_within_memory("qwen3.8-flash-next", v, HW_4090, cfg)
 
     def test_qfn_256k_no_yarn(self):
@@ -703,15 +710,15 @@ class OtherEngineTuneTests(TuneBase):
         cfg, _ = self.run_cfg("lfm3", HW_3060)
         self.assertIsNotNone(cfg)
         args = cfg["args"]
-        self.assertEqual(cfg["exe"], "/opt/xolotl/bin/xolotl-lfm3")
+        self.assertPathEqual(cfg["exe"], "/opt/xolotl/bin/xolotl-lfm3")
         self.assertEqual(_arg(args, "--context"), "131072")
         self.assertGreaterEqual(int(_arg(args, "--context")), 131072)
         self.assertEqual(_arg(args, "--kv-type"), "k8v4")
         self.assertEqual(_arg(args, "--ubatch"), "512")
         self.assertIn("--speech-mmproj", args)
-        self.assertEqual(_arg(args, "--speech-exe"), "/opt/xolotl/bin/xolotl-lfm3-speech")
+        self.assertPathEqual(_arg(args, "--speech-exe"), "/opt/xolotl/bin/xolotl-lfm3-speech")
         self.assertTrue(cfg["vision"]["av"])
-        self.assertEqual(cfg["vision"]["exe"], "/opt/xolotl/bin/xolotl-lfm3-vision")
+        self.assertPathEqual(cfg["vision"]["exe"], "/opt/xolotl/bin/xolotl-lfm3-vision")
         self.assertEqual(cfg["sampling"], {"temperature": 0.0, "top_p": 1.0, "top_k": 1})
         self.assert_within_memory("lfm3", v, HW_3060, cfg)
         cfg2, _ = self.run_cfg("lfm3", HW_3060, variant="xq-3.5")
@@ -725,7 +732,7 @@ class OtherEngineTuneTests(TuneBase):
         cfg, _ = self.run_cfg("ernie", HW_BOTH, {"routes": "/models/ernie/routes.bin"})
         self.assertIsNotNone(cfg)
         args = cfg["args"]
-        self.assertEqual(cfg["exe"], "/opt/xolotl/bin/ernie_generate")
+        self.assertPathEqual(cfg["exe"], "/opt/xolotl/bin/ernie_generate")
         self.assertEqual(cfg["gpu"], [1, 0])
         self.assertEqual(cfg["gpu_order"], "as_given")
         self.assertEqual(cfg["arch"], "ernie5_5")
@@ -768,7 +775,7 @@ class OtherEngineTuneTests(TuneBase):
         cfg, lines = self.run_cfg("hy4", HW_BOTH, {"companion": "/models/hy4/Hy4-flash-Q3_K-00002-of-00002.gguf"})
         self.assertIsNotNone(cfg)
         args = cfg["args"]
-        self.assertEqual(cfg["exe"], "/opt/xolotl/bin/xolotl-hy4")
+        self.assertPathEqual(cfg["exe"], "/opt/xolotl/bin/xolotl-hy4")
         self.assertEqual(args.count("--gguf"), 2)
         self.assertEqual(_arg(args, "--max-context"), "65536")
         self.assertEqual(_arg(args, "--chunk"), "57600")

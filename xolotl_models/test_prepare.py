@@ -28,7 +28,7 @@ class PrepareTests(unittest.TestCase):
     def test_pending_renders_and_skips_done_steps(self):
         todo = prepare.pending(MODEL, VARIANT, self.dir, ["df2"], src_dir="/src")
         self.assertEqual([s["id"] for s in todo], ["pack", "df2-pack"])
-        self.assertEqual(todo[0]["cmd"][-1], str(self.dir / "m.gguf"))
+        self.assertEqual(Path(todo[0]["cmd"][-1]), self.dir / "m.gguf")
         self.assertEqual(todo[1]["cmd"], ["/src/tool"])
         (self.dir / "pack").mkdir()
         (self.dir / "pack" / "ok").write_text("x")
