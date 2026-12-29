@@ -95,9 +95,42 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         answered = False                               # any content or tool event emitted (for block-structured dialects)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
+        # Without a tools grammar the engine cannot enforce the client's one-call limit.
+        limit_calls = bool(tools) and spec is None and (sampling or {}).get("parallel_tool_calls") is False
+        call_limit_hit = False
+        pending_call = []
+
+        def visible(evs):
+            # A parser can abandon a call and start another. Wait for confirmation before
+            # announcing it, keeping a final unfinished call for the usual truncation report.
+            if not limit_calls or not evs:
+                return evs
+            out = []
+            for ev in evs:
+                if ev.kind == "tool_start":
+                    out.extend(e for e in pending_call if e.kind not in ("tool_start", "tool_args"))
+                    pending_call.clear()
+                    pending_call.append(ev)
+                elif ev.kind == "tool_call":
+                    out.extend(pending_call)
+                    pending_call.clear()
+                    out.append(ev)
+                elif pending_call:
+                    pending_call.append(ev)
+                else:
+                    out.append(ev)
+            return out
 
         def cut(evs):
             """The events with the answer text cut at a stop string, and the answer's own call markup held back."""
+            nonlocal call_limit_hit
+            if limit_calls:
+                if call_limit_hit:
+                    return []
+                for i, ev in enumerate(evs):
+                    if ev.kind == "tool_call":
+                        evs, call_limit_hit = evs[:i + 1], True
+                        break  # the same token can open a second call
             if stops is None:
                 return hold.push(evs)
             out = []
@@ -208,7 +241,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
-                    for ev in opening:
+                    for ev in visible(opening):
                         yield "event", ev
                     while True:
                         # answer now stops the engine at its own pace: the tokens it still writes are kept, so the
@@ -335,9 +368,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         with self.status_lock:
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
-                                for ev in evs:
+                                sent = visible(evs)
+                                for ev in sent:
                                     yield "event", ev
-                                if evs:
+                                if sent:
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
                                     last_out = time.monotonic()
@@ -366,8 +400,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                             wrap = reopened = True   # a second thinking block with nothing said: close it, write the call
                                             break
                                         was_thinking = True
-                                if one_call and any(ev.kind == "tool_call" for ev in evs):
-                                    finish = "stop"         # no second call after a forced one
+                                if call_limit_hit or (one_call and any(ev.kind == "tool_call" for ev in evs)):
+                                    finish = "stop"
                                     break
                                 if (phase_thinking and not phase_stopped and parser.state != "reasoning"
                                         and not (parser.state in UNOPENED and not thinking_n and not answered)
@@ -551,7 +585,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 for item in lp_channels.token(None, state0, parser.state, evs, held_chars=len(hold.text)):
                                     yield "logprobs", item
                             self._note(n, evs, st, rate)
-                            for ev in evs:
+                            for ev in visible(evs):
                                 yield "event", ev
                         if ended_thinking or wrap:
                             sampling = self._ban_reasoning(sampling)
@@ -613,7 +647,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
             for item in lp_channels.finish(last_evs):
                 yield "logprobs", item
-        for ev in last_evs:
+        for ev in visible(last_evs) + pending_call:
             yield "event", ev
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string
