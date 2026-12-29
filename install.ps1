@@ -130,13 +130,13 @@ if (($env:Path -split ";") -notcontains $BinDir) { $env:Path = $env:Path + ";" +
 
 # --- Windows engine note -----------------------------------------------------------------------------------------------
 
-Say "Windows note: only the DeepSeek-V4.1 engine (ds41) has a documented native Windows build so far."
+Say "Windows guides: docs/WINDOWS.md (ds41) and docs/XOLOTL_INSTALL.md (deepseek-ada on an RTX 4090)."
 Say "  strata, dense, inkling, glimmer, lfm3 and ernie build untested on Windows; hy4 is unsupported (Linux/Windows)."
 Say "  Building needs CMake, Ninja, the CUDA Toolkit and Visual Studio 2022 C++ Build Tools:"
 Say "    winget install --id Kitware.CMake -e"
 Say "    winget install --id Ninja-build.Ninja -e"
 Say "    winget install --id Microsoft.VisualStudio.2022.BuildTools -e --override `"--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended`""
-Say "    CUDA Toolkit 12.x (13.x for RTX 50): https://developer.nvidia.com/cuda-downloads"
+Say "    CUDA Toolkit 12.x (13.0+ for Xolotl-Ada or RTX 50): https://developer.nvidia.com/cuda-downloads"
 
 # --- setup walkthrough -------------------------------------------------------------------------------------------------
 

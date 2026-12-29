@@ -36,12 +36,12 @@ Honest support matrix (engine: Linux / Windows):
     lfm3     built+tested / builds untested (helpers have build-helpers-win.bat)
     hy4      unsupported  / unsupported
     ernie    built+tested / builds untested
-    ada      built+tested / builds untested
+    ada      built+tested / built+tested (deepseek-ada, one RTX 4090, docs/XOLOTL_INSTALL.md)
 
   built+tested     the README / AGENTS.md build (build-xolotl/) and the engine's docs show it built and run; the
                    installer gate rebuilt inkling from a scratch directory and ran its `--help`.
   builds untested  the CMake target exists and is not excluded on that OS, but no build or run on it is documented
-                   here: ds41 is the one engine with a native Windows guide (docs/WINDOWS.md, build-win.bat,
+                   here: ds41 has a native Windows guide (docs/WINDOWS.md, build-win.bat,
                    community-tested on a 3090); strata and dense have WIN32 branches in CMakeLists.txt and setup.py's
                    Windows source path compiles strata; inkling/glimmer/lfm3/ernie use the same CUDA + ggml-cuda
                    gating and have no Windows runs documented.  glimmer's xolotl-glimmer-vision helper has only a
@@ -185,7 +185,7 @@ _ENGINE_LIST = (
         extra_runtime=("the .xolotl pack (tokenizer, drafter and vision are inside it)",
                        "src/ada/serve and src/ada/.venv of the checkout it was built from",
                        "DeepSeek V4.1: the Engram tables folder beside the pack"),
-        linux_status="built+tested", windows_status="builds untested", source_subdir="src/ada",
+        linux_status="built+tested", windows_status="built+tested", source_subdir="src/ada",
         cuda_min=(13, 0), gcc_min=13,
     ),
 )
