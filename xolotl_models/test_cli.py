@@ -85,6 +85,8 @@ class CliBase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
         self.bin_dir = self.root / "bin"
+        self.lfm3_launcher = self.bin_dir / ("xol-lfm3.cmd" if os.name == "nt" else "xol-lfm3")
+        self.lfm3_command = 'xolotl.cmd run lfm3 %*' if os.name == "nt" else 'exec xolotl run lfm3 "$@"'
         env = {
             "HOME": str(self.root / "home"),
             "XDG_CONFIG_HOME": str(self.root / "home" / ".config"),
@@ -225,10 +227,9 @@ class TestSetup(CliBase):
         self.assertIn("OpenAI base URL:    http://127.0.0.1:8132/v1", out)
         self.assertIn("Anthropic base URL: http://127.0.0.1:8132", out)
         self.assertIn("Build skipped (--skip-build).", out)
-        launcher = self.bin_dir / "xol-lfm3"
-        self.assertTrue(launcher.is_file())
-        self.assertIn('exec xolotl run lfm3 "$@"', launcher.read_text())
-        self.assertIn("xolotl-launcher", launcher.read_text())
+        self.assertTrue(self.lfm3_launcher.is_file())
+        self.assertIn(self.lfm3_command, self.lfm3_launcher.read_text())
+        self.assertIn("xolotl-launcher", self.lfm3_launcher.read_text())
         st = self.state()
         e = st["models"]["lfm3"]
         self.assertEqual(e["variant"], "xq-6.0")
@@ -284,7 +285,7 @@ class TestSetup(CliBase):
         # only the selected variant file was requested (the unticked extra's mmproj is not)
         planned = [f for _, files, _ in self.fake_fetch.plans for f in files]
         self.assertEqual(planned, ["LFM3-Omni-2B-XQ-5.0-Uncensored.gguf"])
-        self.assertTrue((self.bin_dir / "xol-lfm3").is_file())
+        self.assertTrue(self.lfm3_launcher.is_file())
 
     def test_extras_ticked_by_default_downloaded(self):
         rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--models-dir", str(self.root / "models"),
@@ -317,7 +318,7 @@ class TestSetup(CliBase):
         self.assertIn("Stop:", out)
         self.assertEqual(self.fake_fetch.fetched, [])
         self.assertEqual(self.builds, [])
-        self.assertFalse((self.bin_dir / "xol-lfm3").exists())
+        self.assertFalse(self.lfm3_launcher.exists())
         self.assertEqual(self.state(), {})
 
     def test_unsupported_engine_stops(self):
@@ -334,7 +335,7 @@ class TestSetup(CliBase):
 
     def test_foreign_launcher_refused_then_force(self):
         self.bin_dir.mkdir(parents=True, exist_ok=True)
-        foreign = self.bin_dir / "xol-lfm3"
+        foreign = self.lfm3_launcher
         foreign.write_text("#!/bin/sh\necho custom\n")
         rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])
         self.assertEqual(rc, 1)
@@ -350,7 +351,7 @@ class TestSetup(CliBase):
             rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])
         self.assertEqual(rc, 0, out)
         self.assertIn("is not on your PATH", out)
-        self.assertIn("export PATH=", out)
+        self.assertIn("setx PATH " if os.name == "nt" else "export PATH=", out)
 
     def test_port_override_saved(self):
         rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download", "--port", "9999"])
@@ -875,13 +876,12 @@ class TestWrapCommand(CliBase):
     def test_wrap_writes_launcher(self):
         rc, out = self.run_cli(["wrap", "lfm3"])
         self.assertEqual(rc, 0, out)
-        p = self.bin_dir / "xol-lfm3"
-        self.assertTrue(p.is_file())
-        self.assertIn('exec xolotl run lfm3 "$@"', p.read_text())
-        self.assertIn(f"Wrote launcher: {p}", out)
+        self.assertTrue(self.lfm3_launcher.is_file())
+        self.assertIn(self.lfm3_command, self.lfm3_launcher.read_text())
+        self.assertIn(f"Wrote launcher: {self.lfm3_launcher}", out)
 
     def test_wrap_systemd_writes_unit_prints_commands(self):
-        rc, out = self.run_cli(["wrap", "lfm3", "--systemd"])
+        rc, out = self.run_cli(["wrap", "lfm3", "--systemd", "--os", "linux"])
         self.assertEqual(rc, 0, out)
         unit = Path(os.environ["XOLOTL_SYSTEMD_DIR"]) / "xolotl-lfm3.service"
         self.assertTrue(unit.is_file())
@@ -891,6 +891,12 @@ class TestWrapCommand(CliBase):
         self.assertIn("systemctl --user enable --now xolotl-lfm3.service", out)
         self.assertIn("not enabled", out)
 
+    def test_wrap_systemd_refused_on_windows(self):
+        rc, out = self.run_cli(["wrap", "lfm3", "--systemd", "--os", "windows"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("--systemd is Linux-only", out)
+        self.assertFalse((Path(os.environ["XOLOTL_SYSTEMD_DIR"]) / "xolotl-lfm3.service").exists())
+
     def test_wrap_unknown_model(self):
         rc, out = self.run_cli(["wrap", "nope"])
         self.assertEqual(rc, 1)
@@ -898,9 +904,9 @@ class TestWrapCommand(CliBase):
 
     def test_wrap_foreign_refused(self):
         self.bin_dir.mkdir(parents=True, exist_ok=True)
-        foreign = self.bin_dir / "xol-lfm3"
+        foreign = self.lfm3_launcher
         foreign.write_text("echo mine\n")
-        rc, out = self.run_cli(["wrap", "lfm3"])
+        rc, out = self.run_cli(["wrap", "lfm3"], inp=io.StringIO("\n"))
         self.assertEqual(rc, 1)
         self.assertIn("not written by xolotl", out)
         self.assertEqual(foreign.read_text(), "echo mine\n")

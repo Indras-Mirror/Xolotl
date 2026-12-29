@@ -14,6 +14,7 @@ from unittest import mock
 
 from xolotl_models import engines
 
+EXE = ".exe" if os.name == "nt" else ""
 ALL_IDS = ["ds41", "strata", "dense", "inkling", "glimmer", "lfm3", "hy4", "ernie", "ada"]
 PRIMARY = {
     "ds41": "ds41_generate", "strata": "strata", "dense": "xolotl-dense", "inkling": "xolotl-inkling",
@@ -76,10 +77,10 @@ class TestEngineIds(unittest.TestCase):
         self.assertEqual(engines.engine_info("hy4")["status"], "unsupported")
         self.assertFalse(engines.engine_info("hy4")["buildable"])
         self.assertTrue(engines.engine_info("inkling")["buildable"])
-        self.assertIn("xolotl-inkling-dspark", engines.engine_info("inkling")["helpers"])
+        self.assertIn("xolotl-inkling-dspark" + EXE, engines.engine_info("inkling")["helpers"])
         self.assertEqual(engines.engine_info("inkling")["targets"],
                          ["xolotl-inkling", "xolotl-inkling-dspark"])
-        self.assertEqual(engines.engine_info("strata")["binaries"], ["strata", "xolotl"])
+        self.assertEqual(engines.engine_info("strata")["binaries"], ["strata" + EXE, "xolotl" + EXE])
         self.assertIn("-DSTRATA_DSV41_FQ_OP=ON", engines.engine_info("ds41")["cmake_options"])
         self.assertIn("-DSTRATA_DSV41_HC_MIX=ON", engines.engine_info("ds41")["cmake_options"])
 
@@ -438,15 +439,15 @@ class TestLocate(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_locate_finds_fake_binary(self):
-        p = _touch_exec(self.tmp / "build-xolotl" / "xolotl-glimmer")
+        p = _touch_exec(self.tmp / "build-xolotl" / ("xolotl-glimmer" + EXE))
         self.assertEqual(engines.locate("glimmer", [self.tmp]), p)
         # in the directory itself
         self.assertEqual(engines.locate("glimmer", [self.tmp / "build-xolotl"]), p)
 
     def test_locate_alias_and_helper_not_primary(self):
-        x = _touch_exec(self.tmp / "xolotl")
+        x = _touch_exec(self.tmp / ("xolotl" + EXE))
         self.assertEqual(engines.locate("strata", [self.tmp]), x)
-        _touch_exec(self.tmp / "xolotl-inkling-dspark")
+        _touch_exec(self.tmp / ("xolotl-inkling-dspark" + EXE))
         self.assertIsNone(engines.locate("inkling", [self.tmp]))
 
     def test_locate_none(self):
@@ -468,7 +469,7 @@ class TestLocate(unittest.TestCase):
 
     def test_locate_default_dirs(self):
         repo = self.tmp / "repo"
-        p = _touch_exec(repo / "build-xolotl" / "xolotl-dense")
+        p = _touch_exec(repo / "build-xolotl" / ("xolotl-dense" + EXE))
         with mock.patch.object(engines, "default_src_dir", return_value=repo), \
                 mock.patch.object(engines, "default_build_dir", return_value=self.tmp / "nowhere" / "build"):
             self.assertEqual(engines.locate("dense"), p)
@@ -482,6 +483,10 @@ class TestBuild(unittest.TestCase):
         self.src.mkdir()
         self.bdir = self.tmp / "out" / "build"
         self.llama = self.tmp / "llama"
+        # The mocked steps below do not require a Visual Studio installation.
+        vcvars = mock.patch.object(engines, "_find_vcvars", return_value=(None, self.tmp / "vcvars64.bat"))
+        vcvars.start()
+        self.addCleanup(vcvars.stop)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -510,7 +515,7 @@ class TestBuild(unittest.TestCase):
         self.assertIn("vcvars64.bat", log.getvalue())
 
     def test_build_runs_plan_steps_and_returns_binary(self):
-        binary = _touch_exec(self.bdir / "ds41_generate")
+        binary = _touch_exec(self.bdir / ("ds41_generate" + EXE))
         calls = []
 
         def fake_exec(cmd, cwd, log, progress, os_name="linux", vcvars=None):
@@ -531,7 +536,7 @@ class TestBuild(unittest.TestCase):
         self.assertIn("compiling something", log)
 
     def test_build_is_resumable_same_plan_second_time(self):
-        _touch_exec(self.bdir / "strata")
+        _touch_exec(self.bdir / ("strata" + EXE))
         seen = []
 
         def fake_exec(cmd, cwd, log, progress, os_name="linux", vcvars=None):
@@ -550,7 +555,7 @@ class TestBuild(unittest.TestCase):
         self.assertGreaterEqual((self.bdir / "build.log").read_text(encoding="utf-8").count("==> [1/2]"), 2)
 
     def test_build_step_failure_raises(self):
-        _touch_exec(self.bdir / "ernie_generate")
+        _touch_exec(self.bdir / ("ernie_generate" + EXE))
         n = {"i": 0}
 
         def fake_exec(cmd, cwd, log, progress, os_name="linux", vcvars=None):
@@ -622,7 +627,7 @@ class TestCli(unittest.TestCase):
         self.assertFalse(self.bdir.exists())
 
     def test_locate_cli(self):
-        p = _touch_exec(self.tmp / "dir" / "xolotl-glimmer")
+        p = _touch_exec(self.tmp / "dir" / ("xolotl-glimmer" + EXE))
         rc, out, _ = self.run_cli(["locate", "glimmer", str(self.tmp / "dir")])
         self.assertEqual(rc, 0)
         self.assertEqual(out.strip(), str(p))
