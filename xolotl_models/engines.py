@@ -785,22 +785,31 @@ def _print_line(line: str) -> None:
 def _exec_step(cmd: list[str], cwd: Path, log, progress, os_name: str = "linux",
                vcvars: Path | None = None) -> int:
     """Run one build step, streaming its combined output to `progress` and `log`.  Returns the exit code."""
+    env = None
     if os_name == "windows":
-        joined = subprocess.list2cmdline(cmd)
-        prefix = 'set "PATH=%CUDA_PATH%\\bin;%PATH%" && '
+        env = os.environ.copy()
+        if env.get("CUDA_PATH"):
+            env["PATH"] = os.path.join(env["CUDA_PATH"], "bin") + os.pathsep + env.get("PATH", "")
         if vcvars is not None:
-            prefix += f'call "{vcvars}" >nul && '
-        argv = ["cmd", "/c", prefix + joined]
-    else:
-        argv = list(cmd)
-    proc = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, errors="replace", bufsize=1)
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        log.write(line)
-        log.flush()
-        progress(line.rstrip("\r\n"))
-    return proc.wait()
+            # cmd.exe does not understand list2cmdline's backslash-escaped quotes.
+            # Get the compiler environment, then pass the build arguments directly.
+            setup = subprocess.run(f'cmd.exe /d /u /s /c "call "{vcvars}" >nul && set"',
+                                   cwd=str(cwd), env=env, stdout=subprocess.PIPE)
+            if setup.returncode:
+                message = f"failed to load the Visual Studio environment from {vcvars}"
+                log.write(message + "\n")
+                progress(message)
+                return setup.returncode
+            env = dict(line.split("=", 1) for line in setup.stdout.decode("utf-16-le").splitlines()
+                       if "=" in line and not line.startswith("="))
+    with subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace", bufsize=1) as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            log.write(line)
+            log.flush()
+            progress(line.rstrip("\r\n"))
+        return proc.wait()
 
 
 def _binary_path(e: Engine, build_dir: Path, os_name: str, src_dir: Path | None = None) -> Path:
