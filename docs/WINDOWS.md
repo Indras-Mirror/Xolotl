@@ -1,5 +1,8 @@
 # DeepSeek-V4.1-Flash on Windows (native, no WSL)
 
+For the `.xolotl` pack on an RTX 4090, use [Xolotl-Ada on Windows](XOLOTL_INSTALL.md#deepseek-on-an-rtx-4090-with-xolotl-ada).
+This page covers `ds41_generate`.
+
 > **To check (2026-10-31): row-interleaved CPU expert kernels.** Same CPU expert code as Linux: check the 1-token path for a row-interleaved kernel on this build too. See [CPU_EXPERT_TILING.md](CPU_EXPERT_TILING.md).
 
 The DeepSeek-V4.1 engine (`tools/v41/engine`) builds and serves natively on Windows 11 with MSVC + CUDA.

@@ -18,10 +18,50 @@ Windows 10/11 (PowerShell 5.1+, x86_64, NVIDIA):
 irm https://raw.githubusercontent.com/Indras-Mirror/Xolotl/main/install.ps1 | iex
 ```
 
-Windows status is honest: only the DeepSeek-V4.1 engine (`ds41_generate`) has a documented native Windows build so
-far. The other engines build untested on Windows, and Hy4 is unsupported on both platforms. The installer checks and
-points at the tools you need (`winget` hints for Git, Python, CMake, the CUDA Toolkit and Visual Studio 2022 C++
-Build Tools).
+For native Windows builds, see [DeepSeek on an RTX 4090 with Xolotl-Ada](#deepseek-on-an-rtx-4090-with-xolotl-ada)
+or [DeepSeek with ds41_generate](WINDOWS.md). The other engines are untested on Windows. Hy4 is unsupported on both platforms.
+
+## DeepSeek on an RTX 4090 with Xolotl-Ada
+
+Tested on Windows 11 with one RTX 4090 (24 GB), 128 GB RAM and an NVMe drive. The catalogue lists about 266 GB of
+model files. Allow 280 GB of free space for them, plus room for the build. Close any other model using the card.
+
+1. Install Git, Python 3.13, CMake 3.24 or newer, Ninja, Visual Studio 2022 Build Tools with **Desktop development
+   with C++** (MSVC 19.44 or newer), and **CUDA Toolkit 13.0 or newer**. In PowerShell check `nvcc --version`. The CUDA
+   version shown by `nvidia-smi` describes the driver. Check that `cmake --version` and `ninja --version` both work too.
+2. Run the [Windows installer](#one-liners) and choose `deepseek-ada`. It builds the engine and writes a launcher.
+   If Xolotl is already installed, run `xolotl setup --model deepseek-ada` instead.
+3. In a new PowerShell window, check the plan, then start the server. Keep that window open.
+
+   ```powershell
+   xolotl run deepseek-ada --port 8083 --dry-run
+   xolotl run deepseek-ada --port 8083
+   ```
+
+4. In a second window, check that the model has loaded. Use the port printed by the server.
+
+   ```powershell
+   Invoke-RestMethod http://127.0.0.1:8083/health
+   ```
+
+   Once `loaded` is true, use `http://127.0.0.1:8083/v1` in your client. Press Ctrl+C in the server window to
+   stop cleanly. `xolotl stop deepseek-ada` in the second window stops it immediately.
+
+**Already have the files?** If the pack is in `D:\Models\deepseek-ada`, give setup the **parent** folder.
+Keep the `V41-1214-Engram-IQ4NL` folder with its two tables beside `DeepSeek-V4.1-Flash-1214-XQ-EXL3.xolotl`.
+Keep the selected extras in their catalogue folders too. The launcher can fetch missing extras at startup.
+
+```powershell
+xolotl setup --model deepseek-ada --models-dir D:\Models --no-download
+```
+
+**If CMake says the flag table was not written from `data/flags.toml`**, an older checkout may still have Windows
+line endings. Open `src/ada/data/flags.toml` in your editor. If it shows CRLF, save the same text with LF and run
+`xolotl build deepseek-ada` again. A fresh checkout keeps this file at LF.
+
+The Windows check used an existing 1214 XQ-EXL3 pack with the 192×2-bit drafter and both Engram tables.
+It covered the build, setup, a real reply and stop. The model download and other cards were outside this check.
+See the [earlier manual build and measurements](../bench/results/2026-12-25-community-rtx-4090-windows-ada-1214/README.md).
 
 ## What the installer does
 
