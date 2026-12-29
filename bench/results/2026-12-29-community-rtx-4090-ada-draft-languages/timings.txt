@@ -1,0 +1,44 @@
+12-29 06:07:03 xolotl: warning: --route-prior 0.5 changes expert routing
+12-29 06:07:03 xolotl: system: Windows, CUDA driver 13.5 / runtime 13.0
+12-29 06:07:03 xolotl: gpus: RTX 4090 (nvidia-smi 0)
+12-29 06:07:03 xolotl deepseek41: context 524288 tokens (caches of a full context: 0.48 GiB, --kv fp8)
+12-29 06:07:03 xolotl deepseek41: drafter on GPU 0: 2.31 GiB, 96 / 64 / 32 experts per stage, the file's own choice, windows of at most 6 tokens (--spec 0: off)
+12-29 06:07:16 xolotl: warning: 9160 experts on SSD (67.8 GiB) · free 67.8 GiB RAM, or --gpu 0,1 --gpu-mode peer
+12-29 06:07:16 xolotl deepseek41: VRAM expert tier 10.39 GiB, 24 of 384 experts per layer (6%); CPU pool 7 workers
+
+[server] s1 done  pp=46/0c 3.0s  tg=192 40.7t/s acc=70% dl=1.9  ttft=3.1s  end=length  hit=97.3%  pcie=6.9%  ssd=2.5%  time=gpu 41%,cpu 10%,drive 28%,other 21%
+[server] s1 done  pp=116/0c 5.1s  tg=192 38.0t/s acc=14% dl=1.1  ttft=5.2s  end=length  hit=99.1%  pcie=2.8%  ssd=0.9%  time=gpu 55%,cpu 5%,drive 14%,other 27%
+[server] s1 done  pp=97/0c 3.9s  tg=192 35.2t/s acc=12% dl=1.0  ttft=4.0s  end=length  hit=98.8%  pcie=3.8%  ssd=1.1%  time=gpu 54%,cpu 5%,drive 14%,other 27%
+[server] s1 done  pp=42/0c 2.2s  tg=192 34.1t/s acc=93% dl=1.3  ttft=2.3s  end=length  hit=97.2%  pcie=6.4%  ssd=2.3%  time=gpu 44%,cpu 9%,drive 24%,other 24%
+[server] s1 done  pp=43/0c 2.3s  tg=192 38.7t/s acc=62% dl=1.6  ttft=2.3s  end=length  hit=98.2%  pcie=8.0%  ssd=1.5%  time=gpu 51%,cpu 7%,drive 18%,other 25%
+[server] s1 done  pp=101/0c 4.7s  tg=192 36.3t/s acc=15% dl=1.1  ttft=4.7s  end=length  hit=98.9%  pcie=3.3%  ssd=1.0%  time=gpu 53%,cpu 5%,drive 14%,other 28%
+[server] s1 done  pp=97/0c 3.6s  tg=192 41.5t/s acc=30% dl=1.1  ttft=3.6s  end=length  hit=99.2%  pcie=2.7%  ssd=0.8%  time=gpu 58%,cpu 4%,drive 11%,other 27%
+[server] s1 done  pp=41/0c 2.0s  tg=192 39.6t/s acc=84% dl=1.3  ttft=2.0s  end=length  hit=98.4%  pcie=4.9%  ssd=1.5%  time=gpu 51%,cpu 6%,drive 18%,other 25%
+[server] s1 done  pp=39/0c 2.3s  tg=192 36.7t/s acc=60% dl=1.6  ttft=2.4s  end=length  hit=97.6%  pcie=8.1%  ssd=1.7%  time=gpu 46%,cpu 8%,drive 20%,other 25%
+[server] s1 done  pp=104/0c 4.8s  tg=192 37.3t/s acc=19% dl=1.1  ttft=4.8s  end=length  hit=98.9%  pcie=3.9%  ssd=1.0%  time=gpu 54%,cpu 5%,drive 14%,other 27%
+[server] s1 done  pp=102/0c 4.2s  tg=192 36.4t/s acc=14% dl=1.1  ttft=4.3s  end=length  hit=98.8%  pcie=3.8%  ssd=1.0%  time=gpu 54%,cpu 6%,drive 14%,other 27%
+[server] s1 done  pp=43/0c 2.3s  tg=192 38.5t/s acc=73% dl=1.6  ttft=2.3s  end=length  hit=97.3%  pcie=8.3%  ssd=2.1%  time=gpu 44%,cpu 9%,drive 22%,other 25%
+[server] s1 done  pp=101/0c 4.5s  tg=192 37.6t/s acc=21% dl=1.1  ttft=4.6s  end=length  hit=98.7%  pcie=3.1%  ssd=1.2%  time=gpu 52%,cpu 6%,drive 15%,other 27%
+[server] s1 done  pp=43/0c 2.3s  tg=192 37.0t/s acc=69% dl=1.5  ttft=2.4s  end=length  hit=97.7%  pcie=7.2%  ssd=2.1%  time=gpu 45%,cpu 8%,drive 22%,other 25%
+[server] s1 done  pp=41/0c 1.9s  tg=192 43.0t/s acc=75% dl=1.4  ttft=1.9s  end=length  hit=98.5%  pcie=5.0%  ssd=1.3%  time=gpu 53%,cpu 6%,drive 16%,other 25%
+[server] s1 done  pp=97/0c 3.9s  tg=192 41.0t/s acc=16% dl=1.0  ttft=3.9s  end=length  hit=99.4%  pcie=2.8%  ssd=0.6%  time=gpu 60%,cpu 3%,drive 9%,other 28%
+[server] s1 done  pp=104/0c 4.2s  tg=192 36.2t/s acc=10% dl=1.0  ttft=4.2s  end=length  hit=98.9%  pcie=3.3%  ssd=1.0%  time=gpu 55%,cpu 5%,drive 14%,other 26%
+[server] s1 done  pp=39/0c 2.5s  tg=192 35.0t/s acc=88% dl=1.3  ttft=2.5s  end=length  hit=97.7%  pcie=6.1%  ssd=2.1%  time=gpu 46%,cpu 8%,drive 23%,other 24%
+[server] s1 done  pp=43/0c 2.1s  tg=192 42.3t/s acc=59% dl=1.6  ttft=2.1s  end=length  hit=97.7%  pcie=8.1%  ssd=1.2%  time=gpu 50%,cpu 9%,drive 15%,other 26%
+[server] s1 done  pp=102/0c 4.6s  tg=192 34.3t/s acc=8% dl=1.1  ttft=4.7s  end=length  hit=98.8%  pcie=4.0%  ssd=1.0%  time=gpu 53%,cpu 6%,drive 14%,other 27%
+[server] s1 done  pp=116/0c 4.4s  tg=192 38.8t/s acc=20% dl=1.1  ttft=4.5s  end=length  hit=98.9%  pcie=2.9%  ssd=1.0%  time=gpu 55%,cpu 5%,drive 13%,other 26%
+[server] s1 done  pp=46/0c 2.3s  tg=192 47.3t/s acc=71% dl=1.7  ttft=2.3s  end=length  hit=98.2%  pcie=5.9%  ssd=1.4%  time=gpu 49%,cpu 8%,drive 18%,other 26%
+[server] s1 done  pp=42/0c 1.9s  tg=192 36.2t/s acc=72% dl=1.3  ttft=2.0s  end=length  hit=97.5%  pcie=6.3%  ssd=2.2%  time=gpu 46%,cpu 8%,drive 23%,other 22%
+[server] s1 done  pp=97/0c 4.1s  tg=192 36.9t/s acc=15% dl=1.1  ttft=4.1s  end=length  hit=98.9%  pcie=3.6%  ssd=1.1%  time=gpu 55%,cpu 5%,drive 14%,other 26%
+[server] s1 done  pp=39/0c 2.4s  tg=192 34.2t/s acc=66% dl=1.5  ttft=2.4s  end=length  hit=97.1%  pcie=7.4%  ssd=2.4%  time=gpu 42%,cpu 10%,drive 25%,other 24%
+[server] s1 done  pp=104/0c 4.2s  tg=192 39.0t/s acc=19% dl=1.1  ttft=4.2s  end=length  hit=99.0%  pcie=3.6%  ssd=0.9%  time=gpu 57%,cpu 5%,drive 12%,other 26%
+[server] s1 done  pp=102/0c 4.0s  tg=192 40.1t/s acc=29% dl=1.2  ttft=4.0s  end=length  hit=98.8%  pcie=3.6%  ssd=1.0%  time=gpu 55%,cpu 5%,drive 13%,other 26%
+[server] s1 done  pp=43/0c 2.1s  tg=192 41.9t/s acc=70% dl=1.7  ttft=2.1s  end=length  hit=97.3%  pcie=8.0%  ssd=2.0%  time=gpu 46%,cpu 9%,drive 22%,other 23%
+[server] s1 done  pp=46/0c 2.0s  tg=192 50.5t/s acc=64% dl=1.7  ttft=2.0s  end=length  hit=98.5%  pcie=6.4%  ssd=0.9%  time=gpu 56%,cpu 7%,drive 12%,other 26%
+[server] s1 done  pp=116/0c 4.5s  tg=192 37.4t/s acc=8% dl=1.0  ttft=4.6s  end=length  hit=98.9%  pcie=3.2%  ssd=1.0%  time=gpu 56%,cpu 5%,drive 14%,other 25%
+[server] s1 done  pp=97/0c 3.5s  tg=192 39.2t/s acc=14% dl=1.1  ttft=3.5s  end=length  hit=99.0%  pcie=3.2%  ssd=0.9%  time=gpu 58%,cpu 4%,drive 11%,other 26%
+[server] s1 done  pp=42/0c 2.0s  tg=192 39.8t/s acc=62% dl=1.4  ttft=2.0s  end=length  hit=97.9%  pcie=6.0%  ssd=1.8%  time=gpu 48%,cpu 8%,drive 20%,other 23%
+[server] s1 done  pp=43/0c 2.1s  tg=192 39.4t/s acc=58% dl=1.6  ttft=2.2s  end=length  hit=97.9%  pcie=8.4%  ssd=1.6%  time=gpu 50%,cpu 7%,drive 18%,other 24%
+[server] s1 done  pp=101/0c 4.2s  tg=192 39.2t/s acc=14% dl=1.0  ttft=4.2s  end=length  hit=99.1%  pcie=3.2%  ssd=0.9%  time=gpu 58%,cpu 4%,drive 12%,other 26%
+[server] s1 done  pp=97/0c 3.1s  tg=192 42.5t/s acc=23% dl=1.1  ttft=3.2s  end=length  hit=99.2%  pcie=2.7%  ssd=0.7%  time=gpu 61%,cpu 4%,drive 10%,other 25%
+[server] s1 done  pp=41/0c 1.9s  tg=192 44.3t/s acc=66% dl=1.6  ttft=2.0s  end=length  hit=98.2%  pcie=5.6%  ssd=1.6%  time=gpu 49%,cpu 7%,drive 20%,other 24%
