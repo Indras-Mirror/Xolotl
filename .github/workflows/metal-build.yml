@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - 'src/**'
+      - '!src/ada/**'   # Xolotl-Ada is a build of its own: the Metal engine uses none of its files
       - 'include/**'
       - 'metal/**'
       - 'third_party/**'
