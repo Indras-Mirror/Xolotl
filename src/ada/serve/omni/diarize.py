@@ -207,6 +207,17 @@ class Diariser:
             print(f"[server] live diarise is off: {self.why}", flush=True)
             self.stopped = True
             return
+        try:
+            self._loop()
+        finally:
+            if self.worker is not None:           # the conversation ended: the worker interpreter goes too
+                try:
+                    self.worker.terminate()
+                    self.worker.wait(timeout=5)
+                except Exception:
+                    pass
+
+    def _loop(self):
         while not self.stopped:
             job = self.queue.get()
             if job is None or self.stopped:
