@@ -96,3 +96,16 @@ def test_a_request_that_does_not_say_so_thinks():
     assert d.template_kwargs({})["enable_thinking"] is True
     assert d.template_kwargs({"reasoning_effort": "low"})["enable_thinking"] is True
     assert d.template_kwargs({"enable_thinking": False})["enable_thinking"] is False
+
+
+def test_audio_parts_reach_the_conversation_as_sound_items():
+    from serve.frontend import _has_image, _parts_of, media_of
+    wav = "data:audio/wav;base64,UklGRg=="
+    openai = {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+    assert _has_image([openai]) and _parts_of([openai, {"type": "text", "text": "hi"}])[0] == {"type": "audio", "source": wav}
+    assert _parts_of([{"type": "audio_url", "audio_url": {"url": "/x/clip.mp3"}}])[0] == {"type": "audio", "source": "/x/clip.mp3"}
+    assert _parts_of([{"type": "audio", "source": {"type": "base64", "media_type": "audio/mp3", "data": "QQ=="}}])[0]["source"] == "data:audio/mp3;base64,QQ=="
+    assert _parts_of([{"type": "input_audio", "input_audio": {"url": "/x/a.wav"}}])[0]["source"] == "/x/a.wav"
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "q"}] + _parts_of([openai])}]
+    assert [m["type"] for m in media_of(msgs)] == ["audio"]
+    assert media_of(msgs)[0]["role"] == "user"
