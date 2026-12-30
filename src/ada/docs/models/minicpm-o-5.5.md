@@ -35,7 +35,7 @@ python tools/convert/minicpmo_sound.py voice MiniCPM-o-5_5/assets/token2wav_caus
 
 ## Run it
 
-One engine does everything: text requests with tools and pictures on the usual API, and one live conversation beside them.
+One engine does everything: text requests with tools on the usual API, and one live conversation beside them. It sees pictures, the camera and the screen in the live conversation only, a picture in a text request is refused for now.
 
 ```sh
 # RTX 4090 + a second card: the text core on card 0, hearing, eyes and voice on card 1
