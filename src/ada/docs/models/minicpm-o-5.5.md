@@ -116,3 +116,6 @@ Measured on an RTX 4090 with an RTX 3060 against OpenBMB's own code and the BF16
 
 - It says nothing until it has heard a voice for the first time. The model by itself likes to talk into the silence.
 - `--ablate MiniCPM-o-5.5-uncensor.abl3` takes the refusals out while the model runs, without changing the weights. Without it you have the plain model.
+- A message with several sound clips (or a video and a clip) has each heard on its own; the release hears the message's sound as one stream.
+- A video without sound gets no extra position between two pictures (`mrope_canvas.py` puts one there when frames hold no sound); with sound the positions are the release's exactly.
+- The live conversation's memory is its own KV; when it fills, the server opens the conversation again with the last of the model's own words (the `reopened` event) instead of ending it.
