@@ -130,6 +130,17 @@ class Replies(Base):
                                              "max_tokens": cap})
         self.assertEqual((calls, finish), ([("get_weather", '{"city": "')], "length"))
 
+    def test_a_call_cut_by_the_token_cap_is_dropped(self):
+        text = 'Sure.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        self.serve(text)
+        whole = len(self.tok.encode(text, parse_special=True))
+        for n in range(len("Sure."), whole + 1):
+            choice = self.post({"messages": self.MSG, "tools": TOOLS, "max_tokens": n})["choices"][0]
+            calls = [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in choice["message"].get("tool_calls") or []]
+            self.assertEqual(choice["message"]["content"], "Sure.", n)
+            self.assertEqual(calls, [("get_weather", {"city": "Paris"})] if n == whole else [], n)
+            self.assertNotIn("[", self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": n})[1], n)
+
     def test_tool_results_in_a_follow_up_turn(self):
         self.serve(ONE, "[THINK]Done.[/THINK]Sunny in Paris.")
         first = self.post({"messages": self.MSG, "tools": TOOLS})["choices"][0]["message"]

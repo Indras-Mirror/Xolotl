@@ -269,6 +269,19 @@ class Parse(unittest.TestCase):
         _, content, calls, _ = parse("hello <｜DSML｜ ca", False)
         self.assertEqual((content, calls), ("hello <｜DSML｜ ca", []))
 
+    def test_a_reply_cut_by_the_token_cap_sends_no_markup(self):
+        whole = "Looking 1 < 2." + "\n\n" + CALLS + invoke("f", s="abc", n=("[1]", False)) + invoke("g", t="d") + CALLS_END
+        for thinking, lead in ((False, ""), (True, "hm</think>")):
+            text = lead + whole
+            for cut in range(len(text)):
+                p = DeepseekParser(thinking=thinking)
+                events = [e for c in text[:cut] for e in p.feed(c)] + p.finish(capped=True)
+                said = "".join(e.text for e in events if e.kind in ("content", "reasoning"))
+                self.assertTrue("hmLooking 1 < 2."[0 if thinking else 2:].startswith(said.rstrip("\n")), (cut, said))
+                self.assertNotIn("DSML", "".join(e.text for e in events if e.kind == "tool_args"), cut)
+                whole_calls = text[:cut].count("</｜DSML｜ invoke>")
+                self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["f", "g"][:whole_calls], cut)
+
     def test_matches_the_encoders_own_parser(self):
         msg = {"role": "assistant", "content": "Looking.", "reasoning_content": "hmm",
                "tool_calls": [{"function": {"name": "f", "arguments": {"a": "x\ny", "b": [1, {"c": None}], "d": 2.5}}},
@@ -476,6 +489,17 @@ class Seam(unittest.TestCase):
             self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
             self.assertEqual(json.loads(body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]),
                              {"city": "Tokyo", "n": 123})
+
+            # A cut before the call has its name leaves no markup in the answer either
+            for n in range(1, full.index('get_time">') + 5):
+                req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps({
+                    "model": "ds", "max_tokens": n, "reasoning_effort": "none", "stream": False,
+                    "tools": [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+                    "messages": [{"role": "user", "content": "time?"}]}).encode(),
+                    headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    choice = json.loads(r.read())["choices"][0]
+                self.assertEqual((choice["message"]["content"] or "", choice["finish_reason"]), ("", "length"), n)
 
             # 4) Unknown message role returns HTTP 400 (not 500 NotImplementedError)
             req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps({

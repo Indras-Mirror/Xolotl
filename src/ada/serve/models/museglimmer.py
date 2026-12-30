@@ -194,9 +194,9 @@ class GlimmerParser:
             if not more:
                 return out
 
-    def finish(self) -> list[Event]:
+    def finish(self, capped: bool = False) -> list[Event]:
         """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
-        cut before that is dropped, not sent as text."""
+        cut before that is dropped, not sent as text, whether the token cap ended the output (`capped`) or not."""
         out: list[Event] = []
         if self.state in ("reasoning", "content"):
             if self.buf:

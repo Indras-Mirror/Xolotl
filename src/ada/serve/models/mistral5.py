@@ -216,15 +216,15 @@ class Mistral5Parser:
             self.lead = False
         out.append(Event(kind, text))
 
-    def _end_call(self, out: list) -> None:
+    def _end_call(self, out: list, capped: bool = False) -> None:
         raw = "".join(self._args).strip()
         try:
-            args = json.loads(raw) if raw else {}
+            args = json.loads(raw) if raw or capped else {}      # none written is a call without arguments, unless cut
         except ValueError:
             args = None
         if isinstance(args, dict):
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
-        else:                             # arguments that do not parse: the text as the model wrote it
+        elif not capped:                  # arguments that do not parse: the text as the model wrote it
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
         self.call, self.name_done, self._args = None, False, []
         self._in_str = self._esc = False
@@ -309,18 +309,19 @@ class Mistral5Parser:
             pass
         return out
 
-    def finish(self) -> list:
+    def finish(self, capped: bool = False) -> list:
+        """End of generation. `capped`: the token cap ended the output, so a call without whole arguments is cut, not
+        text, and is dropped."""
         out: list = []
         while self._step(out):
             pass
         if self.state == "call":
             if self.name_done:
                 self._args.append(self.buf)
-                self.buf = ""
-                self._end_call(out)
-            else:
+                self._end_call(out, capped)
+            elif not capped:
                 self._emit(out, "content", CALL + self.buf)
-                self.buf = ""
+            self.buf = ""
             self.state = "content"
         if self.buf:
             self._emit(out, self.state if self.state != "call" else "content", self.buf)
