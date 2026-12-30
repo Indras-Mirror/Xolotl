@@ -678,6 +678,9 @@ thinking-loop-tokens.doc = {type = "integer", default = "`256`", text = "End thi
 thinking-max-codeblocks.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
 thinking-max-codeblocks.help = "end the thinking and let the model answer once it completes N fenced code blocks inside the thinking (0 = off; e.g. 6-8 stops runaway draft-rewrite loops)"
 thinking-max-codeblocks.doc = {type = "integer", default = "`0`", text = "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."}
+answer-loop-tokens.flag = {value = "N", type = "budget", default = 0, scope = "entry"}
+answer-loop-tokens.help = "end the reply as cut (length) when its answer or a call's arguments repeat one token this many times in a row,\nor the same passage word for word over at least this many tokens and two whole further copies (0 = never; e.g. 1024)"
+answer-loop-tokens.doc = {type = "integer", default = "`0`", text = "End the reply, with `finish_reason` `length`, when its answer or a call's arguments repeat one token this many times in a row, or the same passage word for word over at least this many tokens and two whole further copies; `0` turns it off (e.g. `1024`). See [sampling](sampling.md#loops-in-the-answer)."}
 force-call-on-reopen.flag = {action = "switch"}
 force-call-on-reopen.help = "for models that think in blocks: when tools are offered and the model opens a second thinking block before saying anything or calling a tool, close it and force a call, as tool_choice required would (default: the model decides)"
 force-call-on-reopen.doc = {type = "switch", default = "off", text = "For a model that thinks in blocks: when tools are offered and it opens a second thinking block before saying anything or calling a tool, close the block and force a call, as `tool_choice` `required` would. Off: the model decides."}

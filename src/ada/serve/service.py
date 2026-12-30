@@ -246,6 +246,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     watch = ThinkWatch()
+                    answer_watch = ThinkWatch() if self.answer_loop_tokens else None    # the same rule for the answer and its calls
+                    answer_looped = ""                  # why the answer counts as a loop: the reply ends there
                     second_close = self.second_close_id(sampling) if thinking else None   # Focus asks once more before it stops thinking
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
@@ -367,6 +369,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 raw_ids.append(t)
                                 seg.append(t)
                                 watch.token(t, parser.state == "reasoning")
+                                if answer_watch is not None:
+                                    answer_watch.token(t, parser.state != "reasoning")
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -406,6 +410,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     loop_reason = think_looped
                                     watch.reset_fences()
                                     break
+                                if answer_watch is not None:
+                                    answer_looped = answer_watch.looped(self.answer_loop_tokens)
+                                    if answer_looped:       # the reply stays "length": it is cut, as its cap would have cut it
+                                        print(f"[server] the answer {answer_looped}, ending the reply", flush=True)
+                                        break
                                 if reopen_force:
                                     if any(ev.kind in ("tool_start", "tool_call")
                                            or (ev.kind == "content" and (ev.text or "").strip()) for ev in evs):
@@ -526,7 +535,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
                         if (hold.armed and not cancel.is_set() and not (wrap or opens or ended_thinking or resumed
-                                                                     or quoted) and parser.state == "content"
+                                                                     or quoted or answer_looped) and parser.state == "content"
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # The reply may end in tool-call markup the parser read as no call (a name that is no tool,
                             # a block cut off, a block inside a code fence the reply left open).  Read the rest of the
