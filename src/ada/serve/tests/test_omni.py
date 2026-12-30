@@ -80,11 +80,14 @@ class Page:
 
 @pytest.fixture
 def server(tmp_path):
-    if os.name == "nt":
-        pytest.skip("the stand-in engine is a script with a #! line")
-    engine = tmp_path / "engine"
-    engine.write_text(f"#!{sys.executable}\n{FAKE}")
-    engine.chmod(0o755)
+    if os.name == "nt":                                 # Windows starts no script by its #! line
+        (tmp_path / "engine.py").write_text(FAKE, encoding="utf-8")
+        engine = tmp_path / "engine.cmd"
+        engine.write_text(f'@"{sys.executable}" -X utf8 "%~dp0engine.py" %*\n')
+    else:
+        engine = tmp_path / "engine"
+        engine.write_text(f"#!{sys.executable}\n{FAKE}")
+        engine.chmod(0o755)
     for name in ("voice-en", "voice-zh"):
         (tmp_path / f"{name}.safetensors").write_text("x")
     started = []
