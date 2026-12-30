@@ -655,8 +655,66 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     return stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
 
 
+_WRITTEN_CALLS: "OrderedDict[str, tuple]" = OrderedDict()   # call id -> (order of its names, blank thinking), oldest use first
+_WRITTEN_CALLS_LOCK = threading.Lock()
+_WRITTEN_CALLS_MAX = 4096
+
+
+def _name_order(value):
+    """The order of the names in a JSON value's objects, without the values; None where it has no object."""
+    if isinstance(value, dict):
+        return {k: _name_order(v) for k, v in value.items()}
+    if isinstance(value, list):
+        order = [_name_order(v) for v in value]
+        return order if any(o is not None for o in order) else None
+    return None
+
+
+def _in_order(value, order):
+    """`value` with the names of its objects in `order`. An object that has other names stays as it came."""
+    if isinstance(value, dict) and isinstance(order, dict) and value.keys() == order.keys():
+        return {k: _in_order(value[k], o) for k, o in order.items()}
+    if isinstance(value, list) and isinstance(order, list) and len(value) == len(order):
+        return [_in_order(v, o) for v, o in zip(value, order)]
+    return value
+
+
+def remember_call(call: ToolCall, blank_thinking: str | None) -> None:
+    """Note how the model wrote a call, for calls_as_written. `blank_thinking`: the reply's thinking so far when it says
+    nothing ("" for none at all), else None."""
+    with _WRITTEN_CALLS_LOCK:
+        _WRITTEN_CALLS[call.id] = (_name_order(call.arguments), blank_thinking)
+        while len(_WRITTEN_CALLS) > _WRITTEN_CALLS_MAX:
+            _WRITTEN_CALLS.popitem(last=False)
+
+
+def calls_as_written(messages: list[dict]) -> None:
+    """Write the calls a client sends back the way the model wrote them, so the reply the engine holds keeps its text and
+    is not read again. Some clients sort the names of the arguments, or fill the thinking of a reply that had none with a
+    space. Values never change, and a call this server did not write stays as it came."""
+    for m in messages:
+        blank = None
+        for n, call in enumerate(m.get("tool_calls") or []):
+            cid = call.get("_call_id")
+            with _WRITTEN_CALLS_LOCK:
+                written = _WRITTEN_CALLS.get(cid) if isinstance(cid, str) else None
+                if written is None:
+                    continue
+                _WRITTEN_CALLS.move_to_end(cid)
+            order, thinking = written
+            call["function"]["arguments"] = _in_order(call["function"]["arguments"], order)
+            if n == 0:
+                blank = thinking
+        came = m.get("reasoning_content")
+        if blank is not None and isinstance(came, str) and not came.strip():
+            m.pop("reasoning_content")
+            if blank:
+                m["reasoning_content"] = blank
+
+
 def _order_chat_tool_results(messages: list[dict]) -> None:
     """Restore a complete, unambiguous run of tool results to its assistant's call order."""
+    calls_as_written(messages)
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":

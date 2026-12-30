@@ -11,7 +11,7 @@ from typing import Iterator
 
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
-from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
+from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call, remember_call
 from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
@@ -99,8 +99,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         limit_calls = bool(tools) and spec is None and (sampling or {}).get("parallel_tool_calls") is False
         call_limit_hit = False
         pending_call = []
+        blank = ""                                     # the reply's thinking while it says nothing, then None
 
         def visible(evs):
+            nonlocal blank
+            for ev in evs or ():
+                if ev.kind == "reasoning" and blank is not None:
+                    blank = None if ev.text.strip() else blank + ev.text
+                elif ev.kind == "tool_call":
+                    remember_call(ev.call, blank)      # the client may send it back changed (calls_as_written)
             # A parser can abandon a call and start another. Wait for confirmation before
             # announcing it, keeping a final unfinished call for the usual truncation report.
             if not limit_calls or not evs:
