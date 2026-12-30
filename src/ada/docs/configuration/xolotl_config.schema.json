@@ -106,6 +106,7 @@
     "reasoning-wrap-up": {"enum": ["model", "bare"], "description": "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."},
     "thinking-loop-tokens": {"type": ["string", "number"], "description": "End thinking when one token repeats this many times in a row, or the same passage repeats word for word over at least this many tokens and two whole further copies; `0` turns it off."},
     "thinking-max-codeblocks": {"type": ["string", "number"], "description": "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."},
+    "answer-loop-tokens": {"type": ["string", "number"], "description": "End the reply, with `finish_reason` `length`, when its answer or a call's arguments repeat one token this many times in a row, or the same passage word for word over at least this many tokens and two whole further copies; `0` turns it off (e.g. `1024`). See [sampling](sampling.md#loops-in-the-answer)."},
     "video-max-tokens": {"type": ["string", "number"], "description": "The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video)"},
     "answer-room": {"type": ["string", "integer"], "description": "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}
    }

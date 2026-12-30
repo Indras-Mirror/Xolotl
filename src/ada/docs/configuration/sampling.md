@@ -176,6 +176,13 @@ generated token.
   that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
   the thinking state.
 
+## Loops in the answer
+
+An answer that repeats itself runs to its token cap. `answer-loop-tokens` (default `0`, off; e.g. `1024`) applies the rule for
+repeated text above to the answer and to the arguments of its calls, and ends the reply there. `finish_reason` is `length`, as at the
+cap, so a client can tell the reply is not whole. It is off by default because an answer may have to repeat itself: a long run of
+zeros in a data file, or a line the request asked for many times. The raw completion endpoints are not watched.
+
 ## The model file's defaults
 
 The model's GGUF metadata keys `general.sampling.temp`, `top_p`, `top_k`, `min_p`, `penalty_repeat` and `penalty_last_n` are the defaults of
