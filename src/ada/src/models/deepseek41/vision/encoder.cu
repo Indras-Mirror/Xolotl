@@ -259,10 +259,12 @@ struct VisionEncoder::Impl {
         cap = ng_cap = tok_cap = 0;
     }
 
+    bool holds(int n, int ng, int ntok) const { return n <= cap && ng <= ng_cap && ntok <= tok_cap; }
+
     // Grows the work buffers to hold n patches, ng merged cells and ntok block rows; on failure none are held, so a retry
     // after the caller made room allocates them all again.
     bool ensure(int n, int ng, int ntok) {
-        if (n <= cap && ng <= ng_cap && ntok <= tok_cap) return true;
+        if (holds(n, ng, ntok)) return true;
         const int want = std::max(n, cap), want_ng = std::max(ng, ng_cap), want_tok = std::max(ntok, tok_cap);
         drop_work();
         const size_t N = want;
@@ -280,19 +282,19 @@ struct VisionEncoder::Impl {
         tok_cap = want_tok;
         return true;
     }
-
-    // The bytes ensure(n, ng, ntok) holds.
-    size_t work_bytes(int n, int ng, int ntok) const {
-        const size_t N = n;
-        return N * kVisionPatchValues * sizeof(float) + N * (6 * E + QKV + F + N) * sizeof(float) + N * F * sizeof(__nv_bfloat16) +
-               (size_t) ng * proj * sizeof(float) + (size_t) ng * (MERGED + proj) * sizeof(__nv_bfloat16) +
-               (size_t) ntok * proj * sizeof(float);
-    }
 };
 
 VisionEncoder::VisionEncoder() : impl_(new Impl) {}
 VisionEncoder::~VisionEncoder() = default;
 int VisionEncoder::width() const { return impl_->proj; }
+bool VisionEncoder::holds(const VisionPlan& pl) const { return impl_->holds(pl.n_patches(), pl.lw * pl.lh, pl.n_tokens()); }
+
+// The bytes Impl::ensure allocates.
+size_t VisionEncoder::work_bytes(const VisionPlan& pl, int width) {
+    const size_t N = pl.n_patches(), ng = (size_t) pl.lw * pl.lh;
+    return N * kVisionPatchValues * sizeof(float) + N * (6 * E + QKV + F + N) * sizeof(float) + N * F * sizeof(__nv_bfloat16) +
+           ng * width * sizeof(float) + ng * (MERGED + width) * sizeof(__nv_bfloat16) + (size_t) pl.n_tokens() * width * sizeof(float);
+}
 
 struct VisionBlas::Impl {
     cublasHandle_t blas = nullptr;
@@ -350,7 +352,7 @@ bool VisionEncoder::reserve(const VisionPlan& pl, std::string& err) {
     Impl& s = *impl_;
     const int n = pl.n_patches(), ng = pl.lw * pl.lh, ntok = pl.n_tokens();
     if (s.ensure(n, ng, ntok)) return true;
-    err = "no device memory for the image encoder's work buffers (" + std::to_string(s.work_bytes(n, ng, ntok) >> 20) + " MiB)";
+    err = "no device memory for the image encoder's work buffers (" + std::to_string(work_bytes(pl, s.proj) >> 20) + " MiB)";
     return false;
 }
 
