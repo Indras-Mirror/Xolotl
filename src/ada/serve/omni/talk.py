@@ -24,7 +24,7 @@ from pathlib import Path
 from serve.engine.errors import EngineDied
 from serve.tool_calls import _decode_param, _resolve_mixed_parameter
 
-SETTINGS = {"seed": (0, 2**53), "temperature": (0.0, 2.0), "above": (0.0, 1.0)}   # what a client may set, and its bounds
+SETTINGS = {"seed": (0, 2**53), "temperature": (0.0, 2.0), "above": (0.0, 1.0), "detail": (1, 9), "motion": (0, 1)}   # what a client may set, and its bounds
 MOST_TEXT = 100_000                                # characters of a prompt, a task or a tool's answer
 USUAL_PROMPT = "Streaming Omni Conversation."
 PART, BEHIND_VOICE = "\x1e", "\f"                  # between parts that are tokenized apart; before what stands behind the voice's recording (live.hpp)

@@ -154,6 +154,7 @@ struct Options {
     bool vision = false;                ///< requests may carry images
     int helper = -1;                    ///< the CUDA device of a card that holds some of the EXL3 experts (Layer::helper_at), -1: none
     bool keep_hidden = false;           ///< decode windows hand out the rows under the head (model::DecodeRequest::hidden)
+    std::vector<int32_t> sheet_marks;   ///< model::LoadRequest::sheet_marks
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
     bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)

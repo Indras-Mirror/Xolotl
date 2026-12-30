@@ -35,12 +35,14 @@ python tools/convert/minicpmo_sound.py voice MiniCPM-o-5_5/assets/token2wav_caus
 
 ## Run it
 
-One engine does everything: text requests with tools on the usual API, and one live conversation beside them. It sees pictures, the camera and the screen in the live conversation only, a picture in a text request is refused for now.
+One engine does everything: text requests with tools on the usual API, and one live conversation beside them. It sees the camera and the screen in the live conversation. With `--vision dynamic` text requests take pictures too: one at a time is read whole and, when it is large, again in up to nine parts, so a 1920 x 1080 screenshot takes about 600 tokens and 0.9 s on an RTX 3060. Video files are not read in text requests.
+
+It thinks before it answers unless a request turns that off (`reasoning_effort` `none`, or `enable_thinking` false). The model's own template is the other way round. In our agentic coding test the 18 GB file scores 4.4 of 6 with thinking (3 runs) and 2.0 without (5 runs).
 
 ```sh
 # RTX 4090 + a second card: the text core on card 0, hearing, eyes and voice on card 1
 xolotl-ada serve MiniCPM-o-5.5-XQ-EXL3-18GB.xolotl --max-context 262144 --kv int8 --kv-resident 131072 --max-running 1 --gpu 0 \
-  --live MiniCPM-o-5.5-senses.safetensors --live-voice voice-en.safetensors --live-gpu 1 --live-context 32768
+  --live MiniCPM-o-5.5-senses.safetensors --live-voice voice-en.safetensors --live-gpu 1 --live-context 32768 --vision dynamic
 ```
 
 `--kv-resident` is how much of the text context stays on the main card, the rest goes to normal RAM. With the 16 GB file use 261888. Measured on an RTX 4090 (24 GB) with an RTX 3060, the live conversation loaded beside it:
@@ -70,7 +72,7 @@ Open <http://127.0.0.1:8080/live> (the port the server prints), press Start and 
 
 | You send | |
 | --- | --- |
-| `{"type": "open"}` | a new conversation. Optional: `voice`, `prompt`, `seed`, `temperature`, `above` (how sure it has to be before it speaks, 0.3) |
+| `{"type": "open"}` | a new conversation. Optional: `voice`, `prompt`, `seed`, `temperature`, `above` (how sure it has to be before it speaks, 0.3), `detail` (1 to 9, usual 1: a picture that has changed is also read in up to that many parts, at most every five seconds, so that small text can be read; up to 700 positions a look instead of 70), `motion` (0 or 1, usual 0: send several pictures a second, five are enough. The first is the second's picture, up to four of the others go on one sheet beside it, so that short movements are seen; about 80 positions more a second) |
 | `{"type": "open", "agent": true, "task": "..", "tools": [..]}` | one that calls tools while it talks. `tools` are OpenAI function definitions |
 | `{"type": "tool", "id": "call_1", "status": "started"}` | the call runs |
 | `{"type": "tool", "id": "call_1", "status": "result", "text": ".."}` | what it gave. The model hears of it with its next second |

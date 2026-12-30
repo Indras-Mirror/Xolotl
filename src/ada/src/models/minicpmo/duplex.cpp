@@ -177,16 +177,12 @@ void Duplex::Input::sound(const std::vector<float>& r) {
     for (size_t i = 0; i < r.size() / (size_t) width; ++i, ++next) word_at(-1, next, next, next);
     std::copy(r.begin(), r.end(), rows.begin() + (long) at);
 }
-// A picture stands at one moment; its rows lie on a sheet whose corner is that moment's position, the brackets just outside of two corners.
-void Duplex::Input::picture(const std::vector<float>& r, int across, int down) {
-    const int64_t at = next, before = std::max<int64_t>(at - 1, 0);
-    word_at(token::kImage, at, before, before);
-    const size_t first = rows.size();
-    for (int y = 0; y < down; ++y)
-        for (int x = 0; x < across; ++x) word_at(-1, at, at + y, at + x);
-    std::copy(r.begin(), r.end(), rows.begin() + (long) first);
-    word_at(token::kImageEnd, at, at + down, at + across);
-    next = at + std::max(across, down) + 1;
+void Duplex::Input::picture(const std::vector<float>& r, const model::ImageSheet& sheet) {
+    std::vector<int32_t> t, p;
+    next = sheet.lay(next, kSheetMarks, t, p);
+    tokens.insert(tokens.end(), t.begin(), t.end());
+    places.insert(places.end(), p.begin(), p.end());
+    rows.insert(rows.end(), r.begin(), r.end());
 }
 
 bool Duplex::read(const Input& in, std::string& err) {
@@ -245,7 +241,7 @@ bool Duplex::open(const std::vector<int32_t>& system, const std::vector<float>& 
     return true;
 }
 
-bool Duplex::second(const float* pcm, int64_t n, const Picture* seen, Second& out, std::string& err) {
+bool Duplex::second(const float* pcm, int64_t n, const Picture* seen, Second& out, std::string& err, const Picture* moves) {
     out = Second();
     if (!ear_) {
         err = "no conversation is open";
@@ -253,19 +249,20 @@ bool Duplex::second(const float* pcm, int64_t n, const Picture* seen, Second& ou
     }
     Clock c;
     heard_voice_ = heard_voice_ || !how_.wait || voice_in(pcm, n);
-    std::vector<float> heard, sheet;
-    int across = 0, down = 0;
+    std::vector<float> heard, sheet, moving;
+    model::ImageSheet sheet_form, moving_form;
     {
         const core::OnDevice on(side_card_);
         if (!hearing_.listen(*ear_, pcm, n, heard, err)) return false;
         out.ms_hear = c.lap();
         if (heard.empty()) return true;   // not a full second yet
-        if (seen != nullptr && sight_ != nullptr && !sight_->look(seen->rgb, seen->size, sheet, across, down, err)) return false;
+        if (seen != nullptr && sight_ != nullptr && !read_picture(*sight_, seen->rgb, seen->size, width_, sheet, sheet_form, err, seen->most)) return false;
+        if (moves != nullptr && !sheet.empty() && !read_picture(*sight_, moves->rgb, moves->size, width_, moving, moving_form, err, moves->most)) return false;
         out.ms_see = c.lap();
     }
     out.heard = true;
     const int acts = how_.agent ? std::max(how_.act_listening, how_.act_speaking) + 4 : 0;
-    if (!room((int64_t) ((heard.size() + sheet.size()) / (size_t) width_ + events_.size()) + how_.tokens + 12 + acts, err)) return false;
+    if (!room((int64_t) ((heard.size() + sheet.size() + moving.size()) / (size_t) width_ + events_.size()) + how_.tokens + 12 + acts, err)) return false;
     {
         const core::OnDevice on(core_card_);
         Input in;
@@ -276,7 +273,8 @@ bool Duplex::second(const float* pcm, int64_t n, const Picture* seen, Second& ou
         in.word(token::kUnit);
         if (!sheet.empty()) {
             in.word(token::kVideoSlot);
-            in.picture(sheet, across, down);
+            in.picture(sheet, sheet_form);
+            if (!moving.empty()) in.picture(moving, moving_form);
             in.word(token::kVideoSlotEnd);
         }
         in.word(token::kAudioSlot);

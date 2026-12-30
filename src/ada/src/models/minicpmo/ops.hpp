@@ -43,6 +43,8 @@ void to_half(const float* x, uint16_t* y, int64_t count, void* stream);
 /// Attention of n rows of queries over the keys and values 0 .. past + n - 1 of an FP16 cache [cells][heads * width] that already holds
 /// the rows' own: every row sees all of them, or with `causal` those up to its own. y [n][heads * width].
 void attend(const float* q, const uint16_t* k, const uint16_t* v, float* y, int n, int past, int heads, int width, bool causal, void* stream);
+/// The same for many rows that all look at each other, on the tensor cores. `width` divisible by four; `scores`: room for n x n.
+void attend_all(const float* q, const uint16_t* k, const uint16_t* v, float* scores, float* y, int n, int heads, int width, void* stream);
 /// y[r] = the mean of rows r * step .. r * step + step - 1.
 void pool(const float* x, float* y, int rows_out, int d, int step, void* stream);
 

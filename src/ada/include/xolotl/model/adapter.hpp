@@ -128,6 +128,7 @@ struct LoadRequest {
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool keep_hidden = false;         ///< decode windows hand out the rows under the head (DecodeRequest::hidden), for a model that takes them
+    std::vector<int32_t> sheet_marks; ///< the tokens between the parts of a picture that is read in parts (ImageSheet::Mark), for a model that takes such
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
 
@@ -152,7 +153,7 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
 };
 
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
+/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence; nx below 0: an ImageSheet, image_sheet.hpp).
 struct ImageGrid {
     int nx = 0, ny = 0;
     int32_t pad_id = -1;   ///< the prompt token that stands for the rows (a video group's own), -1 for the picture's

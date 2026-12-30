@@ -126,7 +126,7 @@ struct Sight::Impl {
         ops::to_half(k, kh, (int64_t) rows * W, s);
         ops::to_half(v, vh, (int64_t) rows * W, s);
         if (fours) ops::attend_cells(q, {kh, vh, kh, vh, 4 * W, 4 * W, four, 4}, {}, y, rows / 4, 4, kHeads, W / kHeads, s);
-        else ops::attend(q, kh, vh, y, rows, 0, kHeads, W / kHeads, false, s);
+        else ops::attend_all(q, kh, vh, h, y, rows, kHeads, W / kHeads, s);   // (h holds more than kMaxPatches squared)
         ops::linear(y, O.w, O.b, n, rows, W, W, s);
     }
     void layer(const Layer& L, int rows) {
@@ -241,18 +241,25 @@ bool Sight::load(const Parts& parts, int core_width, std::string& err) {
     return cudaMemcpy(m.four, four, sizeof four, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
-bool Sight::look(const uint8_t* rgb, Size size, std::vector<float>& rows, int& across, int& down, std::string& err) try {
+bool Sight::look(const uint8_t* rgb, Size size, std::vector<float>& rows, int& across, int& down, std::string& err) {
     if (size.w < 1 || size.h < 1) {
         err = "sight: an empty picture";
         return false;
     }
     const Size to = fit(size.w, size.h);
-    const int pw = to.w / kPatch, ph = to.h / kPatch, n = pw * ph;
-    if (n > kMaxPatches) {
+    if ((int64_t) (to.w / kPatch) * (to.h / kPatch) > kMaxPatches) {
         err = "sight: a picture of " + std::to_string(size.w) + " x " + std::to_string(size.h) + " is too long and thin";
         return false;
     }
-    const std::vector<uint8_t> px = resize(rgb, size, to);
+    return look_at(resize(rgb, size, to), to, rows, across, down, err);
+}
+
+bool Sight::look_at(const std::vector<uint8_t>& px, Size to, std::vector<float>& rows, int& across, int& down, std::string& err) try {
+    const int pw = to.w / kPatch, ph = to.h / kPatch, n = pw * ph;
+    if (n < 1 || n > kMaxPatches || to.w % 56 != 0 || to.h % 56 != 0 || px.size() != (size_t) to.w * (size_t) to.h * 3) {
+        err = "sight: no picture of " + std::to_string(to.w) + " x " + std::to_string(to.h);
+        return false;
+    }
     // the place of patch i of p in a 70 x 70 table: how many of 1/70 .. 69/70 are at or below i / p, in FP32 as the release counts
     const auto place = [](int i, int p) {
         const float at = (float) i / (float) p;

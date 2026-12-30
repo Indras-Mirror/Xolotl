@@ -45,7 +45,7 @@ __device__ __forceinline__ void mma16(float (&d)[4], const unsigned (&a)[4], con
 /// (A line of shared memory is 72 values: a warp's 32 lanes read 32 banks.)
 template <int R> constexpr int kTileWidth = R >= 64 ? 64 : 128;
 template <int R, bool kWhole, typename X, typename Y, typename B>
-__global__ void tile_kernel(X x, Y w, const B* __restrict__ b, float* __restrict__ y, int n, int k, int m) {
+__global__ void tile_kernel(X x, Y w, const B* __restrict__ b, float* __restrict__ y, int n, int k, int m, int line) {
     constexpr int O = kTileWidth<R>, kThreads = R * O / 16, kC = 64, kLine = 72, NX = R * (kC / 4) / kThreads, NW = O * (kC / 4) / kThreads;
     __shared__ __align__(8) unsigned short sx[2][R][kLine], sw[kWhole ? 1 : 2][O][kLine];
     const int tid = threadIdx.x, warp = tid >> 5, g = (tid & 31) >> 2, c2 = (tid & 3) * 2, r0 = blockIdx.x * R, o0 = blockIdx.y * O;
@@ -112,15 +112,16 @@ __global__ void tile_kernel(X x, Y w, const B* __restrict__ b, float* __restrict
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
             const int r = r0 + i0 + (e >> 1) * 8, o = o0 + c0 + z * 8 + (e & 1);
-            if (r < n && o < m) y[(size_t) r * m + o] = acc[z][e] + (b ? value(b + o) : 0.0f);
+            if (r < n && o < m) y[(size_t) r * line + o] = acc[z][e] + (b ? value(b + o) : 0.0f);
         }
 }
 template <bool kWhole, typename X, typename Y, typename B>
-void tile_product(X x, Y w, const B* b, float* y, int n, int k, int m, void* stream) {
+void tile_product(X x, Y w, const B* b, float* y, int n, int k, int m, void* stream, int line = 0) {   // `line`: values from a row of y to the next, 0: m
+    if (line == 0) line = m;
     const auto grid = [&](int R, int O) { return dim3((unsigned) ((n + R - 1) / R), (unsigned) ((m + O - 1) / O)); };
-    if (n > 32) tile_kernel<64, kWhole><<<grid(64, kTileWidth<64>), 256, 0, (cudaStream_t) stream>>>(x, w, b, y, n, k, m);
-    else if (n > 16) tile_kernel<32, kWhole><<<grid(32, kTileWidth<32>), 256, 0, (cudaStream_t) stream>>>(x, w, b, y, n, k, m);
-    else tile_kernel<16, kWhole><<<grid(16, kTileWidth<16>), 128, 0, (cudaStream_t) stream>>>(x, w, b, y, n, k, m);
+    if (n > 32) tile_kernel<64, kWhole><<<grid(64, kTileWidth<64>), 256, 0, (cudaStream_t) stream>>>(x, w, b, y, n, k, m, line);
+    else if (n > 16) tile_kernel<32, kWhole><<<grid(32, kTileWidth<32>), 256, 0, (cudaStream_t) stream>>>(x, w, b, y, n, k, m, line);
+    else tile_kernel<16, kWhole><<<grid(16, kTileWidth<16>), 128, 0, (cudaStream_t) stream>>>(x, w, b, y, n, k, m, line);
 }
 
 /// Attention for eight rows and one head a block, which read the keys and values once for all eight. `C` gives them: key(batch, j), value(batch, j) point

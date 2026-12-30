@@ -2,10 +2,12 @@
 #include "models/minicpmo/live.hpp"
 
 #include "models/minicpmo/duplex.hpp"
+#include "models/minicpmo/picture.hpp"
 #include "xolotl/core/model_file.hpp"
 #include "xolotl/core/on_device.hpp"
 #include "xolotl/program/qwen_forms.hpp"
 #include "xolotl/program/tokenizer.hpp"
+#include "xolotl/vision/preprocess.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -127,6 +129,20 @@ public:
     int sample_rate() const override { return Vocoder::kRate; }
     bool sees() const override { return ask_.see; }
 
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid,
+                               const std::function<void()>& between) override {
+        vision::Image img;
+        model::ImageSheet sheet;
+        std::string err;
+        if (!vision::decode_image(data, bytes, img, err)) return {model::Status::Error, err};
+        const core::OnDevice on(ask_.device);
+        if (!read_picture(sight_, img.rgb.data(), {img.w, img.h}, kCoreWidth, rows, sheet, err, 9, between)) return {model::Status::Error, err};
+        n_rows = sheet.rows();
+        grid = sheet.grid();
+        return {};
+    }
+    std::vector<int32_t> sheet_marks() const override { return kSheetMarks; }
+
 private:
     static constexpr int kCoreWidth = 2048;
     static constexpr size_t kSecondBytes = (size_t) kRate * 4;
@@ -232,6 +248,9 @@ private:
         live_ = false;
         heard_.clear();
         picture_.clear();
+        detailed_.clear();
+        later_.clear();
+        arrived_ = 0;
         seen_ = {};
         say("{\"event\":\"" + std::string(event) + "\",\"text\":" + json_text(why) + "}");
     }
@@ -251,16 +270,68 @@ private:
     void look(std::vector<uint8_t>&& bytes) {
         int32_t size[2] = {0, 0};
         if (bytes.size() >= 8) std::memcpy(size, bytes.data(), 8);
-        seen_ = {};
+        if (num("motion") == 0 || size[0] <= 0) {   // (0 x 0: there is nothing to see any more)
+            seen_ = {};
+            picture_.clear();
+            later_.clear();
+            arrived_ = 0;
+        }
         if (size[0] <= 0 || size[1] <= 0 || size[0] > 8192 || size[1] > 8192 || bytes.size() != 8 + (size_t) size[0] * (size_t) size[1] * 3) return;
-        picture_ = std::move(bytes);
-        seen_ = {picture_.data() + 8, {size[0], size[1]}};
+        const Sight::Size is{size[0], size[1]};
+        // the first picture of a second is the one it is about, those behind it show what moves; without `motion` the last one counts
+        if (num("motion") != 0 && arrived_ > 0 && !picture_.empty() && is.w == size_.w && is.h == size_.h) {
+            later_.push_back(std::move(bytes));
+        } else {
+            picture_ = std::move(bytes);
+            size_ = is;
+            later_.clear();
+        }
+        ++arrived_;
+        seen_ = {picture_.data() + 8, size_};
+    }
+
+    // Whether the picture is another one than the last that was looked at in detail: some of 64 x 36 places have changed. (Every detailed look costs
+    // the conversation up to 700 positions, a plain one about 70.)
+    bool fresh() {
+        constexpr int kX = 64, kY = 36, kApart = 5;   // seconds between two of them at least
+        if (num("detail") <= 1 || (!detailed_.empty() && second_ < detailed_at_ + kApart)) return false;
+        std::vector<int> now;
+        for (int y = 0; y < kY; ++y)
+            for (int x = 0; x < kX; ++x) {   // the mean of a place's pixels
+                const int x0 = seen_.size.w * x / kX, x1 = std::max(seen_.size.w * (x + 1) / kX, x0 + 1), y0 = seen_.size.h * y / kY, y1 = std::max(seen_.size.h * (y + 1) / kY, y0 + 1);
+                int64_t sum = 0;
+                for (int v = y0; v < y1; ++v)
+                    for (int i = x0 * 3; i < x1 * 3; ++i) sum += seen_.rgb[(size_t) v * seen_.size.w * 3 + i];
+                now.push_back((int) (sum / ((int64_t) (x1 - x0) * (y1 - y0) * 3)));
+            }
+        int moved = 0;
+        for (size_t i = 0; i < now.size() && detailed_.size() == now.size(); ++i) moved += std::abs(now[i] - detailed_[i]) > 6;
+        if (detailed_.size() == now.size() && moved < 6) return false;
+        detailed_ = std::move(now);
+        detailed_at_ = second_;
+        return true;
     }
 
     void second(size_t behind) {
         Duplex::Second s;
         std::string err;
-        if (!talk_->second(heard_.data(), kRate, seen_.rgb ? &seen_ : nullptr, s, err)) return end("error", err);
+        if (seen_.rgb) seen_.most = fresh() ? (int) num("detail") : 1;
+        std::vector<uint8_t> moving;
+        Duplex::Picture moves{nullptr, size_};
+        if (seen_.rgb && !later_.empty()) {   // four of them at most, evenly over the second
+            std::vector<const uint8_t*> frames;
+            const size_t n = later_.size(), take = std::min<size_t>(n, 4);
+            for (size_t i = 0; i < take; ++i) frames.push_back(later_[(i + 1) * n / take - 1].data() + 8);
+            moving = sheet_of(frames, moves.size);
+            moves.rgb = moving.data();
+        }
+        if (!talk_->second(heard_.data(), kRate, seen_.rgb ? &seen_ : nullptr, s, err, moves.rgb ? &moves : nullptr)) return end("error", err);
+        if (!later_.empty()) {   // what is seen from now on, until the next one comes
+            picture_ = std::move(later_.back());
+            seen_ = {picture_.data() + 8, size_};
+            later_.clear();
+        }
+        arrived_ = 0;
         heard_.erase(heard_.begin(), heard_.begin() + kRate);
         for (const int32_t t : s.said)
             if (t < token::kOrdinary && (size_t) t < words_.vocab_size()) text_ += words_.token_bytes(t);
@@ -280,7 +351,7 @@ private:
     }
 
     const std::map<std::string, std::string> usual_{{"voice", ""}, {"seed", "0"}, {"temperature", "0.7"}, {"above", "0.3"}, {"listen", "1"}, {"wait", "1"},
-                                                    {"agent", "0"}, {"think", "0"}};
+                                                    {"agent", "0"}, {"think", "0"}, {"detail", "1"}, {"motion", "0"}};
     model::LiveRequest ask_;
     Hearing hearing_;
     Voice voice_;
@@ -295,7 +366,12 @@ private:
     std::atomic<bool> live_{false};                       // (others only look at it)
     std::vector<float> heard_;                            // of the second that is coming in
     std::vector<uint8_t> picture_;
+    Sight::Size size_;
+    std::vector<std::vector<uint8_t>> later_;             // the pictures behind it in the same second (motion=1)
+    int arrived_ = 0;                                     // pictures in this second
     Duplex::Picture seen_;
+    std::vector<int> detailed_;                           // the last picture looked at in detail, small, and its second
+    long detailed_at_ = 0;
     std::string text_, act_;                              // bytes of a character that is not whole yet; the call or thought that is being written
     long second_ = 0, calls_ = 0;
     // any thread

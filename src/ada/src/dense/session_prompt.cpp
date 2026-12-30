@@ -1,5 +1,6 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
 #include "session_internal.hpp"
+#include "xolotl/model/image_sheet.hpp"
 
 namespace xolotl::dense {
 
@@ -82,6 +83,13 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
                                    const model::PrefillCallbacks&) {
     if (n_rows == 0) return {};
     if (n_rows < 0 || pos < 0 || pos + n_rows > context()) return fail(m_.o.arch + ": the image passes the context");
+    if (model::ImageSheet::is(image_grid)) {   // an overview and parts, with marks between them
+        const model::ImageSheet sheet = model::ImageSheet::of(image_grid);
+        if (sheet.rows() != n_rows || m_.o.sheet_marks.size() != model::ImageSheet::kMarks) return fail(m_.o.arch + ": not a picture of this model's");
+        std::vector<int32_t> tokens, places;
+        const int64_t next = sheet.lay(pos + st_.rope_delta, m_.o.sheet_marks, tokens, places);
+        return prefill_placed(tokens.data(), rows, n_rows, pos, places.data(), next);
+    }
     if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
     if (Result s = settle(pos); !s.ok()) return s;
     // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)

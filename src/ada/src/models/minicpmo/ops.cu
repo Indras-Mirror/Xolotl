@@ -222,6 +222,38 @@ __global__ void attend_kernel(const float* __restrict__ q, const __half* __restr
     }
 }
 
+template <typename E>
+struct Head {   // one head's part of rows of `stride` values
+    const E* p;
+    int stride, width;
+    __device__ __forceinline__ float4 four(int r, int c) const {
+        const E* a = p + (size_t) r * stride + c;
+        return make_float4(value(a), value(a + 1), value(a + 2), value(a + 3));
+    }
+};
+struct HeadColumns {   // the same turned over: a row for each of the head's columns, `keys` long
+    const Half* p;
+    int stride, keys;
+    __device__ __forceinline__ float4 four(int o, int c) const {
+        const Half* a = p + (size_t) c * stride + o;
+        const auto at = [&](int i) { return c + i < keys ? value(a + (size_t) i * stride) : 0.0f; };
+        return make_float4(at(0), at(1), at(2), at(3));
+    }
+};
+/// Rows of n values, each to its softmax of `scale` times them.
+__global__ void softmax_kernel(float* __restrict__ x, int n, float scale) {
+    float* const a = x + (size_t) (blockIdx.x * 4 + (threadIdx.x >> 5)) * n;
+    const int lane = threadIdx.x & 31;
+    if (blockIdx.x * 4 + (threadIdx.x >> 5) >= (unsigned) n) return;
+    float top = -INFINITY, sum = 0.0f;
+    for (int j = lane; j < n; j += 32) top = fmaxf(top, a[j]);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+    for (int j = lane; j < n; j += 32) sum += expf((a[j] - top) * scale);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    for (int j = lane; j < n; j += 32) a[j] = expf((a[j] - top) * scale) / sum;
+}
 }  // namespace
 
 void linear(const float* x, const uint16_t* w, const uint16_t* b, float* y, int n, int k, int m, void* stream) {
@@ -288,6 +320,16 @@ void attend(const float* q, const uint16_t* k, const uint16_t* v, float* y, int 
     else
         attend_kernel<<<dim3(n, heads), 256, (size_t) (past + n) * sizeof(float), (cudaStream_t) stream>>>(q, (const __half*) k, (const __half*) v, y, past, n, heads, width, causal);
     check("attend");
+}
+void attend_all(const float* q, const uint16_t* k, const uint16_t* v, float* scores, float* y, int n, int heads, int width, void* stream) {
+    const int stride = heads * width;
+    for (int h = 0; h < heads; ++h) {
+        const size_t at = (size_t) h * width;
+        tile_product<false>(Head<float>{q + at, stride, width}, Head<Half>{(const Half*) k + at, stride, width}, (const float*) nullptr, scores, n, width, n, stream);
+        softmax_kernel<<<(unsigned) ((n + 3) / 4), 128, 0, (cudaStream_t) stream>>>(scores, n, 1.0f / sqrtf((float) width));
+        tile_product<false>(Plain<float>(scores, n), HeadColumns{(const Half*) v + at, stride, n}, (const float*) nullptr, y + at, n, n, width, stream, stride);
+    }
+    check("attend_all");
 }
 void pool(const float* x, float* y, int rows_out, int d, int step, void* stream) {
     const int64_t count = (int64_t) rows_out * d;

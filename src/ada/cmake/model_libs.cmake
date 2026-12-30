@@ -478,9 +478,9 @@ target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src P
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core kernels_cpu minicpmo ${_gpu_runtime_target})
 # MiniCPM-o: what stands around a qwen35moe core (hearing, voice, the full-duplex clock)
 add_library(minicpmo STATIC src/models/minicpmo/parts.cpp src/models/minicpmo/mel.cpp src/models/minicpmo/hearing.cpp src/models/minicpmo/voice.cpp
-  src/models/minicpmo/vocoder.cpp src/models/minicpmo/duplex.cpp src/models/minicpmo/live.cpp src/models/minicpmo/sight.cpp src/models/minicpmo/ops.cu src/models/minicpmo/vocoder_ops.cu)
+  src/models/minicpmo/vocoder.cpp src/models/minicpmo/duplex.cpp src/models/minicpmo/live.cpp src/models/minicpmo/sight.cpp src/models/minicpmo/picture.cpp src/models/minicpmo/ops.cu src/models/minicpmo/vocoder_ops.cu)
 target_include_directories(minicpmo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(minicpmo PUBLIC model tokenizer core warnings ${_gpu_runtime_target})
+target_link_libraries(minicpmo PUBLIC model tokenizer core vision_core warnings ${_gpu_runtime_target})
 # the small models may live on a second card, an older one too, in every build: two small files.  Set here and not taken from
 # XOLOTL_PEER_ARCH_FLAGS, which core_libs.cmake fills after this file
 set(_side_cc "")
@@ -493,7 +493,7 @@ endif()
 if(_side_cc)
   set_property(SOURCE src/models/minicpmo/ops.cu src/models/minicpmo/vocoder_ops.cu APPEND PROPERTY COMPILE_OPTIONS ${_side_cc})
 endif()
-foreach(_check hearing voice vocoder sight)   # each against the release's own code (by hand: they need its weights)
+foreach(_check hearing voice vocoder sight picture)   # each against the release's own code (by hand: they need its weights)
   add_executable(minicpmo_${_check}_check EXCLUDE_FROM_ALL src/models/minicpmo/${_check}_check.cpp)
   target_link_libraries(minicpmo_${_check}_check PRIVATE minicpmo ${_gpu_runtime_target})
 endforeach()

@@ -91,6 +91,7 @@ Flow SessionRequest::prepare_image() {
             }
             b.n_rows = hdr[1];
             if (hdr[2] > 0 && hdr[3] > 0 && (int64_t) hdr[2] * hdr[3] == hdr[1]) b.grid = {hdr[2], hdr[3]};
+            if (hdr[2] < 0 && hdr[3] > 0) b.grid = {hdr[2], hdr[3]};   // a sheet of parts: the model checks it
             auto rows = std::make_shared<std::vector<float>>((size_t) hdr[1] * (size_t) hdr[4]);
             if (std::fread(rows->data(), sizeof(float), rows->size(), ef) != rows->size()) { bad = "short embeddings file"; break; }
             const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};

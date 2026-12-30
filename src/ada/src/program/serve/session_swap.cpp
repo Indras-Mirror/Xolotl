@@ -309,7 +309,9 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             xolotl::model::ImageGrid grid;
             const auto te = Clock::now();
             const xolotl::model::Result er = bytes.empty() ? xolotl::model::Result{xolotl::model::Status::Error, "cannot read the image " + words[i]}
-                                                           : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
+                                                           : live_ != nullptr && live_->sees()
+                                                               ? live_->encode_image(bytes.data(), bytes.size(), rows, rows_n, grid, [this] { live_between(); })
+                                                               : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
             if (xolotl::core::diagnostics().decode_timing)
                 xolotl::log::info("xolotl serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",

@@ -235,6 +235,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                                    req.diag_mtp_drafter);
     o.keep_hidden = req.keep_hidden;
     o.last_context = req.last_context;
+    o.sheet_marks = req.sheet_marks;
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already

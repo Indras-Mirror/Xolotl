@@ -31,6 +31,8 @@ public:
 
     /// An 8-bit RGB picture of any size: `rows` [down * across][core_width], from left to right, from top to bottom.
     bool look(const uint8_t* rgb, Size size, std::vector<float>& rows, int& across, int& down, std::string& err);
+    /// The same for one that has its size already: both sides whole multiples of 56.
+    bool look_at(const std::vector<uint8_t>& px, Size to, std::vector<float>& rows, int& across, int& down, std::string& err);
 
 private:
     struct Impl;

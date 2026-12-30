@@ -4,6 +4,7 @@
 #pragma once
 
 #include "models/minicpmo/hearing.hpp"
+#include "models/minicpmo/picture.hpp"
 #include "models/minicpmo/sight.hpp"
 #include "models/minicpmo/vocoder.hpp"
 #include "models/minicpmo/voice.hpp"
@@ -19,7 +20,7 @@ namespace xolotl::models::minicpmo {
 
 /// The protocol's tokens.
 namespace token {
-constexpr int32_t kImStart = 248045, kImEnd = 248046, kAudioStart = 248070, kAudioEnd = 248071, kImage = 248078, kImageEnd = 248079, kUnit = 248094, kUnitEnd = 248095, kSpkBos = 248097,
+constexpr int32_t kImStart = 248045, kImEnd = 248046, kAudioStart = 248070, kAudioEnd = 248071, kImage = 248078, kImageEnd = 248079, kSlice = 248088, kSliceEnd = 248089, kNewline = 198, kUnit = 248094, kUnitEnd = 248095, kSpkBos = 248097,
                   kTtsBos = 248100, kTtsEos = 248101, kListen = 248102, kSpeak = 248103, kInterrupt = 248104, kChunkEos = 248114, kChunkTtsEos = 248116,
                   kTtsPad = 248117, kTurnEos = 248143, kVideoSlot = 248144, kVideoSlotEnd = 248145, kAudioSlot = 248146, kAudioSlotEnd = 248147,
                   kSpokenSlot = 248159, kSpokenSlotEnd = 248160;
@@ -29,6 +30,7 @@ constexpr int32_t kOrdinary = 248044,   // every word is below
                   kEventSlotEnd = 248149, kToolEvent = 248150, kToolEventEnd = 248151, kCallId = 248152, kCallIdEnd = 248153, kToolStarted = 248154,
                   kNote = 248157, kNoteEnd = 248158, kActSlot = 248161, kActSlotEnd = 248162, kNoAction = 248163, kActEos = 248164, kActBudget = 248165;
 }  // namespace token
+inline const std::vector<int32_t> kSheetMarks = {token::kImage, token::kImageEnd, token::kSlice, token::kSliceEnd, token::kNewline};   // model::ImageSheet::Mark
 
 /// The words of a reply: the release's sampling on the core's logits.
 class Words {
@@ -85,6 +87,7 @@ public:
     struct Picture {
         const uint8_t* rgb = nullptr;   // 8-bit RGB rows
         Sight::Size size;
+        int most = 1;                   // parts it is looked at in detail (picture.hpp), 1: only whole
     };
 
     /// `core`: a session loaded with keep_hidden, on card `core_card`; the small models on `side_card`. `voice` and `vocoder` may be null for text
@@ -95,8 +98,9 @@ public:
     /// with (may be empty), `speaker` the same voice for the vocoder, `after` what the prompt says behind the recording (an agent's task and tools).
     bool open(const std::vector<int32_t>& system, const std::vector<float>& sample, const Vocoder::Speaker* speaker, const Settings& how, std::string& err,
               const std::vector<int32_t>& after = {});
-    /// The next second of the listener's sound (16 kHz) and what is seen in it (one frame, or none).
-    bool second(const float* pcm, int64_t n, const Picture* seen, Second& out, std::string& err);
+    /// The next second of the listener's sound (16 kHz) and what is seen in it: one frame, or none, and `moves`, a sheet of the frames behind it in
+    /// the same second (sheet_of).
+    bool second(const float* pcm, int64_t n, const Picture* seen, Second& out, std::string& err, const Picture* moves = nullptr);
     /// An agent learns with its next second: that the call `id` runs, what it gave, or something of its own accord. Tokens of plain text.
     void tool_started(const std::vector<int32_t>& id);
     void tool_result(const std::vector<int32_t>& id, const std::vector<int32_t>& text);
@@ -121,7 +125,7 @@ private:
         void word(int32_t t);
         void word_at(int32_t t, int64_t time, int64_t down, int64_t across);
         void sound(const std::vector<float>& r);
-        void picture(const std::vector<float>& r, int across, int down);
+        void picture(const std::vector<float>& r, const model::ImageSheet& sheet);
     };
     bool read(const Input& in, std::string& err);
     bool words(Second& out, std::string& err);

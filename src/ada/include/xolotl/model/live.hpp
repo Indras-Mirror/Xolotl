@@ -31,6 +31,14 @@ public:
     /// The rate of the sound it says, and whether it takes pictures.
     virtual int sample_rate() const = 0;
     virtual bool sees() const = 0;
+    /// A text request's picture through the same eyes, as ModelSession::encode_image (its grid may be an ImageSheet's), and the tokens of the sheet's
+    /// marks (LoadRequest::sheet_marks). On the thread that runs the model; `between` is called while it works, so that the conversation gets its seconds.
+    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid,
+                                const std::function<void()>& between) {
+        (void) data, (void) bytes, (void) rows, (void) n_rows, (void) grid, (void) between;
+        return {Status::NotImplemented, "this model takes no images"};
+    }
+    virtual std::vector<int32_t> sheet_marks() const { return {}; }
 };
 
 /// What the start asks of it.

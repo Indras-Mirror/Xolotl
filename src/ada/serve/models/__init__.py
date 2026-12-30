@@ -133,5 +133,6 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
         from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template
         if protocol == QWEN4_PROTOCOL or (template is not None and is_qwen4_template(template)):
             return Qwen4()
-        return Qwen()
+        from serve.models.minicpmo import MiniCPMO, is_minicpmo_template
+        return MiniCPMO() if template is not None and is_minicpmo_template(template) else Qwen()
     raise ValueError(f"no dialect for architecture {arch!r}")

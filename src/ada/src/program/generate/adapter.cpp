@@ -419,7 +419,7 @@ bool load_request(const xolotl::program::CommonOptions& o, const xolotl::core::M
     lreq.gpus = o.gpus;
     lreq.max_context = o.max_context;
     lreq.sessions = std::max(o.batch, 1);
-    lreq.vision = o.vision;
+    lreq.vision = o.vision && o.live_senses.empty();   // (with --live the pictures go through the live conversation's eyes)
     lreq.expert_profile = o.expert_profile;
     const std::string key = profile_key(model_file.meta());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
@@ -537,6 +537,7 @@ int run_session_model(xolotl::program::CommonOptions& o, const xolotl::model::Mo
             live = adapter->make_live({o.live_senses, o.live_voice, card, true}, err);
             if (!live) return fatal_start_error("--live: " + err);
             lreq.keep_hidden = true;
+            lreq.sheet_marks = live->sheet_marks();
             ++lreq.sessions;
             lreq.last_context = std::min(o.live_context, o.max_context);
         }
