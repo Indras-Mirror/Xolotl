@@ -10,6 +10,9 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 - Xolotl-Ada, `--no-grammar`: `parallel_tool_calls: false` is kept, the reply stops after the first complete call ([#275](https://github.com/Indras-Mirror/Xolotl/pull/275), trojy13).
 - Xolotl-Ada docs: how to keep `--route-prior` off, 0 is not a valid value ([#276](https://github.com/Indras-Mirror/Xolotl/pull/276), trojy13), and four file and memory tests that run on Windows without a model ([#277](https://github.com/Indras-Mirror/Xolotl/pull/277), trojy13).
 
+- Xolotl-Ada on Windows, DeepSeek: a large picture is read in 1.5 s, before it could take more than a minute. Windows moves the image encoder into normal RAM when the card is full, so the engine makes room for it first ([#278](https://github.com/Indras-Mirror/Xolotl/pull/278), trojy13). Linux is unchanged.
+- Windows: the line that `xolotl setup` prints to add the launchers to PATH no longer uses `setx`, which cuts a long PATH at 1,024 characters ([#279](https://github.com/Indras-Mirror/Xolotl/pull/279), trojy13). `xolotl.cmd` also starts from folders of your own choice with letters outside ASCII ([#280](https://github.com/Indras-Mirror/Xolotl/pull/280), trojy13).
+
 ## 28 Dec 2026: the ablation switch for Glimmer 1.5 on Xolotl-Ada
 
 - `--ablate` with a file that has a `GATE` record (`Muse-Glimmer-1.5-uncensor-switch.abl2`) switches the projection on per prompt, as `xolotl-glimmer --abl-proj` does. It stays off for sexual content
