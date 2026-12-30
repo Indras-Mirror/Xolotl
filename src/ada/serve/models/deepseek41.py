@@ -305,10 +305,13 @@ class DeepseekParser:
             if not more:
                 return out
 
-    def finish(self) -> list[Event]:
+    def finish(self, capped: bool = False) -> list[Event]:
         """End of generation: flush what is held. A call cut off mid-way is closed without a "tool_call"; text
-        that was only the start of a marker is text."""
+        that was only the start of a marker is text. `capped`: the token cap ended the output, so what is held is the
+        start of a marker and is dropped, as is a call block cut before its first call."""
         out: list[Event] = []
+        if capped and "<" in self.buf:
+            self.buf = ""
         if self.state == "call":
             if self.call is not None:
                 if self.sub == "value":
@@ -322,7 +325,7 @@ class DeepseekParser:
                     self._pvalue_parts = []
                 self._args(out, "}")
                 self.call = None
-            elif not self.block_called and self.sub != "orphan":
+            elif not capped and not self.block_called and self.sub != "orphan":
                 out.append(Event("content", CALLS_START + self.buf))
         elif self.buf:
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
