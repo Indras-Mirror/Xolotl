@@ -28,6 +28,7 @@ constexpr int kF0Left = 8, kF0Right = 3, kDecodeRight = 5, kHistory = 31, kDelay
 constexpr int kWindow = 104;               // mel frames the sample stage takes at once, at most
 constexpr int kSines = 9, kSpectrum = 18, kHop = Vocoder::kHop;
 constexpr int64_t kKv = 2;
+constexpr double kPi = 3.14159265358979323846;   // MSVC does not declare M_PI
 
 struct Linear {
     const Half *w = nullptr, *b = nullptr;
@@ -274,7 +275,7 @@ struct Vocoder::Impl {
         std::vector<float> noise((size_t) frames * kBins);
         for (size_t j = 0; j < noise.size(); ++j) {
             const uint64_t at = 2 * (noise_from * kBins + j);
-            noise[j] = (float) (std::sqrt(-2.0 * std::log(1.0 - ops::noise(at))) * std::cos(2.0 * M_PI * ops::noise(at + 1)));
+            noise[j] = (float) (std::sqrt(-2.0 * std::log(1.0 - ops::noise(at))) * std::cos(2.0 * kPi * ops::noise(at + 1)));
         }
         up(z, noise.data(), noise.size() * sizeof(float));
         up(colour, print.data(), kBins * sizeof(float));
@@ -382,7 +383,7 @@ struct Vocoder::Impl {
                     double at = t.phase[h] + (double) std::fmod(v * (float) (h + 1) / (float) kRate, 1.0f) * kHop;
                     at -= std::floor(at);
                     t.phase[h] = at;
-                    t.sines.push_back((float) std::sin(at * 2.0 * M_PI));
+                    t.sines.push_back((float) std::sin(at * 2.0 * kPi));
                 }
                 t.voiced.push_back(v > 10.0f ? 1.0f : 0.0f);
             }
@@ -430,7 +431,7 @@ struct Vocoder::Impl {
         constexpr double centre = 6.0 * kHop, side = 1.5 * kHop;
         for (size_t i = 0; i < sound.size(); ++i) {
             const double off = std::fabs((double) (t.samples + (int64_t) i) - centre) / side;
-            if (off < 1.0) sound[i] *= (float) (0.5 - 0.5 * std::cos(M_PI * off));
+            if (off < 1.0) sound[i] *= (float) (0.5 - 0.5 * std::cos(kPi * off));
         }
         t.samples += (int64_t) sound.size();
         if (!t.opened && !last) out.insert(out.end(), (size_t) kDelay * kHop, 0.0f);
