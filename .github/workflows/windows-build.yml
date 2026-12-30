@@ -1,0 +1,73 @@
+name: Windows build
+
+# Compile and link Xolotl-Ada with Visual Studio and CUDA on a Windows runner. No graphics card is needed. A call that only Linux has
+# is an error here, not on a user's PC (#287).
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-build.yml
+      - src/ada/CMakeLists.txt
+      - src/ada/cmake/**
+      - src/ada/include/**
+      - src/ada/src/**
+      - src/ada/tools/vision/**
+  pull_request:
+    paths:
+      - .github/workflows/windows-build.yml
+      - src/ada/CMakeLists.txt
+      - src/ada/cmake/**
+      - src/ada/include/**
+      - src/ada/src/**
+      - src/ada/tools/vision/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ada:
+    name: Xolotl-Ada
+    runs-on: windows-2022          # Visual Studio 2022, the newest one CUDA 13.0 takes
+    timeout-minutes: 60
+    env:
+      CUDA_PATH: ${{ github.workspace }}\cuda
+      CUDAToolkit_ROOT: ${{ github.workspace }}\cuda
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: CUDA 13.0.2, the parts a build reads
+        shell: bash
+        run: |
+          mkdir -p cuda "$RUNNER_TEMP/parts"
+          while read -r part sum; do
+            zip="$RUNNER_TEMP/${part##*/}"
+            curl -fsSL --retry 3 "https://developer.download.nvidia.com/compute/cuda/redist/$part" -o "$zip"
+            echo "$sum *$zip" | sha256sum -c -
+            "$SYSTEMROOT/System32/tar.exe" -xf "$zip" -C "$RUNNER_TEMP/parts" --exclude '*/cublas*.dll' --exclude '*/nvblas*.dll'
+            rm "$zip"
+          done <<'PARTS'
+          cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.0.88-archive.zip 61760e24a44937c6c29a20ddea69067b4d3860ccd6a9a0564573f840d96e6c5f
+          cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.0.88-archive.zip ff413c89dbd96ed3b3dcfac923437de78acea32fb90309277197c8a127588112
+          libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.0.88-archive.zip 6dda4a82d22a2c173a65c66b4b4c933e3424a56ce845e2864bdca9cc66e6c524
+          cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.0.96-archive.zip a2ed875f9997aa24904fb70cc9db3acd9308433cde99bc8e63ec1271c9da31b4
+          cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.0.85-archive.zip f4f5187f7976d8057d76e1e04e72c8b7d0a2a22793107a671ad709b1d8d3408d
+          cuda_cuobjdump/windows-x86_64/cuda_cuobjdump-windows-x86_64-13.0.85-archive.zip cddbc524dc229c708cc989e4ff2d636ba342c695e0f60c1026a1b5f76de4b77b
+          libcublas/windows-x86_64/libcublas-windows-x86_64-13.1.0.3-archive.zip 4ac4847bbe4f7709b244956fcfc32197a2954ee70b155cb67eebd9ee26f7e339
+          PARTS
+          for part in "$RUNNER_TEMP"/parts/*/; do cp -r "$part." cuda/; done
+      - name: Configure and build
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "PATH=%CUDA_PATH%\bin;%PATH%"
+          cmake -S src/ada -B build-ada -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DXOLOTL_PYTHON_ENV=OFF || exit /b 1
+          cmake --build build-ada -j 4 -- -k 0 || exit /b 1
+      - name: The engine starts
+        shell: cmd
+        run: src\ada\bin\xolotl-ada.exe --help
