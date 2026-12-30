@@ -488,7 +488,11 @@ def _window_path_line(bin_dir: Path) -> str | None:
     if os.path.normpath(str(bin_dir)) in parts:
         return None
     if _osn() == "windows":
-        return f'setx PATH "%PATH%;{bin_dir}"'
+        # the user's PATH as install.ps1 extends it. Not setx: it cuts the value at 1,024 characters, and %PATH% also holds the
+        # system's folders (cmd) or stays as it is written (PowerShell)
+        folder = str(bin_dir).replace("'", "''")
+        return ("powershell -NoProfile -Command \"[Environment]::SetEnvironmentVariable('Path', "
+                f"[Environment]::GetEnvironmentVariable('Path', 'User') + ';{folder}', 'User')\"")
     return f'export PATH="{bin_dir}:$PATH"'
 
 

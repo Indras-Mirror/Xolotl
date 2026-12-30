@@ -351,7 +351,15 @@ class TestSetup(CliBase):
             rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])
         self.assertEqual(rc, 0, out)
         self.assertIn("is not on your PATH", out)
-        self.assertIn("setx PATH " if os.name == "nt" else "export PATH=", out)
+        self.assertIn("SetEnvironmentVariable('Path'" if os.name == "nt" else "export PATH=", out)
+
+    def test_windows_path_line_extends_the_user_path_without_setx(self):
+        with mock.patch.object(cli, "_osn", return_value="windows"), mock.patch.dict(os.environ, {"PATH": "/usr/bin"}):
+            line = cli._window_path_line(Path("/tools/it's here/bin"))
+        folder = str(Path("/tools/it's here/bin")).replace("'", "''")
+        self.assertIn(f"GetEnvironmentVariable('Path', 'User') + ';{folder}', 'User')", line)
+        self.assertNotIn("setx", line)         # cuts the value at 1,024 characters
+        self.assertNotIn("%PATH%", line)       # the system's folders too
 
     def test_port_override_saved(self):
         rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download", "--port", "9999"])
