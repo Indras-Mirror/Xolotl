@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 c587d954bd7310338e974bf23544c48e7e15bb240f9e762aa8856f18c6c183d0
+// table sha256 efafb3bc370542733f8c3a645743e53dd2f0e8797ac8704cec24493e66103d83
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // XOLOTL_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)

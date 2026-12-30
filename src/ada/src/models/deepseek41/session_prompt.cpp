@@ -223,6 +223,17 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         t0->lend_all();
         return true;
     };
+    // A driver that pages device memory (Windows, WSL2) refuses no allocation by default: past the card's end it moves memory
+    // to the host, and the encoder then runs over the bus for a minute. There the room is made before the allocation, from as
+    // few of the tier's copies as it takes; elsewhere the refusals below ask for it.
+    const auto make_room = [&](uint64_t bytes) {
+        if (!t0 || !platform::gpu_memory_pages()) return;
+        const uint64_t want = bytes + std::max<uint64_t>(t0->free_floor(), core::kPagedRuntimeFloor);
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= want) return;
+        cudaStreamSynchronize(stream_on(0));
+        if (!t0->lend(want - t0->free_floor())) t0->lend_all();
+    };
     if (!vis_) {
         release_short_prompt();
         cudaStreamSynchronize(stream_on(0));
@@ -230,6 +241,10 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         if (t0) t0->shrink();
         vision::Mmproj mp;
         if (!m_.open_mmproj(mp, err)) { images_done(); return {model::Status::Error, err}; }
+        vis_merge_ = mp.hp().merge;
+        vis_min_pixels_ = mp.hp().min_pixels;
+        make_room(mp.tensor_bytes() +
+                  VisionEncoder::work_bytes(plan_image(img.w, img.h, vis_merge_, vis_min_pixels_), mp.hp().proj));
         vis_ = std::make_unique<VisionEncoder>();
         bool loaded = vis_->init(mp, m_.vision_blas(), err);
         if (!loaded && lend()) {
@@ -238,10 +253,9 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             loaded = vis_->init(mp, m_.vision_blas(), err);
         }
         if (!loaded) { images_done(); return {model::Status::Error, err}; }
-        vis_merge_ = mp.hp().merge;
-        vis_min_pixels_ = mp.hp().min_pixels;
     }
     const VisionPlan pl = plan_image(img.w, img.h, vis_merge_, vis_min_pixels_);
+    if (!vis_->holds(pl)) make_room(VisionEncoder::work_bytes(pl, vis_->width()));   // a larger picture, or what the upload rounded up
     bool room = vis_->reserve(pl, err) && above_floor();
     if (!room && lend()) {
         err.clear();

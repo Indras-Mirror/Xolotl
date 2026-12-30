@@ -37,7 +37,7 @@ python tools/convert/minicpmo_sound.py voice MiniCPM-o-5_5/assets/token2wav_caus
 
 One engine does everything: text requests with tools on the usual API, and one live conversation beside them. It sees the camera and the screen in the live conversation. With `--vision dynamic` text requests take pictures too: one at a time is read whole and, when it is large, again in up to nine parts, so a 1920 x 1080 screenshot takes about 600 tokens and 0.9 s on an RTX 3060. A text request takes video files and sound clips with `--live` as well: a video (`video_url`) is read as one picture a second, 64 pictures at most for a clip over 64 s, with its sound heard and dealt to each second's picture; a sound clip (`input_audio` or `audio_url`) is heard alone. Both need FFmpeg on the machine (the video's sound and the clip) and the live conversation loaded, whose ears do the hearing. As the release's omni form, nothing stands between a video's frames, its sound and the text that follows them.
 
-It thinks before it answers unless a request turns that off (`reasoning_effort` `none`, or `enable_thinking` false). The model's own template is the other way round. In our agentic coding test the 18 GB file scores 4.4 of 6 with thinking and 2.0 without.
+It thinks before it answers unless a request turns that off (`reasoning_effort` `none`, or `enable_thinking` false). The model's own template is the other way round. In our agentic coding test the 18 GB file scores 4.4 of 6 with thinking (3 runs) and 2.0 without (5 runs).
 
 ```sh
 # RTX 4090 + a second card: the text core on card 0, hearing, eyes and voice on card 1

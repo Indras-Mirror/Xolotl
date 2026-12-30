@@ -50,6 +50,12 @@ public:
     void release();
 
     const Hparams& hp() const { return hp_; }
+    /// The bytes of all tensors: what an encoder that uploads them takes of a card.
+    size_t tensor_bytes() const {
+        size_t n = 0;
+        for (const auto& t : tensors_) n += t.second.bytes;
+        return n;
+    }
     /// The `projector` the file was opened as (the name its model asked for).
     const std::string& projector() const { return projector_; }
     /// A tensor by name; null when absent.

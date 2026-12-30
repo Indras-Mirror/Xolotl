@@ -488,7 +488,11 @@ def _window_path_line(bin_dir: Path) -> str | None:
     if os.path.normpath(str(bin_dir)) in parts:
         return None
     if _osn() == "windows":
-        return f'setx PATH "%PATH%;{bin_dir}"'
+        # the user's PATH as install.ps1 extends it. Not setx: it cuts the value at 1,024 characters, and %PATH% also holds the
+        # system's folders (cmd) or stays as it is written (PowerShell)
+        folder = str(bin_dir).replace("'", "''")
+        return ("powershell -NoProfile -Command \"[Environment]::SetEnvironmentVariable('Path', "
+                f"[Environment]::GetEnvironmentVariable('Path', 'User') + ';{folder}', 'User')\"")
     return f'export PATH="{bin_dir}:$PATH"'
 
 
@@ -1288,6 +1292,16 @@ def _read_pid(model_id: str) -> int | None:
         return None
 
 
+def _run_port(model_id: str) -> int | None:
+    """The port passed to the server. A busy default can make the tuner pick a different one."""
+    try:
+        cfg = json.loads(_run_config_path(model_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    port = cfg.get("port") if isinstance(cfg, dict) else None
+    return port if type(port) is int and 1 <= port <= 65535 else None
+
+
 def cmd_status(args, p: _Prompt) -> int:
     cat = _catalog()
     state = load_state()
@@ -1304,6 +1318,7 @@ def cmd_status(args, p: _Prompt) -> int:
         port = (e.get("overrides") or {}).get("port") or (model.get("tuning") or {}).get("port")
         pid = _read_pid(mid)
         if pid and _pid_alive(pid):
+            port = _run_port(mid) or port
             how = f"running (pid {pid}, http://127.0.0.1:{port})"
         elif _port_open(port):
             how = f"running (port {port} is listening)"

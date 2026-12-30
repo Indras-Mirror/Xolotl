@@ -351,7 +351,15 @@ class TestSetup(CliBase):
             rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download"])
         self.assertEqual(rc, 0, out)
         self.assertIn("is not on your PATH", out)
-        self.assertIn("setx PATH " if os.name == "nt" else "export PATH=", out)
+        self.assertIn("SetEnvironmentVariable('Path'" if os.name == "nt" else "export PATH=", out)
+
+    def test_windows_path_line_extends_the_user_path_without_setx(self):
+        with mock.patch.object(cli, "_osn", return_value="windows"), mock.patch.dict(os.environ, {"PATH": "/usr/bin"}):
+            line = cli._window_path_line(Path("/tools/it's here/bin"))
+        folder = str(Path("/tools/it's here/bin")).replace("'", "''")
+        self.assertIn(f"GetEnvironmentVariable('Path', 'User') + ';{folder}', 'User')", line)
+        self.assertNotIn("setx", line)         # cuts the value at 1,024 characters
+        self.assertNotIn("%PATH%", line)       # the system's folders too
 
     def test_port_override_saved(self):
         rc, out = self.run_cli(["setup", "--model", "lfm3", "--yes", "--skip-build", "--no-download", "--port", "9999"])
@@ -642,6 +650,36 @@ class TestRun(CliBase):
 
 
 class TestStatusStop(CliBase):
+    def test_status_uses_the_port_run_selected_when_the_default_was_busy(self):
+        with mock.patch.object(cli.tune, "_free_port", return_value=8133), \
+                mock.patch.object(cli, "_exec_serve") as start:
+            rc, out = self.run_cli(["run", "lfm3"], hw_data=HW_3060)
+        self.assertEqual(rc, 0, out)
+        argv = start.call_args.args[0]
+        self.assertEqual(argv[argv.index("--port") + 1], "8133")
+        rc, out = self.run_cli(["status"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("port 8133", out)
+        self.assertIn("http://127.0.0.1:8133", out)
+
+        # A stopped model keeps its preferred port for the next launch.
+        with mock.patch.object(cli, "_pid_alive", return_value=False), \
+                mock.patch.object(cli, "_port_open", return_value=False):
+            rc, out = self.run_cli(["status"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("port 8132", out)
+        self.assertIn("stopped", out)
+
+    def test_status_falls_back_to_override_if_run_config_is_unreadable(self):
+        cli.save_state({"models": {"lfm3": {"overrides": {"port": 9042}}}})
+        cli._run_dir().mkdir(parents=True)
+        cli._pid_file("lfm3").write_text(str(os.getpid()))
+        for raw in ("{", "[]", '{"port": "bad"}', '{"port": 65536}'):
+            cli._run_config_path("lfm3").write_text(raw)
+            rc, out = self.run_cli(["status"])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("http://127.0.0.1:9042", out)
+
     def test_run_and_wait_keeps_the_words_and_the_exit_code(self):
         seen = self.root / "argv.json"
         child = "import json, sys; json.dump(sys.argv[2:], open(sys.argv[1], 'w')); sys.exit(7)"

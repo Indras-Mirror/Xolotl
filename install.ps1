@@ -98,11 +98,26 @@ if (Test-Path $Reqs) {
 # --- the xolotl command shim -------------------------------------------------------------------------------------------
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-$ShimPath = Join-Path $BinDir "xolotl.cmd"
+$ShimPath = Join-Path (Convert-Path -LiteralPath $BinDir) "xolotl.cmd"   # in full: .NET does not follow Set-Location
+# cmd reads a batch file in the console's code page, which may not hold a non-ASCII folder name. For the standard layout
+# let cmd resolve the checkout beside the bin folder at run time. Another checkout with such a name is read as UTF-8, and
+# the console gets its code page back.
+$SetSource = if (-not $env:XOLOTL_SRC -and -not $env:XOLOTL_BIN_DIR) {
+  'for %%I in ("%~dp0..\src") do set "XOLOTL_SRC=%%~fI"'
+} elseif ($Src -match '[^\x00-\x7F]') {
+  @"
+for /f "tokens=2 delims=:." %%I in ('chcp') do set "XOLOTL_CP=%%I"
+chcp 65001 >nul
+set "XOLOTL_SRC=$Src"
+chcp %XOLOTL_CP% >nul
+"@
+} else {
+  "set `"XOLOTL_SRC=$Src`""
+}
 $Shim = @"
 @echo off
-rem xolotl: written by install.ps1 (source checkout: $Src)
-set "XOLOTL_SRC=$Src"
+rem xolotl: written by install.ps1
+$SetSource
 if defined PYTHONPATH (
   set "PYTHONPATH=%XOLOTL_SRC%;%PYTHONPATH%"
 ) else (
@@ -115,7 +130,8 @@ if exist "%XOLOTL_SRC%\.venv\Scripts\python.exe" (
 )
 exit /b %ERRORLEVEL%
 "@
-Set-Content -Path $ShimPath -Value $Shim -Encoding ASCII
+# UTF-8 without a byte order mark, which cmd would take for a part of the first line
+[IO.File]::WriteAllText($ShimPath, $Shim + "`r`n", (New-Object System.Text.UTF8Encoding $false))
 Say "wrote $ShimPath"
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

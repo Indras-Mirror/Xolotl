@@ -30,13 +30,13 @@ ANSWER = "[THINK]Easy.[/THINK]It is 4."
 
 
 class Base(unittest.TestCase):
-    def serve(self, *scripts):
+    def serve(self, *scripts, **options):
         tok = Tok()
         self.engine = MockEngine(tok, "x", max_context=8192)
         self.engine.scripts = [tok.encode(s + EOS, parse_special=True) for s in scripts]
         self.engine.script = self.engine.scripts[0]
         dialect = Mistral5()
-        svc = Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
+        svc = Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect, **options)
         self.httpd = serve(svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         self.tok = tok
@@ -99,6 +99,36 @@ class Replies(Base):
         self.assertEqual(len({c["id"] for c in calls}), 2)
         streamed = self.streamed({"messages": self.MSG, "tools": TOOLS})[2]
         self.assertEqual([(n, json.loads(a)) for n, a in streamed], [("get_weather", {"city": "Paris"}), ("time", {})])
+
+    def test_no_parallel_calls_without_a_grammar(self):
+        self.serve(TWO, grammar=False)
+        body = {"messages": self.MSG, "tools": TOOLS, "parallel_tool_calls": False}
+        choice = self.post(body)["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertIsNone(choice["message"]["content"])
+        calls = choice["message"]["tool_calls"]
+        expected = [("get_weather", {"city": "Paris"})]
+        self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls], expected)
+        _, text, streamed, finish = self.streamed(body)
+        self.assertEqual((text, finish), ("", "tool_calls"))
+        self.assertEqual([(n, json.loads(a)) for n, a in streamed], expected)
+        self.assertEqual(len(self.streamed({**body, "parallel_tool_calls": True})[2]), 2)
+
+    def test_no_parallel_calls_skips_an_abandoned_start(self):
+        self.serve('[TOOL_CALLS]get_weather[ARGS]{bad}[TOOL_CALLS]time[ARGS]{}', grammar=False)
+        body = {"messages": self.MSG, "tools": TOOLS, "parallel_tool_calls": False}
+        choice = self.post(body)["choices"][0]
+        self.assertEqual([c["function"]["name"] for c in choice["message"]["tool_calls"]], ["time"])
+        _, _, calls, finish = self.streamed(body)
+        self.assertEqual((calls, finish), ([("time", "{}")], "tool_calls"))
+
+    def test_no_parallel_calls_preserves_truncated_arguments(self):
+        reply = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        self.serve(reply, grammar=False)
+        cap = len(self.tok.encode(reply.split("Paris")[0], parse_special=True))
+        _, _, calls, finish = self.streamed({"messages": self.MSG, "tools": TOOLS, "parallel_tool_calls": False,
+                                             "max_tokens": cap})
+        self.assertEqual((calls, finish), ([("get_weather", '{"city": "')], "length"))
 
     def test_tool_results_in_a_follow_up_turn(self):
         self.serve(ONE, "[THINK]Done.[/THINK]Sunny in Paris.")

@@ -45,12 +45,13 @@ class TestEngineIds(unittest.TestCase):
         self.assertEqual(list(engines.ENGINE_ORDER), ALL_IDS)
 
     def test_ada_is_a_project_of_its_own(self):
-        steps = engines.plan_build("ada", [86, 89], Path("/src"), Path("/b"), os_name="linux", jobs=4)
+        src, bdir = Path.cwd() / "repo", Path.cwd() / "build"
+        steps = engines.plan_build("ada", [86, 89], src, bdir, os_name="linux", jobs=4)
         self.assertEqual(len(steps), 2)                                        # no llama.cpp
-        self.assertEqual(steps[0][steps[0].index("-S") + 1], str(Path("/src/src/ada")))
+        self.assertEqual(steps[0][steps[0].index("-S") + 1], str(src / "src" / "ada"))
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=89", steps[0])
         self.assertIn("-DPEER_AMPERE=ON", steps[0])
-        self.assertEqual(steps[1], ["cmake", "--build", str(Path("/b")), "-j", "4"])
+        self.assertEqual(steps[1], ["cmake", "--build", str(bdir), "-j", "4"])
         with tempfile.TemporaryDirectory() as d:
             b = Path(d) / "src" / "ada" / "bin" / "xolotl-ada"
             b.parent.mkdir(parents=True)
@@ -168,6 +169,19 @@ class TestPlanBuild(unittest.TestCase):
         self.assertFalse(any(s[0] == "bash" for s in steps))
         cfg = _configure_step(steps)
         self.assertIn(f"-DSTRATA_GGML_DIR={llama}", cfg)
+
+    def test_plan_uses_callers_directories_for_build_and_helpers(self):
+        steps = engines.plan_build("lfm3", [89], "repo", "build here", llama_dir="llama", helper_llama="helpers")
+        cfg = _configure_step(steps)
+        self.assertEqual(cfg[cfg.index("-S") + 1], str(Path.cwd() / "repo"))
+        self.assertEqual(cfg[cfg.index("-B") + 1], str(Path.cwd() / "build here"))
+        self.assertIn(f"-DSTRATA_GGML_DIR={Path.cwd() / 'llama'}", cfg)
+        self.assertEqual(steps[-1][-1], str(Path.cwd() / "helpers"))
+
+    def test_windows_lfm3_keeps_the_helper_clone_command(self):
+        for word in ("clone", "CLONE"):
+            steps = engines.plan_build("lfm3", [89], self.src, self.bdir, os_name="windows", helper_llama=word)
+            self.assertEqual(steps[-1][-1], word)
 
     def test_ds41_options(self):
         steps = engines.plan_build("ds41", [89], self.src, self.bdir, os_name="linux")
@@ -450,6 +464,16 @@ class TestLocate(unittest.TestCase):
         _touch_exec(self.tmp / ("xolotl-inkling-dspark" + EXE))
         self.assertIsNone(engines.locate("inkling", [self.tmp]))
 
+    def test_locate_relative_checkout_for_setup(self):
+        binary = _touch_exec(self.tmp / "repo" / "src" / "ada" / "bin" / ("xolotl-ada" + EXE))
+        caller = Path.cwd()
+        try:
+            os.chdir(self.tmp)
+            found = engines.locate("ada", ["repo"])
+        finally:
+            os.chdir(caller)
+        self.assertEqual(found, binary)
+
     def test_locate_none(self):
         self.assertIsNone(engines.locate("ds41", [self.tmp]))
 
@@ -534,6 +558,23 @@ class TestBuild(unittest.TestCase):
         log = (self.bdir / "build.log").read_text(encoding="utf-8")
         self.assertIn("==> [1/2]", log)
         self.assertIn("compiling something", log)
+
+    def test_relative_build_paths_are_not_rebased_inside_checkout(self):
+        binary = _touch_exec(self.src / "src" / "ada" / "bin" / ("xolotl-ada" + EXE))
+        caller = Path.cwd()
+        try:
+            os.chdir(self.tmp)
+            with mock.patch.object(engines, "_exec_step", return_value=0) as run:
+                out = engines.build("ada", [89], "src", "out/build", progress=lambda _: None)
+            cfg, cwd = run.call_args_list[0].args[:2]
+            cwd = cwd.absolute()
+            self.assertEqual(cwd / cfg[cfg.index("-S") + 1], self.src / "src" / "ada")
+            self.assertEqual(cwd / cfg[cfg.index("-B") + 1], self.bdir)
+            self.assertEqual(cwd / run.call_args_list[1].args[0][2], self.bdir)
+        finally:
+            os.chdir(caller)
+        self.assertTrue((self.bdir / "build.log").is_file())
+        self.assertEqual(out, binary)
 
     def test_build_is_resumable_same_plan_second_time(self):
         _touch_exec(self.bdir / ("strata" + EXE))

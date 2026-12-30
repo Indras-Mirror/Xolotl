@@ -2,6 +2,18 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 30 Dec 2026
+
+- New on Xolotl-Ada: **MiniCPM-o 5.5**, a 35B MoE that hears, sees and speaks at the same time. One engine runs the live conversation (`--live`, the page at `/live` or the WebSocket `/v1/live`) and answers text requests with tools beside it. The small models for hearing, eyes and voice go on a second card, an RTX 3060 is enough. With our 16 GB file all 262K of context stay on an RTX 4090, 102 tok/s at 248K. Files on [Hugging Face](https://huggingface.co/IndrasMirror/MiniCPM-o-5.5-XQ-EXL3-Uncensored), [how to run it](../../src/ada/docs/models/minicpm-o-5.5.md). Linux only so far.
+- Installer: `xolotl status` shows the port a running server really has when the usual one was busy ([#271](https://github.com/Indras-Mirror/Xolotl/pull/271), trojy13). Relative paths given to `xolotl build` count from the folder you are in, for the build and for its log ([#272](https://github.com/Indras-Mirror/Xolotl/pull/272), trojy13).
+- Windows: `xolotl.cmd` starts from a profile folder with letters outside ASCII, Greek or Japanese for example. Before, it ended with `No module named xolotl_models` ([#273](https://github.com/Indras-Mirror/Xolotl/pull/273), trojy13). Run `install.ps1` again to get the new one.
+- Xolotl-Ada, `/v1/responses`: a tool call the model started and did not finish is now reported as incomplete, and so is the response. Before, it said completed ([#274](https://github.com/Indras-Mirror/Xolotl/pull/274), trojy13).
+- Xolotl-Ada, `--no-grammar`: `parallel_tool_calls: false` is kept, the reply stops after the first complete call ([#275](https://github.com/Indras-Mirror/Xolotl/pull/275), trojy13).
+- Xolotl-Ada docs: how to keep `--route-prior` off, 0 is not a valid value ([#276](https://github.com/Indras-Mirror/Xolotl/pull/276), trojy13), and four file and memory tests that run on Windows without a model ([#277](https://github.com/Indras-Mirror/Xolotl/pull/277), trojy13).
+
+- Xolotl-Ada on Windows, DeepSeek: a large picture is read in 1.5 s, before it could take more than a minute. Windows moves the image encoder into normal RAM when the card is full, so the engine makes room for it first ([#278](https://github.com/Indras-Mirror/Xolotl/pull/278), trojy13). Linux is unchanged.
+- Windows: the line that `xolotl setup` prints to add the launchers to PATH no longer uses `setx`, which cuts a long PATH at 1,024 characters ([#279](https://github.com/Indras-Mirror/Xolotl/pull/279), trojy13). `xolotl.cmd` also starts from folders of your own choice with letters outside ASCII ([#280](https://github.com/Indras-Mirror/Xolotl/pull/280), trojy13).
+
 ## 28 Dec 2026: the ablation switch for Glimmer 1.5 on Xolotl-Ada
 
 - `--ablate` with a file that has a `GATE` record (`Muse-Glimmer-1.5-uncensor-switch.abl2`) switches the projection on per prompt, as `xolotl-glimmer --abl-proj` does. It stays off for sexual content
