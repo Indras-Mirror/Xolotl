@@ -5,7 +5,9 @@
 // Writes a one-layer deepseek41v projector and encodes a small and a large picture with fresh encoders as the reference.
 // Then, with the card filled: the projector upload and the large picture's work buffers are refused with no CUDA error
 // left behind, and the small picture still reserves. With the room given back (what the expert tier's lend does), the
-// same encoder encodes both pictures bit for bit as the fresh ones did. Exit status 77 without a CUDA device, or when
+// same encoder encodes both pictures bit for bit as the fresh ones did. A driver that pages device memory (Windows, WSL2)
+// grants what the card has no room for, so nothing is refused there and the session asks for the room first: the bytes it
+// asks for are checked against what a fresh encoder takes. Exit status 77 without a CUDA device, or when
 // the card stops answering the harness's calls and nothing had failed yet (the operation that said no is printed, and
 // the checks after it are skipped rather than run against a dead context); 1 when any check failed, including one that
 // failed before such a stop.
@@ -35,6 +37,12 @@ void check(const std::string& what, bool ok) {
     std::printf("%-72s %s\n", what.c_str(), ok ? "ok" : "FAIL");
     ++g_ran;
     g_fail += !ok;
+}
+
+// A refusal to expect of a card without room; a driver that pages has none to give.
+void refused(const std::string& what, bool ok) {
+    if (xolotl::platform::gpu_memory_pages()) std::printf("%-72s %s\n", what.c_str(), "granted, this driver pages");
+    else check(what, ok);
 }
 
 // ---- a GGUF writer (tensors as flat rows: the projector checks type and element count) ----------------------------------
@@ -274,6 +282,18 @@ int main() {
         if (!ok) { std::remove(path); return 1; }
     }
     check("the reference blocks are finite", finite(ref_small) && finite(ref_large));
+    {
+        VisionEncoder fresh;
+        size_t before = 0, after = 0, total_b = 0;
+        err.clear();
+        const bool ok = cudaMemGetInfo(&before, &total_b) == cudaSuccess && fresh.init(mp, blas, err) && !fresh.holds(large.plan) &&
+                        fresh.reserve(large.plan, err) && fresh.holds(large.plan) && cudaMemGetInfo(&after, &total_b) == cudaSuccess;
+        const size_t took = before > after ? before - after : 0;
+        const size_t asked = mp.tensor_bytes() + VisionEncoder::work_bytes(large.plan, PROJ);
+        constexpr size_t slack = (size_t) 64 << 20;   // allocations round up, and small ones share a block
+        check("the bytes to ask for (" + std::to_string(asked >> 20) + " MiB) are what an encoder takes (" + std::to_string(took >> 20) + " MiB)",
+              ok && took <= asked + slack && asked <= took + slack);
+    }
 
     VisionEncoder enc;
     err.clear();
@@ -289,8 +309,8 @@ int main() {
     }
     err.clear();
     const bool reserved = enc.reserve(large.plan, err);
-    check("large picture's work buffers are refused" + (reserved ? std::string() : ": " + err),
-          !reserved && err.find("work buffers") != std::string::npos);
+    refused("large picture's work buffers are refused" + (reserved ? std::string() : ": " + err),
+            !reserved && err.find("work buffers") != std::string::npos);
     check("no CUDA error left behind by the refusal", cudaGetLastError() == cudaSuccess);
     err.clear();
     check("small picture still reserves in the room left", enc.reserve(small.plan, err));
@@ -310,7 +330,7 @@ int main() {
         VisionEncoder late;
         err.clear();
         const bool loaded = late.init(mp, blas, err);
-        check("projector upload is refused" + (loaded ? std::string() : ": " + err), !loaded && !err.empty());
+        refused("projector upload is refused" + (loaded ? std::string() : ": " + err), !loaded && !err.empty());
         check("no CUDA error left behind by the refusal", cudaGetLastError() == cudaSuccess);
     }
     tight.release();
