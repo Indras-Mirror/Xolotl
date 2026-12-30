@@ -35,7 +35,8 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system, stable_tool_order
+from serve.frontend import (IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, calls_as_written, effort_kwargs, place_late_system,
+                            stable_tool_order)
 
 ENCRYPTED_PREFIX = "xolotl.r1:"                   # our own reasoning replay strings; others' are ignored
 COMPACTION_ITEMS = ("compaction", "context_compaction")
@@ -359,6 +360,7 @@ def input_messages(req: dict, late_system: bool = False) -> list[dict]:
 
 def _order_tool_results(messages):
     """Reorder each run of tool messages to match the preceding assistant turn's calls, then drop the private ids."""
+    calls_as_written(messages)
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
