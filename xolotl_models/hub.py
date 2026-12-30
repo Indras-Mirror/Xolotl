@@ -309,6 +309,8 @@ def draft(repo: str, cat: dict | None = None) -> tuple[dict, list[str]]:
     v = copy.deepcopy(catalog.default_variant(near))
     size, name = weights[main], repo.split("/")[1]
     keep = [f for f in v["files"] if f in files and f != main and f not in weights]
+    if "config.json" in files and "config.json" not in keep:
+        keep.append("config.json")
     v.pop("model_file_bytes", None)  # the template's main file belongs to another repo
     v.update(id="main", default=True, files=[main] + keep, model_file=main, size_gb=round(size / 1e9, 1), weights_gb=round(size / catalog.hwmod.GIB, 2),
              notes="TODO: bits per weight and what was measured")
@@ -323,6 +325,8 @@ def draft(repo: str, cat: dict | None = None) -> tuple[dict, list[str]]:
             "about, notes, license", f"extras kept: {', '.join(x['id'] for x in e['extras']) or 'none'}; other files in the repo: "
             + (", ".join(f for f in files if f not in v["files"] and not f.startswith(".") and not f.endswith((".md", ".png", ".jpg")))[:400] or "none"),
             "status: ready once `xolotl run` worked with it"]
+    if "config.json" not in files:
+        todo.append("repo has no config.json: add a Xolotl config.json manifest (and list it in files) so Hugging Face counts downloads")
     return e, todo
 
 
