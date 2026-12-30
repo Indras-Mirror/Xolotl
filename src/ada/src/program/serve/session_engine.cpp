@@ -121,6 +121,15 @@ int SessionRuntime::init_after_input() {
             xolotl::log::error("xolotl serve", "%s", r.message.c_str());
             return 1;
         }
+    if (live_ != nullptr) {
+        const int64_t context = std::min(o.live_context, o.max_context);
+        if (const xolotl::model::Result r = live_->attach(*live_session_, model_.desc(), o.gpus.cards.empty() ? 0 : o.gpus.cards[0].device, context, o.model,
+                                                          [](char kind, const void* p, size_t n) { live_line(kind, p, n); }); !r.ok()) {
+            xolotl::log::error("xolotl serve", "--live: %s", r.message.c_str());
+            return 1;
+        }
+        std::printf("INFO live_context=%lld live_rate=%d live_sees=%d\n", (long long) context, live_->sample_rate(), live_->sees() ? 1 : 0);
+    }
     note_free_vram();
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
@@ -196,11 +205,13 @@ void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply
 }
 
 int run_session(CommonOptions& o, xolotl::core::ModelFile& file, const xolotl::model::ModelAdapter& adapter,
-                xolotl::model::Started& started) {
+                xolotl::model::Started& started, xolotl::model::Live* live, xolotl::model::ModelSession* live_session) {
     xolotl::core::progress_at("starting the session");
     std::string err;
     SessionRuntime runtime(o, file, err, started);
     const xolotl::core::GpuLeftRunningExit left_running;
+    runtime.live_ = live;
+    runtime.live_session_ = live_session;
     runtime.pre_ = adapter.pretokenizer();
     runtime.pres_ = adapter.pretokenizers();
     return runtime.execute();

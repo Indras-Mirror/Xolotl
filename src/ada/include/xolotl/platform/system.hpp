@@ -86,6 +86,10 @@ private:
 /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.
 void set_stdio_binary();
 
+/// For a program whose stdout carries data while its libraries print there: a descriptor of the original stdout, for pipe_write_all.
+/// What is printed to stdout from here on goes to stderr. stdin and the descriptor are in binary mode. -1 on failure.
+int take_stdout();
+
 /// Whether standard error is a terminal that takes ANSI line control (a status line rewritten in place); false for a
 /// pipe or a file.
 bool stderr_is_terminal();

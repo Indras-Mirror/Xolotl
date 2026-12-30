@@ -9,6 +9,7 @@ namespace xolotl::dense {
 bool init_state(Model& m, SessionState& st, std::string& err) {
     cudaGetDevice(&st.dev);
     const Geometry& g = m.g;
+    const int64_t ctx = st.cells > 0 ? st.cells : m.o.max_context, resident = st.cells > 0 ? 0 : m.o.kv_resident;
     if (cudaStreamCreateWithPriority(&st.stream, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
         cudaStreamCreateWithPriority(&st.side, cudaStreamNonBlocking, decode_priority()) != cudaSuccess ||
         cudaEventCreateWithFlags(&st.fork, cudaEventDisableTiming) != cudaSuccess ||
@@ -25,7 +26,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
     st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
     const size_t ng = (size_t) m.n_gdn;
-    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
+    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : ctx, mtp, m.o.kv_format(), resident, m.lb, m.le) -
                                (alt ? 0 : ng * st.gdn_floats * 4);
     // with the KV pool the session's own buffers are a fixed region of the pool too, mapped while the slot holds a
     // conversation (kv_back), so an idle slot costs nothing
@@ -34,7 +35,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         if (!base) return false;
         st.arena.adopt(base, dev_bytes + blockbytes);
     } else if (!st.arena.reserve(dev_bytes + blockbytes)) {
-        err = m.o.arch + ": out of device memory for a session of " + std::to_string((long long) m.o.max_context) +
+        err = m.o.arch + ": out of device memory for a session of " + std::to_string((long long) ctx) +
               " cells (" + std::to_string((unsigned long long) (dev_bytes >> 20)) + " MiB); lower --max-context or --max-running";
         return false;
     }
@@ -42,13 +43,13 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.gdn = st.gdn_first = st.arena.take<float>(ng * st.gdn_floats);
         st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
     }
-    const size_t cells = (size_t) m.o.max_context * g.n_kv * g.head_dim;
+    const size_t cells = (size_t) ctx * g.n_kv * g.head_dim;
     // with K/V streaming each layer keeps its first `near` cells here and the rest in page-locked host memory
-    const int64_t near_cells = resident_cells(m.o.max_context, m.o.kv_resident);
+    const int64_t near_cells = resident_cells(ctx, resident);
     const size_t n_near = (size_t) near_cells * g.n_kv * g.head_dim, n_far = cells - n_near;
     uint8_t* host = nullptr;
     if (n_far > 0 && m.n_attn > 0) {
-        const uint64_t hb = session_host_bytes(g, m.o.max_context, m.o.kv_format(), m.o.kv_resident) / (uint64_t) g.attn_layers() * m.n_attn;
+        const uint64_t hb = session_host_bytes(g, ctx, m.o.kv_format(), resident) / (uint64_t) g.attn_layers() * m.n_attn;
         if (cudaHostAlloc(&st.far_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             cudaGetLastError();
             st.far_host = nullptr;
@@ -118,8 +119,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.kq.push_back(q8);
     }
     if (mtp) {
-        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
-        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) ctx);
+        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) ctx);
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
@@ -228,6 +229,15 @@ bool Session::init(std::string& err) {
         return v;
     });
     if (!init_state(m_, st_, err)) return false;
+    if (m_.o.keep_hidden && !st_.hid) {
+        void* rows = nullptr;
+        if (cudaMalloc(&rows, (size_t) kWindow * g_.n_embd * sizeof(float)) != cudaSuccess) {
+            err = m_.o.arch + ": out of device memory for the hidden rows";
+            return false;
+        }
+        owned_.emplace_back(rows);
+        st_.hid = (float*) rows;
+    }
     if (m_.split && !split_session(m_, st_, err)) return false;
     if (cudaHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
         err = "out of page-locked memory";
@@ -244,8 +254,8 @@ int Session::block_width(int n) const {
     return wide_ ? std::clamp(n + 1, m_.w.dflash.block, kWindow) : m_.w.dflash.block;
 }
 
-std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err) {
-    auto s = std::make_unique<Session>(m);
+std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err, bool last) {
+    auto s = std::make_unique<Session>(m, last ? last_cells(m.o) : 0);
     if (!s->init(err)) return nullptr;
     return s;
 }

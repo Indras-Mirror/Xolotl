@@ -2,6 +2,8 @@
 // the read of its windows.
 #include "session_runtime.hpp"
 
+#include <climits>
+
 namespace xolotl::program::serve {
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
@@ -272,13 +274,15 @@ Flow SessionRequest::read_to(int64_t to) {
             // may still have it give way (BYIELD)
             const int cur = rt_.active_slot();
             const bool slot_idle = cur >= 0 && (size_t) cur < rt_.bs.size() && !rt_.bs[(size_t) cur].active;
-            const bool gridded = admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle,
-                                                    runtime_.o.prompt_cache);
-            const bool batch_running = rt_.batch_running();
+            // a live conversation gets its seconds between the parts too; it reads rows of its own, so no part runs beside it
+            const bool talk = runtime_.live_on();
+            const bool gridded = talk || admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle,
+                                                           runtime_.o.prompt_cache);
+            const bool batch_running = talk || rt_.batch_running();
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
-                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
+                talk ? INT_MAX : rt_.session().prefill_beside_rows(), one_part && !talk, rt_.session().prefill_alone_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
             pr.tokens = ids32.data() + at;
@@ -331,6 +335,7 @@ Flow SessionRequest::read_to(int64_t to) {
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
+                    if (talk) runtime_.live_between();
                     mark_first_phase(FirstTokenTiming::Slots);
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
                     continue;   // the synchronized chunk already reported its progress

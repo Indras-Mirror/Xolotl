@@ -232,6 +232,15 @@ void set_stdio_binary() {
     _setmode(_fileno(stderr), _O_BINARY);
 }
 
+int take_stdout() {
+    (void) std::fflush(stdout);
+    const int fd = _dup(_fileno(stdout));
+    if (fd < 0 || _dup2(_fileno(stderr), _fileno(stdout)) != 0) return -1;
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(fd, _O_BINARY);
+    return fd;
+}
+
 std::string meminfo_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
@@ -297,6 +306,13 @@ void StayAwake::release() noexcept { handle_ = nullptr; }
 bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 
 void set_stdio_binary() {}
+
+int take_stdout() {
+    (void) std::fflush(stdout);
+    const int fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return -1;
+    return fd;
+}
 
 std::string meminfo_path() { return "/proc/meminfo"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }

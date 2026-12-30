@@ -163,6 +163,77 @@ __global__ void combine_kernel(uint16_t* __restrict__ resid, const Y* __restrict
     }
 }
 
+// Whether row t has a pair whose expert the table holds (held) or lacks.
+__device__ __forceinline__ bool row_has(const int32_t* idx, const unsigned long long* blobs, int t, int n_used, bool held) {
+    bool any = false;
+    for (int k = 0; k < n_used; ++k) any |= (blobs[idx[(size_t) t * n_used + k]] != 0) == held;
+    return any;
+}
+
+__global__ void share_rows_kernel(const volatile float4* x, const volatile int32_t* idx, const volatile float* wgt,
+                                  const unsigned long long* __restrict__ blobs, bool held, int n_used, int hidden, float4* dst_x, int32_t* dst_idx,
+                                  float* dst_wgt) {
+    const int t = blockIdx.x;
+    __shared__ int32_t ids[kMaxUsed];
+    if (threadIdx.x < n_used) {
+        const size_t at = (size_t) t * n_used + threadIdx.x;
+        const int32_t e = idx[at];
+        ids[threadIdx.x] = e;
+        dst_idx[at] = e;
+        dst_wgt[at] = wgt[at];
+    }
+    __syncthreads();
+    if (!row_has(ids, blobs, 0, n_used, held)) return;
+    const int n4 = hidden / 4;
+    for (int c = threadIdx.x; c < n4; c += blockDim.x) {
+        const float4 v = const_cast<const float4*>(x)[(size_t) t * n4 + c];
+        dst_x[(size_t) t * n4 + c] = v;
+    }
+}
+
+__global__ void share_sum_kernel(float* sum, const float* __restrict__ y, const float* __restrict__ wgt, const int32_t* __restrict__ idx,
+                                 const unsigned long long* __restrict__ blobs, int n_used, int hidden) {
+    const int t = blockIdx.x;
+    if (!row_has(idx, blobs, t, n_used, true)) return;
+    for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
+        float r = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            const size_t p = (size_t) t * n_used + k;
+            if (blobs[idx[p]]) r += wgt[p] * y[p * hidden + c];
+        }
+        sum[(size_t) t * hidden + c] = r;
+    }
+}
+
+__global__ void share_wait_kernel(const volatile uint32_t* flag, uint32_t value, const int32_t* __restrict__ idx,
+                                  const unsigned long long* __restrict__ blobs, int pairs) {
+    int far = 0;
+    for (int i = threadIdx.x; i < pairs; i += blockDim.x) far |= blobs[idx[i]] == 0;
+    far = __syncthreads_or(far);
+    if (threadIdx.x != 0 || !far) return;
+    while (*flag < value) __nanosleep(200);
+    __threadfence_system();
+}
+
+__global__ void combine_share_kernel(uint16_t* __restrict__ resid, const float* __restrict__ y, const float* __restrict__ wgt,
+                                     const int32_t* __restrict__ idx, const unsigned long long* __restrict__ blobs, const volatile float* sum,
+                                     const float* __restrict__ sgate, int ld, const float* __restrict__ shared, int n_used, int hidden) {
+    const int t = blockIdx.x;
+    const float sg = 1.0f / (1.0f + __expf(-sgate[(size_t) t * ld]));
+    const bool far = row_has(idx, blobs, t, n_used, false);
+    for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
+        float routed = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            const size_t p = (size_t) t * n_used + k;
+            if (blobs[idx[p]]) routed += wgt[p] * y[p * hidden + c];
+        }
+        const size_t at = (size_t) t * hidden + c;
+        if (far) routed += sum[at];
+        const float r = __uint_as_float((uint32_t) resid[at] << 16);
+        resid[at] = __bfloat16_as_ushort(__float2bfloat16_rn((r + routed) + sg * shared[at]));
+    }
+}
+
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -216,6 +287,33 @@ void combine(uint16_t* resid, const float* y, const float* wgt, const float* sga
     if (T <= 0) return;
     combine_kernel<float><<<T, 256, 0, (cudaStream_t) stream>>>(resid, y, wgt, sgate, ld, shared, n_used, hidden);
     check("moe combine");
+}
+
+void share_rows(const float* x, const int32_t* idx, const float* wgt, const unsigned long long* blobs, bool held, int T, int n_used, int hidden,
+                float* dst_x, int32_t* dst_idx, float* dst_wgt, void* stream) {
+    if (T <= 0) return;
+    share_rows_kernel<<<T, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const volatile float4*>(x), idx, wgt, blobs, held, n_used, hidden,
+                                                            reinterpret_cast<float4*>(dst_x), dst_idx, dst_wgt);
+    check("moe share_rows");
+}
+
+void share_sum(float* sum, const float* y, const float* wgt, const int32_t* idx, const unsigned long long* blobs, int T, int n_used, int hidden,
+               void* stream) {
+    if (T <= 0) return;
+    share_sum_kernel<<<T, 256, 0, (cudaStream_t) stream>>>(sum, y, wgt, idx, blobs, n_used, hidden);
+    check("moe share_sum");
+}
+
+void share_wait(const uint32_t* flag, uint32_t value, const int32_t* idx, const unsigned long long* blobs, int pairs, void* stream) {
+    share_wait_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(flag, value, idx, blobs, pairs);
+    check("moe share_wait");
+}
+
+void combine_share(uint16_t* resid, const float* y, const float* wgt, const int32_t* idx, const unsigned long long* blobs, const float* sum,
+                   const float* sgate, int ld, const float* shared, int T, int n_used, int hidden, void* stream) {
+    if (T <= 0) return;
+    combine_share_kernel<<<T, 256, 0, (cudaStream_t) stream>>>(resid, y, wgt, idx, blobs, sum, sgate, ld, shared, n_used, hidden);
+    check("moe combine_share");
 }
 
 void combine_f16(uint16_t* resid, const uint16_t* y, const float* wgt, const float* sgate, int ld, const float* shared, int T,

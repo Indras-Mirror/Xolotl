@@ -46,7 +46,7 @@ void drop_graphs(SessionState& st);
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Model& m) : m_(m), g_(m.g) {}
+    explicit Session(Model& m, int64_t cells = 0) : m_(m), g_(m.g) { st_.cells = cells; }
     // session.cpp
     ~Session() override;
     bool init(std::string& err);
@@ -79,7 +79,9 @@ protected:
 
     const char* batch_name() const override { return m_.o.arch.c_str(); }
     bool batch_ready() const override { return max_window() <= kernels::kDecMaxT; }
-    int64_t batch_context() const override { return m_.o.max_context; }
+    int64_t batch_context() const override { return context(); }
+    /// The positions this session may hold: the model's, or its own shorter context.
+    int64_t context() const { return st_.cells > 0 ? st_.cells : m_.o.max_context; }
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
     // a layer split's forward runs its two cards' graphs itself (forward_batch)
@@ -106,6 +108,7 @@ public:
     void images_done() override { m_.vision_detach(); }
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                               const model::PrefillCallbacks&) override;
+    Result prefill_placed(const int32_t* tokens, const float* rows, int n, int64_t pos, const int32_t* places, int64_t next) override;
 
     // The running state for the shared checkpoint transfer: the head {rope_delta, pos, tail_cell, valid} on the host,
     // then the regions the engine moves itself: the GDN state, the drafter's waiting row, and the block drafter's

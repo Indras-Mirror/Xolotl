@@ -329,6 +329,9 @@ def _paths() -> dict:
         "/v1/status": {"get": {"tags": ["Server"], "summary": "the loaded models, queue and engine status",
                                "operationId": "v1Status",
                                "responses": {"200": {"description": "the status"}, "401": _err()}}},
+        "/v1/live": {"get": {"tags": ["Live"], "summary": "a live conversation in sound and pictures over a WebSocket (MiniCPM-o 5.5, "
+                             "started with `--live`); docs/models/minicpm-o-5.5.md has the messages", "operationId": "live",
+                             "responses": {"101": {"description": "the WebSocket"}, "401": _err(), "409": _err(), "501": _err()}}},
         "/v1/load": {"post": post("Control", "loadModel", "load a model ahead of a request", "ControlRequest")},
         "/v1/unload": {"post": post("Control", "unloadModel", "unload a model", "ControlRequest")},
         "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "ControlRequest")},
@@ -361,7 +364,7 @@ def spec(version: str | None = None) -> dict:
                  "license": {"name": "MIT"}},
         "servers": [{"url": "./"}],   # the document's own place: a proxy prefix keeps every API call under it
         "security": [{"bearerAuth": []}, {"apiKey": []}],
-        "tags": [{"name": t} for t in ("Chat", "Messages", "Responses", "Models", "Tokenization", "Server",
+        "tags": [{"name": t} for t in ("Chat", "Messages", "Responses", "Live", "Models", "Tokenization", "Server",
                                        "Control", "Compat")],
         "paths": _paths(),
         "components": {"schemas": _schemas(), "securitySchemes": {

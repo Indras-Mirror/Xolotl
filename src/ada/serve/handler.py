@@ -30,6 +30,7 @@ from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
+from serve.handler_live import live_routes
 from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
@@ -150,7 +151,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
-    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
+    class Handler(ChatRoutes, RawRoutes, live_routes(router, shared), page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
@@ -435,6 +436,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if path == "/v1/live":
+                return self._live()
+            if path == "/live" or path.startswith("/live/"):
+                return self._live_page(path[len("/live"):])
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
                 shown = router.shown() if router.services else None
                 version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None

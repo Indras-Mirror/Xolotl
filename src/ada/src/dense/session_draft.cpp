@@ -9,7 +9,7 @@ namespace xolotl::dense {
 Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     n_draft_ = 0;
     // drafts need cells past the next window's: a pool too short for them leaves this window undrafted
-    if (Result b = kv_back(std::min<int64_t>(pos + n + 1, m_.o.max_context)); !b.ok())
+    if (Result b = kv_back(std::min<int64_t>(pos + n + 1, context())); !b.ok())
         return b.status == Status::Refused ? Result{} : b;
     if (block_) {
         // the GDN commit runs beside the drafter (which reads none of its rows); the stream waits for it after
@@ -25,7 +25,7 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         // block the whole window) and the policy picks the window from their chances
         n = wide_ ? max_window() - 1 : std::clamp(n, 1, max_window() - 1);
         int width = block_width(n);
-        const int64_t room = m_.o.max_context - pos;
+        const int64_t room = context() - pos;
         if (room < m_.w.dflash.block) return {};   // near the context's end: fall back to plain decode
         if (width > room) width = (int) room;
         if (!block_draft(m_, st_, anchor, pos, width, err)) return fail(err);
@@ -42,9 +42,9 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 
 // The MTP chain of n drafts after `anchor` (the token at `pos`), queued on `s`.
 Result Session::draft_chain(int32_t anchor, int64_t pos, int n, cudaStream_t s) {
-    if (max_window() < 2 || pos < 1 || m_.o.max_context - pos <= 1) return {};
+    if (max_window() < 2 || pos < 1 || context() - pos <= 1) return {};
     if (st_.tail_cell != pos - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos));
-    n = (int) std::min<int64_t>(std::clamp(n, 1, max_window() - 1), m_.o.max_context - pos - 1);
+    n = (int) std::min<int64_t>(std::clamp(n, 1, max_window() - 1), context() - pos - 1);
     std::string err;
     cudaMemcpyAsync(st_.win_tok, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const float* hid = st_.tail;
@@ -109,9 +109,9 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
     for (int i = 0; i < count; ++i) {
         Session& se = *ss[(size_t) i];
         se.n_draft_ = 0;
-        if (se.max_window() < 2 || pos[i] < 1 || m_.o.max_context - pos[i] <= 1) continue;
+        if (se.max_window() < 2 || pos[i] < 1 || se.context() - pos[i] <= 1) continue;
         if (se.st_.tail_cell != pos[i] - 1) return fail(m_.o.arch + ": the drafter has no row before position " + std::to_string((long long) pos[i]));
-        want[(size_t) i] = (int) std::min<int64_t>(std::clamp(n[i], 1, se.max_window() - 1), m_.o.max_context - pos[i] - 1);
+        want[(size_t) i] = (int) std::min<int64_t>(std::clamp(n[i], 1, se.max_window() - 1), se.context() - pos[i] - 1);
         if (Result b = se.kv_back(pos[i] + want[(size_t) i] + 1); !b.ok()) {   // a pool too short for drafts: none
             if (b.status != Status::Refused) return b;
             want[(size_t) i] = 0;
@@ -190,7 +190,7 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
     act_pos.reserve((size_t) count);
     act_width.reserve((size_t) count);
     for (int i = 0; i < count; ++i) {
-        const int64_t room = m_.o.max_context - pos[i];
+        const int64_t room = ss[(size_t) i]->context() - pos[i];
         if (room < m_.w.dflash.block) continue;   // near the context's end: this slot skips drafting
         const int ni = std::clamp(n[i], 1, share);
         int w = ss[(size_t) i]->block_width(ni);

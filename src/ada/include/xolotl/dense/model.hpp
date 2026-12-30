@@ -9,6 +9,7 @@
 // through llama.cpp's MMQ on int8 tensor cores.  An NVFP4 matrix's fp32 tensor scale is applied after its product.
 #pragma once
 
+#include "xolotl/kernels/exl3_kernels.hpp"
 #include "xolotl/model/batch_rows.hpp"
 #include "xolotl/core/kv_floor.hpp"
 #include "xolotl/core/model_file.hpp"
@@ -68,6 +69,16 @@ struct Layer {
     const uint16_t* router = nullptr;
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
+    // EXL3 experts (Geometry::moe_exl3), a bitrate for each: [moe_experts] offsets from `experts` and descriptors, on the host and
+    // (expert_descs) on the device
+    std::vector<uint64_t> expert_at;
+    std::vector<kernels::Exl3ExpertDesc> expert_desc;
+    const kernels::Exl3ExpertDesc* expert_descs = nullptr;
+    /// gpu-mode peer: [moe_experts] the device address on the helper card of each expert it holds, else 0 (empty: none of this
+    /// layer's); expert_at is kElsewhere for those.
+    static constexpr uint64_t kElsewhere = ~0ull;
+    std::vector<unsigned long long> helper_at;
+    int index = -1;                     ///< the layer's number, set with helper_at
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -103,6 +114,7 @@ struct BlockDrafter {
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_ff = 0, n_vocab = 0;
     int moe_experts = 0, moe_used = 0, moe_ff = 0;   ///< routed experts a layer holds, those a token uses, their width (0: dense FFN)
+    bool moe_exl3 = false;               ///< the routed experts are EXL3 blobs of mixed bitrates, else NVFP4
     int n_head = 0, n_kv = 0, head_dim = 0;
     kernels::RopeSpec rope;
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
@@ -140,6 +152,8 @@ struct Options {
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     std::vector<uint64_t> layer_bytes;  ///< each layer's weight bytes in the pack (the server's weight map; empty: none)
     bool vision = false;                ///< requests may carry images
+    int helper = -1;                    ///< the CUDA device of a card that holds some of the EXL3 experts (Layer::helper_at), -1: none
+    bool keep_hidden = false;           ///< decode windows hand out the rows under the head (model::DecodeRequest::hidden)
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
     bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)
@@ -151,6 +165,9 @@ struct Options {
     /// read over the bus by every decode window and staged to the card for each prompt chunk (0, or at least max_context:
     /// all on the card)
     int64_t kv_resident = 0;
+    /// The last session's own context (a live conversation's, 0: max_context).  With streaming, one that fits the resident
+    /// cells keeps just its own cells, all on the card (last_cells).
+    int64_t last_context = 0;
     /// The KV pool: every session's per-position cells (the attention layers' and the MTP drafter's) are backed from one
     /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
     /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.
@@ -174,11 +191,14 @@ using ModelPtr = std::unique_ptr<Model, ModelDeleter>;
 /// The model's shared state: geometry, weights, and what its sessions use one at a time (scratch, the image encoder).
 /// Sessions run one after another on the serving thread; each call leaves its stream idle. The decode windows of several
 /// sessions (at most kWindow rows in all) run as one batch through `ModelSession::decode_batch`.
+/// What a card with some of the experts (Options::helper) needs beside them, for one session.
+uint64_t helper_device_bytes(const Geometry& g);
 ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::string& err);
 /// Once the weights have landed (make_model takes them still to be read): the forms decode windows read made from them
 /// (the block drafter's planes and copies).
 bool attach_drafter(Model& m, std::string& err);
-std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
+/// `last`: the session Options::last_context speaks of.
+std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err, bool last = false);
 /// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
 /// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context and the
 /// floor --kv-pool asks for the slots asked (kv_floor_shape) beside their graphs, or fails (core::kv_pool_context_refusal,
@@ -235,6 +255,11 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv 
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident);
 /// Page-locked host bytes one session's streamed K/V takes (0 without streaming).
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
+/// The cells the last session holds when it keeps only its own (Options::last_context), else 0.
+int64_t last_cells(const Options& o);
+/// Device and page-locked bytes of all of `o`'s sessions without the KV pool.
+uint64_t sessions_bytes(const Geometry& g, const Options& o, bool mtp, int lb = 0, int le = 0);
+uint64_t sessions_host_bytes(const Geometry& g, const Options& o);
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
 /// one layer's far cells from).
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);

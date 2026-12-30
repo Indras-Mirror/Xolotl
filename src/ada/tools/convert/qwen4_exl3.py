@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Qwen4-Exp with EXL3 experts of mixed bitrates: a base pack's other sections + an EXL3 sidecar -> a .xolotl pack.
+"""Qwen4-Exp or Qwen3.5 MoE (MiniCPM-o) with EXL3 experts of mixed bitrates: a base pack's other sections + an EXL3 sidecar -> a .xolotl pack.
 
     python3 tools/convert/qwen4_exl3.py --base Qwen4-35B-A3B.xolotl --exl3 DIR --out OUT.xolotl [--name NAME] [--check N]
 
---base      a qwen4exp pack (Basalt's too); everything but its experts is copied byte for byte
+--base      a qwen4exp or qwen35moe pack (Basalt's too); everything but its experts is copied byte for byte
 --exl3      experts.exl3 and exl3_experts.txt ("layer expert offset bytes gate_k2 up_k2 down_k2 cb"), records as in mistral5_exl3.py
 
 experts.layout v8: every expert has its own line, its blob [gate | up | down] with output-major tiles, then fp16 suh_g svh_g suh_u
@@ -45,9 +45,12 @@ def main() -> None:
     t0, base = time.time(), ModelFile(a.base)
     meta = json.loads(base.read("meta"))
     kv = meta["gguf_kv"]
-    if kv.get("general.architecture") != "qwen4exp":
-        raise SystemExit(f"{a.base} is a {kv.get('general.architecture')} pack")
-    n_layers, n_expert, n, ff = (int(kv["qwen4exp." + k]) for k in
+    arch = kv.get("general.architecture")
+    if arch not in ("qwen4exp", "qwen35moe"):
+        raise SystemExit(f"{a.base} is a {arch} pack")
+    if arch == "qwen35moe" and "mtp/experts" in base.names():
+        raise SystemExit(f"{a.base}: a qwen35moe pack with a drafter layer, whose experts would stay NVFP4")
+    n_layers, n_expert, n, ff = (int(kv[f"{arch}.{k}"]) for k in
                                  ("block_count", "expert_count", "embedding_length", "expert_feed_forward_length"))
     x3, table = np.memmap(a.exl3 / "experts.exl3", np.uint8, "r"), {}
     for ln in (a.exl3 / "exl3_experts.txt").read_text().splitlines():

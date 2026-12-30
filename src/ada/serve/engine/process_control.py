@@ -1,6 +1,7 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
+import base64
 import os
 import queue
 import subprocess
@@ -431,6 +432,16 @@ class EngineControl:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.isdigit() else v
                 return out
+
+    def live_send(self, kind: str, data: bytes = b"") -> None:
+        """A message to the live conversation (src/models/minicpmo/live.hpp), any time: the engine takes it between two windows."""
+        self._send(f"LIVE {kind} {base64.b64encode(data).decode()}" if data else f"LIVE {kind}")
+
+    def live_to(self, take) -> None:
+        """`take(line)` gets the conversation's LIVE lines from now on, on the reader thread, and None when the engine ends."""
+        self._run.live_to = take
+        if take is not None and not self.alive():
+            take(None)
 
     ENC_TIMEOUT_S = 300.0
 

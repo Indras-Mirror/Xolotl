@@ -15,11 +15,18 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     if (tokens == nullptr && rows == nullptr) return;   // the residual is placed by the caller
     // the chunk's input rows in FP32 (tmp), then the BF16 residual (the BF16 embedding rows exactly)
-    if (rows != nullptr) {
+    if (tokens == nullptr) {
         cudaMemcpyAsync(b.tmp, rows, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
-    } else {
-        cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    } else {   // with rows too: they stand where a token is negative
+        std::vector<int32_t> ids(tokens, tokens + T);
+        for (int32_t& t : ids) t = std::max(t, 0);
+        cudaMemcpyAsync(b.tok, ids.data(), (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
         kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, T, H, b.tmp, s);
+        for (int t = 0, e = 0; rows != nullptr && t < T; t = e) {
+            for (e = t + 1; e < T && (tokens[e] < 0) == (tokens[t] < 0);) ++e;
+            if (tokens[t] < 0)
+                cudaMemcpyAsync(b.tmp + (size_t) t * H, rows + (size_t) t * H, (size_t) (e - t) * H * sizeof(float), cudaMemcpyHostToDevice, s);
+        }
     }
     kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
     // the drafter's history needs the chunk's inputs: its next-token embeddings are the chunk's own rows 1..T-1
@@ -50,9 +57,11 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     size_t next_target = 0;
     if (taps)
         while (next_target < taps->target_layers.size() && taps->target_layers[next_target] < l0) ++next_target;
+    AblRows abl(residual(m.cs), residual_before(m), T, g.n_embd, s);
     for (int il = l0; il < l1; ++il) {
         const Layer& L = w.layers[(size_t) il];
         const bool unread = il == g.n_layers - 1 && !last_read;
+        if (!unread) abl.before(il);
         if (L.kind == Mixer::Gdn) {
             chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
         } else {
@@ -61,7 +70,9 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
             if (!unread) prefetch_from(il + 1);
         }
         if (unread) break;
+        abl.after(0);
         chunk_ffn(m, L, T, s);
+        abl.after(1);
         if (taps && next_target < taps->target_layers.size() && taps->target_layers[next_target] == il)
             chunk_tap(m, st, T, *taps, next_target++);
     }

@@ -73,7 +73,9 @@ if(PEER_VOLTA)
 endif()
 if(PEER_ADA)
   add_compile_definitions(XOLOTL_PEER_ADA=1)
-  list(APPEND XOLOTL_PEER_ARCH_FLAGS "--generate-code=arch=compute_89,code=sm_89")
+  if(NOT XOLOTL_CUDA_CC EQUAL 89)
+    list(APPEND XOLOTL_PEER_ARCH_FLAGS "--generate-code=arch=compute_89,code=sm_89")
+  endif()
 endif()
 if(PEER_AMPERE)
   add_compile_definitions(XOLOTL_PEER_AMPERE=1)
@@ -119,6 +121,10 @@ if(XOLOTL_PEER_ARCH_FLAGS)
     src/kernels/cuda/expert_plan.cu
     src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
     src/kernels/cuda/exl3_kernels.cu
+    src/kernels/cuda/moe_ffn.cu           # dense::ExpertHelper (qwen35moe / MiniCPM-o) peer EXL3 expert path
+    src/kernels/cuda/moe_tile.cu
+    src/kernels/cuda/router.cu
+    src/kernels/cuda/row_norm.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu

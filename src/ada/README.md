@@ -1,4 +1,4 @@
-# Xolotl-Ada: one engine for Mistral 5 Nano, DeepSeek V4.1 and Qwen4-35B-A3B on RTX 40 cards
+# Xolotl-Ada: one engine for Mistral 5 Nano, DeepSeek V4.1, Qwen4-35B-A3B and MiniCPM-o on RTX 40 cards
 
 `xolotl-ada serve PACK.xolotl` reads the model from the pack. The main card is an RTX 40 series (`sm_89`). It runs alone, or with a second
 card that helps by holding experts: any RTX 30 or RTX 40 card (`sm_80`, `sm_86`, `sm_89`; a 3060, a 3090 ...). Measured on a 4090 with a 3060 as the helper.
@@ -9,6 +9,7 @@ card that helps by holding experts: any RTX 30 or RTX 40 card (`sm_80`, `sm_86`,
 | **DeepSeek V4.1 Flash** | our [XQ-EXL3 1214 mix](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored) (experts in EXL3, Q2_0, Q3_K and MXFP4 side by side), DSpark drafting, vision, run-time ablation, 512K context; upstream's packs |
 | **Qwen4-35B-A3B** | our [XQ-EXL3 packs](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3-Uncensored) (a bitrate per expert), Basalt's packs, DFlash 2 drafting, vision, one card. [Notes and speeds](docs/models/qwen4-35b-a3b.md) |
 | **Muse Glimmer 1.5 30B** | our [XQ-EXL3 file](https://huggingface.co/IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored) made into a pack, or a Q4_K_M GGUF, DFlash 2 drafter, pictures ([how](../../docs/GLIMMER.md#on-xolotl-ada)) |
+| **MiniCPM-o 5.5** (early) | our [XQ-EXL3 files](https://huggingface.co/IndrasMirror/MiniCPM-o-5.5-XQ-EXL3-Uncensored), 18 and 16 GB. It hears, sees and speaks at the same time while it also answers text requests, 262K context. [How](docs/models/minicpm-o-5.5.md) |
 
 RTX 30 as the main card, the Flash-422B model and Mistral's own safetensors: [`src/mistral5_hf`](../mistral5_hf/README.md).
 

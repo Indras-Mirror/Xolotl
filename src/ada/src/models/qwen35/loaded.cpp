@@ -2,9 +2,15 @@
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "xolotl/core/alloc_granule.hpp"
+#include "xolotl/core/cuda_cc.hpp"
+#include "xolotl/core/on_device.hpp"
+#include "xolotl/model/memory_plan.hpp"
 #include "xolotl/kernels/nvfp4_planes.hpp"
 #include "xolotl/core/start_refusal.hpp"
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/core/vmm.hpp"
+
+#include <algorithm>
 
 namespace xolotl::models::qwen35 {
 
@@ -149,11 +155,13 @@ Loaded::~Loaded() {
         cudaFree(embd_dev_);
     }
     if (experts_dev_) cudaFree(experts_dev_);
+    if (helper_dev_) cudaFree(helper_dev_);
 }
 
 std::string Loaded::gpu_report(int card) const {
     if (card < 0) return {};
     if (split_at_ > 0) return split_report((size_t) card);
+    if (moe_) return card == 0 ? "every layer and its cells" : std::to_string(helper_n_) + " experts (" + model::gib(helper_bytes_) + ")";
     if (card == 0) return peer_main();
     return peer_report((size_t) card);
 }
@@ -185,7 +193,7 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
                               "of the whole context", i, req.sessions);
             break;
         }
-        std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
+        std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err, i > 0 && i + 1 == req.sessions);
         if (!s) return {model::Status::Error, err};
         sessions.push_back(std::move(s));
     }
@@ -215,8 +223,18 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     }
     for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
     moe_ = is_moe(gg);
+    if (!req.ablate_file.empty()) {   // before the dense stack is made: it puts the directions on each card it runs on
+        kernels::AblFile af;
+        if (!kernels::read_abl(req.ablate_file, g.n_layers, g.n_embd, af, err) || !kernels::abl_bank_set(af, err)) {
+            err = "qwen35: " + err;
+            return false;
+        }
+        xolotl::log::info("xolotl qwen35", "ablation: %s", af.summary.c_str());
+    }
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
+    o.keep_hidden = req.keep_hidden;
+    o.last_context = req.last_context;
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already
@@ -227,10 +245,11 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           "held, so the floor is held already", core::kv_floor_text(req.kv_floor).c_str(),
                           req.gpus.mode == program::GpuMode::Split ? "a layer split" : "--kv-resident");
     const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
-    if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
-        err = "qwen35moe: one card and the pack's MTP drafter only";
+    if (moe_ && (want_block || req.gpus.cards.size() > 2 || (req.gpus.cards.size() == 2 && req.gpus.mode != program::GpuMode::Peer))) {
+        err = "qwen35moe: one card, or gpu-mode peer with one helper card, and the pack's MTP drafter only";
         return false;
     }
+    req_ = &req;
     plan_file_ = plan_.file(path);
     if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
     dense::BlockDrafter bd_meta;
@@ -266,7 +285,8 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     embd_dev_id_ = embd.device;
     plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
     w.embd = static_cast<const uint16_t*>(embd.dev);
-    if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
+    if (!moe_ && req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
+    if (helper_n_ > 0) o.helper = req.gpus.cards[1].device;
     stage_file_ = stage_plan_.file(path);
     // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
     const bool many = bounds_.size() > 2;
@@ -287,7 +307,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         }
     }
     // the prompt split's copy of the last layers: its card's block reserved now, its weights read in the start's pass
-    if (split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
+    if (!moe_ && split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
     w.out_norm = floats(gg, "output_norm.weight", H, err);
     if (!w.out_norm || !linear(gg, "output", g.n_vocab, H, w.head, err)) return false;
     const int AQ = g.n_head * g.head_dim, KV = g.n_kv * g.head_dim;
@@ -390,8 +410,8 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     const bool mtp = o.drafter == dense::Drafter::Mtp;
     const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
     const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
-                            (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
-                            (req.gpus.cards.size() < 2 ? 0
+                            (o.kv_pool ? full_s : dense::sessions_bytes(g, o, mtp, 0, split_at_)) +
+                            (req.gpus.cards.size() < 2 || moe_ ? 0
                              : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
                                                        : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
     if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
@@ -591,29 +611,179 @@ bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::st
         !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
         return false;
     L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
-    L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+    if (!g.moe_exl3) {
+        L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+        return L.router != nullptr;
+    }
+    const kernels::cpu::ExpertLayout& lay = kernels::cpu::expert_layout();
+    L.experts = experts_dev_;
+    for (int e = 0; e < g.moe_experts; ++e) {
+        const size_t i = (size_t) il * g.moe_experts + e;
+        const bool there = !on_helper_.empty() && on_helper_[i];
+        L.expert_at.push_back(there ? dense::Layer::kElsewhere : expert_at_.empty() ? lay.blob_offset(il, e) : expert_at_[i]);
+        if (there && L.helper_at.empty()) {
+            L.helper_at.assign((size_t) g.moe_experts, 0);
+            L.index = il;
+        }
+        if (there) L.helper_at[(size_t) e] = (unsigned long long) (uintptr_t) (helper_dev_ + expert_at_[i]);
+        L.expert_desc.push_back(kernels::exl3_expert_desc_mul1(lay.gu_type(il, e), lay.d_type(il, e), H, g.moe_ff));
+    }
     return L.router != nullptr;
 }
 
-// every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
-// `experts` and `mtp/experts` sections in the start's pass
-bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err) {
+// Every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
+// `experts` and `mtp/experts` sections in the start's pass: NVFP4 blobs side by side, or EXL3 blobs of mixed bitrates.
+bool Loaded::plan_experts(const std::string& path, dense::Geometry& g, bool mtp, std::string& err) {
     core::ModelFile file;
     core::ModelSources srcs;
     if (!file.open(path, err)) return false;
     core::model_sources(file, srcs);
+    g.moe_exl3 = exl3_experts(file);
+    if (g.moe_exl3) return plan_exl3(srcs, layout_text(file), g, mtp, err);
     layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-    const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers, mtp_bytes = mtp ? layer_bytes_ : 0;
+    const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers;
     if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
         err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
               std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
               std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
         return false;
     }
-    if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
+    return place_experts(srcs.experts, mtp ? &srcs.mtp_experts : nullptr, err);
+}
+
+// The EXL3 experts: the layout (v8, a line for each expert) gives their places and bitrates.
+bool Loaded::plan_exl3(const core::ModelSources& srcs, const std::string& layout, dense::Geometry& g, bool mtp, std::string& err) {
+    if (mtp) {
+        err = "qwen35moe: a pack with EXL3 experts has no drafter layer (start without --spec)";
+        return false;
+    }
+    if (!kernels::cpu::expert_layout_load_text(layout, g.n_layers, g.moe_experts, err, g.n_embd, g.moe_ff)) return false;
+    const kernels::cpu::ExpertLayout& lay = kernels::cpu::expert_layout();
+    for (int l = 0; l < g.n_layers; ++l)
+        for (int e = 0; e < g.moe_experts; ++e)
+            if (!kernels::exl3_gateless_supported(lay.gu_type(l, e), lay.d_type(l, e), g.n_embd, g.moe_ff) ||
+                lay.up_type(l, e) != lay.gu_type(l, e) || lay.blob_offset(l, e) + lay.blob_size(l, e) > srcs.experts.bytes) {
+                err = "qwen35moe: expert " + std::to_string(l) + "/" + std::to_string(e) + " has EXL3 types this engine does not read, or lies "
+                      "outside the experts section";
+                return false;
+            }
+    if (req_->gpus.cards.size() == 2) return share_experts(srcs.experts, g, err);
+    return place_experts(srcs.experts, nullptr, err);
+}
+
+// The experts the main card has no room for beside everything else of the start (the dry run's count), or with gpu-share the
+// helper's share of their bytes, go to the helper card. Which ones: the smallest first, as the allocation gives the fewest
+// bits to the experts a conversation uses least; equal ones a layer after the other, so no layer gives up many.
+bool Loaded::share_experts(const core::FileRange& all, const dense::Geometry& g, std::string& err) {
+    const kernels::cpu::ExpertLayout& lay = kernels::cpu::expert_layout();
+    const int E = g.moe_experts, n = g.n_layers * E;
+    const auto free_on = [](int dev) {
+        size_t f = 0, t = 0;
+        const core::OnDevice on(dev);
+        xolotl::core::gpu_mem_info(&f, &t);
+        return (uint64_t) f;
+    };
+    const int main_dev = req_->gpus.cards[0].device, dev = req_->gpus.cards[1].device;
+    if (req_->sessions > 1) {
+        err = "gpu-mode peer: experts on a second card serve one conversation at a time (--max-running 1)";
+        return false;
+    }
+    if (!core::cuda_cc_is_ours(req_->gpus.cards[1].info.cc_major, req_->gpus.cards[1].info.cc_minor) &&
+        !core::cuda_cc_peer_compiled(req_->gpus.cards[1].info.cc_major, req_->gpus.cards[1].info.cc_minor)) {
+        err = "gpu-mode peer: " + req_->gpus.cards[1].label + " needs a build with -DPEER_AMPERE=ON (RTX 30) or -DPEER_ADA=ON (RTX 40)";
+        return false;
+    }
+    uint64_t need = 0;
+    if (req_->gpus.given.size() == 2) {
+        need = (uint64_t) (req_->gpus.given[1] * (double) all.bytes);
+    } else {
+        model::MemoryAsk ask;
+        ask.req = *req_;
+        ask.kv = req_->kv;
+        ask.context = req_->max_context;
+        model::CardRoom room;
+        room.device = main_dev;
+        room.free = free_on(main_dev);
+        ask.cards = {room};
+        model::MemoryPlan p;
+        plan_memory(ask, p);
+        if (p.cards.empty()) {
+            err = p.reason;
+            return false;
+        }
+        const model::CardMemory& c = p.cards[0];
+        const uint64_t rest = c.weights - all.bytes + c.workspace + c.kv_full + c.reserve + ((uint64_t) 512 << 20);   // (its graphs)
+        const uint64_t holds = c.free > rest ? c.free - rest : 0;
+        need = all.bytes > holds ? all.bytes - holds : 0;
+    }
+    const uint64_t taken = dense::helper_device_bytes(g) + ((uint64_t) 512 << 20), there = free_on(dev);
+    if (need + taken > there) {
+        err = xolotl::core::refuse_settings("gpu-mode peer: " + model::gib(need) + " of experts do not fit on " + req_->gpus.cards[0].label + "; " +
+                                            req_->gpus.cards[1].label + " has room for " + model::gib(there > taken ? there - taken : 0) +
+                                            "; lower --max-context or use a smaller pack");
+        return false;
+    }
+    std::vector<int> order((size_t) n);
+    for (int i = 0; i < n; ++i) order[(size_t) i] = i;
+    const auto size = [&](int i) { return (uint64_t) lay.blob_size(i / E, i % E); };
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const uint64_t x = size(a), y = size(b);
+        return x != y ? x < y : a % E != b % E ? a % E < b % E : a < b;
+    });
+    on_helper_.assign((size_t) n, 0);
+    expert_at_.assign((size_t) n, 0);
+    for (int i : order) {
+        if (helper_bytes_ >= need) break;
+        on_helper_[(size_t) i] = 1;
+        helper_bytes_ += size(i);
+        ++helper_n_;
+    }
+    uint64_t at[2] = {0, 0};
+    for (int i = 0; i < n; ++i) {
+        uint64_t& to = at[on_helper_[(size_t) i]];
+        expert_at_[(size_t) i] = to;
+        to += size(i);
+    }
+    for (int c = 0; c < 2; ++c) {
+        if (at[c] == 0) continue;
+        const int d = c ? dev : main_dev;
+        uint8_t*& block = c ? helper_dev_ : experts_dev_;
+        {
+            const core::OnDevice on(d);
+            if (cudaMalloc((void**) &block, at[c]) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "qwen35moe: out of device memory for " + model::gib(at[c]) + " of experts on " + req_->gpus.cards[(size_t) c].label;
+                return false;
+            }
+        }
+        core::LoadItem it;   // experts that lie side by side in the file and in the block are read together
+        it.file = plan_file_;
+        it.device = d;
+        for (int i = 0; i < n; ++i) {
+            if (on_helper_[(size_t) i] != c) continue;
+            const uint64_t off = all.offset + lay.blob_offset(i / E, i % E);
+            if (it.bytes > 0 && it.off + it.bytes == off) {
+                it.bytes += size(i);
+                continue;
+            }
+            if (it.bytes > 0) plan_.add(it);
+            it.off = off;
+            it.bytes = size(i);
+            it.dev = block + expert_at_[(size_t) i];
+        }
+        if (it.bytes > 0) plan_.add(it);
+    }
+    dev_bytes_ += at[0];
+    xolotl::log::info("xolotl qwen35", "%d of %d experts (%.2f of %.2f GiB) on %s", helper_n_, n, (double) at[1] / 1073741824.0,
+                      (double) all.bytes / 1073741824.0, req_->gpus.cards[1].label.c_str());
+    return true;
+}
+
+bool Loaded::place_experts(const core::FileRange& main, const core::FileRange* mtp, std::string& err) {
+    const uint64_t bytes = main.bytes + (mtp ? mtp->bytes : 0);
+    if (cudaMalloc((void**) &experts_dev_, bytes) != cudaSuccess) {
         (void) cudaGetLastError();
-        err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((main_bytes + mtp_bytes) >> 20)) +
-              " MiB of experts";
+        err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB of experts";
         return false;
     }
     const auto add = [&](const core::FileRange& r, uint64_t at) {
@@ -625,9 +795,9 @@ bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, boo
         cudaGetDevice(&it.device);
         plan_.add(it);
     };
-    add(srcs.experts, 0);
-    if (mtp) add(srcs.mtp_experts, main_bytes);
-    dev_bytes_ += main_bytes + mtp_bytes;
+    add(main, 0);
+    if (mtp) add(*mtp, main.bytes);
+    dev_bytes_ += bytes;
     return true;
 }
 

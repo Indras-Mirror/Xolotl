@@ -41,8 +41,10 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
     const int H = g.n_embd;
     kernels::PdlScope pdl(true);   // the window gemm and its packs start early: their weights are read meanwhile
     if (m.lb == 0) embed_rows(m, b.tok, T, s);
+    AblRows abl(b.x, b.x0, T, H, s);
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
+        abl.before(il);
         if (L.kind == Mixer::Gdn) {
             win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, tree ? tree->parent : nullptr);
         } else {
@@ -50,7 +52,9 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
             win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
                      tree ? tree->mask : nullptr);
         }
+        abl.after(0);
         win_ffn(m, L, T, s);
+        abl.after(1);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
@@ -91,7 +95,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // The first window of T rows runs as launched, then is captured for the next ones.  A layer split's window waits on the
     // other card's inside its graph: it is captured first and only its graph runs, so no kernel loads lazily (which waits for
     // the card to idle) while a wait holds the card.
-    const bool split = m.hand != nullptr;
+    const bool split = m.hand != nullptr || m.helper;   // (the helper card's graph waits too)
     if (!split) {
         window_body(m, st, T, pos, tree);
         if (!cuda_ok("dense window", err)) return false;
@@ -124,7 +128,10 @@ bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, in
         const core::OnDevice on(m.split_dev);
         if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err, tree)) return false;
     }
-    return launch_window(m, st, tokens, T, pos, pos3, err, tree);
+    if (m.helper && !m.helper->window(T, err)) return false;
+    if (launch_window(m, st, tokens, T, pos, pos3, err, tree)) return true;
+    if (m.helper) m.helper->release();
+    return false;
 }
 
 }  // namespace xolotl::dense

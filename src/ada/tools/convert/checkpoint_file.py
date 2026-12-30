@@ -45,11 +45,16 @@ class Checkpoint:
             raise S.ConvertError(f"{self.dir}: no model-NNNNN-of-NNNNN.safetensors shards")
         side = side or {}
         self.t, self.order = {}, []
+        # a tensor two files hold is read from the one the index names
+        index, names = self.dir / "model.safetensors.index.json", {p.name for p in self.files}
+        index = json.loads(index.read_text(encoding="utf-8")).get("weight_map", {}) if index.is_file() else {}
         for p in self.files:
             head, base = S.read_safetensors_header(p)
             items = sorted(((side.get(p.name, "") + k, v) for k, v in head.items() if k != "__metadata__"),
                            key=lambda kv: kv[1]["data_offsets"][0])
             for k, v in items:
+                if index.get(k, p.name) != p.name and index[k] in names:
+                    continue
                 if k in self.t:
                     raise S.ConvertError(f"{p.name}: duplicate tensor {k}")
                 a, b = v["data_offsets"]

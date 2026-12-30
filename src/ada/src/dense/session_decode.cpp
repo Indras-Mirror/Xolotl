@@ -6,7 +6,8 @@ namespace xolotl::dense {
 
 Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
-    if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
+    if (r.pos + r.n_tokens > context()) return fail(m_.o.arch + ": the window passes the context");
+    if (r.hidden && !st_.hid) return fail(m_.o.arch + ": this start keeps no hidden rows");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
     const int T = r.n_tokens;
@@ -72,6 +73,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
+    if (r.hidden) cudaMemcpyAsync(r.hidden, st_.hid, (size_t) T * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, st_.stream);
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
     if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     if (use_tree) {
@@ -269,6 +271,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     pend_pos_ = r.pos;
     pend_T_ = r.n_tokens;
     if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
+    if (r.hidden && st_.hid) cudaMemcpyAsync(r.hidden, st_.hid, T * H * sizeof(float), cudaMemcpyDeviceToHost, v.stream);
 }
 
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {

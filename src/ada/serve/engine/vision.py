@@ -924,12 +924,25 @@ def engine_args(cfg: dict) -> list[str]:
     return list(cfg["args"])
 
 
+def live_card(cfg: dict) -> None:
+    """--live-gpu names a card as nvidia-smi does; the engine sees only its own cards, numbered from 0, and this one behind them."""
+    args, cards = cfg["args"], gpus_in_play(cfg)
+    if "--live-gpu" not in args:
+        return
+    at = len(args) - args[::-1].index("--live-gpu")
+    card = int(args[at])
+    if card not in cards:
+        cfg["live_gpu"] = card
+        cards = [*cards, card]
+    cfg["args"] = [*args[:at], str(cards.index(card)), *args[at + 1:]]
+
+
 def child_env(cfg: dict) -> dict:
-    """The engine environment: only the --gpu cards are visible."""
+    """The engine environment: only the --gpu cards (and --live-gpu's) are visible."""
     env = dict(os.environ)
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in [*gpu_list(cfg), *([cfg["live_gpu"]] if "live_gpu" in cfg else [])])
     if cfg.get("ram_table_share"):
         env["XOLOTL_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env

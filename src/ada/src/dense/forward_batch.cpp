@@ -90,11 +90,15 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         kernels::PdlScope pdl(true);
         if (m.lb == 0) embed_rows(m, b.tok, rows, s);
         // the block drafter's features packed in b.dacc until Session::batch_take copies each session's rows
+        AblRows abl(b.x, b.x0, rows, H, s);
         window_layers(m, rows, b.dacc, [&](int il) {
             const Layer& L = w.layers[(size_t) il];
+            abl.before(il);
             if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
             else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
+            abl.after(0);
             win_ffn(m, L, rows, s);
+            abl.after(1);
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
         bool need_xn = !on_wg(w.head.type);
@@ -172,6 +176,10 @@ bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens,
     if (S < 1 || S > kernels::kWindowSegsMax) {
         err = "dense batch window of " + std::to_string(S) + " segments exceeds kWindowSegsMax (" +
               std::to_string(kernels::kWindowSegsMax) + ")";
+        return false;
+    }
+    if (m.helper) {
+        err = "with experts on a second card one conversation runs at a time";
         return false;
     }
     if (m.split) {   // the later cards' sessions, their graphs first: each waits for the residual from the card before it

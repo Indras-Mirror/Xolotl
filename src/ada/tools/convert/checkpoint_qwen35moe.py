@@ -69,6 +69,7 @@ class MoePlan(Q.Plan):
     RULES = MOE_RULES
     V_HEADS = 32
     DENSE = False
+    SPLIT = C.QWEN35_HF_SPLIT           # the pre-tokenizer regex its tokenizer.json must carry
 
     def keys(self, ck):
         """Every language-model tensor but the fused experts, the next-token block's (in its own file) after the layers."""
@@ -107,7 +108,7 @@ class MoePlan(Q.Plan):
 
     def make_kv(self, name):
         tc = self.ck.text
-        kv = Q.model_kv(self.ck, name, ARCH)
+        kv = Q.model_kv(self.ck, name, ARCH, self.SPLIT)
         A = ARCH + "."
         kv.pop(A + "feed_forward_length", None)
         kv.update({

@@ -467,7 +467,7 @@ endif()
 if(XOLOTL_MODEL_QWEN35 OR XOLOTL_MODEL_QWEN35MOE)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
-add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dense/forward.cpp
+add_library(dense STATIC src/dense/helper.cpp src/dense/model.cpp src/dense/model_planes.cpp src/dense/forward.cpp
   src/dense/forward_batch.cpp src/dense/forward_chunk.cpp src/dense/forward_draft.cpp src/dense/session.cpp
   src/dense/session_decode.cpp src/dense/session_draft.cpp src/dense/session_prompt.cpp src/dense/session_state.cpp
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp)
@@ -475,7 +475,35 @@ target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIV
 target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/loaded.cpp src/models/qwen35/memory_plan.cpp)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
+target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core kernels_cpu minicpmo ${_gpu_runtime_target})
+# MiniCPM-o: what stands around a qwen35moe core (hearing, voice, the full-duplex clock)
+add_library(minicpmo STATIC src/models/minicpmo/parts.cpp src/models/minicpmo/mel.cpp src/models/minicpmo/hearing.cpp src/models/minicpmo/voice.cpp
+  src/models/minicpmo/vocoder.cpp src/models/minicpmo/duplex.cpp src/models/minicpmo/live.cpp src/models/minicpmo/sight.cpp src/models/minicpmo/ops.cu src/models/minicpmo/vocoder_ops.cu)
+target_include_directories(minicpmo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+target_link_libraries(minicpmo PUBLIC model tokenizer core warnings ${_gpu_runtime_target})
+# the small models may live on a second card, an older one too, in every build: two small files.  Set here and not taken from
+# XOLOTL_PEER_ARCH_FLAGS, which core_libs.cmake fills after this file
+set(_side_cc "")
+if(XOLOTL_CUDA_CC GREATER 86)
+  list(APPEND _side_cc "--generate-code=arch=compute_86,code=sm_86" "--generate-code=arch=compute_80,code=sm_80")
+endif()
+if(XOLOTL_CUDA_CC GREATER 89)
+  list(APPEND _side_cc "--generate-code=arch=compute_89,code=sm_89")
+endif()
+if(_side_cc)
+  set_property(SOURCE src/models/minicpmo/ops.cu src/models/minicpmo/vocoder_ops.cu APPEND PROPERTY COMPILE_OPTIONS ${_side_cc})
+endif()
+foreach(_check hearing voice vocoder sight)   # each against the release's own code (by hand: they need its weights)
+  add_executable(minicpmo_${_check}_check EXCLUDE_FROM_ALL src/models/minicpmo/${_check}_check.cpp)
+  target_link_libraries(minicpmo_${_check}_check PRIVATE minicpmo ${_gpu_runtime_target})
+endforeach()
+add_executable(minicpmo_duplex_check EXCLUDE_FROM_ALL src/models/minicpmo/duplex_check.cpp)
+target_link_libraries(minicpmo_duplex_check PRIVATE model_qwen35 ${_gpu_runtime_target})
+if(XOLOTL_MODEL_QWEN35MOE)   # the live conversation serve/omni puts a web page in front of
+  add_executable(xolotl-omni src/models/minicpmo/talk.cpp)
+  target_link_libraries(xolotl-omni PRIVATE model_qwen35 ${_gpu_runtime_target})
+  xolotl_ship_to_bin(xolotl-omni)
+endif()
 if(BUILD_TESTING)
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
   # XOLOTL_QWEN35_PACK; skipped without one)

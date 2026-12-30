@@ -89,6 +89,22 @@ void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, u
 void combine(uint16_t* resid, const float* y, const float* wgt, const float* sgate, int ld, const float* shared, int T, int n_used,
              int hidden, void* stream);
 
+// ---- a layer whose experts sit on two cards (dense/helper.hpp). `blobs`: a card's table of its experts' addresses, 0 for one
+// that is not there. Every x / idx / wgt / sum pointer may be mapped host memory; hidden is a multiple of 4.
+
+/// The choices and weights of T rows to dst_idx / dst_wgt, and to dst_x the rows of x that chose an expert of the helper's: one
+/// this table holds (`held`: the helper's table) or one it lacks (the main card's).
+void share_rows(const float* x, const int32_t* idx, const float* wgt, const unsigned long long* blobs, bool held, int T, int n_used, int hidden,
+                float* dst_x, int32_t* dst_idx, float* dst_wgt, void* stream);
+/// sum[t] = the weighted sum of row t's pairs whose expert `blobs` holds, for the rows that have one.
+void share_sum(float* sum, const float* y, const float* wgt, const int32_t* idx, const unsigned long long* blobs, int T, int n_used, int hidden,
+               void* stream);
+/// Holds the stream until *flag >= value when one of the pairs' experts is not in `blobs`; else goes on at once.
+void share_wait(const uint32_t* flag, uint32_t value, const int32_t* idx, const unsigned long long* blobs, int pairs, void* stream);
+/// combine over the pairs `blobs` holds, and `sum[t]` for the rows with others.
+void combine_share(uint16_t* resid, const float* y, const float* wgt, const int32_t* idx, const unsigned long long* blobs, const float* sum,
+                   const float* sgate, int ld, const float* shared, int T, int n_used, int hidden, void* stream);
+
 /// combine with y as FP16 (rows rounded to FP16 by the prompt path's down product).
 void combine_f16(uint16_t* resid, const uint16_t* y, const float* wgt, const float* sgate, int ld, const float* shared, int T,
                  int n_used, int hidden, void* stream);

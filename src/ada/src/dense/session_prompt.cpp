@@ -7,7 +7,7 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens == 0) return {};
     const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
-    if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
+    if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > context()) return fail(m_.o.arch + ": the prompt passes the context");
     if (Result s = settle(r.pos); !s.ok()) return s;
     if (m_.split && !drafter_) {   // the layer split: the chunks pipelined over the two cards
         std::string err;
@@ -81,7 +81,7 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                                    const model::PrefillCallbacks&) {
     if (n_rows == 0) return {};
-    if (n_rows < 0 || pos < 0 || pos + n_rows > m_.o.max_context) return fail(m_.o.arch + ": the image passes the context");
+    if (n_rows < 0 || pos < 0 || pos + n_rows > context()) return fail(m_.o.arch + ": the image passes the context");
     if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
     if (Result s = settle(pos); !s.ok()) return s;
     // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
@@ -105,6 +105,25 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
         at += n;
     }
     if (grid) st_.rope_delta += std::max(nx, ny) - n_rows;
+    return {};
+}
+
+Result Session::prefill_placed(const int32_t* tokens, const float* rows, int n, int64_t pos, const int32_t* places, int64_t next) {
+    if (n <= 0) return {};
+    if (pos < 0 || pos + n > context()) return fail(m_.o.arch + ": the rows pass the context");
+    for (int t = 0; t < n; ++t)
+        if (tokens[t] >= g_.n_vocab || (tokens[t] < 0 && rows == nullptr)) return fail(m_.o.arch + ": no token " + std::to_string(tokens[t]));
+    if (Result b = kv_back(pos + n); !b.ok()) return b;
+    if (Result s = settle(pos); !s.ok()) return s;
+    if (std::string e; !m_.ensure_chunk(e)) return fail(e);   // sets m_.chunk
+    for (int at = 0; at < n;) {
+        const int k = std::min(m_.chunk, n - at);
+        std::string err;
+        if (!forward_chunk(m_, st_, tokens + at, rows ? rows + (size_t) at * g_.n_embd : nullptr, k, pos + at, places + (size_t) at * 3, err)) return fail(err);
+        if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        at += k;
+    }
+    st_.rope_delta = next - (pos + n);
     return {};
 }
 

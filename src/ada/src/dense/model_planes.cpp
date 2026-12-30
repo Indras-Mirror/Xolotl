@@ -164,7 +164,8 @@ bool decode_planes(Model& m, std::string& err) {
         auto table = [&](Layer& L) {
             if (!L.experts) return true;
             std::vector<unsigned long long> t(E);
-            for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
+            for (size_t e = 0; e < E; ++e)
+                t[e] = m.g.moe_exl3 && L.expert_at[e] == Layer::kElsewhere ? 0 : (unsigned long long) (uintptr_t) (L.experts + (m.g.moe_exl3 ? L.expert_at[e] : e * blob));
             void* p = nullptr;
             if (cudaMalloc(&p, E * 8) != cudaSuccess || cudaMemcpy(p, t.data(), E * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
                 if (p) cudaFree(p);
@@ -172,6 +173,15 @@ bool decode_planes(Model& m, std::string& err) {
             }
             m.owned.push_back(p);
             L.expert_blobs = (const unsigned long long*) p;
+            if (!m.g.moe_exl3) return true;
+            const size_t n = L.expert_desc.size() * sizeof(kernels::Exl3ExpertDesc);
+            void* d = nullptr;
+            if (cudaMalloc(&d, n) != cudaSuccess || cudaMemcpy(d, L.expert_desc.data(), n, cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (d) cudaFree(d);
+                return false;
+            }
+            m.owned.push_back(d);
+            L.expert_descs = (const kernels::Exl3ExpertDesc*) d;
             return true;
         };
         bool ok = true;

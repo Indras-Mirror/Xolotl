@@ -1,5 +1,6 @@
 // src/model/memory_plan.cpp - the dry run's shared driver: the verdict, the largest contexts and the "memory" JSON.
 #include "xolotl/model/memory_plan.hpp"
+#include "xolotl/model/live.hpp"
 
 #include <algorithm>
 
@@ -12,6 +13,11 @@ namespace xolotl::model {
 void ModelAdapter::plan_memory(const MemoryAsk& ask, MemoryPlan& out) const {
     (void) ask;
     out.reason = std::string(arch()) + ": this model's start sizes its memory as it allocates, with no dry run";
+}
+
+std::unique_ptr<Live> ModelAdapter::make_live(const LiveRequest&, std::string& err) const {
+    err = std::string(arch()) + ": this model has no live conversation";
+    return nullptr;
 }
 
 void reclaim(CardRoom& r, uint64_t bytes) {

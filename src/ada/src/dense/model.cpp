@@ -7,6 +7,7 @@
 #include "xolotl/core/vmm.hpp"
 #include "internal.hpp"
 
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/kernels/gdn_prompt.hpp"
 #include "xolotl/kernels/gqa_attn.hpp"
 #include "xolotl/kernels/logprobs.hpp"
@@ -234,6 +235,20 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv,
     return b + drafter + (uint64_t) kWindow * g.n_vocab * 4;
 }
 
+int64_t last_cells(const Options& o) {
+    return o.kv_resident > 0 && o.last_context > 0 && o.last_context <= o.kv_resident && o.last_context < o.max_context ? o.last_context : 0;
+}
+
+uint64_t sessions_bytes(const Geometry& g, const Options& o, bool mtp, int lb, int le) {
+    const uint64_t n = (uint64_t) std::max(o.sessions, 1), full = session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, lb, le);
+    const int64_t own = last_cells(o);
+    return own > 0 ? (n - 1) * full + session_bytes(g, own, mtp, o.kv_format(), 0, lb, le) : n * full;
+}
+
+uint64_t sessions_host_bytes(const Geometry& g, const Options& o) {
+    return (uint64_t) (std::max(o.sessions, 1) - (last_cells(o) > 0 ? 1 : 0)) * session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident);
+}
+
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
     if (!bd.present) return 0;
     return bd.layers.size() * 2 * (uint64_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 + (uint64_t) kWindow * (g.n_embd * 4 + 16) +
@@ -441,19 +456,22 @@ bool Model::ensure_chunk(std::string& err) {
 namespace {
 // The bytes moe_scratch reserves for R rows.
 size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
+    grouped = grouped && !g.moe_exl3;
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
     const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
     const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
     const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
-    const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
-    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
+    const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4 +
+                        (g.moe_exl3 ? kernels::exl3_expert_scratch_bytes((int64_t) P, (int64_t) H, (int64_t) F) : 0);
+    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 23 * 256;
 }
 
 // A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
 bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
     const Geometry& g = m.g;
+    grouped = grouped && !g.moe_exl3;
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
     const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
@@ -482,7 +500,8 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     ms.ptr = arena.take<unsigned long long>(P);
     ms.start = arena.take<int32_t>(P + 2);
     ms.n_groups = arena.take<int32_t>(1);
-    return ms.n_groups != nullptr;
+    if (g.moe_exl3) ms.x3 = arena.take_bytes(kernels::exl3_expert_scratch_bytes((int64_t) P, (int64_t) H, (int64_t) F));
+    return ms.n_groups != nullptr && (!g.moe_exl3 || ms.x3 != nullptr);
 }
 }  // namespace
 
@@ -500,7 +519,7 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
     // one allocation each (the arenas and the cell buffers), as the start makes them
     const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
     uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
-    if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
+    if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, (size_t) moe_tile_rows(g), true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
         b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
     if (o.kv_fp4 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));
@@ -633,6 +652,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             err = o.arch + ": creating the commit events failed";
             return nullptr;
         }
+    if (!kernels::abl_bank_here(err)) {   // --ablate: the directions on this card too
+        err = o.arch + ": " + err;
+        return nullptr;
+    }
     m->lb = o.layer_begin;
     m->le = o.layer_end > 0 ? o.layer_end : g.n_layers;
     if (m->lb < 0 || m->lb >= m->le || m->le > g.n_layers) {
@@ -665,9 +688,13 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
                           (double) m->encoder->weights_bytes() / 1073741824.0,
                           m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
-    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
+    if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, (size_t) moe_tile_rows(g), true) ||
                               !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
         err = o.arch + ": out of device memory for the routed experts' scratch";
+        return nullptr;
+    }
+    if (o.helper >= 0 && !(m->helper = ExpertHelper::make(g, w.layers, o.helper, m->rows, moe_tile_rows(g), err))) {
+        err = o.arch + ": " + err;
         return nullptr;
     }
     if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows))) {
@@ -678,6 +705,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     WindowScratch& b = m->ws;
     Arena& a = m->dec_arena;
     b.x = a.take<uint16_t>(W * H);
+    b.x0 = a.take<uint16_t>(W * H);   // (the two are one of window_bytes' four FP32 rows)
     b.xn = a.take<float>(W * H);
     b.tmp = a.take<float>(W * H);
     b.dacc = a.take<float>(W * H);

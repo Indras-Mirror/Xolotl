@@ -899,7 +899,8 @@ def main():
         ap.error("--dense-i8 goes with a qwen4 --checkpoint")
     if a.checkpoint:
         qwen4 = Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES
-        if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or (a.dense_q8_0 and not qwen4) \
+        omni = Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "minicpmo"   # its vision tower comes as a GGUF
+        if a.gguf or (a.mmproj and not omni) or a.mtp_source or a.mtp_dense or a.draft_vocab or (a.dense_q8_0 and not qwen4) \
                 or a.stream_shards or a.dry_run:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
@@ -954,6 +955,10 @@ def main():
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")
             from_checkpoint(a)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "minicpmo":
+            import checkpoint_minicpmo as O
+            O.build(a, Job, fingerprint, die)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
             import checkpoint_qwen35moe as M

@@ -4,6 +4,7 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 
 ## 30 Dec 2026
 
+- New on Xolotl-Ada: **MiniCPM-o 5.5**, a 35B MoE that hears, sees and speaks at the same time. One engine runs the live conversation (`--live`, the page at `/live` or the WebSocket `/v1/live`) and answers text requests with tools beside it. The small models for hearing, eyes and voice go on a second card, an RTX 3060 is enough. With our 16 GB file all 262K of context stay on an RTX 4090, 102 tok/s at 248K. Files on [Hugging Face](https://huggingface.co/IndrasMirror/MiniCPM-o-5.5-XQ-EXL3-Uncensored), [how to run it](../../src/ada/docs/models/minicpm-o-5.5.md). Linux only so far.
 - Installer: `xolotl status` shows the port a running server really has when the usual one was busy ([#271](https://github.com/Indras-Mirror/Xolotl/pull/271), trojy13). Relative paths given to `xolotl build` count from the folder you are in, for the build and for its log ([#272](https://github.com/Indras-Mirror/Xolotl/pull/272), trojy13).
 - Windows: `xolotl.cmd` starts from a profile folder with letters outside ASCII, Greek or Japanese for example. Before, it ended with `No module named xolotl_models` ([#273](https://github.com/Indras-Mirror/Xolotl/pull/273), trojy13). Run `install.ps1` again to get the new one.
 - Xolotl-Ada, `/v1/responses`: a tool call the model started and did not finish is now reported as incomplete, and so is the response. Before, it said completed ([#274](https://github.com/Indras-Mirror/Xolotl/pull/274), trojy13).

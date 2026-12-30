@@ -64,6 +64,53 @@ __global__ void __launch_bounds__(256) abl_project_kernel(E* __restrict__ u, con
     }
 }
 
+// block = row: the write is what x gained over `before`; both take the projected row
+__global__ void __launch_bounds__(256) abl_write_kernel(uint16_t* __restrict__ x, uint16_t* __restrict__ before, int rows, int n,
+                                                        const float* __restrict__ q, int k, float s) {
+    __shared__ float red[8][kAblK];
+    __shared__ float c[kAblK];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    pdl_wait();
+    for (int r = blockIdx.x; r < rows; r += gridDim.x) {
+        uint16_t* y = x + (size_t) r * n;
+        uint16_t* y0 = before + (size_t) r * n;
+        if (k == 0) {
+            for (int h = tid; h < n; h += 256) y0[h] = y[h];
+            continue;
+        }
+        float acc[kAblK] = {};
+        for (int h = tid; h < n; h += 256) {
+            const float v = abl_load(y + h) - abl_load(y0 + h);
+#pragma unroll
+            for (int j = 0; j < kAblK; ++j)
+                if (j < k) acc[j] = fmaf(q[(size_t) h * k + j], v, acc[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < kAblK; ++j) {
+            float a = acc[j];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane == 0) red[warp][j] = a;
+        }
+        __syncthreads();
+        if (tid < kAblK) {
+            float a = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) a += red[w][tid];
+            c[tid] = a * s;
+        }
+        __syncthreads();
+        for (int h = tid; h < n; h += 256) {
+            float d = 0.0f;
+#pragma unroll
+            for (int j = 0; j < kAblK; ++j)
+                if (j < k) d = fmaf(q[(size_t) h * k + j], c[j], d);
+            abl_store(y + h, abl_load(y + h) - d);
+            y0[h] = y[h];
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void steer_add_kernel(float* __restrict__ u, long long total, int n, const float* __restrict__ v, const float* __restrict__ k) {
     pdl_wait();
     const float s = *k;
@@ -94,6 +141,15 @@ void abl_project_bf16(uint16_t* u, int rows, int n, const float* q, int k, float
                    std::min(k, kAblK), s);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("abl_project_bf16: ") + cudaGetErrorString(e));
+}
+
+void abl_project_write(uint16_t* x, uint16_t* before, int rows, int n, const float* q, int k, float s, void* stream) {
+    if (rows <= 0) return;
+    if (s == 0.0f || !q) k = 0;
+    launch_pdl(abl_write_kernel, dim3((unsigned) std::min(rows, 65535)), dim3(256), 0, (cudaStream_t) stream, x, before, rows, n, q,
+               std::min(k, kAblK), s);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("abl_project_write: ") + cudaGetErrorString(e));
 }
 
 namespace {

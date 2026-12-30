@@ -1,6 +1,7 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see xolotl/dense/model.hpp).
 #pragma once
 
+#include "helper.hpp"
 #include "xolotl/core/pooled_kv.hpp"
 #include "xolotl/dense/model.hpp"
 #include "xolotl/kernels/window_gemm.hpp"
@@ -72,6 +73,7 @@ struct BatchTable {
 /// The decode window's scratch (Model::rows rows).
 struct WindowScratch {
     uint16_t* x = nullptr;                       // the residual rows, BF16 (every add in fp32, rounded once)
+    uint16_t* x0 = nullptr;                      // the rows before a write, for --ablate (forward_ops.hpp AblRows)
     float *xn = nullptr, *tmp = nullptr;
     void* xq = nullptr;                          // the window gemm's activations (bf16 rows)
     void* hq = nullptr;                          // the down product's (SwiGLU's bf16 rows)
@@ -107,6 +109,7 @@ struct WindowScratch {
 /// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
 /// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
+constexpr int kMoeTileExl3 = 512;   // EXL3 experts run a chunk through the windows' plan, which takes 4096 pairs (kPlanMaxPairs)
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
     float* gu = nullptr;         // [tile * used][2 ff]: the grouped products' FP16 SwiGLU rows (in expert order)
@@ -122,7 +125,10 @@ struct MoeScratch {
     uint16_t *xh = nullptr, *h16 = nullptr;   // a decode window's tensor-core experts: [tile][hidden] f16 rows, [tile * used][ff] f16 h
     unsigned long long* ptr = nullptr;   // moe_plan's groups: [tile * used] blobs, start [tile * used + 2], n_groups [1]
     int32_t *start = nullptr, *n_groups = nullptr;
+    void* x3 = nullptr;          // exl3_expert_grouped_v8_dev's scratch for [tile * used] pairs
 };
+/// The rows a prompt chunk's routed experts take at a time.
+inline int moe_tile_rows(const Geometry& g) { return g.moe_exl3 ? kMoeTileExl3 : kMoeTile; }
 
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.
 struct ChunkScratch {
@@ -169,6 +175,7 @@ public:
     Options o;
     Arena dec_arena, pre_arena, moe_arena, wmoe_arena;
     MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
+    std::unique_ptr<ExpertHelper> helper;        // a second card with some of the experts (null: none)
     MoeScratch wmoe;                             // a decode window's (rows): a chunk and windows may run at once
     int rows = kBatch;                           // rows a batch window holds: window_rows(o.sessions)
     WindowScratch ws;
@@ -273,6 +280,7 @@ struct SessionState {
     // (device-mapped); {} without.  kc/vc/kq then hold only the first kv_resident cells
     std::vector<kernels::KvFar> far_kv;
     void* far_host = nullptr;
+    int64_t cells = 0;                           // the session's own context when shorter than the model's, all on the card (0: max_context)
     // the row of the window scratch's GDN rows (WindowScratch::rec_qkv ...) where the last window put its rows, until its commit
     int rec_row = 0;
     int32_t* n_keep = nullptr;                   // device
