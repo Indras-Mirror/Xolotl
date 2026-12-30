@@ -557,6 +557,12 @@ int64_t file_time_now() {
                std::filesystem::file_time_type::clock::now().time_since_epoch()).count();
 }
 
+int64_t file_mtime_ns(const std::string& path) {
+    std::error_code ec;
+    const auto t = std::filesystem::last_write_time(fs_path(path), ec);
+    return ec ? 0 : (int64_t) t.time_since_epoch().count();
+}
+
 uint64_t disk_free_bytes(const std::string& path) {
     std::error_code ec;
     const auto s = std::filesystem::space(fs_path(path), ec);

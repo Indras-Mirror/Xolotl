@@ -31,7 +31,6 @@
 #include "models/deepseek41/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <chrono>
@@ -277,11 +276,10 @@ bool DsModel::load_steering(const std::string& spec, std::string& err) {
 }
 
 static long long changed_at(const std::string& spec) {
-    struct stat st {};
-    if (::stat(spec.c_str(), &st) == 0) return (long long) st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec;
+    const long long t = xolotl::platform::file_mtime_ns(spec);
+    if (t != 0) return t;
     const size_t c = spec.rfind(':');   // FILE:SCALE
-    if (c != std::string::npos && ::stat(spec.substr(0, c).c_str(), &st) == 0) return (long long) st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec;
-    return 0;
+    return c != std::string::npos ? xolotl::platform::file_mtime_ns(spec.substr(0, c)) : 0;
 }
 
 void DsModel::refresh_steering() {

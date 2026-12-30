@@ -173,6 +173,10 @@ void unlock_file(FileLock& lock);
 /// The present on the clock `list_files` gives write times on, in seconds.
 int64_t file_time_now();
 
+/// The last write time of the file at `path` on the file system's clock, in its own ticks (nanoseconds on Linux,
+/// 100 ns on Windows); 0 when the path cannot be queried. Only differences of two times mean something.
+int64_t file_mtime_ns(const std::string& path);
+
 /// Bytes this process may still write on the volume that holds `path`; 0 when the OS does not say.
 uint64_t disk_free_bytes(const std::string& path);
 

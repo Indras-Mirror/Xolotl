@@ -5,9 +5,9 @@
 #include "xolotl/core/on_device.hpp"
 #include "xolotl/log.hpp"
 #include "xolotl/models/deepseek41/attn.hpp"
+#include "xolotl/platform/file.hpp"
 
 #include <cuda_runtime.h>
-#include <sys/stat.h>
 
 #include <cmath>
 #include <cstdlib>
@@ -57,8 +57,7 @@ bool values(const GgufFile& g, const TensorInfo& t, int64_t n, int rank, int pad
 }
 
 long long stamp(const std::string& path) {
-    struct stat st {};
-    return ::stat(path.c_str(), &st) == 0 ? (long long) st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec : 0;
+    return (long long) xolotl::platform::file_mtime_ns(path);
 }
 }  // namespace
 
