@@ -314,7 +314,7 @@ bank is loaded unless the setting is given, and switching banks needs a restart.
 <!-- flag rows: engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `ablate` | entry or engine | file | off | Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`), or an ABLQ, ABL2 or ABL3 sidecar, projected out of what each mixer and each expert layer writes. Mistral 5 Nano: an ABLQ, ABL2 or ABL3 sidecar (up to 8 directions a layer), `FILE[:SCALE]`, projected out of what each mixer, MLP and expert layer writes. DeepSeek V4.1: the same files, projected out of each layer's attention and shared expert outputs. Muse Glimmer: the same files with a `GATE` record behind the layers, a probe that switches the projection on for a prompt (needs `--max-running 1`); a file without the record is refused there, and one with it by the other models. |
+| `ablate` | entry or engine | file | off | Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`), or an ABLQ, ABL2 or ABL3 sidecar, projected out of what each mixer and each expert layer writes. Mistral 5 Nano: an ABLQ, ABL2 or ABL3 sidecar (up to 8 directions a layer), `FILE[:SCALE]`, projected out of what each mixer, MLP and expert layer writes. DeepSeek V4.1: the same files, projected out of each layer's attention and shared expert outputs. Qwen3.5 family: the same files, projected out of what each mixer and feed-forward writes. Muse Glimmer: the same files with a `GATE` record behind the layers, a probe that switches the projection on for a prompt (needs `--max-running 1`); a file without the record is refused there, and one with it by the other models. |
 
 For Flash-Next and Qwen4-35B-A3B, both served by the qwen4exp adapter, the engine validates a `controlvector` bank:
 `general.architecture` must be `controlvector`, the `controlvector.model_hint` (when present) must be `qwen4exp`, and
@@ -328,3 +328,15 @@ nothing. An Inkling 2 `maya.ablate` bank is refused with a clear error (its form
 
 Bank provenance: the Flash-Next bank is Huihui's abliterated direction bank; the Qwen4-35B-A3B bank is derived from
 `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`. Each bank keeps its own license.
+
+## Live conversation
+
+MiniCPM-o 5.5 only: the loaded model also talks, listens and sees, at `/live`, beside its text requests. [How](../models/minicpm-o-5.5.md)
+
+<!-- flag rows: server engine -->
+| Setting | Where | Type, values | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `live` | entry or engine | file | off | MiniCPM-o 5.5. Talk to the loaded model in sound and pictures at `/live` while it also answers text requests. The file holds the small models around the text core. One conversation at a time. [how](../models/minicpm-o-5.5.md) |
+| `live-voice` | entry or engine | file | required with `live` | MiniCPM-o 5.5. The voice it speaks with, made from a recording. |
+| `live-gpu` | entry or engine | GPU number | the last one of `gpu` | MiniCPM-o 5.5. The card the small models stand on, about 3.5 GiB. It does not have to be one of `gpu`; an RTX 30 card works. |
+| `live-context` | entry or engine | positions | 32768 | MiniCPM-o 5.5. How much the live conversation remembers: a second takes 17 positions and its words, a picture about 70 more. Its cells come from the same pool as the text requests'. |

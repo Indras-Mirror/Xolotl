@@ -660,9 +660,12 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
         kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
         kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
     }
+    kernels::lora_add(sh_g_, x, T, 1, kAttnEmbd, nf, m_.lora(il, LoraSite::Gate), stream);
+    kernels::lora_add(sh_u_, x, T, 1, kAttnEmbd, nf, m_.lora(il, LoraSite::Up), stream);
     kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
     kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
     kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    kernels::lora_add(out, sh_h_, T, 1, nf, kAttnEmbd, m_.lora(il, LoraSite::Down), stream);
     if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out, nullptr, T, kAttnEmbd, a.q, a.k, a.s1, stream);
     return true;
 }

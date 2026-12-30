@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from serve.engine import lifeline
-from serve.engine.image_source import VIDEO, ImageSources, load_image
+from serve.engine.image_source import AUDIO, VIDEO, ImageSources, load_image
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -177,16 +177,52 @@ def _vision_dir(exe=None) -> Path:
 
 
 class VideoRows(NamedTuple):
-    """An encoded video: `groups` records of `rows` rows each, and each group's time in seconds."""
+    """An encoded video: `groups` records of `rows` rows each, and each group's time in seconds. `sound`: the rows of the sound record behind each
+    group (0: none behind that one), for a model that hears the video too."""
     groups: int
     rows: int
     times: list
+    sound: list | None = None
 
 
 def video_rows(line: str) -> VideoRows:
-    """A video reply's `OK <groups> <nx> <ny> <ms> <time,...>` as VideoRows."""
+    """A video reply's `OK <groups> <nx> <ny> <ms> <time,...> [sound=<rows,...>]` as VideoRows."""
     w = line.split()
-    return VideoRows(int(w[1]), int(w[2]) * int(w[3]), [float(t) for t in w[5].split(",")])
+    sound = [int(n) for n in w[6][6:].split(",")] if len(w) > 6 and w[6].startswith("sound=") else None
+    return VideoRows(int(w[1]), int(w[2]) * int(w[3]), [float(t) for t in w[5].split(",")], sound)
+
+
+class AudioRows(NamedTuple):
+    """An encoded sound clip: its `rows` through the ears (ten a second)."""
+    rows: int
+
+
+def audio_rows(line: str) -> AudioRows:
+    """An ENCA reply's `OK <rows> <ms>` as AudioRows."""
+    w = line.split()
+    return AudioRows(int(w[1]))
+
+
+VIDEO_CONTAINERS = ("mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mpegvideo,ogg,flv,asf,mxf,dv,nut,rm,wtv,ivf,obu,h264,hevc,m4v,vc1,gif")
+AUDIO_CONTAINERS = ("wav,mp3,flac,ogg,opus,aac,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,amr,ac3,caf,au,aiff,w64")
+
+
+def sound_of(video: Path, out: Path, most_s: int = 600, containers: str = VIDEO_CONTAINERS, what: str = "video") -> bool:
+    """The video's sound at 16 kHz, mono, 32-bit floats, written to `out` by the ffmpeg program. False when it has no sound track, or this
+    machine has no ffmpeg program: the video is then read without. Like the picture reader it opens no file or address a video names."""
+    program = shutil.which("ffmpeg")
+    if program is None:
+        print(f"[server] no ffmpeg program found: the {what} is read without its sound", flush=True)
+        return False
+    run = subprocess.run([program, "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-format_whitelist", containers,
+                          "-i", f"file:{video}", "-map", "0:a:0?", "-t", str(most_s), "-ac", "1", "-ar", "16000", "-f", "f32le", str(out)],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=VISION_ENCODE_S)
+    if run.returncode == 0 and out.is_file() and out.stat().st_size >= 4 * 1600:       # a tenth of a second at least
+        return True
+    _unlink_quietly(out)
+    if run.returncode != 0 and "does not contain any stream" not in run.stderr:
+        print(f"[server] the {what}'s sound could not be read: {(run.stderr.strip().splitlines() or ['no reason given'])[-1][:200]}", flush=True)
+    return False
 
 
 class MediaManifest(os.PathLike):
@@ -240,6 +276,8 @@ class Vision:
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
+        self.audios: dict[str, AudioRows] = {}          # a cached sound clip's rows, beside its cache entry
+        self.audios: dict[str, AudioRows] = {}          # a cached sound clip's rows, beside its cache entry
         self.raw_keys: dict[str, str] = {}              # raw image sha256 -> normalized cache key
         if start:
             try:
@@ -354,6 +392,10 @@ class Vision:
     def read_video(self, source, allowed: ImageSources | None = None) -> bytes:
         """A video's bytes, read under the request's policy (VIDEO_MAX_BYTES at most). Decoding is the encoder's."""
         return load_image(source, allowed, VIDEO)
+
+    def read_audio(self, source, allowed: ImageSources | None = None) -> bytes:
+        """A sound clip's bytes, read under the request's policy (AUDIO_MAX_BYTES at most). Decoded by the ffmpeg program."""
+        return load_image(source, allowed, AUDIO)
 
     def unload(self):
         """Stop the encoder; encoded images stay cached on disk."""
@@ -477,8 +519,8 @@ class Vision:
                 self._evict()
 
     def encode_media(self, jobs: list) -> tuple[Path, list]:
-        """Encode a request's images and videos, (kind, bytes, video options) in prompt order, into one embeddings
-        file; return it and per item an image's token count or a video's VideoRows."""
+        """Encode a request's images, videos and sound clips, (kind, bytes, video options) in prompt order, into one embeddings
+        file; return it and per item an image's token count, a video's VideoRows or a sound clip's AudioRows."""
         pins = []
         try:
             images = self._encode_pinned([data for kind, data, _ in jobs if kind == "image"], pins)
@@ -487,6 +529,8 @@ class Vision:
                 if kind == "image":
                     parts.append(images[k])             # (verified bytes, token count)
                     k += 1
+                elif kind == "audio":
+                    parts.append(self._encode_audio(data, pins))                # (verified bytes, AudioRows)
                 else:
                     parts.append(self._encode_video(data, opts or {}, pins))   # (verified bytes, VideoRows)
             return self._combine(parts), [r for _, r in parts]
@@ -540,10 +584,13 @@ class Vision:
             directory = self._ensure_workdir()
             vid, part, out = directory / f"{key}-{tag}.vid", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
             vid.write_bytes(data)
+            sound = Path(f"{vid}.f32")                                 # where the engine looks for it (ENCV sound=1)
             try:
-                line = self._encv(vid, part, words)
+                heard = getattr(self, "hears_video", False) and sound_of(vid, sound)
+                line = self._encv(vid, part, f"{words} sound=1".strip() if heard else words)
             finally:
                 _unlink_quietly(vid)
+                _unlink_quietly(sound)
             if not line.startswith("OK"):
                 _unlink_quietly(part)
                 raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
@@ -551,8 +598,61 @@ class Vision:
             os.replace(part, out)                                      # published whole
             rows = video_rows(line)
             self.videos[key] = rows
-            blob, _ = self._remember(key, out, rows.groups * rows.rows)
+            blob, _ = self._remember(key, out, rows.groups * rows.rows + sum(rows.sound or ()))
             return blob, rows
+
+    def _encode_audio(self, data: bytes, pins: list[str]) -> tuple[bytes, AudioRows]:
+        """One sound clip through ENCA, cached by its bytes."""
+        key = hashlib.sha256(data + b"\0audio").hexdigest()[:32]
+        with self.lock:
+            self._pin(key, pins)
+            blob = self._read_verified(key)
+            if blob is not None and key in self.audios:
+                return blob, self.audios[key]
+            tag = uuid.uuid4().hex[:8]
+            directory = self._ensure_workdir()
+            src, part, out = directory / f"{key}-{tag}.aud", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
+            src.write_bytes(data)
+            sound = Path(f"{src}.f32")
+            try:
+                if not sound_of(src, sound, containers=AUDIO_CONTAINERS, what="sound clip"):
+                    raise ValueError("the sound could not be read")
+                line = self._enca(sound, part)
+            finally:
+                _unlink_quietly(src)
+                _unlink_quietly(sound)
+            if not line.startswith("OK"):
+                _unlink_quietly(part)
+                raise ValueError("the sound could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                     "the vision encoder stopped"))
+            os.replace(part, out)
+            rows = audio_rows(line)
+            self.audios[key] = rows
+            blob, _ = self._remember(key, out, rows.rows)
+            return blob, rows
+
+    def _enca(self, sound: Path, out: Path) -> str:
+        """One ENCA round trip with the sidecar: its `OK <rows> <ms>` or `ERR ...` line."""
+        if self.proc is None:
+            self.stopped = True
+            return ""
+        try:
+            self.proc.stdin.write(f"ENCA {_enc_path(sound)} {_enc_path(out)}\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            self.stopped = True
+            self._cleanup_proc()
+            return ""
+        try:
+            line = self._readline(VISION_ENCODE_S, "the sound could not be read").strip()
+        except RuntimeError as e:
+            self.stopped = True
+            self._cleanup_proc()
+            raise ValueError(str(e)) from None
+        if not line:
+            self.stopped = True
+            self._cleanup_proc()
+        return line
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
@@ -708,6 +808,7 @@ class Vision:
             _unlink_quietly(path)
             self.cache_bytes -= size
             self.videos.pop(k, None)
+            self.audios.pop(k, None)
 
     def _quit(self):
         with self.lock:                                   # the encodes write under it: QUIT must not split one
@@ -757,6 +858,7 @@ class EngineVision(Vision):
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
+        self.audios: dict[str, AudioRows] = {}
         self.raw_keys: dict[str, str] = {}
 
     def attach(self, engine) -> None:
@@ -771,6 +873,10 @@ class EngineVision(Vision):
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """ENCV over the engine's own pipe: the engine borrows its slots once for the video's groups."""
         return self.engine.encode_video(video, out, words)
+
+    def _enca(self, sound: Path, out: Path) -> str:
+        """ENCA over the engine's own pipe: the live conversation's ears read the sound file."""
+        return self.engine.encode_audio(sound, out)
 
     def alive(self) -> bool:                            # the engine's life is the engine's business
         return True
@@ -924,12 +1030,25 @@ def engine_args(cfg: dict) -> list[str]:
     return list(cfg["args"])
 
 
+def live_card(cfg: dict) -> None:
+    """--live-gpu names a card as nvidia-smi does; the engine sees only its own cards, numbered from 0, and this one behind them."""
+    args, cards = cfg["args"], gpus_in_play(cfg)
+    if "--live-gpu" not in args:
+        return
+    at = len(args) - args[::-1].index("--live-gpu")
+    card = int(args[at])
+    if card not in cards:
+        cfg["live_gpu"] = card
+        cards = [*cards, card]
+    cfg["args"] = [*args[:at], str(cards.index(card)), *args[at + 1:]]
+
+
 def child_env(cfg: dict) -> dict:
-    """The engine environment: only the --gpu cards are visible."""
+    """The engine environment: only the --gpu cards (and --live-gpu's) are visible."""
     env = dict(os.environ)
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in [*gpu_list(cfg), *([cfg["live_gpu"]] if "live_gpu" in cfg else [])])
     if cfg.get("ram_table_share"):
         env["XOLOTL_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env

@@ -15,6 +15,7 @@
 //   out     [T][5120]      attention output (before the mHC post-mix)
 #pragma once
 
+#include "xolotl/kernels/lora.hpp"
 #include <cstddef>
 #include <cstdint>
 
@@ -67,6 +68,9 @@ struct QPathWeights {
     const void* wq_b;                                  ///< [32768 rows][1280]
     int wq_b_type;
     float rms_eps = 1e-20f;
+    kernels::Lora lora_a, lora_b;                      ///< beside wq_a and wq_b
+    const float* x = nullptr;                          ///< wq_a's input and
+    const float* qr = nullptr;                         ///< wq_b's, as floats: read by the adapters only
 };
 
 /// Bytes of qr's q8_1 rows for n_tokens.
@@ -159,6 +163,7 @@ struct AttnOutWeights {
     const void* wo_b;                                  ///< [5120 rows][8192]
     int wo_b_type;
     bool round_fp8 = false;                            ///< round_attn_fp8 on `attn` first (in place)
+    kernels::Lora lora_a, lora_b;                      ///< beside wo_a (one A for the 8 groups) and wo_b
 };
 
 /// The 1214 release's rounding of the attention output before wo_a (its act_quant, block 32): each 32 consecutive of the

@@ -34,6 +34,7 @@ struct VideoOptions {
     /// and the frames kept at their decoded size (it resizes them itself; max_held_pixels still holds).
     std::function<std::vector<int64_t>(int64_t total, double src_fps)> sample;
     bool source_size = false;
+    bool sound = false;                ///< an ENCV request's `sound=1`: the sound track lies beside the video as `<video>.f32` (16 kHz, mono, FP32)
 };
 
 /// The source indices to sample from a video of `total` frames at `src_fps` (no fps: 24).
@@ -77,7 +78,7 @@ Image video_frame_to_canvas(const Image& frame, Size canvas);
 /// -1 when this process has no FFmpeg or the file has no video stream it can read. For a caller that makes room first.
 int64_t video_nvdec_bytes(const std::string& path);
 
-/// An encoder process's video request, `ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]` (a path with a
+/// An encoder process's video request, `ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N] [sound=1]` (a path with a
 /// space is quoted, with \\ and \" escapes): the paths, and the options over `o`'s. False with `err` for a malformed line
 /// or a value out of range.
 bool parse_encv(const std::string& line, std::string& video, std::string& output, VideoOptions& o, std::string& err);

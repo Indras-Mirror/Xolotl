@@ -29,7 +29,7 @@ SERVER_FLAGS = flag_table.load()["server"]
 ENGINE_FLAGS = flag_table.load()["engine"]
 RUNNING_MAX = flag_table.facts(SERVER_FLAGS["max-running"])["max"]     # the most slots; each engine refuses a start above its own
 CONFIG_PATHS = tuple(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("path"))    # relative to the config file
-ENGINE_PATHS = frozenset({"ablate"})                     # engine flag values that are files relative to the config file
+ENGINE_PATHS = frozenset({"ablate", "live", "live-voice"})                     # engine flag values that are files relative to the config file
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("scope") == "model-entry")
 MODEL_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("scope") == "entry")

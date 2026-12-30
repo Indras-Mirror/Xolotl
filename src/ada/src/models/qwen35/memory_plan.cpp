@@ -81,6 +81,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                    req.diag_mtp_drafter);
     o.kv_pool = o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
+    o.last_context = req.last_context;
     dense::BlockDrafter bd;
     if (o.drafter == dense::Drafter::Block) {
         if (!block_meta(gg, bd, g.n_embd, g.n_layers, err)) {
@@ -111,7 +112,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
         const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
         const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
-        c.weights += core::cuda_malloc_bytes(layer * layers);
+        core::ModelFile file;
+        core::ModelSources srcs;
+        std::string ignored;
+        if (file.open(req.paths[0], ignored)) core::model_sources(file, srcs);
+        g.moe_exl3 = exl3_experts(file);   // its workspaces are counted below
+        c.weights += core::cuda_malloc_bytes(g.moe_exl3 ? srcs.experts.bytes : layer * layers);
+        if (g.moe_exl3) copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * sizeof(kernels::Exl3ExpertDesc));
         copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
         // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
         for (const TensorInfo& t : gg.tensors()) {
@@ -147,14 +154,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve += dense::pool_spare_bytes(o);   // the KV pool leaves it free beside the reserve
     c.kv_per_token = dense::position_bytes(g, o);
     c.kv_full = full_s + (o.drafter == dense::Drafter::Block ? dense::block_session_bytes(g, bd) : 0);
-    c.kv = o.kv_pool ? 0 : (uint64_t) o.sessions * full_s;   // the pool maps a conversation's pages as it grows
-    if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
-        p.host.pinned += (uint64_t) o.sessions * host_b;
+    c.kv = o.kv_pool ? 0 : dense::sessions_bytes(g, o, mtp);   // the pool maps a conversation's pages as it grows
+    p.host.pinned += dense::sessions_host_bytes(g, o);
     // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
     const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
     c.weights += copies;
     const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
-                            (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
+                            (o.kv_pool ? full_s : dense::sessions_bytes(g, o, mtp));
     if (loaded + reserve > c.free) {
         p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";
     } else if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, after_weights); !why.empty()) {

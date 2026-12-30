@@ -325,8 +325,10 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     {
         std::string se;
-        for (int c = 0; c < nc_; ++c)
+        for (int c = 0; c < nc_; ++c) {
+            op_[(size_t) c]->stage_steer(pos > 0 && (int64_t) hist_.size() >= pos ? hist_[(size_t) pos - 1] : -1, tokens, T, stream_on(c));
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
+        }
     }
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
     if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);

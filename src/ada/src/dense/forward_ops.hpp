@@ -4,6 +4,7 @@
 
 #include "internal.hpp"
 
+#include "xolotl/kernels/ablation.hpp"
 #include "xolotl/kernels/gdn_prompt.hpp"
 #include "xolotl/kernels/gqa_attn.hpp"
 #include "xolotl/kernels/iq_kernels.hpp"
@@ -355,13 +356,33 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
-    for (int t0 = 0; t0 < T; t0 += kMoeTile) {
-        const int n = std::min(kMoeTile, T - t0);
+    const int tile = moe_tile_rows(g);
+    for (int t0 = 0; t0 < T; t0 += tile) {
+        const int n = std::min(tile, T - t0);
         const float* x = xn + (size_t) t0 * H;
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+        if (g.moe_exl3) {   // EXL3 experts, a bitrate for each: every row by the window's plan, a pair's bits its own
+            const bool two = m.helper && L.index >= 0 && m.helper->has(L.index);
+            ExpertHelper::Share h;
+            if (two) {   // the helper card's part starts beside this card's
+                h = m.helper->share(L.index, chunk);
+                kernels::moe::share_rows(x, ms.idx, ms.wgt, L.expert_blobs, false, n, K, H, h.x, h.idx, h.wgt, s);
+                if (chunk) m.helper->chunk(L.index, n, s);
+                else kernels::signal_flag(h.flag, 1, s);
+            }
+            kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
+            kernels::exl3_expert_grouped_v8_dev(H, F, L.expert_descs, ms.idx, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K, n * K,
+                                                x, ms.x3, ms.y, s, std::min(E, n * K), 0.f, true);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            if (two) {
+                if (chunk) m.helper->chunk_wait(s);
+                else kernels::moe::share_wait(h.flag + 1, 1, ms.idx, L.expert_blobs, n * K, s);
+                kernels::moe::combine_share(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.idx, L.expert_blobs, h.sum, ms.logits + E, ld,
+                                            shared + (size_t) t0 * H, n, K, H, s);
+            } else kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
@@ -415,6 +436,29 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     }
 }
 
+/// --ablate over one card's layers (kernels/ablation.hpp): a layer adds its two writes to the BF16 residual `x` in place, so a copy of
+/// the rows from before (`x0`) gives each write back, and the projection leaves the copy ready for the next one.
+class AblRows {
+public:
+    AblRows(uint16_t* x, uint16_t* x0, int rows, int n, cudaStream_t s) : x_(x), x0_(x0), rows_(rows), n_(n), s_(s) {}
+    void before(int il) {   // the layer's first write comes next
+        on_ = kernels::abl_bank_covers(il);
+        if (on_ && !fresh_) kernels::abl_project_write(x_, x0_, rows_, n_, nullptr, 0, 0.0f, s_);
+        fresh_ = on_;
+        if (on_) a_ = kernels::abl_bank(il);
+    }
+    void after(int site) {   // 0: the mixer's write is in, 1: the feed-forward's
+        if (on_) kernels::abl_project_write(x_, x0_, rows_, n_, a_.q, a_.k, site == 0 ? a_.s0 : a_.s1, s_);
+    }
+
+private:
+    uint16_t *x_, *x0_;
+    int rows_, n_;
+    cudaStream_t s_;
+    kernels::Abl a_;
+    bool on_ = false, fresh_ = false;
+};
+
 static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
@@ -457,6 +501,8 @@ static inline prefill::fp8::Segment f8_seg(const Linear& l, void* dst) { return 
 // The prompt chunk's residual stream: BF16 rows in ChunkScratch::x's buffer; its activations between the F8 / NVFP4
 // products and the GDN and attention kernels are BF16 too (a model on other matrix types keeps FP32 activations).
 static inline uint16_t* residual(ChunkScratch& b) { return reinterpret_cast<uint16_t*>(b.x); }
+// the rows before a write (AblRows), in the half of that buffer the BF16 rows leave
+static inline uint16_t* residual_before(Model& m) { return residual(m.cs) + (size_t) m.chunk * m.g.n_embd; }
 static inline uint16_t* bf(float* p) { return reinterpret_cast<uint16_t*>(p); }
 
 // x += W . a for an F8 output projection whose input rows its producer already rounded into b.xq

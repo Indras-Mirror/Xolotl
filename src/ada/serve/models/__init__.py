@@ -32,6 +32,7 @@ class Dialect:
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
+    hears_video = False                     # the engine takes a video's sound beside its pictures (video_text gets its rows as `sound`)
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     vision_layers_key = ""                  # metadata for encoders stored with the text tensors instead of vision/mmproj
@@ -95,6 +96,17 @@ class Dialect:
         `rows` video pads."""
         raise NotImplementedError
 
+    audio_marker = ""                       # what the template writes for a sound clip, replaced by audio_text
+
+    def audio_text(self, rows: int) -> str:
+        """The prompt text for a sound clip in place of audio_marker: its `rows` sound pads with the sound block's marks."""
+        raise NotImplementedError
+
+    def reply_tts_lead(self, media: list[str], kwargs: dict) -> str:
+        """The template text that ends a reply's header when a message holds sound (MiniCPM-o's `<|tts_bos|>`, as its tts
+        template writes it with thinking off); "" for a model without one. `media`: the text each video and sound clip was given."""
+        return ""
+
     def forced_opening(self, name: str | None) -> str:
         """The text that opens a call to tool `name` (None: any tool), for a forced tool choice."""
         raise NotImplementedError
@@ -133,5 +145,6 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
         from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template
         if protocol == QWEN4_PROTOCOL or (template is not None and is_qwen4_template(template)):
             return Qwen4()
-        return Qwen()
+        from serve.models.minicpmo import MiniCPMO, is_minicpmo_template
+        return MiniCPMO() if template is not None and is_minicpmo_template(template) else Qwen()
     raise ValueError(f"no dialect for architecture {arch!r}")

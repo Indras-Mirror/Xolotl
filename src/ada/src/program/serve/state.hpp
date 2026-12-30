@@ -24,6 +24,7 @@
 #include "xolotl/kernels/sampler.hpp"
 #include "xolotl/log.hpp"
 #include "xolotl/model/adapter.hpp"
+#include "xolotl/model/live.hpp"
 #include "xolotl/platform/file.hpp"
 #include "xolotl/platform/memory.hpp"
 #include "xolotl/platform/process.hpp"
@@ -145,6 +146,17 @@ public:
     virtual void at_exit() {}
     /// The pack's tokenizer rule, set before the input starts.
     xolotl::model::ModelAdapter::PreTokenizer pre_{};
+    // ---- a live conversation beside the requests (live_line.cpp): `LIVE <kind> <base64>` lines both ways. The reader thread hands its messages
+    // over and puts one `LIVE` line into the input while there is work; the command thread does a second of it between the requests' windows.
+    xolotl::model::Live* live_ = nullptr;
+    xolotl::model::ModelSession* live_session_ = nullptr;
+    std::atomic<bool> live_asked_{false};
+    void live_take(const std::string& line);   // the reader thread
+    void live_ask();                           // any thread: a LIVE line, unless one waits
+    void live_step();                          // the command thread
+    bool live_on() const { return live_ != nullptr && live_->on(); }
+    void live_between();                       // the command thread, between two parts of a prompt: what has come in meanwhile
+    static void live_line(char kind, const void* data, size_t bytes);
     std::vector<xolotl::model::ModelAdapter::PreTokenizer> pres_;   // the ones the pack's tokenizer.json may name
     static constexpr int kPenaltyWindowCap = 4096;
     // ---- what a model answers: one call per batch window at most, the rest per command or per request

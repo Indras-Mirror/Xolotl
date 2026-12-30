@@ -332,6 +332,8 @@ class ServiceCore:
         # many models builds none), and so are the control texts read from the tokenizer
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
+        if vision is not None:
+            vision.hears_video = self.dialect.hears_video
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
@@ -341,6 +343,7 @@ class ServiceCore:
         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
         self.fifo = threading.Lock()
+        self.live_place = threading.Lock()              # held by the one client of the live conversation (/v1/live)
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}

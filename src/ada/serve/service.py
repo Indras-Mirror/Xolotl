@@ -57,6 +57,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
+        sampling = self.focus_by_job(sampling, tools)
         spec = (sampling or {}).get(GRAMMAR_KEY)
         if not thinking and self.grammar_engine and (self.dialect.thinks_in_blocks or (
                 self.dialect.grammar_bans_thinking and isinstance(spec, dict))):
@@ -205,6 +206,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     watch = ThinkWatch()
+                    second_close = self.second_close_id(sampling) if thinking else None   # Focus asks once more before it stops thinking
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
@@ -290,6 +292,15 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     yield "ping", None
                                     continue
                                 n += 1
+                                if (second_close is not None and t == second_close and parser.state == "reasoning"
+                                        and not parser.buf and not detok.pending()):
+                                    # The model wants to stop thinking under Focus: it decides again from this very place
+                                    # without the push, and goes on without it either way (serve/service_think.py).
+                                    n -= 1                  # the tag is not part of the reply yet
+                                    second_close = None
+                                    sampling = {**(sampling or {}), "focus": 0}
+                                    resumed = True
+                                    break
                                 if t in self.stop_ids:
                                     if (parser.state == "reasoning" and not closed_early and not parser.buf
                                             and not detok.pending()):

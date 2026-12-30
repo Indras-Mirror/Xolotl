@@ -82,8 +82,10 @@ void attn_out(float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scrat
             }
         }
     }
+    kernels::lora_add(oa_scratch, attn, n_tokens, kAttnGroups, kAttnGroupIn, kAttnOutRank, w.lora_a, stream);
     kernels::native_quantize_q8_1(oa_scratch, xq_scratch, kAttnOutWidth, n_tokens, stream);
     kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+    kernels::lora_add(out, oa_scratch, n_tokens, 1, kAttnOutWidth, kAttnEmbd, w.lora_b, stream);
 }
 
 }  // namespace xolotl::models::deepseek41

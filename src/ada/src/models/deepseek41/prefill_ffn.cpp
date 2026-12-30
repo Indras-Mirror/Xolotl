@@ -495,8 +495,15 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         dense(gt, nf, n, xq1_, nc, sg, stream);
         if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
         dense(up, nf, n, xq1_, nc, su, stream);
+        const float* xs = x + (size_t) t0 * n;
+        kernels::lora_add(sg, xs, nc, 1, n, nf, m_.lora(il, LoraSite::Gate), stream);
+        kernels::lora_add(su, xs, nc, 1, n, nf, m_.lora(il, LoraSite::Up), stream);
         mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
         dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        if (const kernels::Lora ld = m_.lora(il, LoraSite::Down)) {   // its input as floats: over the gate's rows, read above
+            kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], sg, 1, (int64_t) nf * nc, (int64_t) nf * nc, stream);
+            kernels::lora_add(out + (size_t) t0 * n, sg, nc, 1, nf, n, ld, stream);
+        }
         if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out + (size_t) t0 * n, nullptr, nc, n, a.q, a.k, a.s1, stream);
     }
     return true;

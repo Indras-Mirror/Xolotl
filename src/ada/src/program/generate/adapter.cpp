@@ -419,7 +419,7 @@ bool load_request(const xolotl::program::CommonOptions& o, const xolotl::core::M
     lreq.gpus = o.gpus;
     lreq.max_context = o.max_context;
     lreq.sessions = std::max(o.batch, 1);
-    lreq.vision = o.vision;
+    lreq.vision = o.vision && o.live_senses.empty();   // (with --live the pictures go through the live conversation's eyes)
     lreq.expert_profile = o.expert_profile;
     const std::string key = profile_key(model_file.meta());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
@@ -529,8 +529,26 @@ int run_session_model(xolotl::program::CommonOptions& o, const xolotl::model::Mo
         const xolotl::core::GpuLeftRunningExit left_running;
         xolotl::model::LoadRequest lreq;
         if (std::string err; !load_request(o, model_file, *adapter, lreq, err)) return fatal_start_error(err);
+        // the live conversation's small models come first, so that the model's own plan counts what they leave; it gets a session of its own
+        std::unique_ptr<xolotl::model::Live> live;
+        if (o.serve && !o.live_senses.empty()) {
+            if (o.live_voice.empty()) return fatal_start_error("--live needs --live-voice");
+            const int card = o.live_gpu >= 0 ? o.live_gpu : o.gpus.cards.empty() ? 0 : o.gpus.cards.back().device;
+            live = adapter->make_live({o.live_senses, o.live_voice, card, true}, err);
+            if (!live) return fatal_start_error("--live: " + err);
+            lreq.keep_hidden = true;
+            lreq.sheet_marks = live->sheet_marks();
+            ++lreq.sessions;
+            lreq.last_context = std::min(o.live_context, o.max_context);
+        }
         const xolotl::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
+        std::unique_ptr<xolotl::model::ModelSession> live_session;
+        if (live) {
+            if (started.sessions.size() < 2) return fatal_start_error("--live: no memory for its session beside the text requests'");
+            live_session = std::move(started.sessions.back());
+            started.sessions.pop_back();
+        }
         if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part as the model reports it
             std::vector<std::string> parts;
             for (size_t c = 0; c < o.gpus.cards.size(); ++c) parts.push_back(started.model->gpu_report((int) c));
@@ -541,7 +559,7 @@ int run_session_model(xolotl::program::CommonOptions& o, const xolotl::model::Mo
         if (o.stop_eos) stop = o.eos_ids;
         if (started.model->context() != 0) o.max_context = started.model->context();
         if (o.batch > 0) o.batch = (int) started.sessions.size();   // a model may make fewer slots than asked (the memory left)
-        if (o.serve) return xolotl::program::serve::run_session(o, model_file, *adapter, started);
+        if (o.serve) return xolotl::program::serve::run_session(o, model_file, *adapter, started, live.get(), live_session.get());
         if (o.diag_batch_check) {   // every session's windows alone from a fresh start against the same windows in company, bitwise
             if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");
             std::vector<xolotl::model::ModelSession*> ss;

@@ -99,7 +99,7 @@ Result Session::kv_back(int64_t positions) {
     bool refused = false;
     std::string err;
     // new pages are cleared on the model's clear stream (the greatest priority, nothing queued on it)
-    if (st_.pooled.back(std::min<int64_t>(positions, m_.o.max_context), m_.kv_pool, m_.clear_stream, refused, err)) return {};
+    if (st_.pooled.back(std::min<int64_t>(positions, context()), m_.kv_pool, m_.clear_stream, refused, err)) return {};
     return {refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
 }
 
@@ -130,7 +130,7 @@ size_t Session::cells_bytes(int64_t positions) const {
 }
 
 Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
+    if (positions < 0 || positions > context()) return fail(m_.o.arch + ": invalid cell count");
     if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     kv.clear();
     // a layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host memory)
@@ -183,7 +183,7 @@ Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positi
 Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!join_commit() || !sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
-    if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
+    if (positions < 0 || positions > context()) return fail(m_.o.arch + ": a parked conversation is longer than the context");
     if (Result b = kv_back(positions); !b.ok()) return b;
     int64_t cs_now = 0;
     const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes, size_t row) {

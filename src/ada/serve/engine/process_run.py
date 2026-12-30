@@ -36,6 +36,7 @@ class EngineRun:
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
+        self.live_to = None                             # who gets the live conversation's LIVE lines; None at the end
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
         self.batch_progress = 0.0                       # batch replies can advance while a slot or admission waits
 
@@ -123,6 +124,10 @@ class EngineRun:
                 if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
                     cache_q.put(line)
                     continue
+                if line.startswith("LIVE "):                # of the live conversation; never a reply line
+                    if (to := self.live_to) is not None:
+                        to(line)
+                    continue
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     self.silent_note = "unrecoverable verification failure: " + line[4:].strip()
                     self.ended = True
@@ -159,5 +164,7 @@ class EngineRun:
             prompt_q.put(None)
             trace_q.put(None)
             cache_q.put(None)
+            if (to := self.live_to) is not None:
+                to(None)
             for q in slot_q:
                 q.put(None)

@@ -124,8 +124,11 @@ struct LoadRequest {
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
+    int64_t last_context = 0;         ///< the last session's own context, when it never needs more (--live-context; 0: max_context)
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
+    bool keep_hidden = false;         ///< decode windows hand out the rows under the head (DecodeRequest::hidden), for a model that takes them
+    std::vector<int32_t> sheet_marks; ///< the tokens between the parts of a picture that is read in parts (ImageSheet::Mark), for a model that takes such
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
 
@@ -138,6 +141,7 @@ struct DecodeRequest {
     /// position, which drops those past it.
     int32_t* row_tokens = nullptr;
     float* logits = nullptr;          ///< n_vocab logits after the window's last row (optional)
+    float* hidden = nullptr;          ///< the normed rows the head reads, [n_tokens][n_embd] (optional; needs LoadOptions::keep_hidden)
     const kernels::SamplerParams* sampling = nullptr;   ///< how next_token is drawn (null: greedy)
     const int32_t* history = nullptr; ///< per row, the last `history_len` tokens the pick follows (host), for the penalties
     int history_len = 0;
@@ -149,7 +153,7 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
 };
 
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
+/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence; nx below 0: an ImageSheet, image_sheet.hpp).
 struct ImageGrid {
     int nx = 0, ny = 0;
     int32_t pad_id = -1;   ///< the prompt token that stands for the rows (a video group's own), -1 for the picture's
@@ -567,6 +571,12 @@ public:
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    /// Rows that are given their places: `tokens` [n], -1 where `rows` [n][n_embd] holds the row itself (null: no such row), and `places`
+    /// [n][3], the rope position of each (time, down, across). Text after them goes on from rope position `next`.
+    virtual Result prefill_placed(const int32_t* tokens, const float* rows, int n, int64_t pos, const int32_t* places, int64_t next) {
+        (void) tokens; (void) rows; (void) n; (void) pos; (void) places; (void) next;
+        return {Status::NotImplemented, "this model takes no placed rows"};
+    }
 };
 
 /// A model and its sessions.  Its start runs in three steps (ModelAdapter::start): the model's plan, the one pass that
@@ -616,6 +626,9 @@ struct FlagRow;     // flag_table.hpp
 struct MemoryAsk;   // memory_plan.hpp
 struct MemoryPlan;
 struct FlagValue;
+
+class Live;            // model/live.hpp
+struct LiveRequest;
 
 class ModelAdapter {
 public:
@@ -707,6 +720,8 @@ public:
         (void) row; (void) value; (void) args; (void) o; (void) code;
         return false;
     }
+    /// --live: the small models around this one, made before it is loaded (model/live.hpp). Null with `err`.
+    virtual std::unique_ptr<Live> make_live(const LiveRequest& ask, std::string& err) const;
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
     /// The dry run of the start `ask` describes (memory_plan.hpp): every byte it would place on each card and in host RAM,

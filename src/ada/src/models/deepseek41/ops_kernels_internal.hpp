@@ -225,6 +225,7 @@ public:
     bool open_batch(int max_tokens, std::string& err) override;
     void close_batch() override;
     bool set_steering(float scale, void* stream) override;
+    void stage_steer(int32_t before, const int32_t* tokens, int T, void* stream) override;
     bool batch_open(std::string& err) const;
 
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {
@@ -326,6 +327,7 @@ private:
     uint64_t lat_b_ = 0, idx_b_ = 0;       // a compressed row's and an index key's bytes
     std::vector<float*> st_kv_, st_sc_;
     float* freq_[2] = {nullptr, nullptr};
+    float *steer_rows_ = nullptr, *h_steer_ = nullptr;   // [kMaxT] each window row's strength (steer_skips), and its pinned copy
     float* steer_k_ = nullptr;             // this session's steering strength on the card, and its host copy
     float steer_ = 1.0f;
     RopeTable rope_[2];

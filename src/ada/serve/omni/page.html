@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Talk to MiniCPM-o | Xolotl</title>
+<link rel="icon" href="/web/mark.svg">
+<link rel="stylesheet" href="/live/page.css">
+</head>
+<body>
+<header>
+  <img src="/web/mark.svg" alt="" width="28" height="28">
+  <strong>Xolotl</strong>
+  <span class="model">MiniCPM-o 5.5</span>
+  <span id="state" role="status">connecting</span>
+</header>
+<main>
+  <section class="stage" aria-label="Conversation">
+    <div id="notice" role="alert" hidden></div>
+    <div id="words" aria-live="polite"><p class="empty">Press Start and speak. It listens while it talks, so you can cut in at any time. Headphones give the cleanest sound.</p></div>
+    <video id="view" autoplay muted playsinline hidden></video>
+    <div class="levels" aria-hidden="true">
+      <label>You <i id="you"></i></label>
+      <label>It <i id="it"></i></label>
+    </div>
+    <div class="buttons">
+      <button id="start" class="main" disabled>Start</button>
+      <button id="mute" aria-pressed="false" disabled>Mute</button>
+      <button id="hush" disabled>Stop speaking</button>
+      <button id="camera" aria-pressed="false">Camera</button>
+      <button id="screen" aria-pressed="false">Screen</button>
+    </div>
+  </section>
+  <aside aria-label="Settings">
+    <label for="voice">Voice</label>
+    <select id="voice"></select>
+    <label for="mic">Microphone</label>
+    <select id="mic"><option value="">Default</option></select>
+    <label for="prompt">System prompt</label>
+    <textarea id="prompt" rows="5" spellcheck="false"></textarea>
+    <p class="hint">Voice, microphone and prompt count from the next Start.</p>
+    <dl>
+      <dt>Time for a second</dt><dd id="ms">-</dd>
+      <dt>Behind</dt><dd id="behind">-</dd>
+      <dt>Memory used</dt><dd id="memory">-</dd>
+    </dl>
+    <progress id="full" max="1" value="0" aria-label="Memory used"></progress>
+  </aside>
+</main>
+<script src="/live/page.js"></script>
+</body>
+</html>

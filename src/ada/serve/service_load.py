@@ -465,7 +465,7 @@ class ServiceLoad:
                         self.vision.unload()
                 return "asleep"
             with self.status_lock:
-                if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
+                if self.live_reqs or self.live_place.locked() or self.status.get("busy") or self.status.get("queued"):
                     return Outcome("busy", "a request is running or queued")
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return Outcome("busy", f"not idle for {idle_for:g} s yet")
@@ -568,7 +568,7 @@ class ServiceLoad:
             if not self.engine.alive():
                 return "not loaded"
             with self.status_lock:
-                if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
+                if self.live_reqs or self.live_place.locked() or self.status.get("busy") or self.status.get("queued"):
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"

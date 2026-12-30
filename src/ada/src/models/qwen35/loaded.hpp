@@ -10,6 +10,9 @@
 #include "xolotl/core/diag.hpp"
 #include "xolotl/core/kv_floor.hpp"
 #include "xolotl/kernels/moe_ffn.hpp"
+#include "xolotl/kernels/cpu/exl3_cpu.hpp"
+#include "xolotl/kernels/cpu/expert_layout.hpp"
+#include "xolotl/kernels/exl3_kernels.hpp"
 #include "xolotl/core/on_device.hpp"
 #include "xolotl/core/loader.hpp"
 #include "xolotl/core/mapped_table.hpp"
@@ -36,6 +39,25 @@
 #include <optional>
 
 namespace xolotl::models::qwen35 {
+
+/// The pack's `experts.layout` section (empty: none).
+inline std::string layout_text(const core::ModelFile& file) {
+    std::vector<uint8_t> text;
+    std::string ignored;
+    if (!file.find("experts.layout") || !file.read("experts.layout", text, ignored)) return {};
+    return {text.begin(), text.end()};
+}
+/// Whether the pack's routed experts are EXL3 blobs: the type of the layout's first layer line.
+inline bool exl3_experts(const core::ModelFile& file) {
+    const std::string text = layout_text(file);
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        int layer = 0, type = 0;
+        if (text[at] != '#' && std::sscanf(text.c_str() + at, "%d %d", &layer, &type) == 2) return kernels::cpu::exl3_supported(type);
+        at = end + 1;
+    }
+    return false;
+}
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
@@ -69,7 +91,11 @@ private:
     bool plan_stage_memory(const dense::Weights& sw, std::string& err);
     bool layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::Layer& L, std::string& err);
     bool moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::string& p, int il, dense::Layer& L, std::string& err);
-    bool plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err);
+    bool plan_experts(const std::string& path, dense::Geometry& g, bool mtp, std::string& err);
+    bool plan_exl3(const core::ModelSources& srcs, const std::string& layout, dense::Geometry& g, bool mtp, std::string& err);
+    /// gpu-mode peer with EXL3 experts: which of them the second card holds, and both cards' blocks (dense/helper.hpp).
+    bool share_experts(const core::FileRange& all, const dense::Geometry& g, std::string& err);
+    bool place_experts(const core::FileRange& main, const core::FileRange* mtp, std::string& err);
     bool block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err);
     const uint16_t* bf16_concat(const GgufFile& gg, const std::string& a, int64_t ea, const std::string& b, int64_t eb,
                                 std::string& err);
@@ -99,6 +125,11 @@ private:
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's
+    uint8_t* helper_dev_ = nullptr;      // the experts on the helper card, their bytes and number
+    uint64_t helper_bytes_ = 0;
+    int helper_n_ = 0;
+    std::vector<uint64_t> expert_at_;    // [layer][expert]: the offset in the block of the card that holds it
+    std::vector<uint8_t> on_helper_;     // [layer][expert]
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
     core::LoadPlan stage_plan_;          // the prompt split's, joined once its stage's memory is held
     core::LoadPlan* queue_to_ = &plan_;

@@ -811,7 +811,8 @@ class Drafter:
 LICENSE = {"apache-2.0": "Apache License 2.0"}
 
 
-def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
+def build(a, Job, fingerprint, die, plan_cls=Plan, open_checkpoint=C.Checkpoint, vision=None) -> None:
+    """`vision`: None = the checkpoint's own tower, a path = this clip GGUF as it is, False = a pack without one."""
     def source_entry(p):
         return {"path": p.name, "size": p.stat().st_size, "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
 
@@ -820,7 +821,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     try:
-        ck = C.Checkpoint(a.checkpoint)
+        ck = open_checkpoint(a.checkpoint)
         plan = plan_cls(ck, getattr(a, "head", None))
         bm = C.front_matter(ck.dir / "README.md").get("base_model")
         base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
@@ -858,9 +859,12 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 names.append(n)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            mp = pathlib.Path(tmp) / "mmproj.gguf"
-            mmproj(ck, mp, name)
-            job.file("vision/mmproj", mp)
+            if vision is None:
+                mp = pathlib.Path(tmp) / "mmproj.gguf"
+                mmproj(ck, mp, name)
+                job.file("vision/mmproj", mp)
+            elif vision:
+                job.file("vision/mmproj", pathlib.Path(vision))
             tv = pathlib.Path(tmp) / "text_vocab.gguf"
             text_vocab(kv, tv)
             job.file("vision/text_vocab", tv)
@@ -885,7 +889,8 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
                 **extra,
-                "vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"},
+                **({} if vision is False else {"vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"}
+                                               if vision is None else {"source": pathlib.Path(vision).name}}),
                 "mtp": {"layers": int(ck.text.get("mtp_num_hidden_layers", 0)), "source": "the checkpoint's BF16 mtp.*, Q8_0"},
                 **({"dflash": {"source": pathlib.Path(a.drafter).name, "files": [source_entry(p) for p in drafter.files],
                                "form": "projections Q8_0 from BF16, norms and conv base kernels F32, selector BF16"}}

@@ -14,8 +14,9 @@ in `xolotl` itself and in `xolotl-bench`. The server also supports `gpu-mode poo
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
-- The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card of sm_89 (Ada) in a build with
-  `-DPEER_ADA=ON`, or of sm_86 (Ampere) in one with `-DPEER_AMPERE=ON` ([older peer card](#an-older-peer-card)).
+- The main card can be Blackwell (sm_120) or Ada (sm_89, depending on the build). A later card must match the main card, except a
+  peer or helper card of sm_89 (Ada) in a build with `-DPEER_ADA=ON`, or of sm_86 / sm_80 (Ampere, such as an RTX 3060 or RTX 3090)
+  in one with `-DPEER_AMPERE=ON` ([older peer card](#an-older-peer-card)).
 - A number past the visible cards or a card listed twice stops the start with an error.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
@@ -143,6 +144,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
 | [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a block of layers each; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
+| [MiniCPM-o 5.5](../models/minicpm-o-5.5.md#two-cards) | 2 cards: the least used EXL3 experts of every layer, one conversation at a time; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
@@ -246,6 +248,11 @@ What a peer does and does not change:
   16.8 against **23.2** over `prose` (+32% and +38%), the peer taking 48% of the lookups off the host's path. With the
   tier frozen, so the peer computes only the experts it holds, a decode run is 12.5% faster - the frozen arm
   understates the peer by 3x ([GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards)).
+- **MiniCPM-o 5.5 (`qwen35moe`).** The second card holds the least used EXL3 experts of every layer, by default only what the main card
+  has no room for; `gpu-share` (`3,1`: a quarter) sets it. One conversation at a time (`--max-running 1`). For each layer the main card
+  sends the rows, the expert numbers and the router's weights through pinned RAM, the second card sums its experts' part and sends one
+  row a token back. NVFP4 experts stay on the main card. An RTX 30 card needs a build with `-DPEER_AMPERE=ON`
+  ([MiniCPM-o 5.5](../models/minicpm-o-5.5.md#two-cards)).
 - **Rounding:** a peer's prompt reads differ from one card's at summation-order rounding, the
   same as any reordering of the experts' sum. `--diag-main-card-bits` makes Flash-Next's other cards compute the main card's bits,
   and the prompt stages are then bitwise ([diagnostics](diagnostics.md)).

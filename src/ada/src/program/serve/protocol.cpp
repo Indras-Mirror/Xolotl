@@ -460,6 +460,7 @@ int Runtime::init_protocol() {
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_req.store(true); continue; }
+            if (l.rfind("LIVE ", 0) == 0) { live_take(l); continue; }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
                 // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.

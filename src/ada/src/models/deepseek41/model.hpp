@@ -5,6 +5,7 @@
 #pragma once
 
 #include "xolotl/kernels/ablation.hpp"
+#include "xolotl/kernels/lora.hpp"
 #include "xolotl/core/expert_tier.hpp"
 #include "xolotl/core/pooled_kv.hpp"
 #include "xolotl/core/ram_table.hpp"
@@ -74,6 +75,10 @@ uint64_t dspark_feature_bytes(const Pack& pack);
 /// Whether a drafter's file holds only some of its experts (tools/draft_train writes such files): it has made the choice --draft-experts makes.
 bool dspark_file_is_trimmed(const GgufFile& g);
 
+/// The dense products of a layer a LoRA adapter can sit beside, in the order of XOLOTL_LORA_GAINS.
+enum class LoraSite { Qa, Qb, Kv, Oa, Ob, Gate, Up, Down };
+constexpr int kLoraSites = 8;
+
 class DsModel final : public model::LoadedModel, private model::SplitHooks {
 public:
     ~DsModel() override;
@@ -107,10 +112,28 @@ public:
     /// The layer's ablation (--ablate; q null: none): site 0 its attention's output, site 1 its shared expert's.
     kernels::Abl abl(int il) const { return abl_.empty() ? kernels::Abl{} : abl_[(size_t) il]; }
     /// What is added to the layer's attention output, times the session's strength (XOLOTL_STEER=FILE[:SCALE]; null: nothing).
+    /// XOLOTL_STEER_LIVE=1: reads the steering file again when it has changed; called before a prompt's first chunk, never inside an answer.
+    void refresh_steering();
+    /// XOLOTL_EXPERT_BIAS=FILE: values added to every layer's expert-selection bias (KEP1, i32 layers, i32 experts, then
+    /// f32 [layers][experts]); a large negative one takes the expert out. Selection only, the weights stay the router's.
+    /// Read before the first prompt and again when the file has changed; removing the file gives the pack's bias back.
+    void refresh_expert_bias();
+    /// The layer's LoRA adapter beside one of its dense products (XOLOTL_LORA=FILE[:SCALE]; none: no adapter).
+    kernels::Lora lora(int il, LoraSite s) const { return lora_.empty() ? kernels::Lora{} : lora_[(size_t) il * kLoraSites + (size_t) s]; }
+    /// XOLOTL_LORA_GAINS=FILE: n_layers x kLoraSites numbers, each product's share of the adapter's strength (layer by layer, in LoraSite's
+    /// order); read before a prompt's first chunk when the file has changed, never inside an answer.
+    void refresh_lora();
     const float* steer(int il) const { return steer_.empty() ? nullptr : steer_[(size_t) il]; }
     bool steers() const { return !steer_.empty(); }
     /// The strength of a request that names none.
     float steer_scale() const { return steer_scale_; }
+    /// XOLOTL_STEER_SKIP=FILE (one byte a token id): a written token of byte 1 runs without the push (numbers and the signs of a
+    /// calculation: under it the last digits come out wrong), one of byte 2 only behind a token of byte 1 (the point in 1.5).
+    bool steer_skips() const { return steers() && !steer_skip_.empty(); }
+    bool steer_skip(int32_t token, int32_t before) const {
+        const auto of = [&](int32_t t) { return t >= 0 && (size_t) t < steer_skip_.size() ? steer_skip_[(size_t) t] : (uint8_t) 0; };
+        return of(token) == 1 || (of(token) == 2 && of(before) == 1);
+    }
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
@@ -239,9 +262,19 @@ private:
     std::map<std::string, DevTensor> dev_;
     bool load_ablation(const std::string& file, std::string& err);
     std::vector<kernels::Abl> abl_;          ///< [layer], each Q on the layer's card
+    bool load_lora(const std::string& spec, std::string& err);
+    bool set_lora_gains(const std::vector<float>& by, std::string& err);
+    std::vector<kernels::Lora> lora_;        ///< [layer][site], on the layer's card
+    std::vector<float> lora_unit_;           ///< the gain of strength 1: SCALE x alpha / rank
+    long long lora_stamp_ = 0;               ///< XOLOTL_LORA_GAINS: the file's time of change (ns) when last applied
     bool load_steering(const std::string& spec, std::string& err);
+    std::string steer_spec_;                 ///< XOLOTL_STEER_LIVE=1: the file read again when it changes; empty: read once
+    long long steer_stamp_ = 0;              ///< its time of change (ns) when it was last read
+    long long bias_stamp_ = -1;              ///< XOLOTL_EXPERT_BIAS: the file's time of change (ns) when last applied
+    std::map<std::string, std::vector<float>> bias_own_;   ///< the pack's own exp_probs_b values
     std::vector<const float*> steer_;        ///< [layer] n_embd values on the layer's card; null: none
     float steer_scale_ = 1.0f;
+    std::vector<uint8_t> steer_skip_;        ///< [token id] XOLOTL_STEER_SKIP; empty: none
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;

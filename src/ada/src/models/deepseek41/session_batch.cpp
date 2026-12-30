@@ -51,6 +51,7 @@ bool Session::batch_reserve_stage1(const model::DecodeRequest& r, std::string& e
     if (r.pos == 0) op_[(size_t) head_]->reset();
     if (!prepare_draw(r, err)) return false;
     std::string se;
+    op_[(size_t) head_]->stage_steer(r.pos > 0 && (int64_t) hist_.size() >= r.pos ? hist_[(size_t) r.pos - 1] : -1, r.tokens, r.n_tokens, stream_on(head_));
     if (!op_[(size_t) head_]->stage_token(r.pos, r.n_tokens, stream_on(head_), se)) {
         err = se.empty() ? "deepseek41: stage 1 token staging failed" : se;
         return false;
@@ -190,6 +191,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
         // and the last window's queued compressions must be read on that card's stream here instead
         std::string se;
         for (int c = 0; c < c_end; ++c) {
+            op_[(size_t) c]->stage_steer(pos > 0 && (int64_t) hist_.size() >= pos ? hist_[(size_t) pos - 1] : -1, tokens, T, stream_on(c));
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
             if (split_ && core::window_sync::host_sync(stream_on(c)) != cudaSuccess) return fail("the staged rows did not land");
         }

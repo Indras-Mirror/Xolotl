@@ -122,6 +122,12 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
+    if vision and "--live" in args:                      # the live conversation's eyes read a request's pictures too
+        if vision != "dynamic":
+            raise ValueError(f"with --live the images are encoded in the engine: --vision dynamic, not {vision}")
+        args.append("--vision")
+        cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
+        return cfg
     if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")

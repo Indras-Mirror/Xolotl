@@ -1,6 +1,7 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
+import base64
 import os
 import queue
 import subprocess
@@ -432,6 +433,16 @@ class EngineControl:
                     out[k] = int(v) if v.isdigit() else v
                 return out
 
+    def live_send(self, kind: str, data: bytes = b"") -> None:
+        """A message to the live conversation (src/models/minicpmo/live.hpp), any time: the engine takes it between two windows."""
+        self._send(f"LIVE {kind} {base64.b64encode(data).decode()}" if data else f"LIVE {kind}")
+
+    def live_to(self, take) -> None:
+        """`take(line)` gets the conversation's LIVE lines from now on, on the reader thread, and None when the engine ends."""
+        self._run.live_to = take
+        if take is not None and not self.alive():
+            take(None)
+
     ENC_TIMEOUT_S = 300.0
 
     def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
@@ -445,6 +456,11 @@ class EngineControl:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
         return self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout)[0]
+
+    def encode_audio(self, sound, out, timeout: float | None = None) -> str:
+        """ENCA: the live conversation's ears read a sound file (16 kHz, mono, FP32) and write one record of its rows to `out`;
+        its `OK <rows> <ms>` line. As encode_images otherwise."""
+        return self._encode(f"ENCA {_enc_path(sound)} {_enc_path(out)}", 1, "sound", timeout)[0]
 
     def _retire(self, why: str) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to

@@ -20,6 +20,7 @@
 #include "xolotl/kernels/elementwise.hpp"
 #include "xolotl/kernels/exl3_kernels.hpp"
 #include "xolotl/kernels/iq_kernels.hpp"
+#include "xolotl/kernels/dense_ops.hpp"
 #include "xolotl/kernels/native_mmvq.hpp"
 #include "xolotl/platform/file.hpp"
 #include "xolotl/prefill/moe_mmq.hpp"

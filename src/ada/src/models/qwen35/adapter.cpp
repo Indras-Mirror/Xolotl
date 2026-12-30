@@ -1,5 +1,7 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture and hands out its loader.
+#include "models/minicpmo/live.hpp"
 #include "models/qwen35/loaded.hpp"
+#include "xolotl/model/flag_table.hpp"
 
 namespace xolotl::models::qwen35 {
 namespace {
@@ -31,7 +33,7 @@ public:
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
-    program::GpuModes gpu_modes() const override { return {2, 8, 0}; }   // peer: one prompt stage; split: up to 8 cards
+    program::GpuModes gpu_modes() const override { return {2, 8, 0, true}; }   // peer: one prompt stage, or experts; split: up to 8 cards
 
 
     // the pack's drafter runs in windows of up to 16 unless --spec says otherwise (0 or 1: plain decode)
@@ -41,6 +43,20 @@ public:
     }
 
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}}; }
+    // --ablate: the ablation sidecar (kernels/ablation.hpp), projected out of every mixer's and feed-forward's write
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        switch (row.id) {
+            case model::Flag::ablate: o.ablate_file = value.text; return true;
+            case model::Flag::live: o.live_senses = value.text; return true;
+            case model::Flag::live_voice: o.live_voice = value.text; return true;
+            case model::Flag::live_gpu: o.live_gpu = (int) value.number; return true;
+            case model::Flag::live_context: o.live_context = value.number; return true;
+            default: return false;
+        }
+    }
+    std::unique_ptr<model::Live> make_live(const model::LiveRequest& ask, std::string& err) const override {
+        return moe_ ? minicpmo::make_live(ask, err) : model::ModelAdapter::make_live(ask, err);
+    }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "xolotl qwen35")) return code;
@@ -67,6 +83,7 @@ public:
             xolotl::log::error("xolotl qwen35", "--spec %d: 0 (off) to %d", o.spec, spec_limit);
             return 2;
         }
+        if (!o.live_senses.empty() && o.serve && o.batch < 1) o.batch = 1;   // a live conversation runs between the slots' windows
         if (!o.spec_given) o.spec = has_drafter(o.model) ? default_spec() : 0;
         if (o.spec >= 2 && !has_drafter(o.model)) {
             xolotl::log::warn("xolotl qwen35", "--spec %d off: the pack has no drafter layer", o.spec);

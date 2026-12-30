@@ -31,6 +31,7 @@
 #include "models/deepseek41/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <chrono>
@@ -238,7 +239,10 @@ bool DsModel::load_steering(const std::string& spec, std::string& err) {
         err = path + ": not a steering file for this model";
         return false;
     }
-    steer_.assign((size_t) nl, nullptr);
+    const bool live = !steer_spec_.empty();   // every layer keeps a buffer, zeros where the file has none, so a change is a copy
+    if (steer_.empty()) steer_.assign((size_t) nl, nullptr);
+    // the whole file is checked before anything on the cards changes: a half-written one leaves the last values in place
+    std::vector<std::vector<float>> rows((size_t) nl);
     std::vector<float> v((size_t) n);
     int count = 0;
     for (int l = 0; l < nl; ++l) {
@@ -248,18 +252,93 @@ bool DsModel::load_steering(const std::string& spec, std::string& err) {
             return false;
         }
         if (!on) continue;
+        rows[(size_t) l] = v;
+        ++count;
+    }
+    for (int l = 0; l < nl; ++l) {
+        std::vector<float>& r = rows[(size_t) l];
+        if (r.empty() && !live) continue;
+        if (r.empty()) r.assign((size_t) n, 0.0f);
         core::OnDevice here(card_device(card_of(l)));
-        void* p = nullptr;
-        if (cudaMalloc(&p, v.size() * 4) != cudaSuccess || cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        void* p = (void*) steer_[(size_t) l];
+        if (!p && cudaMalloc(&p, r.size() * 4) != cudaSuccess) {
             err = "out of device memory for the steering vectors";
             return false;
         }
         steer_[(size_t) l] = (const float*) p;
-        ++count;
+        if (cudaMemcpy(p, r.data(), r.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "the steering vectors could not be copied to the card";
+            return false;
+        }
     }
     steer_scale_ = scale;
     xolotl::log::info("xolotl deepseek41", "steering: %s x%g on %d of %d layers' attention output", path.c_str(), scale, count, nl);
     return true;
+}
+
+static long long changed_at(const std::string& spec) {
+    struct stat st {};
+    if (::stat(spec.c_str(), &st) == 0) return (long long) st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec;
+    const size_t c = spec.rfind(':');   // FILE:SCALE
+    if (c != std::string::npos && ::stat(spec.substr(0, c).c_str(), &st) == 0) return (long long) st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec;
+    return 0;
+}
+
+void DsModel::refresh_steering() {
+    if (steer_spec_.empty()) return;
+    const long long now = changed_at(steer_spec_);
+    if (now == 0 || now == steer_stamp_) return;
+    std::string err;
+    if (load_steering(steer_spec_, err)) steer_stamp_ = now;
+    else xolotl::log::warn("xolotl deepseek41", "steering not changed: %s", err.c_str());
+}
+
+void DsModel::refresh_expert_bias() {
+    const char* path = std::getenv("XOLOTL_EXPERT_BIAS");
+    if (!path || !*path) return;
+    const long long now = changed_at(path);
+    if (now == bias_stamp_ || (now == 0 && bias_stamp_ < 0)) return;
+    const int nl = pack_.geo.n_layers, ne = pack_.geo.n_expert;
+    std::vector<float> add((size_t) nl * (size_t) ne, 0.0f);
+    if (now != 0) {
+        std::FILE* f = std::fopen(path, "rb");
+        char magic[4] = {};
+        int32_t dim[2] = {};
+        const bool ok = f && std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "KEP1", 4) == 0 && std::fread(dim, 4, 2, f) == 2 &&
+                        dim[0] == nl && dim[1] == ne && std::fread(add.data(), 4, add.size(), f) == add.size();
+        if (f) std::fclose(f);
+        if (!ok) {
+            xolotl::log::warn("xolotl deepseek41", "expert bias not changed: %s is not a KEP1 file of %d x %d values", path, nl, ne);
+            return;
+        }
+    }
+    int out = 0;
+    for (int l = 0; l < nl; ++l)
+        for (const char* suffix : {"exp_probs_b.bias", "exp_probs_b_vl.bias"}) {
+            const std::string name = "blk." + std::to_string(l) + "." + suffix;
+            const auto it = dev_.find(name);
+            if (it == dev_.end()) continue;
+            core::OnDevice here(it->second.device);
+            std::vector<float>& own = bias_own_[name];
+            if (own.empty()) {
+                own.resize((size_t) ne);
+                if (it->second.bytes != own.size() * 4 || cudaMemcpy(own.data(), it->second.ptr, own.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    xolotl::log::warn("xolotl deepseek41", "expert bias: %s cannot be read", name.c_str());
+                    own.clear();
+                    return;
+                }
+            }
+            std::vector<float> v = own;
+            for (int e = 0; e < ne; ++e) v[(size_t) e] += add[(size_t) l * (size_t) ne + (size_t) e];
+            if (suffix[11] == '.')
+                for (int e = 0; e < ne; ++e) out += add[(size_t) l * (size_t) ne + (size_t) e] <= -1000.0f;
+            if (cudaMemcpy(it->second.ptr, v.data(), v.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                xolotl::log::warn("xolotl deepseek41", "expert bias: %s cannot be written", name.c_str());
+                return;
+            }
+        }
+    bias_stamp_ = now;
+    xolotl::log::info("xolotl deepseek41", "expert bias: %s, %.1f of %d experts a layer out of the selection", now ? path : "the pack's own", (double) out / nl, ne);
 }
 
 int64_t DsModel::ctxp_default() { return ctxp::kLegacyContext; }
@@ -871,7 +950,18 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     if (!req.ablate_file.empty() && !load_ablation(req.ablate_file, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (const char* s = std::getenv("XOLOTL_LORA"); s && *s && !load_lora(s, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (const char* s = std::getenv("XOLOTL_STEER"); s && *s) {
+        if (const char* live = std::getenv("XOLOTL_STEER_LIVE"); live && *live && *live != '0') steer_spec_ = s, steer_stamp_ = changed_at(s);
+    }
     if (const char* s = std::getenv("XOLOTL_STEER"); s && *s && !load_steering(s, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (const char* s = std::getenv("XOLOTL_STEER_SKIP"); s && *s && steers()) {
+        std::ifstream f(s, std::ios::binary);
+        steer_skip_.assign(std::istreambuf_iterator<char>(f), {});
+        if (steer_skip_.empty()) return {model::Status::Error, std::string("deepseek41: XOLOTL_STEER_SKIP: cannot read ") + s};
+        xolotl::log::info("xolotl deepseek41", "steering: off for %lld tokens (%s)",
+                          (long long) std::count_if(steer_skip_.begin(), steer_skip_.end(), [](uint8_t b) { return b != 0; }), s);
+    }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // before anything is sized from the free memory
     bool stq = !pack_.experts.empty();

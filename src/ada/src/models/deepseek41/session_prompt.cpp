@@ -68,6 +68,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
     }
     if (!in_prompt_ || r.pos == 0) {
+        m_.refresh_steering();
+        m_.refresh_lora();
+        m_.refresh_expert_bias();
         forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
         reopen_plan_ = 0;
     }

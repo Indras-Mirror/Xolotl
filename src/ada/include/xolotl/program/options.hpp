@@ -61,6 +61,10 @@ struct CommonOptions {
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
     std::string ablate_file;
+    /// --live: the small models of a live conversation in sound and pictures beside the text requests (model/live.hpp).
+    std::string live_senses, live_voice;
+    int live_gpu = -1;                ///< --live-gpu: the card they stand on, as --gpu numbers them (-1: the last one of --gpu)
+    int64_t live_context = 32768;     ///< --live-context: that conversation's positions
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (xolotl/model/rope_flags.hpp)
     xolotl::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (xolotl/model/route_flags.hpp)

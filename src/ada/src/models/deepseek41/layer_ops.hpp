@@ -128,6 +128,8 @@ public:
         return true;
     }
     /// The strength of the model's steering vectors in what this session runs from now on (no effect without them).
+    /// A window's tokens, with its stage_token: the rows that run without the push (DsModel::steer_skip); `before`: the token ahead of it, -1 at the start.
+    virtual void stage_steer(int32_t before, const int32_t* tokens, int n_tokens, void* stream) { (void) before; (void) tokens; (void) n_tokens; (void) stream; }
     virtual bool set_steering(float scale, void* stream) { (void) scale; (void) stream; return true; }
     /// The rows of the last window before `next_pos` join the carried state; the rest leave no trace.
     virtual void commit_window(int64_t next_pos, void* stream) { (void) next_pos; (void) stream; }

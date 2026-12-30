@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 7a3b6d54bf426b54341fb8ef7ff27004084f20cf4a4bc00244e9189d9f4c93b1
+// table sha256 c587d954bd7310338e974bf23544c48e7e15bb240f9e762aa8856f18c6c183d0
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // XOLOTL_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -9,7 +9,7 @@
 //   min_models  the models on which a value under `min` is raised to it
 //   choices     the values a Choice takes, `|` between them; error: the text of another value, under `area`
 // XOLOTL_FLAG_SHORT(short, id): a second spelling.  XOLOTL_FLAG_COMMAND(id, name): read before any model opens.
-XOLOTL_FLAG(ablate, "--ablate", String, false, false, 0x603, 0x0, 0, "", "", "xolotl")
+XOLOTL_FLAG(ablate, "--ablate", String, false, false, 0x60f, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(adapt_decay, "--adapt-decay", F64, false, false, 0x1, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(adapt_every, "--adapt-every", Int, false, false, 0x1, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(adapt_swaps, "--adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "xolotl")
@@ -84,6 +84,10 @@ XOLOTL_FLAG(kv, "--kv", String, false, false, 0x6ff, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG_COMMAND(list_flags, "--list-flags")
+XOLOTL_FLAG(live, "--live", String, false, false, 0x8, 0x0, 0, "", "", "xolotl")
+XOLOTL_FLAG(live_context, "--live-context", I64, false, false, 0x8, 0x0, 0, "", "", "xolotl")
+XOLOTL_FLAG(live_gpu, "--live-gpu", Int, false, false, 0x8, 0x0, 0, "", "", "xolotl")
+XOLOTL_FLAG(live_voice, "--live-voice", String, false, false, 0x8, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x7ff, 0, "", "", "xolotl")

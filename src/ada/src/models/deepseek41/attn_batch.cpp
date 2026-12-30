@@ -235,11 +235,14 @@ private:
         }
         mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
+        kernels::lora_add(kvraw_, x, S, 1, kAttnEmbd, kLatent, m_.lora(il, LoraSite::Kv), stream);
         if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        kernels::lora_add(qr_, x, S, 1, kAttnEmbd, kAttnQRank, m_.lora(il, LoraSite::Qa), stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
         mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
         gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        kernels::lora_add(q_, qr_, S, 1, kAttnQRank, kAttnHeads * kAttnHeadDim, m_.lora(il, LoraSite::Qb), stream);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
         return true;
@@ -270,8 +273,10 @@ private:
         p.dst = oa_;
         p.ld_dst = kAttnOutRank;
         ctx_.run(p, stream);
+        kernels::lora_add(oa_, attn_, S, kAttnGroups, kAttnGroupIn, kAttnOutRank, m_.lora(il, LoraSite::Oa), stream);
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        kernels::lora_add(out, oa_, S, 1, kAttnGroups * kAttnOutRank, kAttnEmbd, m_.lora(il, LoraSite::Ob), stream);
         if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out, nullptr, S, kAttnEmbd, a.q, a.k, a.s0, stream);
         kernels::steer_add(out, S, kAttnEmbd, m_.steer(il), c_.steer_k, stream);
         return true;

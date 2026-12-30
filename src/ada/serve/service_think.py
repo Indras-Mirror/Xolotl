@@ -1,6 +1,8 @@
 """The thinking of a reply: the loop watch, a pass's sampling, the cap a text prompt settles and the close that ends it."""
 from __future__ import annotations
 
+import os
+
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
 
@@ -98,6 +100,28 @@ class ThinkWatch:
 
 class ServiceThink:
     """Service's thinking control inside a run: what a pass settles and how the thinking is closed."""
+
+    @staticmethod
+    def focus_by_job(sampling, tools):
+        """XOLOTL_FOCUS_TOOLS=1 (off by default), with a steering file loaded: Focus for requests that carry tools only. A plain
+        question runs without the push, which ends the thinking before an exact length or a sum is settled. A request's own
+        `focus` always holds."""
+        if tools or os.environ.get("XOLOTL_FOCUS_TOOLS", "0") in ("", "0") or not os.environ.get("XOLOTL_STEER"):
+            return sampling
+        return sampling if (sampling or {}).get("focus") is not None else {**(sampling or {}), "focus": 0}
+
+    def second_close_id(self, sampling):
+        """XOLOTL_FOCUS_CHECK=1 (off by default), with a steering file loaded: the token that ends the thinking, for a
+        request that runs under Focus; else None. Focus also ends the thinking where the job is still open ("Total 106?
+        Need 150-170. Let's write"). At its first try to stop, the model without the push decides again."""
+        if os.environ.get("XOLOTL_FOCUS_CHECK", "0") in ("", "0") or not os.environ.get("XOLOTL_STEER"):
+            return None
+        focus = (sampling or {}).get("focus")
+        if focus is not None and not focus:
+            return None
+        # only a tag that is one token of its own: a spelled one is partly out before it is known
+        ids = self.tok.encode(self._think_close_tag(), parse_special=True)
+        return int(ids[0]) if len(ids) == 1 else None
 
     def _settle_text_cap(self, ids, thinking, max_new, cap, n_pass0, budget, budget_ready, budget_asked):
         """The engine settles a text prompt's output cap before its first token. It answers with the cap of this pass:

@@ -92,6 +92,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
     kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+    kernels::lora_add(kvraw_, x, R, 1, kAttnEmbd, kLatent, m_.lora(il, LoraSite::Kv), br_[0]);
     if (n_segs == 1) {
         kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
                   seg[0]->ring_[il], fmt_, br_[0]);
@@ -150,7 +151,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     if (indexing) index_seg(0);
 
     // query path; its latent is also the indexer's input
-    QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
+    QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps, m_.lora(il, LoraSite::Qa), m_.lora(il, LoraSite::Qb), x, qr_};
     q_latent(xq_, qw, R, qr_, xq2_, stream);
     if (indexing) {
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
@@ -215,12 +216,13 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         sparse_mqa_batch(ba, kMaxT, mws_, stream);
     }
 
-    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type, g_.attn_out_fp8};
+    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type, g_.attn_out_fp8, m_.lora(il, LoraSite::Oa), m_.lora(il, LoraSite::Ob)};
     attn_out(attn_, ow, R, xq_, oa_, out, stream);
     if (const kernels::Abl a = m_.abl(il); a.q) kernels::abl_project(out, nullptr, R, kAttnEmbd, a.q, a.k, a.s0, stream);
     if (m_.steer(il))   // each session's rows at its own strength
         for (int i = 0; i < n_segs; ++i)
-            kernels::steer_add(out + (size_t) row0[i] * kAttnEmbd, nr[i], kAttnEmbd, m_.steer(il), seg[i]->steer_k_, stream);
+            if (seg[i]->steer_rows_) kernels::steer_add_rows(out + (size_t) row0[i] * kAttnEmbd, nr[i], kAttnEmbd, m_.steer(il), seg[i]->steer_rows_, stream);
+            else kernels::steer_add(out + (size_t) row0[i] * kAttnEmbd, nr[i], kAttnEmbd, m_.steer(il), seg[i]->steer_k_, stream);
     return true;
 }
 

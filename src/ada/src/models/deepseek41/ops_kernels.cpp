@@ -78,6 +78,10 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
         if (!alloc((void**) &steer_k_, sizeof(float))) return oom(err);
         steer_ = m_.steer_scale();
         xolotl::core::device_copy(steer_k_, &steer_, sizeof(float), cudaMemcpyHostToDevice);
+        if (m_.steer_skips()) {
+            if (!alloc((void**) &steer_rows_, kMaxT * sizeof(float))) return oom(err);
+            if (cudaHostAlloc((void**) &h_steer_, kMaxT * sizeof(float), cudaHostAllocPortable) != cudaSuccess) return oom(err);
+        }
     }
     rope_[0] = rope_table_window();
     rope_[1] = rope_table_compressed(g_.comp_rope_base, g_.yarn_factor, g_.yarn_beta_fast, g_.yarn_beta_slow, g_.yarn_orig_ctx);
@@ -265,6 +269,12 @@ bool KernelOps::set_steering(float scale, void* stream) {
         cudaMemcpy(steer_k_, &scale, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
     steer_ = scale;
     return true;
+}
+
+void KernelOps::stage_steer(int32_t before, const int32_t* tokens, int T, void* stream) {
+    if (!steer_rows_) return;
+    for (int t = 0; t < kMaxT; ++t) h_steer_[t] = t < T && m_.steer_skip(tokens[t], t ? tokens[t - 1] : before) ? 0.0f : steer_;
+    cudaMemcpyAsync(steer_rows_, h_steer_, kMaxT * sizeof(float), cudaMemcpyHostToDevice, (cudaStream_t) stream);
 }
 
 void KernelOps::close_batch() {

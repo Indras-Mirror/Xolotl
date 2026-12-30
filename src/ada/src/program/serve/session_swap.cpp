@@ -197,9 +197,12 @@ bool SessionRuntime::next_batch_window() {
 
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
-// <ms> <time,time,...>`, the file holding one record per two-frame group.
+// <ms> <time,time,...>`, the file holding one record per two-frame group. With a live conversation that reads video: one record a picture and one for the
+// sound behind it, the reply's times each picture's and `sound=<rows,rows,...>` after them.
+// ENCA <sound.f32> <out>: a sound file (16 kHz, mono, FP32) through a live conversation's ears: one record of its rows, `ENC OK <rows> <ms>`.
 void SessionRuntime::enc_command(const std::string& cmd) {
     const bool video = cmd.rfind("ENCV ", 0) == 0;
+    const bool audio = cmd.rfind("ENCA ", 0) == 0;
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
@@ -222,16 +225,58 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         const int32_t hdr[5] = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
         return std::fwrite(hdr, sizeof hdr, 1, fo) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), fo) == rows.size();
     };
-    if (video) {
+    if (audio) {
+        std::istringstream in(cmd);
+        std::string word, apath, opath;
+        in >> word;
+        if (!(in >> std::quoted(apath)) || !(in >> std::quoted(opath)) || !(in >> std::ws).eof())
+            fail = "expected: ENCA <sound> <output>";
+        else if (live_ == nullptr || !live_->hears_audio()) fail = "this model reads no audio";
+        else {
+            const auto te = Clock::now();
+            std::FILE* fo = xolotl::platform::open_file_utf8(opath, "wb");
+            const int we = errno;
+            if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+            std::vector<float> rows;
+            int n = 0;
+            if (fo) {
+                const xolotl::model::Result er = live_->encode_audio(apath, rows, n, [this] { live_between(); });
+                if (!er.ok()) fail = er.message.empty() ? "sound encoding failed" : er.message;
+                else if (n < 1) fail = "the sound has no rows";
+                else if (!write_record(fo, rows, n, {0, 0})) fail = "short write to " + opath;
+                if (std::fclose(fo) != 0 && fail.empty()) fail = "short write to " + opath;
+            }
+            if (fail.empty()) replies.push_back("ENC OK " + std::to_string(n) + " " + std::to_string(ms_since(te)));
+        }
+    } else if (video) {
         std::string vpath, opath;
         xolotl::vision::VideoOptions vo;
         const xolotl::vision::Geometry geo;
         vo.group_tokens = geo.max_tokens;
         xolotl::vision::Video v;
         const auto te = Clock::now();
-        if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
-        if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
+        const bool film = live_ != nullptr && live_->reads_video();   // the live conversation's eyes and ears
+        if (film || !session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
+        if (film) vo.max_frames = 64;   // unless the request names a number: a minute at a picture a second
+        if (!film && !session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
         else if (!xolotl::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
+        } else if (film) {
+            std::FILE* fo = xolotl::platform::open_file_utf8(opath, "wb");
+            const int we = errno;
+            if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+            xolotl::model::Live::Film f;
+            if (fo) {
+                const xolotl::model::Result er = live_->encode_video(vpath, vo.sound ? vpath + ".f32" : "", vo.fps, vo.max_frames,
+                                                                     [&](const std::vector<float>& rows, int n, xolotl::model::ImageGrid grid) { return write_record(fo, rows, n, grid); },
+                                                                     f, [this] { live_between(); });
+                if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
+                if (std::fclose(fo) != 0 && fail.empty()) fail = "short write to " + opath;
+            }
+            std::string sound;
+            for (const int n : f.sound_rows) sound += (sound.empty() ? " sound=" : ",") + std::to_string(n);
+            if (fail.empty())
+                replies.push_back("ENC OK " + std::to_string(f.times.size()) + " " + std::to_string(f.picture_rows) + " 1 " + std::to_string(ms_since(te)) + " " +
+                                  xolotl::vision::times_text(f.times) + sound);
         } else if (!session().reads_patches()) {   // the model's own processor
             std::FILE* fo = xolotl::platform::open_file_utf8(opath, "wb");
             const int we = errno;
@@ -309,7 +354,9 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             xolotl::model::ImageGrid grid;
             const auto te = Clock::now();
             const xolotl::model::Result er = bytes.empty() ? xolotl::model::Result{xolotl::model::Status::Error, "cannot read the image " + words[i]}
-                                                           : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
+                                                           : live_ != nullptr && live_->sees()
+                                                               ? live_->encode_image(bytes.data(), bytes.size(), rows, rows_n, grid, [this] { live_between(); })
+                                                               : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
             if (xolotl::core::diagnostics().decode_timing)
                 xolotl::log::info("xolotl serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
@@ -336,7 +383,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     }
     session().images_done();
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
-    if (!fail.empty()) xolotl::log::info("xolotl serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
+    if (!fail.empty()) xolotl::log::info("xolotl serve", "the %s could not be read: %s", audio ? "sound" : video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);

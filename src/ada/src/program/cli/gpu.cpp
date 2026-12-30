@@ -10,6 +10,7 @@
 #include "xolotl/program/options.hpp"
 #include "../generate/session_model.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cuda_runtime.h>
 #include <string>
@@ -45,12 +46,19 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     // the cards the load receives: with several (and for the dry run), each one's free memory before anything is loaded;
     // the shares as given
     auto take_cards = [&](bool read_free) -> bool {
-        bp::apply_gpus(visible, choice.cards);
+        std::vector<int> cards = choice.cards;
+        if (!o.live_senses.empty() && o.live_gpu >= 0) {   // the live conversation's card stands behind them, or is one of them
+            const auto at = std::find(cards.begin(), cards.end(), o.live_gpu);
+            const int place = (int) (at - cards.begin());
+            if (at == cards.end()) cards.push_back(o.live_gpu);
+            o.live_gpu = place;
+        }
+        bp::apply_gpus(visible, cards);
         int seen = 0;
-        if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) choice.cards.size()) {
+        if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) cards.size()) {
             (void) cudaGetLastError();
             choice.error = "gpu " + (o.gpu.empty() ? std::string("0") : o.gpu) + ": CUDA sees " + std::to_string(seen) + " of the " +
-                           std::to_string(choice.cards.size()) + " GPUs chosen";
+                           std::to_string(cards.size()) + " GPUs chosen";
             return false;
         }
         xolotl::model::GpuCards& gc = o.gpus;

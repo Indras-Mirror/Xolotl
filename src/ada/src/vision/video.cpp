@@ -154,7 +154,7 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
         return next == std::char_traits<char>::eof() || std::isspace(static_cast<unsigned char>(next));
     };
     if (!(in >> word) || word != "ENCV" || !path(video) || !path(output)) {
-        err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]";
+        err = "expected: ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N] [sound=1]";
         return false;
     }
     while (in >> word) {
@@ -166,6 +166,7 @@ bool parse_encv(const std::string& line, std::string& video, std::string& output
         if (k == "fps" && x <= 60) o.fps = x;
         else if (k == "max_frames" && x == std::floor(x) && x >= o.min_frames && x <= 768) o.max_frames = (int) x;
         else if (k == "max_tokens" && x == std::floor(x) && x >= 16 && x <= 1 << 20) o.max_tokens = (int) x;
+        else if (k == "sound" && x == 1) o.sound = true;
         else { err = "ENCV: " + word + " is not a known option in range"; return false; }
     }
     return true;

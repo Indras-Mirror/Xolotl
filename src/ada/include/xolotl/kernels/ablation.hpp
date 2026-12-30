@@ -45,6 +45,10 @@ void abl_project(float* u, const float* u2, int rows, int n, const float* q, int
 /// The same over BF16 rows: the projection is formed in FP32 and what is left is rounded once.
 void abl_project_bf16(uint16_t* u, int rows, int n, const float* q, int k, float s, void* stream);
 
+/// The projection of a write that was added to BF16 rows in place: `before` holds the rows as they were, x[r] -= s Q (Q^T (x[r] -
+/// before[r])), and `before` takes the result, ready for the next write. k = 0 or s = 0: `before` = x alone.
+void abl_project_write(uint16_t* x, uint16_t* before, int rows, int n, const float* q, int k, float s, void* stream);
+
 /// A process's one ablation, for a model whose layers may run on any card: abl_bank_set keeps the file's values, abl_bank_here copies them
 /// to the CURRENT card (nothing to do without a bank, or when they are there), and abl_bank is a layer's projection on the current card.
 bool abl_bank_set(const AblFile& file, std::string& err);
@@ -56,5 +60,7 @@ Abl abl_bank(int64_t layer);
 /// u[r] += *k * v for `rows` rows of n values: a steering vector on a write. `k` is one float on the card, read when the
 /// kernel runs, so a captured graph follows it.
 void steer_add(float* u, int rows, int n, const float* v, const float* k, void* stream);
+/// The same with one strength a row: u[r] += k[r] * v.
+void steer_add_rows(float* u, int rows, int n, const float* v, const float* k, void* stream);
 
 }  // namespace xolotl::kernels
