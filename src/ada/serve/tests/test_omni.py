@@ -146,6 +146,51 @@ def test_a_full_conversation_goes_on_with_the_last_of_its_words(server):
     p.close()
 
 
+def test_the_pitch_ear_tells_a_male_from_a_female_voice_and_a_diariser_event_is_a_queue_line():
+    np = pytest.importorskip("numpy")
+    from serve.omni import diarize
+    t = np.arange(16000, dtype=np.float32) / 16000
+    low = diarize.f0_median(np.sin(2 * np.pi * 110 * t).astype(np.float32))
+    high = diarize.f0_median(np.sin(2 * np.pi * 230 * t).astype(np.float32))
+    assert diarize.gender_of(low) == "male" and diarize.gender_of(high) == "female" and diarize.gender_of(0.0) == "?"
+    line = diarize.event_line({"event": "speaker", "gender": "female", "text": "hi"})
+    assert line.startswith("LIVE j ") and json.loads(line[7:])["event"] == "speaker"
+
+
+def test_diarise_is_asked_for_in_the_open_message(server, monkeypatch):
+    made = []
+
+    class FakeDiar:
+        def __init__(self, emit):
+            made.append(self)
+            self.emit, self.fed = emit, 0
+
+        def feed(self, pcm):
+            self.fed += len(pcm)
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(talk, "Diariser", FakeDiar)
+    p = Page(server())
+    p.receive()
+    p.send(json.dumps({"type": "open", "voice": "en"}))
+    first, _prompt = p.receive()["got"].split("\n", 1)
+    assert not made and "diarise=" not in first                     # not asked: none is made
+    p.send(json.dumps({"type": "open", "voice": "en", "diarise": True}))
+    first, _prompt = p.receive()["got"].split("\n", 1)
+    assert made and "diarise=" not in first                         # asked: one is made, and it is not an engine option
+    p.send(b"a" + struct.pack("<1600f", *([0.0] * 1600)))
+    events = []
+    while not any(isinstance(e, dict) and e.get("event") == "second" for e in events):   # the sound has gone to the diariser first
+        events.append(p.receive())
+    assert made[0].fed == 6400
+    made[0].emit({"event": "speaker", "gender": "male", "text": "hello"})
+    while not any(isinstance(e, dict) and e.get("event") == "speaker" for e in events):
+        events.append(p.receive())
+    p.close()
+
+
 TOOLS = [{"type": "function", "function": {"name": "quetza", "description": "Hand over work.", "parameters": {
     "type": "object", "properties": {"task": {"type": "string"}, "times": {"type": "integer"}}, "required": ["task"]}}}]
 

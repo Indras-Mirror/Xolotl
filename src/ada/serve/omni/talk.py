@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from serve.engine.errors import EngineDied
+from serve.omni.diarize import Diariser, event_line
 from serve.tool_calls import _decode_param, _resolve_mixed_parameter
 
 SETTINGS = {"seed": (0, 2**53), "temperature": (0.0, 2.0), "above": (0.0, 1.0), "detail": (1, 9), "motion": (0, 1)}   # what a client may set, and its bounds
@@ -137,9 +138,12 @@ class Talk:
         self.opened: dict | None = None             # the client's last open message (a restart opens it again)
         self.spoken: list[str] = []                 # the live conversation's own words, for the memory a restart keeps
         self.restart_at, self.restarts = -1e9, 0
+        self.diar = None                            # the ear for who is speaking, when the client asked for it
         engine.live_to(self.out.put)
 
     def leave(self) -> None:
+        if self.diar is not None:
+            self.diar.stop()
         self.engine.live_to(None)
         self.over.set()
         self.out.put(None)
@@ -210,6 +214,8 @@ class Talk:
         if isinstance(message, bytes):
             kind, body = message[:1], message[1:]
             if kind == b"a" and len(body) % 4 == 0:
+                if self.diar is not None:
+                    self.diar.feed(body)
                 return send("a", body)
             if kind == b"p" and len(body) >= 8:
                 w, h = struct.unpack("<ii", body[:8])
@@ -261,4 +267,6 @@ class Talk:
             prompt = _plain((m.get("prompt") or USUAL_PROMPT) + (MEMORY_LEAD + memory if memory else ""), "prompt")
         self.tools = tools
         self.opened, self.spoken = m, []
+        if m.get("diarise") and self.diar is None:      # who is speaking, beside the conversation (serve/omni/diarize.py)
+            self.diar = Diariser(lambda ev: self.out.put(event_line(ev)))
         self.engine.live_send("o", ("\t".join(f"{k}={v}" for k, v in settings.items()) + "\n" + prompt).encode())
