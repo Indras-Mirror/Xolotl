@@ -191,6 +191,38 @@ def test_diarise_is_asked_for_in_the_open_message(server, monkeypatch):
     p.close()
 
 
+def test_the_live_diariser_sends_a_turn_once_across_overlapping_looks(monkeypatch):
+    from serve.omni import diarize
+
+    def turn(a, b, spk, text):
+        return {"start": a, "end": b, "speaker": spk, "gender": "male" if spk == "SPEAKER_00" else "female",
+                "pitch": 100.0, "text": text, "overlap": False}
+
+    calls = []
+
+    class Fake(diarize.Diariser):
+        def _load(self):
+            self.ready = True
+
+        def _look(self, tail):
+            calls.append(len(tail))
+            first = [turn(0.0, 4.0, "SPEAKER_00", "hello there")]
+            return first if len(calls) == 1 else first + [turn(4.4, 7.5, "SPEAKER_01", "hi back")]
+
+    got = []
+    d = Fake(got.append)
+    sec = bytes(16000 * 4)                          # one second of silence as float32 bytes
+    d.feed(sec * 6)                                 # a look every 6 s of sound
+    d.feed(sec * 6)
+    for _ in range(200):
+        if len(got) >= 2:
+            break
+        time.sleep(0.01)
+    d.stop()
+    assert [e["text"] for e in got] == ["hello there", "hi back"]    # the second look's repeat is not sent again
+    assert got[1]["gender"] == "female" and got[1]["start"] == 4.4
+
+
 TOOLS = [{"type": "function", "function": {"name": "quetza", "description": "Hand over work.", "parameters": {
     "type": "object", "properties": {"task": {"type": "string"}, "times": {"type": "integer"}}, "required": ["task"]}}}]
 

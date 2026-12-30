@@ -6,11 +6,17 @@ speaker's turns, and transcribes each turn (faster-whisper). One `speaker` event
 speakers talk at once. Everything runs on the CPU: the conversation's model is not touched.
 
 The libraries are optional. Without them the helper says so once in the server's log and the conversation runs exactly as before.
+The server's own Python is stdlib only; when the libraries live in another interpreter (QUETZA_DIAR_PYTHON, or python3 on PATH
+such as ~/anaconda3/bin/python3), each look runs in diarize_worker.py under that interpreter instead.
 """
 from __future__ import annotations
 
 import json
+import os
 import queue
+import struct
+import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -82,6 +88,34 @@ def diarise(x, pipe, whisper) -> list[dict]:
     return turns
 
 
+def load_models():
+    """The pyannote pipeline and the whisper model, both on the CPU."""
+    warnings.filterwarnings("ignore")
+    from pyannote.audio import Pipeline
+    from faster_whisper import WhisperModel
+    token = os.environ.get("HF_TOKEN") or _hf_token()
+    pipe = Pipeline.from_pretrained(os.environ.get("QUETZA_DIAR_MODEL", "pyannote/speaker-diarization-community-1"), token=token)
+    whisper = WhisperModel(os.environ.get("QUETZA_DIAR_WHISPER", "large-v3-turbo"), device="cpu", compute_type="int8")
+    return pipe, whisper
+
+
+def _other_python():
+    """An interpreter that has pyannote and faster-whisper, or None."""
+    import shutil
+    cands = [os.environ.get("QUETZA_DIAR_PYTHON"), shutil.which("python3"), os.path.expanduser("~/anaconda3/bin/python3"),
+             os.path.expanduser("~/miniconda3/bin/python3")]
+    for p in cands:
+        if not p or not os.access(p, os.X_OK) or os.path.realpath(p) == os.path.realpath(sys.executable):
+            continue
+        try:
+            r = subprocess.run([p, "-c", "import pyannote.audio, faster_whisper"], capture_output=True, timeout=120)
+            if r.returncode == 0:
+                return p
+        except Exception:
+            pass
+    return None
+
+
 class Diariser:
     """The conversation's ear for who is speaking. `emit(dict)` gets each event; `feed(bytes)` takes the client's sound (FP32 16 kHz)."""
 
@@ -94,7 +128,10 @@ class Diariser:
         self.t0 = time.time()
         self.stopped = False
         self.ready = False
+        self.reported = 0.0                    # conversation time up to which the turns were sent (looks overlap, so they repeat)
         self.why = ""
+        self.pipe = self.whisper = None
+        self.worker = None                     # Popen of diarize_worker.py when another interpreter has the libraries
         self.thread = threading.Thread(target=self._run, daemon=True, name="live-diarise")
         self.thread.start()
 
@@ -127,40 +164,66 @@ class Diariser:
 
     def _load(self):
         warnings.filterwarnings("ignore")
-        from pyannote.audio import Pipeline
-        from faster_whisper import WhisperModel
-        import os
-        token = os.environ.get("HF_TOKEN") or _hf_token()
-        pipe = Pipeline.from_pretrained(os.environ.get("QUETZA_DIAR_MODEL", "pyannote/speaker-diarization-community-1"), token=token)
-        whisper = WhisperModel(os.environ.get("QUETZA_DIAR_WHISPER", "large-v3-turbo"), device="cpu", compute_type="int8")
-        self.pipe, self.whisper = pipe, whisper
+        try:
+            self.pipe, self.whisper = load_models()
+            self.ready = True
+            return
+        except ImportError as e:
+            self.why = f"{type(e).__name__}: {e}"
+        py = _other_python()
+        if py is None:
+            raise ImportError(self.why)
+        self.worker = subprocess.Popen([py, str(os.path.join(os.path.dirname(os.path.abspath(__file__)), "diarize_worker.py"))],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.ready = True
+
+    def _look(self, tail):
+        """One look at a sound (FP32 16 kHz bytes): in this Python or in the worker interpreter."""
+        if self.worker is not None:
+            if len(tail) < RATE * 4:              # under a second: nothing to say
+                return []
+            try:
+                self.worker.stdin.write(struct.pack("<I", len(tail)) + tail)
+                self.worker.stdin.flush()
+                line = self.worker.stdout.readline()
+            except OSError as e:
+                raise RuntimeError(f"worker: {e}")
+            if not line:
+                raise RuntimeError("the worker interpreter ended")
+            out = json.loads(line)
+            if isinstance(out, dict):
+                raise RuntimeError(out.get("error", str(out)))
+            return out
+        x = _numpy().frombuffer(tail, dtype=_numpy().float32)
+        if len(x) < RATE:
+            return []
+        return diarise(x, self.pipe, self.whisper)
 
     def _run(self):
         try:
             self._load()
         except Exception as e:                    # optional: no libraries, no model, no network
-            self.why = f"{type(e).__name__}: {e}"
+            self.why = self.why or f"{type(e).__name__}: {e}"
             print(f"[server] live diarise is off: {self.why}", flush=True)
             self.stopped = True
             return
-        np = _numpy()
         while not self.stopped:
             job = self.queue.get()
             if job is None or self.stopped:
                 break
             tail, end_s = job
-            x = np.frombuffer(tail, dtype=np.float32)
-            if len(x) < RATE:                     # under a second: nothing to say
-                continue
             try:
-                turns = diarise(x, self.pipe, self.whisper)
+                turns = self._look(tail)
             except Exception as e:                # a failed look never ends the conversation
                 print(f"[server] live diarise: {type(e).__name__}: {e}", flush=True)
                 continue
-            base = end_s - len(x) / RATE
+            base = end_s - len(tail) / 4.0 / RATE
             for t in turns:
-                self.emit({"event": "speaker", "start": round(base + t["start"], 2), "end": round(base + t["end"], 2),
+                end_abs = round(base + t["end"], 2)
+                if end_abs <= self.reported + 0.05:   # a turn an earlier look already sent (a new correct one for an old wrong end still goes)
+                    continue
+                self.reported = end_abs
+                self.emit({"event": "speaker", "start": round(base + t["start"], 2), "end": end_abs,
                            "speaker": t["speaker"], "gender": t["gender"], "pitch": t["pitch"], "text": t["text"],
                            "overlap": t["overlap"]})
 
