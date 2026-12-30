@@ -189,7 +189,9 @@ class TestSetup(CliBase):
 
     def test_nested_model_directory_aliases(self):
         cat = {"models": [{"id": "m", "variants": [{"id": "v", "model_file": "v4/model.gguf"}]}]}
-        root, linked, shortcut = self.root / "snapshot", self.root / "linked", self.root / "shortcut"
+        # The scan returns a resolved path, but a temporary folder can have a short Windows name (RUNNER~1).
+        base = self.root.resolve()
+        root, linked, shortcut = base / "snapshot", base / "linked", base / "shortcut"
         (root / "v4").mkdir(parents=True)
         (root / "v4/model.gguf").touch()
         linked.mkdir()
