@@ -39,6 +39,8 @@ FAKE = textwrap.dedent("""
             say(event="second", text="h\u00e9", got=len(body)); print("LIVE s " + base64.b64encode(body[:8]).decode(), flush=True)
         elif kind == "t" and body.startswith(b"note\\ncall "):
             say(event="call", id="call_1", text=body.decode()[10:])
+        elif kind == "t" and body == b"note\\nfull":
+            say(event="error", text="the conversation is full: 2507 of 2560 positions")
         elif kind == "t" and body == b"note\\ndie":
             break
         else:
@@ -124,6 +126,23 @@ def test_a_conversation(server):
     p.send('rupt"}', 0)
     assert p.receive() == (10, b"hello")
     assert p.receive()["kind"] == "i"
+    p.close()
+
+
+def test_a_full_conversation_goes_on_with_the_last_of_its_words(server):
+    p = Page(server())
+    p.receive()                                               # state
+    p.send(json.dumps({"type": "open", "voice": "en", "prompt": "Be kind."}))
+    assert p.receive()["got"].endswith("\nBe kind.")
+    p.send(b"a" + struct.pack("<1600f", *([0.0] * 1600)))
+    assert p.receive()["event"] == "second"
+    p.receive()                                               # the reply's sound
+    p.send(json.dumps({"type": "note", "text": "full"}))      # the engine reports the context full
+    reopened = p.receive()
+    assert reopened["event"] == "reopened" and "forgotten" in reopened["text"]
+    again = p.receive()
+    assert again["event"] == "open"
+    assert again["got"].split("\n", 1)[1] == "Be kind." + talk.MEMORY_LEAD + "hé"
     p.close()
 
 

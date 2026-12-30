@@ -8,7 +8,8 @@ The client's messages, text as JSON:
   {"type": "interrupt"}   {"type": "close"}
 and binary: "a" and sound, FP32 mono at 16 kHz, any length; "p", i32 width, i32 height and 8-bit RGB, seen every second until the next one, 0 x 0 for
 nothing to see any more. The conversation's time is the sound's: who is muted sends silence.
-It gets the reply's sound as binary, FP32 mono at 24 kHz, and events as JSON: state, open, second, call, thought, refused, closed, error, busy.
+It gets the reply's sound as binary, FP32 mono at 24 kHz, and events as JSON: state, open, second, call, thought, refused, closed, error, busy,
+reopened (the conversation filled its context: a new one went on with the last of the model's own words in its prompt).
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import queue
 import re
 import struct
 import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -27,6 +29,11 @@ from serve.tool_calls import _decode_param, _resolve_mixed_parameter
 SETTINGS = {"seed": (0, 2**53), "temperature": (0.0, 2.0), "above": (0.0, 1.0), "detail": (1, 9), "motion": (0, 1)}   # what a client may set, and its bounds
 MOST_TEXT = 100_000                                # characters of a prompt, a task or a tool's answer
 USUAL_PROMPT = "Streaming Omni Conversation."
+# The live conversation's memory is its own KV: when it fills its context the oldest talk is forgotten by opening a new conversation with the
+# same settings and the last of the model's own words (what it said) in the prompt. The user's speech is not transcribed, so it is not kept.
+RESTART_MEMORY = 2000                              # characters of the model's words kept
+RESTART_MIN_S = 10.0                               # the least time between two restarts (a fill does not come back faster)
+MEMORY_LEAD = "\nEarlier in this conversation, you said:\n"
 PART, BEHIND_VOICE = "\x1e", "\f"                  # between parts that are tokenized apart; before what stands behind the voice's recording (live.hpp)
 
 # The agent's prompt, word for word the release's (cap_fc_duplex.py), with and without its two sentences on pictures.
@@ -127,6 +134,9 @@ class Talk:
         self.engine, self.voices, self.tools = engine, voices_of(voice), []
         self.out: queue.Queue = queue.Queue()
         self.over = threading.Event()
+        self.opened: dict | None = None             # the client's last open message (a restart opens it again)
+        self.spoken: list[str] = []                 # the live conversation's own words, for the memory a restart keeps
+        self.restart_at, self.restarts = -1e9, 0
         engine.live_to(self.out.put)
 
     def leave(self) -> None:
@@ -160,7 +170,9 @@ class Talk:
                 send(base64.b64decode(data))
             elif kind == "j":
                 message = json.loads(data, strict=False)
-                send(json.dumps(self.called(message) if message.get("event") == "call" else message, ensure_ascii=False))
+                if message.get("event") == "call":
+                    message = self.called(message)
+                send(json.dumps(self.after(message), ensure_ascii=False))
 
     def called(self, m: dict) -> dict:
         """The event of a call with its name and arguments; one that cannot be read goes back to the model as its result."""
@@ -170,6 +182,27 @@ class Talk:
         except ValueError as e:
             self.engine.live_send("t", f"result {m['id']}\nerror: {e}".encode())
             return {"event": "refused", "id": m["id"], "text": f"{e}: {m['text']}"}
+
+    def after(self, message: dict) -> dict:
+        """The engine's event on its way to the client. A `second`'s words are kept for the memory; when the conversation is full,
+        it is opened again with its settings and the last of its words, and a `reopened` event goes out in place of the error."""
+        event = message.get("event")
+        if event == "second":
+            self.spoken.append(str(message.get("text") or ""))
+            del self.spoken[:max(0, len(self.spoken) - 4000)]
+            return message
+        if (event == "error" and str(message.get("text") or "").startswith("the conversation is full") and self.opened is not None
+                and time.monotonic() - self.restart_at >= RESTART_MIN_S):
+            memory = "".join(self.spoken)[-RESTART_MEMORY:].strip()
+            self.restart_at = time.monotonic()
+            self.restarts += 1
+            try:
+                self.open(self.opened, memory=memory)
+            except ValueError:
+                return message
+            return {"event": "reopened",
+                    "text": f"the conversation was full: the oldest talk was forgotten and it goes on with the last {len(memory)} characters of what it said"}
+        return message
 
     def take(self, message: str | bytes) -> None:
         """One message of the client. ValueError says what is wrong with it."""
@@ -202,7 +235,7 @@ class Talk:
         else:
             raise ValueError("unknown message")
 
-    def open(self, m: dict) -> None:
+    def open(self, m: dict, memory: str = "") -> None:
         name = m.get("voice") or next(iter(self.voices))
         voice = self.voices.get(name) if isinstance(name, str) else None
         if voice is None:
@@ -217,12 +250,15 @@ class Talk:
         tools = checked_tools(m.get("tools") or [])
         if m.get("agent"):
             prompt = _plain(m.get("prompt") or agent_prefix(bool(self.engine.info.get("live_sees")), name.startswith("zh")), "prompt")
+            if memory:
+                prompt = _plain(prompt + MEMORY_LEAD + memory, "prompt")
             task = _plain(m.get("task") or "", "task")
             behind = PART.join(x for x in (task, tool_block(tools) if tools else "") if x)
             prompt, settings["agent"] = prompt + (BEHIND_VOICE + behind if behind else ""), 1
         elif tools:
             raise ValueError("tools: only with \"agent\": true")
         else:
-            prompt = _plain(m.get("prompt") or USUAL_PROMPT, "prompt")
+            prompt = _plain((m.get("prompt") or USUAL_PROMPT) + (MEMORY_LEAD + memory if memory else ""), "prompt")
         self.tools = tools
+        self.opened, self.spoken = m, []
         self.engine.live_send("o", ("\t".join(f"{k}={v}" for k, v in settings.items()) + "\n" + prompt).encode())
