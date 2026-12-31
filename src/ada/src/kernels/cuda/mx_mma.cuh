@@ -4,6 +4,7 @@
 // activations as f16 pairs, BF16 weights against int8 activations as bf16 pairs, each conversion exact, so a k16 MMA
 // from zero is the block's exact dot product up to its fp32 accumulation.
 
+#include "xolotl/kernels/e4m3_sm86.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -51,8 +52,12 @@ __device__ __forceinline__ uint32_t s8x2_bf16x2(uint32_t w) {
 
 /// Two E4M3 codes (the low 16 bits) as an f16 pair, exactly.
 __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
     return *reinterpret_cast<const uint32_t*>(&h);
+#else
+    return xolotl::kernels::e4m3x2_f16x2_sm86(w);
+#endif
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

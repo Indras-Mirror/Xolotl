@@ -3,6 +3,7 @@
 // fragments through ldmatrix, scale registers per 64-wide K step) follow Infernix's grouped NVFP4 GEMM
 // (src/ops/offloaded_sparse_moe/cuda/wide_expert.cuh, src/ops/common/mma.cuh).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
+#include "xolotl/kernels/e4m3_sm86.cuh"
 #include "xolotl/prefill/moe_fp4.hpp"
 
 #include <cuda.h>

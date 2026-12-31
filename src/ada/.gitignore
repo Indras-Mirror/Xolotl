@@ -1,4 +1,5 @@
 /bin/
+/bin-sm86/
 /.venv/
 /build*/
 __pycache__/

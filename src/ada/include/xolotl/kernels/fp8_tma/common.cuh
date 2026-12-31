@@ -8,6 +8,7 @@
 #include "xolotl/core/cuda_cc.hpp"
 #include "xolotl/log.hpp"
 #include <cuda.h>
+#include "xolotl/kernels/e4m3_sm86.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -136,6 +137,8 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    xolotl::kernels::mma_e4m3_sm86(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
 #else
     (void) c0; (void) c1; (void) c2; (void) c3;
     (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;

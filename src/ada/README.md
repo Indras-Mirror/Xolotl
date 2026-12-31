@@ -164,6 +164,13 @@ cmake -S src/ada -B build-ada -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_A
 cmake --build build-ada              # src/ada/bin/xolotl-ada, and src/ada/.venv for the server
 ```
 
+For an RTX 30 card as the main card (Ampere, `sm_86` — e.g. RTX 3060 / 3090; E4M3 FP8 paths run on FP16 tensor cores and cold experts spill to RAM):
+
+```sh
+cmake -S src/ada -B build-ada-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DXOLOTL_BIN_DIR=$PWD/src/ada/bin-sm86
+cmake --build build-ada-sm86 --target xolotl
+```
+
 Optional, Linux only: `-DXOLOTL_DIRECT=ON -DXOLOTL_DIRECT_NVSRC=<open-gpu-kernel-modules of your driver version>` lets the NVMe drive write experts straight into
 VRAM and two cards reach each other's memory. Needs the kernel modules in `kernel/xolotl-direct`; steps, numbers and safety:
 [docs/XOLOTL_DIRECT.md](../../docs/XOLOTL_DIRECT.md).

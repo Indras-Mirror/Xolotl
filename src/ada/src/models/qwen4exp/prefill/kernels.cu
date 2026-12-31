@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include "xolotl/kernels/e4m3_sm86.cuh"
 #include "xolotl/log.hpp"
 #include "xolotl/prefill/i8_rows.cuh"
 #include "xolotl/kernels/gdn_prompt.hpp"

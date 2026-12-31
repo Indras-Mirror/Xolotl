@@ -7,6 +7,7 @@
 // tests/kernels/narrow_bf16_parity.cu compares the two ways on every input.
 #pragma once
 
+#include "xolotl/kernels/e4m3_sm86.cuh"
 #include <cuda_runtime.h>
 
 #if defined(__CUDACC_VER_MAJOR__) && \
@@ -38,8 +39,12 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
     unsigned f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
+#else
+    f = e4m3x2_f16x2_sm86(x);
+#endif
     return f16x2_bf16x2(f);
 }
 
