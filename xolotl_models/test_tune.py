@@ -336,13 +336,15 @@ class AdaTuneTests(TuneBase):
             self.assertNotIn("--gpu-mode", cfg["args"])
             self.assertTrue(any("one card used" in l for l in lines), lines)
 
-    def test_main_card_must_be_rtx_40(self):
-        cfg, lines = self.run_cfg("deepseek-ada", make_hw([self.helper("RTX 3090", 24.0, "8.6")]))
+    def test_main_card_must_be_rtx_30_40_or_50(self):
+        cfg, lines = self.run_cfg("deepseek-ada", make_hw([self.helper("RTX 2080 Ti", 24.0, "7.5")]))
         self.assertIsNone(cfg)
-        self.assertIn("RTX 40", lines[0])
-        cfg, lines = self.run_cfg("nemochonk", make_hw([self.helper("RTX 3090", 24.0, "8.6"), self.R4090]), {"card": 0})
+        self.assertIn("RTX 30", lines[0])
+        cfg, lines = self.run_cfg("nemochonk", make_hw([self.helper("RTX 2080 Ti", 24.0, "7.5"), self.R4090]), {"card": 0})
         self.assertIsNone(cfg)
         self.assertIn("cannot be the main card", lines[0])
+        cfg, _ = self.run_cfg("deepseek-ada", make_hw([self.helper("RTX 3090", 24.0, "8.6")]))
+        self.assertIsNotNone(cfg)
 
     def test_args_extras_and_memory(self):
         cfg, _ = self.run_cfg("deepseek-ada", HW_4090)

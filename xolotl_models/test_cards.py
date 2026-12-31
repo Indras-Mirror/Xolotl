@@ -48,8 +48,9 @@ class PickTests(unittest.TestCase):
         self.assertEqual(self.names("nemochonk", R4070, R5090), ("RTX 5090", "RTX 4070"))
         self.assertEqual(self.names("nemochonk", R4090, R5070), ("RTX 4090", None))             # an RTX 40 build has no kernels for an RTX 50 helper
         self.assertEqual(self.names("nemochonk", R4080), ("RTX 4080", None))                    # 16 GB: memory decides, not a class
-        for lone in (R3090, R2080, G1080):
-            with self.assertRaisesRegex(cards.NoCards, "RTX 40 or RTX 50"):
+        self.assertEqual(self.names("nemochonk", R3090), ("RTX 3090", None))                    # Ampere (sm_86) runs as main card
+        for lone in (R2080, G1080):
+            with self.assertRaisesRegex(cards.NoCards, "RTX 30, RTX 40 or RTX 50"):
                 self.pick("nemochonk", pc(lone))
         with self.assertRaisesRegex(cards.NoCards, "20 GB"):
             self.pick("deepseek-ada", pc(R4080))
@@ -101,7 +102,7 @@ class PickTests(unittest.TestCase):
 
 class BuildTests(unittest.TestCase):
     def test_ada_is_built_for_the_main_card(self):
-        for caps, arch in ((["8.6", "8.9"], "89"), (["8.9", "12.0"], "89"), (["8.6", "12.0"], "120"), (["8.6"], "89"), ([86, 120], "120"), ([], "89")):
+        for caps, arch in ((["8.6", "8.9"], "89"), (["8.9", "12.0"], "89"), (["8.6", "12.0"], "120"), (["8.6"], "86"), ([86, 120], "120"), ([], "89")):
             self.assertEqual(cards.main_arch("ada", caps), arch, caps)
         cfg = engines.plan_build("ada", "120", "/src", "/b", os_name="linux")[0]
         self.assertTrue({"-DCMAKE_CUDA_ARCHITECTURES=120", "-DPEER_ADA=ON", "-DPEER_AMPERE=ON"} <= set(cfg), cfg)

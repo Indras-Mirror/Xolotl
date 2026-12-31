@@ -11,12 +11,10 @@
 > XQ / XQ-EXL3 quantisation, Kintsugi healing, expert tiering, run-time LoRAs and serving behind every model here.
 
 > **New this week**
-> - **[Xolotl-Ada](src/ada/README.md), a new engine for RTX 40 cards**: Mistral 5 Nano at 130-150 tok/s, and DeepSeek-V4.1-Flash-1214 at about 60 tok/s in
->   chats up to 20K of context (24 Dec). It reads a 37K prompt at 2,267 tok/s. Both on a 4090 + 3060 at 512K context, with drafting and vision.
-> - **[xol-release](#xol-release-a-local-model-that-can-use-its-own-gpu)**: the model steps off the cards for a job (pictures, training, a build, another model as
->   its worker) and comes back with its conversation still warm.
-> - **[Xolotl Direct](docs/XOLOTL_DIRECT.md) for both cards** (opt-in, Linux): the drive writes experts straight into VRAM and the two cards reach each other's
->   memory, on the stock NVIDIA driver.
+> - **[Xolotl-Ada](src/ada/README.md) now runs on RTX 30 (Ampere, `sm_86`) as well as RTX 40/50**: branchless FP16 tensor-core E4M3 kernels (`e4m3_sm86.cuh`) run our **[Agent-Venus-35B-A3B XQ-EXL3](https://huggingface.co/IndrasMirror/Agent-Venus-35B-A3B-XQ-EXL3)** 15 GiB pack on a single RTX 3060 12GB + RAM at **71.5 tok/s** decode and **809 tok/s** prefill (and **5.92 / 6** on Gauntlet v3-small on one RTX 4090 at 280 tok/s).
+> - **[MiniCPM-o 5.5](src/ada/docs/models/minicpm-o-5.5.md) on Xolotl-Ada**: 35B MoE that hears, sees, speaks and calls tools live (`/v1/live` + speaker diarisation) alongside normal text requests, 262K context on one 4090 (102 tok/s at 248K).
+> - **DeepSeek-V4.1-Flash-1214 + Mistral 5 Nano** on Xolotl-Ada: Nano at 130-150 tok/s, DeepSeek 1214 at ~60 tok/s (37K prompt at 2,267 tok/s), plus **Xolotl Focus v2** (`5.42 / 6` at 28K tokens).
+> - **[xol-release](#xol-release-a-local-model-that-can-use-its-own-gpu)** & **[Xolotl Direct](docs/XOLOTL_DIRECT.md)**: the model steps off the cards for a job and comes back warm; direct NVMe-to-VRAM and card-to-card transfers on Linux.
 
 > **Good to know**
 > - **XQ, XQT and XQ-EXL3 files need Xolotl's engines**, not upstream llama.cpp, Ollama or LM Studio: they use trellis-coded, ternary or EXL3 experts.
@@ -49,6 +47,9 @@ Short version; full numbers, PR links and credits in the [changelog](docs/xolotl
 
 | | |
 | --- | --- |
+| **31 Dec** | **Xolotl-Ada on RTX 30 (`sm_86`) + [Agent-Venus-35B-A3B XQ-EXL3](https://huggingface.co/IndrasMirror/Agent-Venus-35B-A3B-XQ-EXL3).** Xolotl-Ada now builds and runs natively on Ampere (`-DCMAKE_CUDA_ARCHITECTURES=86`) with a 5-instruction branchless E4M3 -> FP16 tensor-core fallback (`e4m3_sm86.cuh`, 2.16x faster prefill on RTX 3060): our Venus 15 GiB `.xolotl` pack runs on one **RTX 3060 12GB + RAM** at **71.5 tok/s** decode and **809 tok/s** prefill (DFlash 2, `87.47 %` top-1 / `7.655` PPL parity vs 4090). On one RTX 4090, Venus 19 GiB scores **5.70 / 6** clean and **5.92 / 6** (5/6) with Sparkle+Unbound LoRA (`60K` tokens, 280 tok/s), with an optional 656 KB rank-2 uncensor sidecar (`0/30` JBB thinking refusals). Also landed: Windows MSVC `st_mtim` fix ([#287](https://github.com/Indras-Mirror/Xolotl/issues/287)), PRs `#281`–`#286`, and `config.json` download tracking in `xolotl_models.hub`. |
+| **30 Dec** | **[MiniCPM-o 5.5](https://huggingface.co/IndrasMirror/MiniCPM-o-5.5-XQ-EXL3-Uncensored) on Xolotl-Ada**: a 35B MoE that hears, sees, speaks and calls tools at the same time (`--live`, `/v1/live`, speaker diarisation) alongside regular text requests. All 262K of context fit on one RTX 4090 with the 16 GB pack (102 tok/s at 248K); hearing/vision/voice helpers run on a 3060. [Guide](src/ada/docs/models/minicpm-o-5.5.md) |
+| **28 Dec** | **Muse Glimmer 1.5 30B on Xolotl-Ada**: runs our XQ-EXL3 file with DFlash 2 and a per-prompt `GATE` ablation switch (232 tok/s code, 103 tok/s chat on one 4090), plus `--vram-reserve-mib` coexistence fixes and Windows RAM-guard / V100 peer improvements. [Notes](docs/GLIMMER.md#on-xolotl-ada) |
 | **27 Dec** | **Xolotl Focus v2 + per-request Focus + thinking-loop and RAM-guard fixes.** New 160 KB Focus v2 file (`focus/ds41-1214-focus-v2.str`, 8 layers) pushes down post-answer sanity loops alongside the end-of-thinking direction: six agent tasks, mean of three runs, **5.42 score** (including a 6/6 run) at **28.0K tokens** against 4.83 / 37.0K for v1 Strong and 4.83 / 84.9K off, 23 % faster wall time than v1 Strong on the same engine; `"focus"` in a request now switches strength per answer. Also landed from [#250](https://github.com/Indras-Mirror/Xolotl/issues/250): repeated-passage thinking loops closed automatically, gentler serving RAM guard, and a fix for a rare prompt read-ring stall. [Focus v2](src/ada/docs/models/deepseek41.md#xolotl-focus-shorter-thinking) |
 | **25 Dec** | **Xolotl Focus: DeepSeek-V4.1-Flash-1214 thinks less.** A 120 KB file that Xolotl-Ada applies while the model runs, no training, off by default. Six agent tasks, mean of three runs: 37.0K tokens and 554 s instead of 84.9K and 1,251 s, at the same score. On 30 hard maths problems it got as many right as without it (28). [How and numbers](src/ada/docs/models/deepseek41.md#xolotl-focus-shorter-thinking) |
 | **25 Dec** | **Qwen4-35B-A3B in EXL3 on Xolotl-Ada**: [two packs](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3-Uncensored), every expert at its own bitrate (15.4 or 19.0 GiB of experts), about 340 tok/s in conversation and 700 to 770 on structured output on one RTX 4090, prompts at 12,000 to 13,000 tok/s. Closer to Q8_0 than Basalt's NVFP4 file, which is 6 % faster in conversation. The engine code is Basalt-Ada's, mixed bitrates inside a layer are ours. Sparkle, Unbound and Swift load on it too, mixed into the weights at the start (2.7 s, no extra VRAM, nothing per token). [Numbers](src/ada/docs/models/qwen4-35b-a3b.md) |
@@ -143,6 +144,7 @@ served. Decode is the generation speed during those tasks.
 | ----------------------------------------------------------------------------------------------------------------- | --------- | :----------: | :------------: | :-------------: | :-----: | :-------: |
 | **[Qwen3.8-27B Swift-1.5 XQ 14 GB](https://huggingface.co/IndrasMirror/Qwen3.8-27B-Swift-1.5-XQ-Uncensored)** (ours, uncensored) | 27B dense |     6.00     |      120       |   1,840-2,120   |   200K  |     -     |
 | **Qwen3.8-27B** (Swift-1.5 GSQ-RCO, 13.2 GB)                                                                      | 27B dense |     5.50     |      105       |   1,420-1,630   |   200K  |    4.47   |
+| **[Agent-Venus-35B-A3B XQ-EXL3 19 GiB](https://huggingface.co/IndrasMirror/Agent-Venus-35B-A3B-XQ-EXL3)** (ours, DFlash 2 + Sparkle + Unbound, [Xolotl-Ada](src/ada/README.md), sampled; clean MTP **5.70/6**; 15 GiB pack **71.5 tok/s** on one RTX 3060 12GB) | 35B MoE, 3B active | **5.92** | 280 | ~4,600 | 512K | - |
 | **[ERNIE-5.5-Flash XQT 93 GB](https://huggingface.co/IndrasMirror/ERNIE-5.5-Flash-XQT-Uncensored)** (ours, uncensored, [engine](docs/ERNIE.md); 4090 + 3060) | 280B MoE, 14B active | **5.50** | 21.6 | ~113 | 64K | - |
 | **[Qwen4-35B-A3B XQ 24 GB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored)** (ours, uncensored via `--abl-proj`, Loop add-on + DFlash2, [notes](docs/QWEN4.md)) | 35B MoE, 3B active | 5.00 | 198 | 4,995 | 1M | - |
 | **[Qwen4-35B-A3B XQ-EXL3 19 GiB](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3-Uncensored)** (ours, uncensored, with Swift + Sparkle + Unbound, [Xolotl-Ada](src/ada/docs/models/qwen4-35b-a3b.md), mean of 8 sampled runs; the 15 GiB pack 4.53 at 441 tok/s) | 35B MoE, 3B active | 4.69 | 396 | 9,574 | 512K | - |
@@ -166,8 +168,9 @@ hundred tokens to a cached context, both Qwen4 files run ~1,000-1,350 tok/s). Qw
 notes, dates, token counts and the Q8_0 references: [docs/xolotl/BENCHMARKS.md](docs/xolotl/BENCHMARKS.md#gauntlet-v3-small-notes-the-readme-table).</sub>
 
 **Smaller cards.** The engine fits the work to the card, and what doesn't fit lives in RAM and on the SSD, so RAM
-matters as much as VRAM. Community runs on 12 GB cards: DeepSeek-V4.1 at 8-10 tok/s (RTX 3060, 46 GB RAM),
-Qwen3.8-Flash-Next at 39-48 tok/s (RTX 3060 / 4070). The runs, and what your machine needs:
+matters as much as VRAM. Measured on 12 GB cards: **Agent-Venus-35B-A3B XQ-EXL3 15 GiB** at **71.5 tok/s** code decode
+and **809 tok/s** prefill (RTX 3060 12GB + 17.5 GiB RAM, Xolotl-Ada `sm_86`, DFlash 2), DeepSeek-V4.1 at 8-10 tok/s
+(RTX 3060, 46 GB RAM), Qwen3.8-Flash-Next at 39-48 tok/s (RTX 3060 / 4070). The runs, and what your machine needs:
 [docs/WILL_IT_RUN.md](docs/WILL_IT_RUN.md).
 
 ## Quick start

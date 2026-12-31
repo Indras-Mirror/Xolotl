@@ -21,13 +21,13 @@ SIZE_SLACK = 1.03            # an "8 GB" card reports 7.996
 
 # engines built for other cards than "RTX 20 and newer, any mix": what the main card may be, and which helpers its build has kernels for
 ENGINE_CARDS = {
-    "ada": {"main": ("8.9", "12.0"), "label": "an RTX 40 or RTX 50 card",
-            "helper": {"8.9": ("8.0", "8.6", "8.9"), "12.0": ("8.0", "8.6", "8.9", "12.0")},
-            "helper_label": {"8.9": "an RTX 30 or 40", "12.0": "an RTX 30, 40 or 50"}},
+    "ada": {"main": ("8.9", "12.0", "8.6"), "label": "an RTX 30, RTX 40 or RTX 50 card",
+            "helper": {"8.6": ("8.0", "8.6", "8.9"), "8.9": ("8.0", "8.6", "8.9"), "12.0": ("8.0", "8.6", "8.9", "12.0")},
+            "helper_label": {"8.6": "an RTX 30 or 40", "8.9": "an RTX 30 or 40", "12.0": "an RTX 30, 40 or 50"}},
 }
 TESTED = {
     "ds41": ("8.6", "8.9", "12.0"), "strata": ("8.6", "8.9", "12.0"), "inkling": ("8.6", "8.9"), "dense": ("8.9",), "glimmer": ("8.9",),
-    "lfm3": ("8.9",), "hy4": ("8.9",), "ernie": ("8.9",), "ada": ("8.9", "12.0"),
+    "lfm3": ("8.9",), "hy4": ("8.9",), "ernie": ("8.9",), "ada": ("8.6", "8.9", "12.0"),
 }
 
 

@@ -236,17 +236,23 @@ class CatalogFitTests(unittest.TestCase):
             self.assertEqual(rows[mid]["verdict"], "fits", f"{mid}: {rows[mid]['reason']}")
         self.assertEqual(catalog.default_pick(HW_BOTH, self.cat)["id"], "deepseek-ada")
 
-    def test_ada_packs_need_an_rtx_40_or_50_main_card(self):
+    def test_ada_packs_need_an_rtx_30_40_or_50_main_card(self):
         def card(i, name, gb, cap):
             return {**_card(i, name, gb), "compute_cap": cap}
-        r3090, r5090 = card(0, "NVIDIA GeForce RTX 3090", 24.0, "8.6"), card(0, "NVIDIA GeForce RTX 5090", 32.0, "12.0")
-        for c in (r3090, {**r3090, "compute_cap": None}):        # None: an old driver, told by the card's name
+        r2080, r3090, r5090 = (card(0, "NVIDIA GeForce RTX 2080 Ti", 24.0, "7.5"),
+                               card(0, "NVIDIA GeForce RTX 3090", 24.0, "8.6"),
+                               card(0, "NVIDIA GeForce RTX 5090", 32.0, "12.0"))
+        for c in (r2080, {**r2080, "compute_cap": None}):        # None: an old driver, told by the card's name
             rows = self.rows(make_hw([c]))
             for mid in ("deepseek-ada", "nemochonk"):
                 self.assertEqual(rows[mid]["verdict"], "no", f"{mid} on {c['name']}")
-                self.assertIn("RTX 40", rows[mid]["reason"])
+                self.assertIn("RTX 30", rows[mid]["reason"])
             self.assertEqual(rows["deepseek"]["verdict"], "fits")
             self.assertEqual(catalog.default_pick(make_hw([c]), self.cat)["id"], "deepseek")
+        for c in (r3090, {**r3090, "compute_cap": None}):
+            rows = self.rows(make_hw([c]))
+            for mid in ("deepseek-ada", "nemochonk"):
+                self.assertEqual(rows[mid]["verdict"], "fits", f"{mid} on {c['name']}")
         rows = self.rows(make_hw([r5090]))
         self.assertEqual(rows["nemochonk"]["verdict"], "fits")
         self.assertNotIn("not tested", rows["nemochonk"]["reason"])                               # an RTX 5090 ran the engine (#244)
