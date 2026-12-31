@@ -21,6 +21,7 @@ struct SwapRankInput {
     std::span<const float> usage;
     std::span<const int32_t> res, profile, peer;
     std::span<const uint8_t> protected_experts;
+    std::span<const int64_t> bytes, room;   // experts of several sizes: each expert's bytes and each slot's (constant for a run)
 
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
     bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
@@ -158,7 +159,53 @@ public:
         return saturated;
     }
 
+    // Experts of several sizes on one card: a slot takes any layer's expert it has room for.  `across` pairs the ranks and
+    // `by_layer` stays inside a layer; with sized slots both would drop most pairs, the hot expert being larger than the
+    // cold one's slot.  Here each candidate looks for its own victim: the least CPU work given up, then the tightest slot.
+    // What a miss costs is the bytes the CPU reads, so both sides are weighed as routing times bytes.
+    bool sized(const SwapRankInput& input, size_t cap, size_t saturation, std::vector<Swap>& swaps) {
+        constexpr float bar = 3.0f, margin = 2.5f, waste = 0.3f;
+        swaps.clear();
+        cand_.clear();
+        open_.clear();
+        for (int32_t l = 0; l < input.layers; ++l)
+            for (int32_t e = 0; e < input.experts; ++e) {
+                const size_t i = (size_t) l * input.experts + e;
+                if (input.reserved(i)) continue;
+                const float u = input.usage[i];
+                if (const int32_t s = input.res[i]; s >= 0) {
+                    if ((size_t) s < input.room.size()) open_.push_back({u, u * (float) input.bytes[i], input.room[(size_t) s], l, e});
+                } else if (u >= bar) cand_.push_back({u * (float) input.bytes[i], input.profile[i], l, e});
+            }
+        const size_t want = std::max(cap, saturation), looks = 2 * want;   // looks: a round's work stays bounded
+        sort_prefix(cand_, std::min(cand_.size(), looks), better);
+        size_t found = 0;
+        float no_use = -1.0f;      // a search that failed: a colder expert of the same size or more fails too
+        int64_t no_bytes = 0;
+        for (size_t k = 0; k < std::min(cand_.size(), looks) && found < want; ++k) {
+            const Entry& c = cand_[k];
+            const size_t i = (size_t) c.layer * input.experts + c.expert;
+            const int64_t need = input.bytes[i];
+            const float u = input.usage[i];
+            if (no_use >= u && need >= no_bytes) continue;
+            Open* best = nullptr;
+            float cost = 0.0f;
+            for (Open& v : open_) {
+                if (v.room < need || v.usage + margin > u) continue;
+                const float x = v.load + waste * (float) (v.room - need);
+                if (best == nullptr || x < cost) { best = &v; cost = x; }
+            }
+            if (best == nullptr) { no_use = u; no_bytes = need; continue; }
+            if (best->load >= c.usage) continue;   // c.usage: the candidate's routing times bytes
+            if (found++ < cap) swaps.push_back({u - best->usage, c.layer, c.expert, best->expert, best->layer});
+            best->room = -1;       // taken
+        }
+        return found >= saturation;
+    }
+
 private:
+    struct Open { float usage, load; int64_t room; int32_t layer, expert; };
+    std::vector<Open> open_;
     struct Entry { float usage; int32_t rank, layer, expert; };
     std::vector<Entry> cand_, vict_, once_;
     std::vector<std::pair<float, int32_t>> layer_cand_, layer_vict_;

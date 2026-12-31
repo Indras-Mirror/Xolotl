@@ -201,11 +201,13 @@ void Engine::apply_pending(bool wait, bool exchanges) {
 
 SwapRankInput Engine::rank_input() {
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
+    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts,
+            rank_bytes_, rank_room_};
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                            std::vector<Swap>& swaps) {
+    if (!rank_room_.empty()) return swap_ranker_.sized(input, cap, saturation, swaps);
     if (across) return swap_ranker_.across(input, base, cap, saturation, swaps);
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
 }
@@ -856,6 +858,22 @@ int Engine::init_tiers() {
     for (int64_t l = 1; xq_across && l < g.n_layers; ++l)
         xq_across = !xolotl::kernels::cpu::expert_layout().has_per_expert(l) &&
                     xolotl::kernels::cpu::expert_layout().blob_bytes(l) == xolotl::kernels::cpu::expert_layout().blob_bytes(0);
+
+    // one card with experts of several sizes: its slots are sized too, and a slot takes any expert it has room for
+    rank_bytes_.clear();
+    rank_room_.clear();
+    if (const uint64_t* soff = xcache.slot_offsets();
+        soff != nullptr && adapt_fast && !peer.valid() && xpeers.empty() && std::getenv("XOLOTL_SWAP_IN_LAYER") == nullptr) {
+        const auto& lay = xolotl::kernels::cpu::expert_layout();
+        rank_bytes_.reserve((size_t) (g.n_layers * g.n_expert));
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t x = 0; x < g.n_expert; ++x) rank_bytes_.push_back((int64_t) lay.blob_size(l, x));
+        const int64_t n = xcache.full_slots();
+        rank_room_.reserve((size_t) n);
+        for (int64_t s = 0; s < n; ++s)
+            rank_room_.push_back((int64_t) ((s + 1 < n ? soff[s + 1] : (uint64_t) xcache.full_bytes()) - soff[s]));
+        xolotl::log::info("xolotl serve", "adaptive tier: experts of several sizes, a slot takes any layer's expert that fits");
+    }
 
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap
