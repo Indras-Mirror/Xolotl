@@ -155,6 +155,9 @@ void Session::draft_chain(int n, int64_t keys) {
     Work& w = ds_.w;
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
+    // On one card the block's experts off it come from the CPU pool as a window's do: one row's few experts cost it far less
+    // than the accepted drafts they bring. Beside a second card they add nothing (moe_route).
+    const bool full = !m_.experts()->peer();
     for (int j = 0; j < n; ++j) {
         const int32_t* pos = ds_.io + j;
         const int32_t* tok = ds_.io + kMaxDrafts + j;
@@ -167,7 +170,7 @@ void Session::draft_chain(int n, int64_t keys) {
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, false);   // the experts on the card: no wait on the host's
+        moe_start(w, mt.moe, w.xr, 1, full);
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
@@ -176,7 +179,7 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
-        moe_finish(w, mt.moe, 1, false, w.routed);
+        moe_finish(w, mt.moe, 1, full, w.routed);
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);

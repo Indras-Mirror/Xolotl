@@ -4,6 +4,7 @@
 #include "xolotl/kernels/window_segs.hpp"
 #include "xolotl/model/flag_table.hpp"
 #include "xolotl/model/flags.hpp"
+#include "xolotl/model/route_flags.hpp"
 #include "xolotl/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
@@ -20,6 +21,8 @@ namespace {
 void pretok_mistral5(const char* text, size_t size, std::vector<size_t>& ends) {
     program::tokenizer::pretok_cased(text, size, ends, {false, true});
 }
+
+constexpr float kRoutePriorBare = 0.05f;   // --route-prior alone: on the sigmoid score plus its bias
 
 class Adapter final : public model::ModelAdapter {
 public:
@@ -85,7 +88,7 @@ public:
         if (const auto code = model::check_kv(kv_formats(), o.kv, "xolotl mistral5")) return code;
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
-        return std::nullopt;
+        return model::finish_route_flags(o, 10, kRoutePriorBare, "xolotl mistral5");
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.
     model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", "", "", ""}; }

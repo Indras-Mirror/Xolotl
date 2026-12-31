@@ -2,6 +2,13 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 1 Jan 2027
+
+- **Mistral 5 Nano (95B) on one RTX 3060 12GB** with about 36 GB of RAM: 39-40 tok/s, and messages start 2 to 6 times sooner. A 420-token message is read in 2.0 s instead of 11.7 s, 11.9K tokens in 16.8 s instead of about 35 s. The prompt now copies in only the experts its router chose, 32 at a time, while the CPU computes those that few tokens use. Before, every expert that was not on the card crossed the bus for each piece of the prompt. This is for packs that mix MXFP4 and EXL3 experts on one card. Measured on the 3060; a single RTX 40 takes the same path, there it was only compiled. `XOLOTL_PROMPT_EXPERTS=staged` goes back. [How to run it](../../src/ada/docs/models/mistral5.md#one-12-gb-card)
+- Also for Nano on one card: writing is about 20 % faster (33 -> 39-40 tok/s on the 3060). More experts sit on the card while the conversation is short, a prompt's most used experts stay for the answer, and the drafter gets its missing experts from the CPU.
+- `--route-prior` works for Nano. Off by default, it changes the output.
+- Installer: `nemochonk` is offered for 12 GB cards. With cards of different kinds in one PC, a card of 20 GB and up is the main card before a smaller one.
+
 ## 31 Dec 2026
 
 - **Xolotl-Ada on Ampere (`sm_86`, RTX 30 as main card):** `-DCMAKE_CUDA_ARCHITECTURES=86` now builds all 5 Xolotl-Ada models (`mistral5`, `deepseek41`, `qwen4exp`, `museglimmer`, `qwen35moe`). Added `src/ada/include/xolotl/kernels/e4m3_sm86.cuh` — a 5-instruction branchless bit-exact E4M3 -> FP16 unpack (`PRMT + shift/mask + HMUL2*256`, 0 bit mismatches across all 254 finite codes) and FP16 tensor-core `m16n8k16` fallback for `mma.e4m3` (cutting `hc_fp8_mix::combine_stream_down` from 27,552 to 5,008 SASS instructions and eliminating `STACK:48` spills in `down_small`). On one RTX 3060 12GB + 17.5 GiB RAM (NVMe, DFlash 2, zero 4090 usage), Venus 15 GiB runs at **71.5 tok/s** code decode and **809 tok/s** prompt prefill (`87.47 %` top-1, KL `0.1302`, PPL `7.655` vs RTX 4090's `87.17 % / 0.1314 / 7.699`). Updated `xolotl_models/cards.py` so `xolotl setup` / `xolotl build` support RTX 30 cards for `ada`.

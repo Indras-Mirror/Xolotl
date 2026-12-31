@@ -764,6 +764,20 @@ void choices_of_part(const int32_t* ids, int64_t n, const int32_t* part_of, int 
     check("choices_of_part");
 }
 
+namespace {
+__global__ void scatter_rows_kernel(const float* __restrict__ x, const int32_t* __restrict__ at, int width, float* __restrict__ out) {
+    const float* s = x + (int64_t) blockIdx.x * width;
+    float* d = out + (int64_t) at[blockIdx.x] * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) d[i] = s[i];
+}
+}  // namespace
+
+void scatter_rows(const float* x, const int32_t* at, int n, int width, float* out, void* stream) {
+    if (n <= 0) return;
+    scatter_rows_kernel<<<n, 256, 0, (cudaStream_t) stream>>>(x, at, width, out);
+    check("scatter_rows");
+}
+
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
     if (n <= 0) return;
     bf16_lo_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, hi_lo, n);

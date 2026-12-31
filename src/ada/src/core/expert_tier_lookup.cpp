@@ -996,4 +996,36 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
     }
 }
 
+void ExpertTier::prompt_uses(int layer, const int32_t* chosen, int rows) {
+    if (looks_.empty() || rows <= 0) return;
+    ++tick_;
+    // where the counts fade, what an expert that every window uses holds
+    const float most = keep_windows_ > 0 ? 1.0f / (1.0f - std::exp2(-1.0f / keep_windows_)) : (float) kPromptWindows;
+    const float w = look_gain_ * std::min(1.0f, most / (float) rows);
+    float* looks = looks_.data() + (size_t) layer * n_expert_;
+    for (int e = 0; e < n_expert_; ++e) looks[e] += w * (float) chosen[e];
+}
+
+bool ExpertTier::keep_prompt_copy(int layer, int e, const uint8_t* at, cudaStream_t stream) {
+    const size_t base = (size_t) layer * n_expert_;
+    if (homes_.main > 0 || looks_.empty() || s_.diag_tier_frozen || tier_failed_ || res_[base + e] >= 0 || !pinned(layer, e))
+        return false;
+    uint64_t best = 0;
+    const int32_t slot = oldest_slot(layer, false, best, blob_bytes_at(layer, e));
+    if (slot < 0) return false;
+    const int32_t o = owner_[(size_t) slot];
+    if (o >= 0 && (best == tick_ || !outranks(looks_[base + e], looks_[base + o]))) return false;
+    if (const cudaError_t ce = cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(slot)), at, blob_bytes_at(layer, e),
+                                               cudaMemcpyDeviceToDevice, stream); ce != cudaSuccess) {
+        xolotl::log::error(s_.area.c_str(), "tier keeps a prompt's copy: %s", cudaGetErrorString(ce));
+        cudaGetLastError();
+        return false;
+    }
+    if (o >= 0) res_[base + o] = -1;
+    owner_[(size_t) slot] = e;
+    res_[base + e] = slot;
+    stamp_[base + e] = tick_;
+    return true;
+}
+
 }  // namespace xolotl::core

@@ -1,6 +1,6 @@
-# Xolotl-Ada: one engine for Mistral 5 Nano, DeepSeek V4.1, Qwen4-35B-A3B and MiniCPM-o on RTX 40 cards
+# Xolotl-Ada: one engine for Mistral 5 Nano, DeepSeek V4.1, Qwen4-35B-A3B and MiniCPM-o on RTX 30 and 40 cards
 
-`xolotl-ada serve PACK.xolotl` reads the model from the pack. The main card is an RTX 40 series (`sm_89`). It runs alone, or with a second
+`xolotl-ada serve PACK.xolotl` reads the model from the pack. The main card is an RTX 40 (`sm_89`) or an RTX 30 (`sm_86`, a build of its own). It runs alone, or with a second
 card that helps by holding experts: any RTX 30 or RTX 40 card (`sm_80`, `sm_86`, `sm_89`; a 3060, a 3090 ...). Measured on a 4090 with a 3060 as the helper.
 
 | Model | State |
@@ -23,6 +23,19 @@ x4), 22 Dec 2026, one run each, 300 tokens generated:
 | 7.0K | 4,794 / 133 tok/s | 4,623 / 76 tok/s |
 | 18.8K | 5,353 / 152 tok/s | 5,355 / 99 tok/s |
 | 73.9K | 6,165 / 150 tok/s | 6,163 / 106 tok/s |
+
+**One RTX 3060 12GB, nothing else** (1 Jan 2027): the same pack at 320K context with about 36 GB of RAM. The card holds the dense layers, the context and
+the most used experts, the Ryzen 7 5700X computes the others. One run each (writing: two), a ComfyUI running beside it on the 4090:
+
+| Prompt | Before | Now |
+| ---: | ---: | ---: |
+| 420 tokens | 11.7 s | 2.0 s |
+| 960 tokens | 12.1 s | 3.0 s |
+| 3.7K | 13.3 s | 6.8 s (551 tok/s) |
+| 11.9K | about 35 s (from its 340 tok/s) | 16.8 s (708 tok/s) |
+| Writing, six replies of 260 tokens | 33 tok/s | 39-40 tok/s |
+
+How to start it, and what it does with less RAM: [one 12 GB card](docs/models/mistral5.md#one-12-gb-card).
 
 ## Speed (DeepSeek V4.1 Flash 1214)
 
@@ -190,7 +203,7 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 
 - `--gpu 0,1 --gpu-mode peer`: a second card holds experts. Where RAM has room, prompts read those experts from a RAM copy instead of
   over the second card's link.
-- `--route-prior X` (DeepSeek): see the table above. `XOLOTL_NVME_DIRECT=512 XOLOTL_NVME_DECODE=96` (DeepSeek) and `XOLOTL_CARD_LINK`: [Xolotl Direct](../../docs/XOLOTL_DIRECT.md).
+- `--route-prior X` (DeepSeek, Nano): see the table above; for Nano [its page](docs/models/mistral5.md#one-12-gb-card). `XOLOTL_NVME_DIRECT=512 XOLOTL_NVME_DECODE=96` (DeepSeek) and `XOLOTL_CARD_LINK`: [Xolotl Direct](../../docs/XOLOTL_DIRECT.md).
 - Experts read from the drive (a pack bigger than RAM): the bus copies its share of the RAM experts to the card while the CPU computes the rest.
   `XOLOTL_BUS_BESIDE_FILE=0` leaves them all to the CPU, as before 24 Dec.
 - Prompts of an EXL3 pack on one main card: the CPU takes a share of the RAM experts beside the link. `XOLOTL_PROMPT_CPU=0` turns it off; the value

@@ -2,6 +2,7 @@
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
 
+#include "xolotl/core/expert_tier.hpp"
 #include "xolotl/core/window_sync.hpp"
 #include "xolotl/kernels/bf16_gemv.hpp"
 #include "xolotl/kernels/exl3_kernels.hpp"
@@ -48,6 +49,7 @@ bool Session::check(std::string& err) {
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
+    if (m_.tier()->route_lossy()) m_.tier()->publish_held(stream_);   // what this window's tables hold, ahead of its routers
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
@@ -260,6 +262,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    if (prompt_rows(rows)) prompt_->join(w.ex_rows, stream_);
     if (!prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_, warm ? warm->w : nullptr,
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
@@ -277,6 +280,10 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    if (const core::ExpertTier& t = *m_.tier(); t.route_lossy()) {   // --route-prior
+        ra.held = t.held_tabs(mw.layer);
+        ra.prior = t.route_prior();
+    }
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);

@@ -47,8 +47,10 @@ class PickTests(unittest.TestCase):
         self.assertEqual(self.names("nemochonk", R3060, R5090), ("RTX 5090", "RTX 3060"))
         self.assertEqual(self.names("nemochonk", R4070, R5090), ("RTX 5090", "RTX 4070"))
         self.assertEqual(self.names("nemochonk", R4090, R5070), ("RTX 4090", None))             # an RTX 40 build has no kernels for an RTX 50 helper
+        self.assertEqual(self.names("nemochonk", R4080, R5090)[0], "RTX 5090")                  # 20 GB and up before the kind
         self.assertEqual(self.names("nemochonk", R4080), ("RTX 4080", None))                    # 16 GB: memory decides, not a class
         self.assertEqual(self.names("nemochonk", R3090), ("RTX 3090", None))                    # Ampere (sm_86) runs as main card
+        self.assertEqual(self.names("nemochonk", R3060), ("RTX 3060", None))                    # 12 GB: the experts in RAM
         for lone in (R2080, G1080):
             with self.assertRaisesRegex(cards.NoCards, "RTX 30, RTX 40 or RTX 50"):
                 self.pick("nemochonk", pc(lone))

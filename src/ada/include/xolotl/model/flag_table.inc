@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 5cee00b4dbd2ea5447c2dea0681fe4e732e5ca92651bf06d3b64c427c58ef119
+// table sha256 e61c46098e6e2a2412f686948119354bfa26e3dd9e14403f82851928fc2b9862
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // XOLOTL_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -130,7 +130,7 @@ XOLOTL_FLAG(rope_freq_base, "--rope-freq-base", F64, false, false, 0xd, 0x0, 0, 
 XOLOTL_FLAG(rope_freq_scale, "--rope-freq-scale", F64, false, false, 0xd, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(rope_scale, "--rope-scale", F64, false, false, 0xd, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(rope_scaling, "--rope-scaling", String, false, false, 0xd, 0x0, 0, "", "", "xolotl")
-XOLOTL_FLAG(route_prior, "--route-prior", Custom, false, false, 0x53, 0x0, 0, "", "", "xolotl")
+XOLOTL_FLAG(route_prior, "--route-prior", Custom, false, false, 0x253, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x53, 0x0, 0, "", "", "xolotl")
 XOLOTL_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|ban-latin|off", "--script-filter: auto, ban-cjk, ban-latin or off", "xolotl")
 XOLOTL_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "xolotl")

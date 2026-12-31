@@ -64,6 +64,8 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
 /// out[i] = ids[i] when part_of[ids[i]] == part, else -1 (a negative id stays -1): the choices one part of a layer's experts
 /// takes.
 void choices_of_part(const int32_t* ids, int64_t n, const int32_t* part_of, int part, int32_t* out, void* stream);
+/// out[at[i]] = x[i] for n rows of `width` values.
+void scatter_rows(const float* x, const int32_t* at, int n, int width, float* out, void* stream);
 /// out[r] = [rms(e[r]) * we | rms(h[r]) * wh]: the MTP block's input before its projection (e, h of `width` values).
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);

@@ -61,7 +61,14 @@ On a single GPU, if none of the text layers has both expert projections in MXFP4
 each prompt chunk by the experts the router actually selected. It reads those experts in groups of up to
 32, overlapping disk reads with GPU work. The MTP layer does not affect this choice. The
 `prompt experts` log reports how many experts the prompt used, copied and read from the file.
-Packs with an MXFP4 pair in a text layer and setups with peer experts use the layer staging described below.
+Setups with peer experts, and packs whose routed experts are all MXFP4, use the layer staging described below.
+
+A pack that mixes MXFP4 and EXL3 experts on one card (the XQ-EXL3 Nano) also reads by route: each layer's
+experts off the card are split by how many of the chunk's rows chose them. Those with many rows are copied in 32 at a time,
+those with few are computed by the CPU pool from RAM meanwhile, and the split is set so both end together (it reads the
+link's measured speed). The copies need about 0.2 GiB of staging in place of two layers' experts, which leaves room for
+wider chunks, and the experts a prompt used most stay on the card for the answer. Reads from 64 rows on take this path.
+`XOLOTL_PROMPT_EXPERTS=staged` goes back to staging every expert, `=bus` leaves the CPU out.
 
 ## Architecture
 
@@ -132,6 +139,26 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
+
+## One 12 GB card
+
+The XQ-EXL3 3.0 bpw pack runs on a single RTX 3060 12GB: 4.3 GiB of dense weights, the context and the most used experts on the card, the other
+experts in RAM (34 GiB) where the CPU computes them. Have about 40 GiB of RAM free. An RTX 30 card needs [its own build](../../README.md#build).
+
+```sh
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 src/ada/bin-sm86/xolotl-ada serve NemoChonk-Nano-95B-A7B-XQ-EXL3-3bpw.xolotl \
+  --max-context 327680 --kv int8 --spec 4 --vram-reserve-mib 256 --vision dynamic
+```
+
+- Speeds: [the engine's table](../../README.md#speed-nano). Measured on an RTX 3060 in a PCIe 3.0 x4 slot; one RTX 40 card with a mixed pack takes the same
+  prompt path, there it was compiled but not measured.
+- **Context:** the experts' copies start beside the first 32,768 positions and give way as the conversation grows, so a long `--max-context` costs little until
+  it is used.
+- **Drafter:** its experts that are not on the card come from the CPU too, which brings more accepted drafts than it costs.
+- **Less RAM:** `--ram-reserve-mib N` keeps N MiB free for other programs. Experts that no longer fit stay in the file, and the free RAM caches them
+  and gives way to other programs. With all of them in the file: 21 to 28 tok/s, and a 3.7K prompt is read in 10 s.
+- **`--route-prior X`** (off by default) makes the router prefer experts the card holds. **It changes the output.** Tok/s, one run
+  each: 40.7 without it, 44.3 at 0.02, 44.6 at 0.05, 47.9 at 0.1. How much quality it costs is still being measured.
 
 ## Chat format
 

@@ -109,15 +109,15 @@ run a model's engine on that kind of card yet, the list says "not tested on ... 
 | --- | --- |
 | 4 GB and up | LFM3 |
 | 8 GB | also Qwen4, Inkling and Qwen3.8 Flash-Next with most experts in RAM (not tested under 12 GB) |
-| 10 to 12 GB | also Bonsai, and DeepSeek-V4.1 (GGUF), ERNIE and Hy4 with the experts in RAM and on NVMe (slow) |
-| 16 GB | also Qwen3.8-27B; Mistral 5 Nano on an RTX 40 (not tested on 16 GB) |
+| 10 to 12 GB | also Bonsai, Mistral 5 Nano on 12 GB (about 40 tok/s on an RTX 3060, 40 GB of free RAM), and DeepSeek-V4.1 (GGUF), ERNIE and Hy4 with the experts in RAM and on NVMe (slow) |
+| 16 GB | also Qwen3.8-27B |
 | 20 GB and up | also Glimmer, and DeepSeek 1214 on [Xolotl-Ada](../src/ada/README.md) with an RTX 40 or RTX 50 |
 
 The RAM each model needs is in the table further down.
 
 **Which generation.** Every engine but one builds for RTX 20, 30, 40 and 50 (compute capability 7.5 and newer), also for a mix of them in one PC. An
-older card beside a newer one is left out of the build. Xolotl-Ada (`deepseek-ada`, `nemochonk`) is built for one kind of main card: an RTX 40, which is
-what we run, or an RTX 50 ([DeepSeek 1214 on an RTX 5090](../bench/results/2026-12-25-community-rtx-5090-ada-1214/README.md), measured by a user; `nemochonk` has not been reported on one). Older cards on their own: [OLDER_GPUS.md](OLDER_GPUS.md).
+older card beside a newer one is left out of the build. Xolotl-Ada (`deepseek-ada`, `nemochonk`) is built for one kind of main card: an RTX 40 or an RTX 30, which is
+what we run (`nemochonk` on an RTX 3060), or an RTX 50 ([DeepSeek 1214 on an RTX 5090](../bench/results/2026-12-25-community-rtx-5090-ada-1214/README.md), measured by a user; `nemochonk` has not been reported on one). Older cards on their own: [OLDER_GPUS.md](OLDER_GPUS.md).
 
 **A second card** holds experts for a main card of 20 GB or more in DeepSeek-V4.1, ERNIE and Hy4: any card of 8 GB or more with 6 GB free. In Xolotl-Ada
 any RTX 30 or 40 card with 6 GB free helps, whatever its size (with an RTX 50 as the main card also another RTX 50). The installer takes the one with the
@@ -164,7 +164,7 @@ Generated from `xolotl_models/catalog.json` by `python3 -m xolotl_models list --
 | Qwen4-35B-A3B XQ | `qwen4` | strata | 36.3-51.2 GB | 8 GB+ card, 32 GB RAM | ready | 35B-A3B (qwen4exp) MoE: one 24 GB card at 512K-1M context, or a 12 GB card with the experts in RAM (hybrid: hot experts cached on the GPU; 32 GB RAM fits ~400-500K context), DFlash2 drafting, PLE table read from NVMe, --abl-proj uncensor sidecar. |
 | Ternary Bonsai 2.5 27B | `bonsai-2.5-27b` | dense | 7.9 GB | 10 GB+ card, 16 GB RAM | ready | Ternary (Q2_0) 27B dense (qwen35 hybrid attention, MTP inside, 7.9 GB): 90K context k8v4 + MTP ~37 tok/s on an RTX 3060 12 GB, 256K k8v4 + MTP ~150 tok/s on a 4090 (Gauntlet v3-small 4.50); vision projector + uncensor LoRA extras. |
 | Muse Glimmer 1.5 30B XQ-EXL3 | `glimmer-1.5` | glimmer | 15.9 GB | 20 GB+ card, 16 GB RAM | ready | Muse Glimmer 1.5 30B dense, 4.45 bits a weight (XQ + EXL3 sidecar folder): agent and tool-use model, 512K context on one 24 GB card, pictures and video, 78-469 tok/s with its DFlash 2 drafter. xolotl-glimmer has no offload path, so there is no 12 GB path. |
-| NemoChonk Nano 95B-A7B XQ-EXL3 (Mistral 5 Nano) | `nemochonk` | ada | 44.6 GB | 16 GB+ card, 56 GB RAM, main card RTX 40 or RTX 50 | ready | Mistral 5 Nano, 95B MoE (7B active) at 3.0 bits a weight in one 44.6 GB file: 512K context, vision, MTP drafts, 130-152 tok/s on a 4090 + 3060, 76-106 tok/s on a 4090 alone. RTX 40 main card, any RTX 30 or 40 as helper, 64 GB RAM. |
+| NemoChonk Nano 95B-A7B XQ-EXL3 (Mistral 5 Nano) | `nemochonk` | ada | 44.6 GB | 12 GB+ card, 56 GB RAM, main card RTX 30, 40 or 50 | ready | Mistral 5 Nano, 95B MoE (7B active) at 3.0 bits a weight in one 44.6 GB file: 512K context, vision, MTP drafts, 130-152 tok/s on a 4090 + 3060, 76-106 tok/s on a 4090 alone, about 40 tok/s on an RTX 3060 12GB alone. RTX 30, 40 or 50 main card, any RTX 30 or 40 as helper, 64 GB RAM. |
 
 ### New models without an update
 

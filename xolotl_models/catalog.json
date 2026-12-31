@@ -2389,7 +2389,7 @@
    "license": "Mistral 5 Ecosystem Open-Weight License",
    "status": "ready",
    "engine": "ada",
-   "about": "Mistral 5 Nano, 95B MoE (7B active) at 3.0 bits a weight in one 44.6 GB file: 512K context, vision, MTP drafts, 130-152 tok/s on a 4090 + 3060, 76-106 tok/s on a 4090 alone. RTX 40 main card, any RTX 30 or 40 as helper, 64 GB RAM.",
+   "about": "Mistral 5 Nano, 95B MoE (7B active) at 3.0 bits a weight in one 44.6 GB file: 512K context, vision, MTP drafts, 130-152 tok/s on a 4090 + 3060, 76-106 tok/s on a 4090 alone, about 40 tok/s on an RTX 3060 12GB alone. RTX 30, 40 or 50 main card, any RTX 30 or 40 as helper, 64 GB RAM.",
    "variants": [
     {
      "id": "xq-exl3-3.0",
@@ -2409,14 +2409,15 @@
      },
      "classes": [
       "24",
+      "12",
       "24+12"
      ],
-     "notes": "Main card RTX 40 (Ada); any RTX 30 or 40 card beside it (a 3060, a 3090 ...) helps by holding more experts. Tokenizer, drafter and vision are in the file. A quant of a preview checkpoint; read the licence before commercial use.",
+     "notes": "Main card RTX 30, 40 or 50; any RTX 30 or 40 card beside it (a 3060, a 3090 ...) helps by holding more experts. Tokenizer, drafter and vision are in the file. A quant of a preview checkpoint; read the licence before commercial use.",
      "needs_by_class": {
       "12": {
-       "vram_gb": 15,
+       "vram_gb": 11,
        "offload": true,
-       "offload_note": "16 GB card: about 128K of context and more experts in RAM (not tested)"
+       "offload_note": "card under 20 GB: most experts in RAM, computed by the CPU (tested on an RTX 3060 12GB)"
       }
      }
     }
@@ -2474,6 +2475,10 @@
     "vram_base_gb": 14.0,
     "min_free_ram_gb": 40,
     "per_class": {
+     "12": {
+      "ctx": 262144,
+      "vram_base_gb": 8.0
+     },
      "24": {
       "ctx": 524288
      },

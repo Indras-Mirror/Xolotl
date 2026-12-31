@@ -370,6 +370,15 @@ public:
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();
+    /// A prompt chunk of `rows` rows chose expert e of `layer` in chosen[e] of them ([n_expert]): counted as the lookups of
+    /// kPromptWindows decode windows at most (as many as the counts remember, where they fade: keep_windows), so a long
+    /// read does not drown what the conversation decoded.
+    void prompt_uses(int layer, const int32_t* chosen, int rows);
+    /// After prompt_uses, places settled: an expert the prompt copied to the card (`at`, read by work queued on `stream`)
+    /// takes the slot of one used enough less, card to card on `stream`, in its place at once: whatever reads the slots
+    /// must come later on that stream. Copies-only tiers that pick their victims by use; false where none gives way.
+    bool keep_prompt_copy(int layer, int e, const uint8_t* at, cudaStream_t stream);
+    static constexpr int kPromptWindows = 128;
     /// Where a resident copy of (layer, e) lives: a main card slot, a second card slot or the pinned RAM tier; all null
     /// when only the file has it. Read-only: no stamp, no promotion.
     struct Source {

@@ -195,7 +195,8 @@ class TuneBase(unittest.TestCase):
             self.assertLessEqual(t["ram_base_gb"] + arena + extras_ram + host, free_ram + 1e-6, msg)
         elif engine == "ada":
             ctx, kv = int(_arg(args, "--max-context")), _arg(args, "--kv")
-            need = t["vram_base_gb"] + ctx * t["kv_bytes_per_token"][kv] / GIB + extras_vram
+            per = (t.get("per_class") or {}).get(hw.card_class(card["vram_total_gb"]), {})
+            need = per.get("vram_base_gb", t["vram_base_gb"]) + ctx * t["kv_bytes_per_token"][kv] / GIB + extras_vram
             self.assertLessEqual(need, free_vram + 1e-6, msg)
             self.assertLessEqual(t["min_free_ram_gb"], free_ram + 1e-6, msg)
         else:

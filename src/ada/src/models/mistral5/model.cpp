@@ -7,6 +7,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "xolotl/core/vmm.hpp"
 #include "xolotl/core/expert_tier.hpp"
 #include "xolotl/core/gpu_mem_info.hpp"
 #include "xolotl/core/loader.hpp"
@@ -39,11 +40,13 @@ constexpr uint64_t kMiB = 1ull << 20;
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
+constexpr int64_t kStartPositions = 32768;   // the context the copies leave room for at the start; they give way past it
 // The tier's admission and eviction policy (core::ExpertTierSpec), the set the other expert-cache models run.
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 constexpr int kAdmitMargin = 2;
+constexpr float kKeepWindows = 48;   // the lookup counts fade to a half over this many windows (keep_windows)
 // The main card's copies by layer (core::ExpertTierSpec::layer_weights): the 28 routed layers, then the MTP block. The early
 // layers route more widely and miss far more often (at equal copies layers 0-5 give 43% of the CPU's expert work). Derived
 // from plain decode routing traces of coding, tool-call, document and chat prompts (not the bench fixtures): per layer, the
@@ -507,10 +510,12 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
+    s.route_prior = req.route.prior;
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    if (req.gpus.cards.size() == 1) s.keep_windows = kKeepWindows;   // measured beside the CPU alone, not beside a second card
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
@@ -529,6 +534,16 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
     res.copies = need;
+    // A copies-only tier gives way as the conversation fills (Session::ensure lends its slots), so it starts beside the
+    // cells of the first positions and a short read's buffers rather than beside the whole context's.
+    if (slots_ == 1 && !req.diag_tier_frozen && req.gpus.cards.size() == 1 && core::vmm::supported()) {
+        const uint64_t all = cell_bytes(g, kv_, mtp_) * (uint64_t) ctx_;
+        const uint64_t first = cell_bytes(g, kv_, mtp_) * (uint64_t) std::min<int64_t>(ctx_, kStartPositions) +
+                               PromptPath::short_read_bytes(g, ctx_, slot);
+        if (first < all) res.copies = need - all + first;
+        xolotl::log::info("xolotl mistral5", "the experts' copies start beside %.0f MiB for the context and short reads (%.0f MiB when it is full)",
+                          (double) std::min(first, all) / kMiB, (double) all / kMiB);
+    }
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
     const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
     res.homes = need + prompt_room;

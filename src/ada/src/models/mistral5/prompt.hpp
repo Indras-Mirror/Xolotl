@@ -62,6 +62,8 @@ public:
     static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
     static uint64_t reserve_bytes(const Geometry& g, int64_t context);
+    /// What a routed read of up to kMinChunk rows takes (its staging of `slot` bytes an expert included).
+    static uint64_t short_read_bytes(const Geometry& g, int64_t context, uint64_t slot);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
@@ -75,6 +77,8 @@ public:
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
     int pass_limit() const;
+    /// A chunk copies in only experts its router chose, beside the CPU (prompt_routed.cpp), rather than every one off the card.
+    bool routed() const { return rt_ != nullptr; }
     /// The work's streams and rows to chunk `s` of the pass.
     void use(int s);
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
@@ -105,6 +109,8 @@ public:
     /// The routed experts of MoE layer `l` on latent rows `lat` with choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// The rows of the pairs the CPU computed into `out`, once it is done: before the chunk combines them.
+    void join(float* out, cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -114,6 +120,16 @@ private:
     void issue(int l);
     void iq_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     bool selective_ = false;   // native text layers, without peer homes
+    // A pack that mixes MXFP4 and EXL3 experts, without peer homes: each layer reads what its router chose, the CPU pool
+    // computing the experts of few rows (prompt_routed.cpp).
+    static constexpr int kCpuPairs = 8192;   // the (row, slot) pairs the CPU takes of a layer at most
+    struct Routed;
+    std::unique_ptr<Routed> rt_;
+    void routed_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void cpu_start(int l, const float* lat, const std::vector<int32_t>& start, const std::vector<int32_t>& pair, const int32_t* of,
+                   int n, cudaStream_t st);
+    float* cpu_rows_ = nullptr;              // [kCpuPairs][n_latent] the share's input rows, then its results
+    int32_t* cpu_map_ = nullptr;             // [2][kCpuPairs] their tokens, their pairs
     uint8_t* file_buf_ = nullptr;   // pinned [2][stage_n_] for the settled tier's SSD reader
     int64_t used_ = 0, transfers_ = 0, file_count_ = 0;
     cudaError_t alloc_all();

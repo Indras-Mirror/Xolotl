@@ -193,7 +193,7 @@ Get a model:
   as the main card take the one-file `.xolotl` pack + the Engram tables and run them on [Xolotl-Ada](src/ada/README.md): on that card alone, or with any RTX 30 or 40 card
   as a helper (3060, 3090 ...). Without an RTX 40 in the PC take the GGUF in `DeepSeek-V4.1-Flash-1214-XQ-EXL3-GGUF/` (same quant, slower) and run it on `ds41_generate`.
 - **Mistral 5 Nano:** the **[XQ-EXL3 3.0 bpw pack](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored)** (44.6 GB, RTX 40 as the main card, any
-  RTX 30 or 40 card can help). Build and serve: [src/ada](src/ada/README.md#build).
+  RTX 30 or 40 card can help; also on [one RTX 3060 12GB](src/ada/docs/models/mistral5.md#one-12-gb-card) with 40 GB of free RAM). Build and serve: [src/ada](src/ada/README.md#build).
 - **Qwen4-35B-A3B** with an RTX 40 card: one of the **[XQ-EXL3 packs](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3-Uncensored)** (32.8 or 36.7 GB) on [Xolotl-Ada](src/ada/docs/models/qwen4-35b-a3b.md). Without one: the GGUF files below.
 - **DeepSeek-V4.1-Flash:** the **[1017 builds](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)**
   of the October checkpoint (V4 recommended, with `v4/rank-1017-v4.bin`), or the earlier

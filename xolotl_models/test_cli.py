@@ -905,9 +905,9 @@ class TestUpdate(CliBase):
         src = self.root / "src"
         (src / ".git").mkdir(parents=True)
         record = []
-        hw_ampere = make_hw([_card(0, "NVIDIA GeForce RTX 3060", 12.0, cap="8.6")], ram_total=64.0)
+        hw_small = make_hw([_card(0, "NVIDIA GeForce RTX 3060 Ti", 8.0, cap="8.6")], ram_total=64.0)
         with mock.patch.object(cli, "_git", side_effect=self._git_fake("aaaa1111", "bbbb2222", ["src/ada/src/main.cpp"], record)):
-            rc, out = self.run_cli(["update", "--src", str(src)], hw_data=hw_ampere)
+            rc, out = self.run_cli(["update", "--src", str(src)], hw_data=hw_small)
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.build_archs, [("ada", None)])
 

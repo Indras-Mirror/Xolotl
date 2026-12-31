@@ -161,8 +161,8 @@ def pick(model: dict, variant: dict, hw: dict, card: int | None = None, dual: bo
         else:
             # the freest card (in steps of 4 GB, so a desktop on one of two equal cards does not decide), then a tested kind, then the newer.
             # An engine built for one kind of main card must get the same answer at every start, and the one main_arch builds for:
-            # the first kind of its list, then the memory
-            key = (-ENGINE_CARDS[engine]["main"].index(hwmod.compute_cap(m)), total) if engine in ENGINE_CARDS else (round(_free(m) / 4), tested(engine, m), _cap(m) or (0, 0), _free(m))
+            # a card of 20 GB and up before a smaller one, the first kind of its list, then the memory
+            key = (total >= hwmod.CARD_24_GB, -ENGINE_CARDS[engine]["main"].index(hwmod.compute_cap(m)), total) if engine in ENGINE_CARDS else (round(_free(m) / 4), tested(engine, m), _cap(m) or (0, 0), _free(m))
             options.append((key,
                             {"class": cls, "main": m, "helper": helper, "needs": needs}))
     if options:

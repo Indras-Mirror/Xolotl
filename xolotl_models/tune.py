@@ -980,14 +980,14 @@ def _rule_strata(r, t, per, opts):
 
 
 def _rule_ada(r, t, per, opts):
-    """Xolotl-Ada (RTX 40 or 50 main card, .xolotl packs).  The engine places the experts itself: main card, helper card, RAM, then
+    """Xolotl-Ada (RTX 30, 40 or 50 main card, .xolotl packs).  The engine places the experts itself: main card, helper card, RAM, then
     the file.  Here: what has to be free for that to work, the context and the cards.  It is its own server ("direct")."""
     main = r["main"]
     free_vram = float(main.get("vram_free_gb", 0))
     ctx_max, step = t["max_ctx"], t.get("ctx_step", 256)
     desired = opts.get("ctx") or per.get("ctx") or ctx_max
     kv0 = opts.get("kv") or per.get("kv") or t["kv_default"]
-    base = float(t.get("vram_base_gb", 14.0))
+    base = float(per.get("vram_base_gb", t.get("vram_base_gb", 14.0)))
     floor = _min_ctx(opts, _round_ctx(min(ctx_max, int(desired)), step))
 
     def need_vram(ctx: int, kv: str) -> float:

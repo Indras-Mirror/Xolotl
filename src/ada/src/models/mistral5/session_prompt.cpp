@@ -116,6 +116,8 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); 
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
+    constexpr int kRoutedFrom = 64;   // copying only what the router chose, beside the CPU, beats windows from there on
+    if (prompt_->routed()) return kRoutedFrom;
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }
 
