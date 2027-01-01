@@ -7,6 +7,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "xolotl/core/conversation_store.hpp"
 #include "xolotl/core/vmm.hpp"
 #include "xolotl/core/expert_tier.hpp"
 #include "xolotl/core/gpu_mem_info.hpp"
@@ -83,6 +84,31 @@ Mistral5Model::~Mistral5Model() {
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
+    for (const Trunk& t : trunks_) platform::close_fd(t.fd);
+}
+
+// XOLOTL_TRUNK=FILE[,FILE...]: trunk overlays, each over the pack and the ones before it.
+bool Mistral5Model::open_trunks(core::LoadPlan& reads, std::string& err) {
+    const char* const env = std::getenv("XOLOTL_TRUNK");
+    std::string_view left = env ? env : "";
+    while (!left.empty()) {
+        const size_t cut = left.find(',');
+        const std::string path(left.substr(0, cut));
+        left = cut == std::string_view::npos ? std::string_view{} : left.substr(cut + 1);
+        if (path.empty()) continue;
+        int n = 0;
+        if (!open_trunk(path, (int) trunks_.size(), pack_, n, err)) return false;
+        const int fd = platform::open_fd_utf8(path);
+        if (fd < 0) {
+            err = "cannot open " + path;
+            return false;
+        }
+        trunks_.push_back({fd, reads.file_fd(fd)});
+        // the file's head holds the sections' SHA-256, so the samples name every byte of it
+        trunk_identity_ = core::conversation_store_hash_file(path, trunk_identity_ + 3);
+        xolotl::log::info("xolotl mistral5", "trunk overlay: %s, %d matrices", path.c_str(), n);
+    }
+    return true;
 }
 
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
@@ -180,7 +206,7 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
         return nullptr;
     }
     core::LoadItem it;
-    it.file = file;
+    it.file = file_of(*t, file);
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
@@ -202,7 +228,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         return false;
     }
     core::LoadItem it;
-    it.file = file;
+    it.file = file_of(*t, file);
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
@@ -226,7 +252,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         return false;
     }
     core::LoadItem it;
-    it.file = file;
+    it.file = file_of(*t, file);
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
@@ -302,6 +328,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
     const int file = reads.file_fd(fd_);
+    if (!open_trunks(reads, err)) return fail("XOLOTL_TRUNK: " + err);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)

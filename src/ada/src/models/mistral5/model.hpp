@@ -125,6 +125,8 @@ public:
     uint64_t stage_slot() const { return stage_slot_; }
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
+    /// What the trunk overlays make of the pack (0: none): part of a saved conversation's identity.
+    uint64_t trunk_identity() const { return trunk_identity_; }
     ImageEncoder& encoder() const { return vis_; }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
     int slots() const { return slots_; }
@@ -185,6 +187,13 @@ private:
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
+    struct Trunk {
+        int fd = -1, file = 0;            // its descriptor, and its place in the load plan
+    };
+    std::vector<Trunk> trunks_;           // XOLOTL_TRUNK's overlays, in order
+    uint64_t trunk_identity_ = 0;
+    bool open_trunks(core::LoadPlan& reads, std::string& err);
+    int file_of(const TensorRef& t, int pack_file) const { return t.trunk < 0 ? pack_file : trunks_[(size_t) t.trunk].file; }
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
     uint64_t prompt_reserve_bytes_ = 0;

@@ -234,4 +234,49 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     return true;
 }
 
+bool open_trunk(const std::string& path, int index, Pack& p, int& n, std::string& err) {
+    core::ModelFile f;
+    if (!f.open(path, err) || !f.load_meta(err)) return false;
+    const Json& meta = f.meta();
+    const Json *arch = meta.get("arch"), *tj = meta.get("tensors");
+    const core::ModelFile::Section* sec = f.find("gguf");
+    if (!arch || !arch->is_string() || arch->s != "mistral5-trunk" || !tj || !tj->is_object() || !sec) {
+        err = path + ": not a mistral5 trunk overlay";
+        return false;
+    }
+    // the release both were made from, by its files' fingerprints
+    const auto prints = [](const Json& m) {
+        std::vector<std::string> v;
+        if (const Json* src = m.get("sources"))
+            for (const Json& s : src->items)
+                if (const Json* h = s.get("fingerprint_sha256_first_last_64mib_and_size"); h && h->is_string()) v.push_back(h->s);
+        return v;
+    };
+    if (const auto mine = prints(meta); mine.empty() || mine != prints(p.file.meta())) {
+        err = path + ": made for another release than the pack's";
+        return false;
+    }
+    n = 0;
+    for (const auto& [name, t] : tj->members) {
+        const auto it = p.tensors.find(name);
+        const Json *type = t.get("type_id"), *bytes = t.get("bytes"), *off = t.get("offset"), *sh = t.get("shape");
+        std::vector<uint64_t> shape;
+        if (sh)
+            for (const Json& d : sh->items) shape.push_back(d.u64());
+        if (it == p.tensors.end() || name.rfind("blk.", 0) != 0 || !type || !bytes || !off || (int) type->num() != it->second.type ||
+            bytes->u64() != it->second.bytes || shape != it->second.shape) {
+            err = path + ": " + name + " is not a matrix of the pack's trunk with that type and shape";
+            return false;
+        }
+        if (off->u64() > sec->bytes || it->second.bytes > sec->bytes - off->u64()) {
+            err = path + ": " + name + " is outside the file";
+            return false;
+        }
+        it->second.offset = sec->offset + off->u64();
+        it->second.trunk = index;
+        ++n;
+    }
+    return true;
+}
+
 }  // namespace xolotl::models::mistral5

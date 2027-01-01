@@ -135,6 +135,7 @@ public:
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     std::string info_words() const override;
+    uint64_t weights_identity() const override { return m_.trunk_identity(); }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }

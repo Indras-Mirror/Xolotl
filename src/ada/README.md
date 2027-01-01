@@ -212,6 +212,7 @@ src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv i
 - `XOLOTL_DRAFTER=FILE` (DeepSeek): another DSpark drafter than the pack's, also one that holds only some of its experts or has them at 2 bits.
 - `--ablate FILE`: an ablation sidecar (ABLQ, ABL2 or ABL3), applied while the engine runs. Nano and DeepSeek also take `FILE:SCALE`.
 - `XOLOTL_STEER=FILE[:SCALE]` (DeepSeek): [Xolotl Focus](docs/models/deepseek41.md#xolotl-focus-shorter-thinking), shorter thinking.
+- `XOLOTL_TRUNK=FILE[,FILE]` (Mistral 5 Nano): [trunk overlays](docs/models/mistral5.md#trunk-overlays), a fine-tune or a LoRA over the pack.
 - `--spec N`: rows a decode window may hold with the MTP drafter (default 4, 1 for no drafts).
 - APIs: OpenAI chat completions and responses, Anthropic messages. More: [Nano](docs/models/mistral5.md), [DeepSeek](docs/models/deepseek41.md), [Qwen4](docs/models/qwen4-35b-a3b.md),
   [all options](docs/configuration/index.md).

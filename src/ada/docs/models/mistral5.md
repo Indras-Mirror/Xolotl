@@ -220,6 +220,46 @@ one peer and the default `--peer-reserve-mib`, the start leaves the peer enough 
 tier, or as much of it as the host budget allows (the log line `peer headroom for prompt copies: N MiB extra`). On two 16 GB
 cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-reserve-mib` is used as given.
 
+## Trunk overlays
+
+`XOLOTL_TRUNK=FILE[,FILE...]` loads matrices from small files in place of the pack's: a fine-tune or a LoRA without a second pack. The
+experts, the MTP block and the pack file stay as they are, and nothing runs beside the model, so the speed is the pack's. A later file
+wins over an earlier one. An overlay made from another release, or with a matrix the pack does not have in that type and shape, is
+refused. The overlays are part of a saved conversation's identity.
+
+`tools/convert/mistral5_trunk.py` makes them from a fine-tune in Mistral's file layout (`--tune`, a folder or a Hugging Face repo, of
+which only the trunk is read) or from a PEFT LoRA on the shared experts (`--lora FILE[:SCALE]`):
+
+```bash
+python3 tools/convert/mistral5_trunk.py --pack NANO.xolotl --tune detectivevoke/Mistral-5-Nano-Concise --out concise.trunk
+python3 tools/convert/mistral5_trunk.py --pack NANO.xolotl --lora halfwit/adapter_model.safetensors --out halfwit.trunk
+XOLOTL_TRUNK=halfwit.trunk xolotl-ada serve NANO.xolotl ...
+```
+
+It first rounds some of the release's own matrices and stops unless they come out as the pack's bytes. The matrices are rounded once from
+BF16 to the pack's formats. It reads the trunk's matrices only: a tune that also changed experts, norms or the router is not carried over whole.
+
+Shorter thinking with two of them stacked, [Concise v2](https://huggingface.co/detectivevoke/Mistral-5-Nano-Concise) and
+[HalfWit](https://huggingface.co/commonsensei/NemoChonk-Nano-95B-A7B-HalfWit) (made by others; keep the LoRA's `adapter_config.json` beside it):
+
+```bash
+python3 tools/convert/mistral5_trunk.py --pack NANO.xolotl --tune detectivevoke/Mistral-5-Nano-Concise \
+  --lora halfwit/adapter_model.safetensors --only-lora --out halfwit-on-concise.trunk
+XOLOTL_TRUNK=concise.trunk,halfwit-on-concise.trunk xolotl-ada serve NANO.xolotl ...
+```
+
+Our agentic coding test (Gauntlet v3-small, 6 tasks, effort high, the release's sampling) on the 3.0 bpw XQ-EXL3 pack with its ablation,
+RTX 4090 + 3060, 1 January 2027:
+
+| Trunk | Runs | Score of 6 | Tokens a run | Seconds a run |
+|---|---|---|---|---|
+| Concise v2 + HalfWit | 3 | 5.83 (6.0, 5.5, 6.0) | 22.8K | 122 |
+| Concise v2 | 3 | 5.50 (5.0, 6.0, 5.5) | 33.5K | 175 |
+| HalfWit | 3 | 5.17 (5.5, 4.5, 5.5) | 46.8K | 245 |
+| the pack's own | 1 | 4.50 | 113.4K | 601 |
+
+One run moves by up to a point, so the scores show no loss, not a gain. Hard maths, long chats and pictures were not tested with them.
+
 ## Flags
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).

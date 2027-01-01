@@ -66,6 +66,7 @@ struct TensorRef {
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
     uint64_t offset = 0;             ///< absolute file offset
     uint64_t bytes = 0;
+    int trunk = -1;                  ///< the trunk overlay that holds it (open_trunk), `offset` in that file; -1: the pack
 };
 
 struct ExpertLayer {
@@ -102,5 +103,10 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
 /// Opens the pack and fills `p`. False with `err` when it is not a Mistral 5 pack, is malformed or has a layout this engine
 /// does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
+
+/// Points the pack's matrices that the trunk overlay at `path` holds at that file (TensorRef::trunk = `index`): a fine-tune's or a LoRA's
+/// trunk in the pack's own formats (tools/convert/mistral5_trunk.py). A later overlay wins over an earlier one. False with `err` when it
+/// was made for another release, or a matrix is not one of the pack's with the same type and shape. `n` counts the matrices.
+bool open_trunk(const std::string& path, int index, Pack& p, int& n, std::string& err);
 
 }  // namespace xolotl::models::mistral5
