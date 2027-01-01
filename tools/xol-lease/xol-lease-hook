@@ -5,8 +5,9 @@ A command that needs the cards is rewritten to run under xol-lease: the model st
 back, and only then does the tool call end. Other commands pass untouched. Nothing happens unless XOL_RELEASE=1
 is set for the session and its endpoint ($ANTHROPIC_BASE_URL) answers as a Xolotl engine.
 
+XOL_RELEASE=0 in front of a command: it runs as it is, no frame (for what loads nothing on a card; real GPU work then has no room).
 XOL_RELEASE_TTL (s, default 14400) stops a stuck job; XOL_RELEASE_DEBUG=1 says on stderr why a command was left alone."""
-import json, os, re, shlex, subprocess, sys, tempfile, urllib.request
+import ast, json, os, re, shlex, subprocess, sys, tempfile, urllib.request, warnings
 
 TTL = int(os.environ.get('XOL_RELEASE_TTL') or 14400)
 SLACK_S = 1800 + 600 + 600              # another lease's queue, the unload and the reload: never the tool's own timeout
@@ -30,13 +31,74 @@ DATA_OPT = re.compile(r'^--?(split|subset|fold|part|set|out|output|data|dataset|
 NO_LOAD = re.compile(r'\s(--help|-h|--version|-V)(\s|$)|py_compile|CUDA_VISIBLE_DEVICES=(""|\'\'|-1)?(\s|$)')
 
 
-LOOK = re.compile(r'torch\.(__version__|version\.\w+|cuda\.(is_available|device_count|current_device|get_device_name|get_device_properties|get_device_capability|get_arch_list|mem_get_info|is_bf16_supported)\b)')
+# ---- what a Python program does, from its syntax tree: words in strings, comments and tests are not work
+GPU_LIBS = {'torch', 'diffusers', 'transformers', 'vllm', 'cupy', 'tensorflow', 'jax', 'onnxruntime', 'faster_whisper', 'bitsandbytes', 'unsloth', 'bpy', 'torchvision', 'torchaudio'}
+CPU_LIBS = {'torch', 'numpy', 'PIL', 'safetensors', 'yaml', 'requests', 'tqdm'}        # with the standard library: what a torch program may import and still be plain CPU work
+RUNS = {'subprocess', 'importlib', 'runpy', 'multiprocessing', 'ctypes'}
+DEVICE = re.compile(r'cuda|\bdevice|\bgpu\b|accelerat|\.to\(|\bcompile\b|\b(exec|eval)\(', re.I)
+LOOKS = set('''print str len repr getattr hasattr sorted bool int float round min max list dict set tuple format join split strip splitlines replace startswith endswith get items keys values append
+version find_spec import_module __import__ type isinstance enumerate zip range any all sum next iter vars dir is_available device_count current_device get_device_name get_device_properties
+get_device_capability get_arch_list mem_get_info is_bf16_supported Path exists is_file is_dir glob resolve stat read_text open read loads dumps exit flush write insert metadata files cwd getcwd
+signature getsource getfile expanduser basename dirname listdir'''.split())
+TORCH_LOOK = re.compile(r'^torch(\.(__version__|__file__|__path__|version(\.\w+)?|cuda(\.(is_available|device_count|current_device|get_device_name|get_device_properties|get_device_capability|get_arch_list|mem_get_info|is_bf16_supported))?|backends(\.\w+)*))?$')
+PROMPT_URL = re.compile(r'(127\.0\.0\.1|localhost):8188/(api/)?prompt\b')
 
 
-def only_looks(code):
-    """A one-liner that asks torch about the cards and puts nothing on them: it runs beside the model."""
-    left = LOOK.sub('', re.sub(r'\bimport\s+torch\b(\s*,\s*(sys|os|platform))*\s*(?=[;\n]|$)', '', code))
-    return len(code) < 600 and bool(LOOK.search(code)) and not re.search(r'torch|\bcuda\b|\.to\(|(import|from)\s+(?!sys|os|platform)\w', left)
+def dotted(n):
+    p = []
+    while isinstance(n, ast.Attribute):
+        p.append(n.attr)
+        n = n.value
+    return '.'.join([n.id] + p[::-1]) if isinstance(n, ast.Name) else ''
+
+
+def python_work(code):
+    """Why a Python program needs a card, or None."""
+    if not code.strip():
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            t = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return 'the script it runs' if SOURCE.search(code) else None
+    libs, calls, attrs, shells = set(), set(), set(), []
+    docs = {id(n.body[0].value) for n in ast.walk(t) if isinstance(n, (ast.Module, ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef)) and n.body and isinstance(n.body[0], ast.Expr)}
+    texts = {n.value for n in ast.walk(t) if isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) < 60}
+    url = bool(texts & {'/prompt', 'prompt', '/api/prompt'}) and '/prompt' in code and any(re.match(r'^(https?://)?(127\.0\.0\.1|localhost):8188/?$', x) for x in texts)
+    for n in ast.walk(t):
+        if isinstance(n, ast.Import):
+            libs |= {a.name.split('.')[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            libs.add((n.module or '').split('.')[0])
+        elif isinstance(n, ast.Attribute):
+            attrs.add(dotted(n))
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs and len(n.value) < 300 and '\n' not in n.value and re.search(r'^(https?://)?' + PROMPT_URL.pattern + '$', n.value):
+            url = True
+        elif isinstance(n, ast.JoinedStr) and PROMPT_URL.search(''.join(x.value for x in n.values if isinstance(x, ast.Constant) and isinstance(x.value, str))):
+            url = True
+        if isinstance(n, ast.Call):
+            f = dotted(n.func) or (n.func.attr if isinstance(n.func, ast.Attribute) else '?')
+            calls.add(f.rsplit('.', 1)[-1])
+            if re.match(r'^(subprocess\.\w+|os\.(system|popen|exec\w+|spawn\w+)|run|Popen|check_output|check_call)$', f) and n.args:
+                a = n.args[0]
+                parts = a.elts if isinstance(a, (ast.List, ast.Tuple)) else [a]
+                shells.append(' '.join(x.value for x in parts if isinstance(x, ast.Constant) and isinstance(x.value, str)))
+    if url:
+        return 'a ComfyUI prompt in the script it runs'
+    for s in shells:                # a program it starts
+        w = s.split()
+        if w and (re.match(r'comfy\s+(.*\s)?run\b', s) or (os.path.basename(w[0]) not in QUIET and not os.path.basename(w[0]).startswith(('python', 'bash')) and SIGNAL.search(os.path.basename(w[0])))):
+            return 'a program its script starts (%s)' % os.path.basename(w[0])
+    if not libs & GPU_LIBS:
+        return None
+    if calls <= LOOKS and all(TORCH_LOOK.match(a) for a in attrs if a.startswith('torch')) and not calls & {'pipeline'}:
+        return None                 # it imports and prints: versions, what is there
+    std = getattr(sys, 'stdlib_module_names', frozenset())
+    text = ast.unparse(t)
+    if libs <= (std | CPU_LIBS) - RUNS and not DEVICE.search(re.sub(r'torch\.cuda\.is_available\(\)', '', text)):
+        return None                 # torch on the CPU: nothing in it names a card, and nothing else could
+    return 'the script it runs'
 
 
 ENGINES = re.compile(r'^(xolotl-ada|ds41_generate)$|serve\.server')
@@ -103,6 +165,9 @@ def segments(cmd):
 
 
 def words(s):
+    if re.match(r'^\s*(\(\s*|\{\s+|!\s+|(if|while|until|then|do|else)\s+)*(command\s+-[vV]|type|which|hash)\b', s):
+        return [], ['which']                # where a program is, not the program
+    s = re.sub(r'^\s*\(+\s*', '', s)
     try:
         w = shlex.split(s)
     except ValueError:
@@ -132,9 +197,19 @@ def read(path, cwd):
     return ''
 
 
+PY = re.compile(r'^(python[\d.]*|uvrun|ipython|pypy3?)$')
+PY_QUIET = {'pip', 'venv', 'ensurepip', 'json.tool', 'py_compile', 'compileall', 'http.server', 'zipfile', 'tarfile', 'site', 'sysconfig', 'unittest', 'pytest', 'pdb', 'timeit', 'this', 'platform', 'uv', 'piptools', 'build', 'ruff', 'black', 'mypy', 'flake8'}
+
+
+def opted(s, env):
+    return any(re.match(r'^XOL_RELEASE=["\']?0', x) for x in env) or bool(re.search(r'(^|\s)env\s+(\S+=\S*\s+)*XOL_RELEASE=0\b', s))
+
+
 def judge(cmd, cwd):
     """('pass'|'lease'|'start'|'own', why)"""
     start = why = stop = None
+    if re.search(r'(^|[;&\n])\s*export\s+XOL_RELEASE=0\b', cmd):       # said once for the whole line
+        cmd = re.sub(r'(^|[;&|\n]\s*)(?=(python|/\S*python|bash |\./)[^\n;&|]*)', r'\1XOL_RELEASE=0 ', cmd)
     for s, body in segments(cmd):
         env, w = words(s)
         if not w:
@@ -145,11 +220,15 @@ def judge(cmd, cwd):
             cwd = d if os.path.isabs(d) else os.path.join(cwd, d)
             continue
         if first in LEASED:
+            if re.search(r'^\S+\s+(--status|holder|--help|-h|tell|back)\b', ' '.join([first] + w[1:])):
+                continue                    # it asks, or talks to a frame that is open
             return 'own', first
         plain = ' '.join([first] + w[1:])
         if STOPS.match(plain):
             stop = plain
             continue
+        if opted(s, env) and not COMFY_START.search(plain):
+            continue                        # the session said: as it is, no frame
         if (ENGINES.match(first) or ' serve.server' in text) and not NO_LOAD.search(' ' + text + ' '):
             why = why or 'it starts a local engine (%s)' % first
             continue
@@ -173,22 +252,28 @@ def judge(cmd, cwd):
                 return k, x
             start = start or (x if k == 'start' else None)
             continue
-        code = body
-        if re.match(r'^(python[\d.]*|bash|sh|zsh|uvrun|node|bun|torchrun|ipython)$', first) or first.endswith(('.py', '.sh')):
+        code, pwork = body, None
+        if PY.match(first):
+            if '-m' in w[1:-1] and w[w.index('-m') + 1] in PY_QUIET and w[w.index('-m') + 1] != 'pytest':
+                continue
+            f = next((a for a in w[1:] if a.endswith('.py')), None)
+            k = w.index('-c') if '-c' in w[1:-1] else 0
+            pwork = python_work(body) or (python_work(read(f, cwd)) if f and not k else None) or (python_work(w[k + 1]) if k else None)
+            code = ''
+            w = w[:k] + w[k + 2:] if k else w
+            if re.match(r'^test_\w+\.py$|^\w+_test\.py$', os.path.basename(f or '')) and not pwork:
+                continue
+        elif re.match(r'^(python[\d.]*|bash|sh|zsh|uvrun|node|bun|torchrun|ipython)$', first) or first.endswith(('.py', '.sh')):
             f = next((a for a in ([w[0]] + w[1:]) if a.endswith(('.py', '.sh'))), None)
             code += '\n' + read(f, cwd) if f else ''
-            if '-c' in w[1:-1]:
-                k = w.index('-c')
-                code += '' if only_looks(w[k + 1]) else '\n' + w[k + 1]
-                w = w[:k] + w[k + 2:]
         # folder names say nothing about the work (reading a file under ComfyUI/ needs no card): only the last part of a path counts
         # of a file or program, nothing of a folder given as data (a dataset's train/)
         named = [x if '/' not in x else '' if i and not re.search(r'\.\w{1,5}$', x) else os.path.basename(x) for i, x in enumerate(w)]
         named = [x for i, x in enumerate(named) if not (i and DATA_OPT.match(w[i - 1])) and not DATA_OPT.match(x.split('=')[0])]
         if SIGNAL.search(' '.join(env + named)):
             why = why or 'the command (%s)' % first
-        elif SOURCE.search(code):
-            why = why or 'the script it runs'
+        elif pwork or SOURCE.search(code):
+            why = why or pwork or 'the script it runs'
     if stop and not why:
         return 'stop', stop
     if why:

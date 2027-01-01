@@ -45,7 +45,8 @@ XOL_RELEASE=1 ANTHROPIC_BASE_URL=http://127.0.0.1:8150 BASH_MAX_TIMEOUT_MS=18000
 ```
 
 The format is Claude Code's; we run it in an agent of our own that takes the same hooks and have not tested it in Claude Code itself. `XOL_RELEASE_DEBUG=1`
-says why a command was left alone. An agent that moves a long command to the background sends its next request while the model is away: Xolotl-Ada answers
+says why a command was left alone. The hook reads a Python program by its syntax tree, so version checks, `pip`, torch on the CPU and a mention in a
+string are left alone; `XOL_RELEASE=0` in front of a command runs it without a frame. An agent that moves a long command to the background sends its next request while the model is away: Xolotl-Ada answers
 503 with `Retry-After` until the frame closes, so give the command a long timeout.
 
 ## What it takes care of

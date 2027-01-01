@@ -8,6 +8,7 @@ This is a condensed version; the full, unabridged changelog is in docs/history/C
 - Also for Nano on one card: writing is about 20 % faster (33 -> 39-40 tok/s on the 3060). More experts sit on the card while the conversation is short, a prompt's most used experts stay for the answer, and the drafter gets its missing experts from the CPU.
 - `--route-prior` works for Nano. Off by default, it changes the output.
 - Installer: `nemochonk` is offered for 12 GB cards. With cards of different kinds in one PC, a card of 20 GB and up is the main card before a smaller one.
+- `xol-lease-hook`: fewer needless swaps. Version checks, `pip`, `xol-lease --status`, torch on the CPU and GPU words inside strings no longer unload the model, because Python is now read by its syntax tree. `XOL_RELEASE=0` in front of a command runs it without a frame. [Tool and skill](../../tools/xol-lease/README.md)
 
 ## 31 Dec 2026
 

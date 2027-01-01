@@ -26,6 +26,13 @@ A swap costs the unload and the reload of your model (a few seconds for a small 
 
 You cannot think while a frame is open. Write the whole job into the command, with the checks you would have made in between.
 
+## Looking is free
+
+Version checks, `pip`, `--status`, tests, torch on the CPU and talking to a server that is already up need no card: just run them. With the hook on, a command that is
+framed although it loads nothing on a card goes through as it is with `XOL_RELEASE=0` in front of it. That does not make room: real GPU work then runs out of memory.
+
+An engine you want to keep does not belong in a frame: what a frame started is stopped when it closes. Start and use it in the same command.
+
 ## The frame's conditions
 
 **Before you step off, the command is looked at** (a second, you are still there): does it parse, do the scripts and JSON files it names exist and parse, is there disk
