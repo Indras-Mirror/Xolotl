@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""xol-cardmap - who holds which graphics card, which ones your local model is on, and where other GPU work can run.
+
+    xol-cardmap            every card with what is on it, the services that listen on one, and where work would go now
+    xol-cardmap --json     the same for scripts
+    xol-cardmap --port P   the card(s) the process listening on port P holds
+    xol-cardmap --wait GIB [--about S] -- COMMAND   wait until a card your engine does not hold has GIB free, then run COMMAND on it
+    xol-cardmap --url URL  the engine (default $XOL_URL, $ANTHROPIC_BASE_URL); without one it is just the map
+
+The rules are those of xol-lease-hook, which must lie beside this file: what the map says is what the hook does."""
+import importlib.machinery, importlib.util, json, os, re, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader('xol_hook', os.path.join(os.path.dirname(os.path.realpath(__file__)), 'xol-lease-hook'))
+hook = importlib.util.module_from_spec(importlib.util.spec_from_loader('xol_hook', _l))
+_l.exec_module(hook)
+
+
+def services():
+    """[{port, pid, name, cards}] of the local listeners whose process holds a card."""
+    try:
+        r = subprocess.run(['ss', '-ltnpH'], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    on, out = {}, {}
+    for i, o in hook.card_occupants().items():
+        for pid, _, _ in o:
+            on.setdefault(pid, set()).add(i)
+    for l in r.splitlines():
+        m = re.search(r':(\d+)\s', l)
+        for name, pid in re.findall(r'\("([^"]*)",pid=(\d+)', l):
+            pid = int(pid)
+            c = set().union(*[on.get(x, set()) for x in hook.family([pid])])
+            if m and c:
+                out.setdefault(int(m.group(1)), dict(port=int(m.group(1)), pid=pid, name=name, cards=sorted(c)))
+    return [out[k] for k in sorted(out)]
+
+
+def build(url):
+    live = bool(url and hook.engine_pids(url) and hook.is_engine(url))
+    held, size, occ = (hook.engine_cards(url) or set()) if live else set(), hook.totals(), hook.card_occupants()
+    return dict(engine=dict(url=url, cards=sorted(held)) if live else None, services=services(), place=hook.place(url) if live else None,
+                cards=[dict(index=i, name=n, total_mib=size.get(i), free_mib=f, engine=i in held, on_it=[dict(pid=p, mib=m, name=c) for p, m, c in occ.get(i, [])]) for i, f, n in hook.cards()])
+
+
+def text(m):
+    e, L = m['engine'], []
+    L.append('your engine: %s, on card(s) %s' % (e['url'], ', '.join(map(str, e['cards'])) or 'unknown') if e else 'your engine: none found (--url URL, $XOL_URL or $ANTHROPIC_BASE_URL)')
+    for c in m['cards']:
+        L.append('card %d  %-28s %5.1f of %5.1f GiB free%s' % (c['index'], c['name'], c['free_mib'] / 1024, (c['total_mib'] or 0) / 1024, '   <- your engine' if c['engine'] else ''))
+        L += ['        %-20s pid %-8d %5.1f GiB' % (o['name'], o['pid'], o['mib'] / 1024) for o in c['on_it']] or ['        (nothing on it)']
+    if not m['cards']:
+        L.append('no card found: is nvidia-smi there?')
+    if m['services']:
+        L.append('services on a card (work sent to one uses its memory):')
+        L += ['        :%-6d %-20s pid %-8d card %s' % (s['port'], s['name'], s['pid'], ', '.join(map(str, s['cards']))) for s in m['services']]
+    p = m['place']
+    if p:
+        L.append({'beside': '--> card %s has %.0f GiB free: GPU work runs there beside your model, no frame.' % (p.get('card'), p.get('free', 0) / 1024),
+                  'blocked': '--> no room now, and a frame would not make any: others hold the bigger card, you would only free %.0f GiB. Wait: xol-cardmap --wait GIB -- COMMAND. '
+                             'A job that fits in your own card: XOL_NEED_GIB=N COMMAND.' % (p['frame'] / 1024),
+                  'frame': '--> GPU work goes in a frame (xol-lease)' + (': %.0f GiB are free once you are off.' % (p['frame'] / 1024) if p['frame'] else '.')}[p['how']])
+    return '\n'.join(L)
+
+
+def wait(a, ep):
+    """Until a card the engine does not hold has the room; then COMMAND takes this process's place, on that card."""
+    k = a.index('--') if '--' in a else len(a)
+    opt, job = a[:k], a[k + 1:]
+    try:
+        need = float(opt[opt.index('--wait') + 1])
+        limit = float(opt[opt.index('--about') + 1]) if '--about' in opt else 3600
+    except (IndexError, ValueError):
+        print('xol-cardmap --wait GIB [--about SECONDS] -- COMMAND', file=sys.stderr)
+        return 2
+    held, t0, seen = hook.engine_cards(ep) or set(), time.time(), 0
+    size = max([v for i, v in hook.totals().items() if i not in held] or [0]) / 1024
+    if size < need:
+        print('[xol-cardmap] no card you do not hold has %.0f GiB in all (the biggest: %.0f). Use a frame: xol-lease -- COMMAND' % (need, size), file=sys.stderr)
+        return 2
+    while True:
+        c = max((c for c in hook.cards() if c[0] not in held and c[1] >= need * 1024), key=lambda c: c[1], default=None)
+        seen = seen + 1 if c else 0
+        if seen >= 2:                   # twice in a row: not a gap between two steps of somebody's job
+            break
+        if time.time() - t0 > limit:
+            print('[xol-cardmap] still no %.0f GiB after %.0f s: %s' % (need, limit, hook.users_of(hook.place(ep))), file=sys.stderr)
+            return 75
+        if not c and int(time.time() - t0) % 60 < 5:
+            print('[xol-cardmap] waiting for %.0f GiB: %s' % (need, hook.users_of(hook.place(ep))), file=sys.stderr, flush=True)
+        time.sleep(5)
+    print('[xol-cardmap] card %d (%s) has %.1f GiB free' % (c[0], c[2], c[1] / 1024), file=sys.stderr, flush=True)
+    if not job:
+        return 0
+    os.environ.update(CUDA_DEVICE_ORDER='PCI_BUS_ID', CUDA_VISIBLE_DEVICES=str(c[0]))
+    os.execvp(job[0], job)
+
+
+def main():
+    a = sys.argv[1:]
+    opt = a[:a.index('--')] if '--' in a else a
+    if '-h' in opt or '--help' in opt:
+        print(__doc__)
+        return 0
+    url = opt[opt.index('--url') + 1] if '--url' in opt[:-1] else os.environ.get('XOL_URL') or os.environ.get('ANTHROPIC_BASE_URL') or ''
+    url = re.sub(r'/v1/?$', '', url.rstrip('/'))
+    if '--wait' in opt:
+        return wait(a, url)
+    if '--port' in opt[:-1]:
+        port = opt[opt.index('--port') + 1]
+        print(json.dumps(dict(port=int(port), pids=sorted(hook.listener_pids(port)), cards=sorted(hook.listener_cards(port) or []))))
+        return 0
+    m = build(url)
+    print(json.dumps(m, indent=1) if '--json' in opt else text(m))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

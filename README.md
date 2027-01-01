@@ -99,6 +99,8 @@ What our models did with it on 22 Dec (4090 + 3060; asked in plain words, told w
 
 Nano's first try was a plain `timeout`: the instructions listed the conditions without saying when to use which. The skill now does.
 
+With more than one card it looks first: what fits on a card the model does not hold runs there, and the model stays loaded.
+
 It works with any agent that can run a shell command. The [skill](tools/xol-lease/SKILL.md) tells the agent when a swap is worth it, and an optional hook catches GPU
 commands by itself. Linux, any model served by Xolotl. **[Setup and details](tools/xol-lease/README.md)**
 

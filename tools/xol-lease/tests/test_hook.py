@@ -1,7 +1,7 @@
 import os,tempfile; HERE=os.path.join(os.path.dirname(os.path.abspath(__file__)),'..')
 import importlib.machinery,importlib.util,os,json,subprocess
 l=importlib.machinery.SourceFileLoader('h',os.path.join(os.path.dirname(os.path.abspath(__file__)),'../xol-lease-hook')); m=importlib.util.module_from_spec(importlib.util.spec_from_loader('h',l)); l.exec_module(m)
-os.chdir(tempfile.mkdtemp()); os.makedirs('tmp',exist_ok=True); open('tmp/gen.py','w').write('import torch\nprint(torch.ones(1).cuda())\n'); open('tmp/plain.py','w').write('print(1)\n'); open('tmp/r.sh','w').write('comfy run --workflow x.json --wait\n')
+os.chdir(tempfile.mkdtemp()); os.environ['XOL_LEARNED']=os.getcwd()+'/learned.json'; m.LEARNED=os.environ['XOL_LEARNED']; os.makedirs('tmp',exist_ok=True); open('tmp/gen.py','w').write('import torch\nprint(torch.ones(1).cuda())\n'); open('tmp/plain.py','w').write('print(1)\n'); open('tmp/r.sh','w').write('comfy run --workflow x.json --wait\n')
 T=[('ls -la','pass'),('cd /x/ComfyUI/user && python3 -c "import json; print(json.load(open(\'comfy.json\')))"','pass'),('python3 -c "import json,torch; print(torch.ones(2).to(\'cuda\'))"','lease'),('python3 /x/ComfyUI/tools/list.py','pass'),('/opt/lora/bin/train --steps 5','lease'),('jq . /x/ComfyUI/a.json','pass'),('python3 train.py --config c.yaml','lease'),('cd tmp && python3 gen.py','lease'),('python3 tmp/plain.py','pass'),('git commit -m "train the lora on cuda"','pass'),('grep -rn torch src | head','pass'),
 ('echo start; python3 tmp/gen.py','lease'),('comfy jobs','pass'),('comfy --host 127.0.0.1 run --workflow a.json --wait','lease'),('python main.py --port 8188 &','start'),('python main.py --port 8188 & sleep 9; comfy run --workflow a.json --wait','lease'),
 ('pip install torch','pass'),('bash tmp/r.sh','lease'),('nohup python3 tmp/gen.py > log 2>&1 &','lease'),('CUDA_VISIBLE_DEVICES="" python3 tmp/gen.py','pass'),('CUDA_VISIBLE_DEVICES=0 python3 tmp/gen.py','lease'),
@@ -21,7 +21,8 @@ for c,w in T:
     g=m.judge(c,os.getcwd()); 
     if g[0]!=w: bad+=1; print('FAIL',repr(c),'want',w,'got',g)
 print(len(T)-bad,'of',len(T),'right')
-# the whole hook, against a fake engine
+# the whole hook, against a fake engine that fills the PC's one card, whatever this PC really has
+os.makedirs('bin0'); open('bin0/nvidia-smi','w').write('#!/bin/sh\ncase "$*" in *memory.total*) echo "0, 24564";; *compute-apps*) :;; *name*) echo "0, 900, A";; *uuid*) echo "0, GPU-a";; *) echo 900;; esac\n'); os.chmod('bin0/nvidia-smi',0o755); os.environ['PATH']=os.getcwd()+'/bin0:'+os.environ['PATH']
 import sys,time
 srv=subprocess.Popen([sys.executable,os.path.join(os.path.dirname(os.path.abspath(__file__)),'fake.py'),'8973','ada']); time.sleep(.6)
 def hook(inp,mode='default',env=None):

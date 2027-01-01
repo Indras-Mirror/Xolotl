@@ -1,11 +1,11 @@
 ---
 name: xol-lease
-description: "Step off the graphics cards for a job and come back: for an agent that runs on a local Xolotl model and needs the GPU or the RAM for something else (ComfyUI, training, a build, an engine test, another local model as a worker). Use whenever a task needs the cards your own model fills, or when the user says 'release', 'free VRAM' or 'step off'."
+description: "Step off the graphics cards for a job and come back: for an agent that runs on a local Xolotl model and needs the GPU or the RAM for something else (ComfyUI, training, a build, an engine test, another local model as a worker). Use whenever a task needs the cards your own model fills, or when the user says 'release', 'free VRAM' or 'step off'. With more than one card it also tells you (xol-cardmap) whether the work can run beside you instead."
 ---
 
 # xol-lease: you are not limited by your own VRAM
 
-You run on this PC's own cards and fill them, and most of the RAM. Anything else that needs them runs in a **frame**: you are unloaded, the job
+You run on one or more of this PC's cards. Work that needs a card you hold, or the RAM you fill, runs in a **frame**: you are unloaded, the job
 has the machine, you come back, and only then does the tool call return. You notice nothing but the result.
 
 ```bash
@@ -14,6 +14,20 @@ xol-lease --goal "4 product shots; next: pick the best and crop it" \
 ```
 
 Frames nest: you -> another model -> its ComfyUI job. When a frame closes, for whatever reason, the model one level up comes back.
+
+## First: does it need your card at all?
+
+`xol-cardmap` shows every card, who is on it, which ones are yours, the services that listen on one, and where GPU work would go now.
+
+| The work | What to do |
+|---|---|
+| talks to a service already running on a card you do not hold (ComfyUI, a llama-server ...) | just send it: no frame, even when that card is full |
+| needs a card, and one you do not hold has room | run it there, you stay loaded. With the hook on, the card is set for you |
+| needs your card, or there is only one card | a frame |
+| needs more than is free, and somebody else holds the bigger card | no frame: it would only free yours. Use the service that runs there, or wait: `xol-cardmap --wait 12 -- python train.py`. Never stop the user's program without asking |
+
+Say what a job needs when you know it: `XOL_NEED_GIB=8 python gen.py`. Card numbers are `nvidia-smi`'s. CUDA by itself counts the fastest card first, so a script you
+write must set `CUDA_DEVICE_ORDER=PCI_BUS_ID`.
 
 ## When is a swap worth it?
 

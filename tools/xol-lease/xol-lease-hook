@@ -5,13 +5,21 @@ A command that needs the cards is rewritten to run under xol-lease: the model st
 back, and only then does the tool call end. Other commands pass untouched. Nothing happens unless XOL_RELEASE=1
 is set for the session and its endpoint ($ANTHROPIC_BASE_URL) answers as a Xolotl engine.
 
+It looks at the cards first (xol-cardmap shows the same picture): work goes beside the model when a card the engine does not hold has room or when a
+service on such a card does it, into a frame when the room has to come from the model's own cards, and is refused with the ways out when
+somebody else holds the room and a frame would not give it. XOL_NEED_GIB=N in front of a command says how much it needs.
+
+It learns: xol-lease writes down which programs held a card inside a frame, and after a command that ran out of card memory beside the model
+(PostToolUse) this hook writes down its program and tells the model how to run it. As a SessionStart hook it tells the model its place once.
+
 XOL_RELEASE=0 in front of a command: it runs as it is, no frame (for what loads nothing on a card; real GPU work then has no room).
 XOL_RELEASE_TTL (s, default 14400) stops a stuck job; XOL_RELEASE_DEBUG=1 says on stderr why a command was left alone."""
-import ast, json, os, re, shlex, subprocess, sys, tempfile, urllib.request, warnings
+import ast, json, os, re, shlex, subprocess, sys, tempfile, time, urllib.request, warnings
 
 TTL = int(os.environ.get('XOL_RELEASE_TTL') or 14400)
 SLACK_S = 1800 + 600 + 600              # another lease's queue, the unload and the reload: never the tool's own timeout
 LEASED = {'xol-lease'}
+NO_ENGINE = {'xol-cardmap', 'xol-lease-hook'}
 # first words that never put work on a card
 QUIET = set('''grep egrep fgrep rg ag ugrep cat bat ls find fd head tail wc echo printf which type stat file sed awk gawk jq yq diff cmp less more cd pwd export
 set unset source . true false test [ [[ sleep date touch mkdir rmdir cp mv rm ln chmod chown tar zip unzip gzip zstd xz du df ps pgrep pkill kill killall top htop free
@@ -105,6 +113,11 @@ ENGINES = re.compile(r'^(xolotl-ada|ds41_generate)$|serve\.server')
 STOPS = re.compile(r'^(systemctl\b.*\b(stop|kill|restart)\b.*\bxolotl|(pkill|killall)\b.*(xol|serve\.server))')
 BUILD = re.compile(r'^(docker\s+(buildx\s+)?build\b(?!.*\s--help)|(ninja|make|gmake|nvcc|cargo\s+(build|test|run)|cmake\s+--build|bazel\s+(build|test)|(\./)?gradlew?)\b(?!.*\s(-n|--dry-run|clean|help|-t\s)))')
 BUILD_RAM_GIB = float(os.environ.get('XOL_BUILD_RAM_GIB') or 14)    # a parallel C++ / CUDA build may need this much
+BESIDE_MIN = int(os.environ.get('XOL_BESIDE_MIN_MIB') or 6000)      # room on a card the engine does not hold, for work to run beside it
+NEVER = {'ffmpeg', 'ffprobe', 'ffplay', 'convert', 'magick', 'docker', 'podman', 'comfy', 'firefox', 'chrome', 'code'}     # never learned: mostly run without a card, or have rules of their own
+LEARNED = os.path.expanduser(os.environ.get('XOL_LEARNED') or '~/.local/share/xol-lease/gpu-programs.json')
+OOM = re.compile(r'CUDA out of memory|CUDA error: out of memory|OutOfMemoryError|CUDA_ERROR_OUT_OF_MEMORY|cudaErrorMemoryAllocation|VK_ERROR_OUT_OF_DEVICE_MEMORY|OUT_OF_DEVICE_MEMORY|'
+                 r'Out of (video|GPU|device) memory|out of memory.{0,60}\b(GPU|VRAM|device|Vulkan)|(GPU|VRAM|Vulkan|OptiX|HIP).{0,80}out of memory|VulkanMemory\.cpp.{0,80}\s+Out Of Memory|failed to allocate.{0,60}(VRAM|CUDA|GPU)', re.I | re.S)
 
 
 def ram():
@@ -197,6 +210,367 @@ def read(path, cwd):
     return ''
 
 
+# ---- the cards: who is on them, and where work can run
+
+
+def cards():
+    """The cards, in nvidia-smi order: [(index, free_mib, name), ...]."""
+    try:
+        r = subprocess.run(['nvidia-smi', '--query-gpu=index,memory.free,name', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10).stdout
+        out = []
+        for l in r.splitlines():
+            p = [x.strip() for x in l.split(',')]
+            if len(p) >= 3 and p[0].isdigit() and p[1].isdigit():
+                out.append((int(p[0]), int(p[1]), ','.join(p[2:])))
+        return out
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def totals():
+    """{card: MiB it has}"""
+    try:
+        r = subprocess.run(['nvidia-smi', '--query-gpu=index,memory.total', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10).stdout
+        return {int(a): int(b) for a, b in re.findall(r'^(\d+), (\d+)$', r, re.M)}
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+
+def card_occupants():
+    """{card index: [(pid, mib, name), ...]} of what is on each card now (nvidia-smi compute apps)."""
+    try:
+        gu = subprocess.run(['nvidia-smi', '--query-gpu=index,uuid', '--format=csv,noheader'], capture_output=True, text=True, timeout=10).stdout
+        idx = {l.split(',')[1].strip(): int(l.split(',')[0]) for l in gu.splitlines() if ',' in l}
+        ca = subprocess.run(['nvidia-smi', '--query-compute-apps=pid,used_memory,gpu_uuid', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out = {}
+    for l in ca.splitlines():
+        p = [x.strip() for x in l.split(',')]
+        if len(p) >= 3 and p[0].isdigit() and p[1].isdigit() and p[2] in idx:
+            try:
+                name = open('/proc/%s/comm' % p[0]).read().strip()
+            except OSError:
+                name = '?'
+            out.setdefault(idx[p[2]], []).append((int(p[0]), int(p[1]), name))
+    return out
+
+
+def engine_pids(url):
+    try:
+        ss = subprocess.run(['ss', '-ltnpH', 'sport = :' + url.rsplit(':', 1)[-1]], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {int(x) for x in re.findall(r'pid=(\d+)', ss)}
+
+
+def family(pids):
+    """The processes and everything they started: the server on the port, and the engine it runs."""
+    kids = {}
+    for p in os.listdir('/proc'):
+        if p.isdigit():
+            try:
+                with open('/proc/%s/stat' % p) as f:
+                    kids.setdefault(int(f.read().rsplit(')', 1)[1].split()[1]), []).append(int(p))
+            except (OSError, ValueError, IndexError):
+                pass
+    out, todo = set(), list(pids)
+    while todo:
+        p = todo.pop()
+        if p not in out:
+            out.add(p)
+            todo += kids.get(p, [])
+    return out
+
+
+def cuda_order():
+    """nvidia-smi's index of CUDA's device 0, 1, ... for a program that does not set CUDA_DEVICE_ORDER: CUDA then puts the
+    fastest card first, so its 0 is not nvidia-smi's 0 here. Asked of the driver once, then kept in a file."""
+    if os.environ.get('XOL_CUDA_ORDER'):
+        return [int(x) for x in os.environ['XOL_CUDA_ORDER'].split(',')]
+    n = [c[0] for c in cards()]
+    if len(n) < 2:
+        return n
+    key, f = ';'.join('%d %s' % (c[0], c[2]) for c in cards()), os.path.expanduser('~/.local/share/xol-lease/cuda-order.json')
+    try:
+        with open(f) as h:
+            d = json.load(h)
+        if d['key'] == key:
+            return d['order']
+    except (OSError, ValueError, KeyError):
+        pass
+    ask = ("import ctypes as C\nL=C.CDLL('libcuda.so.1'); assert L.cuInit(0)==0; n=C.c_int(); L.cuDeviceGetCount(C.byref(n))\n"
+           "for i in range(n.value):\n b=C.create_string_buffer(32); L.cuDeviceGetPCIBusId(b,32,i); print(b.value.decode())")
+    env = {k: v for k, v in os.environ.items() if k not in ('CUDA_DEVICE_ORDER', 'CUDA_VISIBLE_DEVICES')}
+    try:
+        bus = subprocess.run([sys.executable, '-I', '-c', ask], capture_output=True, text=True, timeout=15, env=env).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        bus = []
+    if len(bus) != len(n):
+        return n
+    order = [n[sorted(bus).index(b)] for b in bus]          # nvidia-smi numbers the cards in the order of their bus ids
+    try:
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + '.%d' % os.getpid(), 'w') as h:
+            json.dump(dict(key=key, order=order), h)
+        os.replace(h.name, f)
+    except OSError:
+        pass
+    return order
+
+
+def real(nums, pci):
+    """nvidia-smi's indices of the cards a CUDA_VISIBLE_DEVICES list means; pci: the program sets CUDA_DEVICE_ORDER=PCI_BUS_ID."""
+    nums = [int(x) for x in nums]
+    if pci or not nums:
+        return nums
+    o = cuda_order()
+    return [o[x] if x < len(o) else x for x in nums]
+
+
+def env_cards(env):
+    """The cards an environment (of /proc, in bytes) allows, by nvidia-smi's index."""
+    return real([x for x in env.get(b'CUDA_VISIBLE_DEVICES', b'').decode().split(',') if x.strip().isdigit()], env.get(b'CUDA_DEVICE_ORDER') == b'PCI_BUS_ID')
+
+
+def on_card(i):
+    return 'export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=%d; ' % i
+
+
+def engine_cards(url):
+    """The cards the session's engine holds: where the driver sees it, else its --gpu within its CUDA_VISIBLE_DEVICES. None when neither
+    can be read (then it is taken to fill the machine)."""
+    pids = engine_pids(url)
+    fam = family(pids)
+    seen = {i for i, o in card_occupants().items() if any(p in fam for p, _, _ in o)}
+    if seen:
+        return seen
+    held = set()
+    for pid in pids:
+        try:
+            with open('/proc/%d/cmdline' % pid, 'rb') as f:
+                w = f.read().decode('utf-8', 'replace').split('\0')
+            with open('/proc/%d/environ' % pid, 'rb') as f:
+                env = dict(x.split(b'=', 1) for x in f.read().split(b'\0') if b'=' in x)
+        except OSError:
+            continue
+        gpu = None
+        for i, a in enumerate(w):
+            if a in ('--gpu', '--gpus') and i + 1 < len(w):
+                gpu = w[i + 1]
+            elif a.startswith(('--gpu=', '--gpus=')):
+                gpu = a.split('=', 1)[1]
+        ords, vis = [int(x) for x in (gpu or '').split(',') if x.strip().isdigit()], env_cards(env)
+        held |= {vis[o] for o in ords if o < len(vis)} if vis else set(real(ords, env.get(b'CUDA_DEVICE_ORDER') == b'PCI_BUS_ID'))
+    return held or None
+
+
+def room():
+    """MiB free on the emptiest card."""
+    try:
+        r = subprocess.run(['nvidia-smi', '--query-gpu=memory.free', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10).stdout
+        return max(int(x) for x in r.split())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+# ---- what it learned: programs that held a card, or ran out of its memory
+def learned():
+    try:
+        with open(LEARNED) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def programs(cmd, cwd, deep=1):
+    """What a shell line starts, by name: its programs, scripts for an interpreter, and what those scripts start."""
+    r = []
+    for s, body in segments(cmd):
+        _, w = words(s)
+        if not w or os.path.basename(w[0]) in LEASED:
+            continue
+        first = os.path.basename(w[0])
+        if first in ('bash', 'sh', 'zsh') and '-c' in w[1:-1]:
+            r += programs(w[w.index('-c') + 1], cwd, deep)
+            continue
+        f = next((a for a in w if a.endswith(('.py', '.sh', '.js'))), None) if re.match(r'^(python[\d.]*|bash|sh|zsh|node|bun|uv|uvrun|ipython)$', first) else w[0]
+        if f and os.path.basename(f) not in QUIET | NEVER and not re.match(r'^(python[\d.]*|bash|sh|zsh|node|bun|xol-.*)$', os.path.basename(f)):
+            r.append(os.path.basename(f))
+            if deep and f.endswith('.sh'):
+                r += programs(read(f, cwd), cwd, deep - 1)
+    return r
+
+
+def learn(names, why):
+    d = learned()
+    new = [n for n in dict.fromkeys(names) if n not in d]
+    if new:
+        for n in new:
+            d[n] = dict(why=why, at=int(time.time()))
+        os.makedirs(os.path.dirname(LEARNED), exist_ok=True)
+        with open(LEARNED + '.%d' % os.getpid(), 'w') as f:
+            json.dump(d, f, indent=1)
+        os.replace(f.name, LEARNED)
+    return new
+
+
+def need_of(cmd, cwd):
+    """MiB a command needs on a card, or None: XOL_NEED_GIB=N in front of it, or what its program held or ran out of before."""
+    m = re.search(r'\bXOL_NEED_GIB=["\']?([\d.]+)', cmd)
+    if m:
+        return int(float(m.group(1)) * 1024)
+    known = learned()
+    g = [known[x]['gib'] for x in programs(cmd, cwd) if (known.get(x) or {}).get('gib')]
+    return int(max(g) * 1024 * 1.25 + 1024) if g else None
+
+
+def place(url, need=None):
+    """Where GPU work can run now, for the session whose engine is at url. -> dict(how=, card=, free=, held=, others=, frame=)
+    how: 'beside'  a card has the room now: the work goes there, the model stays
+         'frame'   the room comes from the model's own card(s): step off
+         'blocked' the room is held by somebody else: stepping off would not give it
+    need: MiB, or None when nobody knows (then a card the engine does not hold must have BESIDE_MIN free)."""
+    cs, held = cards(), engine_cards(url)
+    if not cs or not held:
+        return dict(how='frame', held=sorted(held or ()), others=[], card=None, free=0, frame=0)
+    occ, want = card_occupants(), need or BESIDE_MIN
+    fam = family(engine_pids(url))
+    mine = {i: sum(m for p, m, _ in o if p in fam) for i, o in occ.items()}
+    others = [(i, f, n, [x for x in occ.get(i, []) if x[0] not in fam]) for i, f, n in cs if i not in held]
+    after = {i: f + mine.get(i, 0) for i, f, n in cs}                   # what each card has once the model is off
+    best = max(held, key=lambda i: after.get(i, 0))
+    r = dict(held=sorted(held), others=others, frame=after.get(best, 0), best=best, need=need)
+    fits = [c for c in cs if c[1] >= want and (c[0] not in held or need)]     # beside on the model's own card only when the need is known
+    if fits:
+        c = max(fits, key=lambda c: (c[0] not in held, c[1]))
+        return dict(r, how='beside', card=c[0], free=c[1], name=c[2], occ=[x for x in occ.get(c[0], [])])
+    if not others:
+        return dict(r, how='frame', card=None, free=0)
+    size = totals()
+    bigger = max(size.get(i, f) for i, f, _, _ in others) > size.get(best, after.get(best, 0))
+    # nobody knows the need and a bigger card is taken by others: the model's small card is not what the work is after
+    helps = after.get(best, 0) >= need if need else not bigger
+    return dict(r, how='frame' if helps else 'blocked', card=best, free=0)
+
+
+def users_of(p):
+    """Who holds the cards the engine does not hold, in words."""
+    out = []
+    for i, f, n, o in p['others']:
+        who = ', '.join('%s pid %d (%.1f GiB)' % (c, pid, m / 1024) for pid, m, c in o) or 'nobody'
+        out.append('card %d (%s): %.1f GiB free, held by %s' % (i, n, f / 1024, who))
+    return '; '.join(out)
+
+
+def blocked(p):
+    n = p.get('need')
+    return ('Not run: there is no room for it, and stepping off would not make any. Your engine holds card(s) %s; %s. A frame would only give the %.0f GiB of your own card.%s What you can do: '
+            '(1) that program is a service (see xol-cardmap)? Send it the work, it uses its own memory. (2) Wait for the room: xol-cardmap --wait %d -- COMMAND starts it on that card as soon as it is free. '
+            '(3) It fits in %.0f GiB? Say so: XOL_NEED_GIB=%d COMMAND, and you step off for it. Do not stop or unload somebody else\'s program without asking the user.'
+            % (', '.join(map(str, p['held'])), users_of(p), p['frame'] / 1024, ' It needs about %.0f GiB.' % (n / 1024) if n else '', round((n or 12288) / 1024), p['frame'] / 1024, max(int(p['frame'] / 1024) - 2, 1)))
+
+
+def named_cards(cmd, cwd):
+    """The cards a command asks for by number -> (nvidia-smi indices, typed). typed: the number stands on the command line, where it means
+    nvidia-smi's (the hook then sets CUDA_DEVICE_ORDER). In a script it means what CUDA makes of it. cuda:0 is just "the card I am given"."""
+    line, files = cmd, []
+    for s, body in segments(cmd):
+        _, w = words(s)
+        line += '\n' + body
+        files += [read(x, cwd) for x in w[:6] if x.endswith(('.sh', '.py'))]
+    rx = r'CUDA_VISIBLE_DEVICES["\']?\]?\s*=\s*["\']?([0-9][0-9,]*)|--gpus?[= ]\s*([0-9][0-9,]*)'
+
+    def nums(text):
+        return {int(x) for m in re.finditer(rx, text) for x in (m.group(1) or m.group(2)).split(',') if x.isdigit()}
+    typed = nums(line)
+    if typed:
+        return typed, True
+    found = set()
+    for t in files:
+        n = nums(t)
+        found |= set(real(n, 'PCI_BUS_ID' in t))
+        if not n:
+            found |= set(real({int(x) for x in re.findall(r'cuda:([1-9])', t)}, False))
+    return found | set(real({int(x) for x in re.findall(r'cuda:([1-9])', line)}, False)), False
+
+
+def command_text(cmd, cwd):
+    """The command plus the scripts and here-documents it runs (what it will actually do)."""
+    text = cmd
+    for s, body in segments(cmd):
+        _, w = words(s)
+        text += '\n' + body
+        for x in w[:6]:
+            if x.endswith(('.sh', '.py')):
+                text += '\n' + read(x, cwd)
+    return text
+
+
+def talked_ports(text):
+    """Local ports the command talks to: http://host:PORT on loopback, :PORT/path, or a *PORT* assignment."""
+    ports = set()
+    for m in re.finditer(r'(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0):(\d{2,5})', text):
+        ports.add(m.group(1))
+    for m in re.finditer(r'\b[A-Za-z_]*PORT[A-Za-z_]*\s*[=:]\s*["\']?(\d{2,5})\b', text):
+        ports.add(m.group(1))
+    for m in re.finditer(r'--port[= ](\d{2,5})\b', text):
+        ports.add(m.group(1))
+    for m in re.finditer(r'(?<![\d.]):(\d{4,5})(?:/|\b)', text):      # ":8188/prompt" in a string or URL
+        ports.add(m.group(1))
+    return ports
+
+
+def listener_pids(port):
+    try:
+        ss = subprocess.run(['ss', '-ltnpH', 'sport = :' + str(port)], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {int(x) for x in re.findall(r'pid=(\d+)', ss)}
+
+
+def listener_cards(port):
+    """The cards the process listening on `port` holds: where the driver sees it, else what its CUDA_VISIBLE_DEVICES allows."""
+    out = set()
+    for pid in listener_pids(port):
+        try:
+            with open('/proc/%d/environ' % pid, 'rb') as f:
+                env = dict(x.split(b'=', 1) for x in f.read().split(b'\0') if b'=' in x)
+            out |= set(env_cards(env))
+        except OSError:
+            pass
+    fam = family(listener_pids(port))
+    on = {i for i, o in card_occupants().items() if any(p in fam for p, _, _ in o)}
+    return on or out or None
+
+
+def listener_names(port):
+    who = []
+    for pid in listener_pids(port):
+        try:
+            who.append('%s pid %d' % (open('/proc/%d/comm' % pid).read().strip(), pid))
+        except OSError:
+            pass
+    return who
+
+
+def service_on_other_card(cmd, cwd, url):
+    """The command talks to a local service (any: ComfyUI, llama-server, a whisper server, ...) already listening on a
+    card the engine does NOT hold: that work runs inside the service's own memory budget, beside the model, no frame
+    (even when that card is full of that service's models). -> (port, cards, held, who) or None."""
+    text = command_text(cmd, cwd)
+    held = engine_cards(url) or set()
+    if len(cards()) <= len(held):            # the engine fills the machine: nothing runs beside it
+        return None
+    for p in sorted(talked_ports(text), key=int):
+        if p == url.rsplit(':', 1)[-1]:
+            continue
+        lc = listener_cards(p)
+        if lc and not (lc & held):
+            return p, sorted(lc), sorted(held), listener_names(p)
+    return None
+
+
 PY = re.compile(r'^(python[\d.]*|uvrun|ipython|pypy3?)$')
 PY_QUIET = {'pip', 'venv', 'ensurepip', 'json.tool', 'py_compile', 'compileall', 'http.server', 'zipfile', 'tarfile', 'site', 'sysconfig', 'unittest', 'pytest', 'pdb', 'timeit', 'this', 'platform', 'uv', 'piptools', 'build', 'ruff', 'black', 'mypy', 'flake8'}
 
@@ -235,7 +609,7 @@ def judge(cmd, cwd):
         if BUILD.match(plain) and ram() < BUILD_RAM_GIB:
             why = why or 'a build, with %.0f GB of RAM free' % ram()
             continue
-        if first in QUIET or NO_LOAD.search(' ' + text + ' '):
+        if first in QUIET | NO_ENGINE or NO_LOAD.search(' ' + text + ' '):
             continue
         if COMFY_QUIET.match(' '.join([first] + w[1:])):
             continue
@@ -276,6 +650,10 @@ def judge(cmd, cwd):
             why = why or pwork or 'the script it runs'
     if stop and not why:
         return 'stop', stop
+    if not why and not start:
+        known = learned()
+        n = next((x for x in programs(cmd, cwd) if x in known and not (known[x].get('gib') and room() > known[x]['gib'] * 1024 * 1.25 + 1024)), None)
+        why = n and not NO_LOAD.search(' ' + cmd + ' ') and '%s needed a card before (%s)' % (n, known[n].get('why'))
     if why:
         return 'lease', why
     return ('start', start) if start else ('pass', 'no GPU work in it')
@@ -289,6 +667,49 @@ def is_engine(url):
         return False
 
 
+def after(d, cmd, cwd):
+    """A command that ran beside the model and found no room on the cards: remember its program, and say what to do."""
+    r = d.get('tool_response', d.get('error'))
+    text = r if isinstance(r, str) else json.dumps(r)
+    if not OOM.search(text.replace('\\n', '\n')[-200_000:]) or re.search(r'\bxol-lease\b', cmd) or judge(cmd, cwd)[0] == 'pass' and not programs(cmd, cwd):
+        return
+    names = programs(cmd, cwd)
+    learn(names, 'ran out of card memory beside the model')
+    url = re.sub(r'/v1/?$', '', (os.environ.get('XOL_URL') or os.environ.get('ANTHROPIC_BASE_URL') or '').rstrip('/'))
+    held, on = engine_cards(url) or set(), named_cards(cmd, cwd)[0]
+    had = [c[1] for c in cards() if c[0] in on or (not on and c[0] not in held)]
+    if names and had and held:                      # the job is gone, so this is what it had and what was too little
+        d2 = learned()
+        for n in dict.fromkeys(names):
+            d2[n] = dict(d2.get(n) or {}, gib=max((d2.get(n) or {}).get('gib') or 0, round(max(had) / 1024, 1)))
+        with open(LEARNED + '.%d' % os.getpid(), 'w') as f:
+            json.dump(d2, f, indent=1)
+        os.replace(f.name, LEARNED)
+    print(json.dumps({'hookSpecificOutput': {'hookEventName': d['hook_event_name'], 'additionalContext': (
+        'This ran out of memory on a card: the job needed more than was free beside your model. Nothing is wrong with the command itself. Run it again in a frame, all steps that need the card in ONE command: '
+        'xol-lease --goal "..." -- bash -c \'...\' (skill xol-lease). ' + ('%s will be framed by itself from now on.' % ', '.join(dict.fromkeys(names)) if names else ''))}}))
+
+
+def where(url):
+    """The session's place in the PC, in a few lines: said once when it starts."""
+    p, names, size = place(url), {c[0]: c[2] for c in cards()}, totals()
+    if not p['held']:
+        return ''
+    t = 'Your place in this PC (now; `xol-cardmap` shows it live): you are a local model on %s. ' % ' and '.join('card %d (%s)' % (i, names.get(i, '?')) for i in p['held'])
+    if not p['others']:
+        return t + 'You hold every card, so GPU work goes in a frame (xol-lease): you step off, it runs, you come back.'
+    t += 'Not yours: %s. ' % users_of(p)
+    if max(size.get(o[0], 0) for o in p['others']) > max(size.get(i, 0) for i in p['held']):
+        t += 'The biggest card is not yours, so GPU work goes there beside you and you rarely need a frame. When others hold it a frame does not help: send the work to the service that runs there, or wait with `xol-cardmap --wait GIB -- COMMAND`. '
+    else:
+        t += 'Work that fits on a card you do not hold runs there beside you; what needs yours goes in a frame. '
+    return t + "Say how much a job needs when you know it: `XOL_NEED_GIB=8 python ...`. Card numbers are nvidia-smi's; the hook sets CUDA_DEVICE_ORDER for what you type, your own scripts must set CUDA_DEVICE_ORDER=PCI_BUS_ID themselves."
+
+
+def say(**k):
+    print(json.dumps({'hookSpecificOutput': dict({'hookEventName': 'PreToolUse'}, **k)}))
+
+
 def main():
     if os.environ.get('XOL_RELEASE') != '1':
         return dbg('not a local-engine session')
@@ -296,16 +717,50 @@ def main():
         d = json.load(sys.stdin)
     except ValueError:
         return
+    url = re.sub(r'/v1/?$', '', (os.environ.get('XOL_URL') or os.environ.get('ANTHROPIC_BASE_URL') or '').rstrip('/'))
+    if d.get('hook_event_name') == 'SessionStart':
+        t = where(url) if url and is_engine(url) else ''
+        if t:
+            print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': t}}))
+        return
     if d.get('tool_name') != 'Bash':
         return
     inp = d.get('tool_input') or {}
     cmd, cwd = inp.get('command') or '', d.get('cwd') or os.getcwd()
+    if d.get('hook_event_name') in ('PostToolUse', 'PostToolUseFailure'):
+        return after(d, cmd, cwd)
     kind, why = judge(cmd, cwd)
     if kind == 'pass':
         return dbg('left alone:', why)
-    url = re.sub(r'/v1/?$', '', (os.environ.get('XOL_URL') or os.environ.get('ANTHROPIC_BASE_URL') or '').rstrip('/'))
     if not url or not is_engine(url):
         return dbg('the endpoint is no Xolotl engine:', url)
+    p, asked, typed = None, set(), False
+    if kind in ('lease', 'start') and not why.startswith(('a build,', 'it starts a local engine')):       # those need RAM, or cards of their own
+        sv = service_on_other_card(cmd, cwd, url)
+        if sv:
+            say(updatedInput=dict(inp), additionalContext=(
+                'No frame: the service on port %s runs on card(s) %s (%s), which your engine does not hold (it holds %s). The work goes to that service and uses its memory; you stay loaded.'
+                % (sv[0], ', '.join(map(str, sv[1])), ', '.join(sv[3]) or 'a service', ', '.join(map(str, sv[2])))))
+            return dbg('a service on another card, port', sv[0])
+        need = need_of(cmd, cwd)
+        p, (asked, typed) = place(url, need), named_cards(cmd, cwd)
+        held, free = set(p['held']), {c[0]: c[1] for c in cards()}
+        if held and asked and not asked & held and asked <= set(free):          # it names a card the engine does not hold
+            if any(free[i] < (need or 2048) for i in asked):
+                say(permissionDecision='deny', permissionDecisionReason=blocked(p))
+                return dbg('the card it names has no room')
+            new = dict(inp, command='export CUDA_DEVICE_ORDER=PCI_BUS_ID; ' + cmd) if typed and 'CUDA_DEVICE_ORDER' not in cmd else dict(inp)
+            say(updatedInput=new, additionalContext='Beside your model, no frame: the command names card(s) %s, your engine holds %s. You stay loaded.' % (', '.join(map(str, sorted(asked))), ', '.join(map(str, p['held']))))
+            return dbg('names a card the engine does not hold')
+        if p['how'] == 'beside' and (not asked or p['card'] in asked):
+            who = ', '.join('%s pid %d (%.1f GiB)' % (n, q, m / 1024) for q, m, n in p['occ']) or 'nothing else'
+            say(updatedInput=dict(inp, command=cmd if asked else on_card(p['card']) + cmd), additionalContext=(
+                'Beside your model, no frame: your engine holds card(s) %s; card %d (%s) has %.0f GiB free and holds %s. This runs there and you stay loaded. A frame (xol-lease) is for work that needs your own card(s).'
+                % (', '.join(map(str, p['held'])), p['card'], p['name'], p['free'] / 1024, who)))
+            return dbg('beside the model on card %d' % p['card'])
+        if p['how'] == 'blocked' and not asked & held:
+            say(permissionDecision='deny', permissionDecisionReason=blocked(p))
+            return dbg('the room is held by somebody else')
     h = {'hookEventName': 'PreToolUse'}
     if kind == 'stop':
         h.update(permissionDecision='deny', permissionDecisionReason=(
@@ -315,7 +770,7 @@ def main():
         return
     if kind == 'start':
         h.update(permissionDecision='deny', permissionDecisionReason=(
-            'Not started: this session\'s own model fills both cards and most of the RAM, so ComfyUI must not be started by itself. '
+            'Not started: no card beside your own model has room for it (xol-cardmap shows them), so ComfyUI must not be started by itself. '
             'Run the whole job as ONE command, ComfyUI included; you step off the cards, it renders, ComfyUI is stopped, you come back: '
             'xol-lease --goal "..." --expect OUTPUT.png -- bash -c "python main.py --port 8188 & until curl -sf localhost:8188/queue; do sleep 1; done; '
             'comfy run --workflow WORKFLOW.json --wait"'))
@@ -331,12 +786,15 @@ def main():
     if kind == 'lease':
         # the command stays readable in the line, so a permission prompt shows what will run
         what = shlex.quote(' '.join((inp.get('description') or cmd).split())[:120])     # shown in the window while the model is away
+        run = cmd
+        if p and p['others'] and p['held']:             # CUDA would pick a card by itself, and the other ones stay taken
+            run = on_card(p.get('best', p['held'][0])) + cmd if not asked else 'export CUDA_DEVICE_ORDER=PCI_BUS_ID; ' + cmd if typed and 'CUDA_DEVICE_ORDER' not in cmd else cmd
         opts = '--url %s --ttl %d%s --what %s' % (shlex.quote(url), TTL, ' --about %d' % about if about else '', what)
-        new['command'] = 'xol-lease %s -- bash -c %s' % (opts, shlex.quote(cmd))
+        new['command'] = 'xol-lease %s -- bash -c %s' % (opts, shlex.quote(run))
         if len(new['command']) > 100_000:           # one argument may not be longer than 128 KB
             fd, f = tempfile.mkstemp(prefix='xol-job-', suffix='.sh', dir=os.environ.get('XDG_RUNTIME_DIR') or '/tmp')
             with os.fdopen(fd, 'w') as o:
-                o.write(cmd + '\n')
+                o.write(run + '\n')
             new['command'] = 'xol-lease %s --cleanup %s -- bash %s' % (opts, shlex.quote('rm -f ' + f), f)
         dbg('leased for', why)
     if kind == 'own' and about:

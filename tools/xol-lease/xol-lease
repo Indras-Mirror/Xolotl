@@ -484,6 +484,36 @@ def stop_scope(L):
         subprocess.run(['systemctl', '--user', 'stop', L['scope']], capture_output=True)
 
 
+def other_cards_comfy(urls, job):
+    """A ComfyUI on a card the engine does not hold is somebody else's work: the frame neither waits for it nor unloads its models, unless
+    the job uses it. Narrows COMFY for this frame; its guard gets the same list."""
+    f = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'xol-lease-hook')         # it knows the cards
+    if not os.path.exists(f):
+        return
+    try:
+        import importlib.machinery, importlib.util
+        sys.dont_write_bytecode = True
+        l = importlib.machinery.SourceFileLoader('xol_hook', f)
+        hook = importlib.util.module_from_spec(importlib.util.spec_from_loader('xol_hook', l))
+        l.exec_module(hook)
+        held = set()
+        for u in urls:
+            h = hook.engine_cards(u)
+            if not h:
+                return                  # not known: as before
+            held |= h
+        text = hook.command_text(' '.join(shlex.quote(x) for x in job), os.getcwd())
+        if re.search(r'\bcomfy', text, re.I):
+            return
+        for c in list(COMFY):
+            port = c.rsplit(':', 1)[1]
+            on = hook.listener_cards(port)
+            if on and not on & held and port not in hook.talked_ports(text):
+                COMFY.remove(c)
+    except Exception as e:              # a frame never fails for this
+        say('could not tell whose ComfyUI is up (%s)' % e)
+
+
 def comfy_queue():
     """Prompts the ComfyUI servers are running or hold; None when none is up."""
     n = None
@@ -1341,6 +1371,7 @@ def main():
         L['owner'] = [os.getpid(), born(os.getpid())]
     if not claim(L, o['queue']):
         return 5
+    other_cards_comfy([e['url'] for e in engines], o['job'] or [])
     state = {'back': False}
 
     def back(code=None):
