@@ -30,7 +30,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
+#include <string_view>
 
 namespace xolotl::models::mistral5 {
 namespace {
@@ -511,11 +513,17 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.route_prior = req.route.prior;
+    s.route_tail_skip = req.route.tail_skip;
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
-    if (req.gpus.cards.size() == 1) s.keep_windows = kKeepWindows;   // measured beside the CPU alone, not beside a second card
+    if (req.gpus.cards.size() == 1) {   // measured beside the CPU alone, not beside a second card
+        s.keep_windows = kKeepWindows;
+        // XOLOTL_FILE_COPIES=1: copies also from the file's mapping, for a PC whose RAM does not hold the experts (not measured yet)
+        const char* file_copies = std::getenv("XOLOTL_FILE_COPIES");
+        s.mapped_copies = file_copies && std::string_view(file_copies) == "1";
+    }
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops

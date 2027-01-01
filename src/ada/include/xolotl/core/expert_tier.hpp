@@ -123,6 +123,9 @@ struct ExpertTierSpec {
     /// when its score is more than keep_margin times the one it replaces (one the CPU computed, whose copy costs the link: twice
     /// that much more). Slots then follow the text within tens of tokens.
     float keep_windows = 0;
+    /// The main card's copies also take experts that only the file has, out of its mapping (the page cache holds what is
+    /// used): one card without homes on it. The copy of a page not in RAM waits for the drive.
+    bool mapped_copies = false;
     float keep_margin = 1.25f;
     /// The main card's copies per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
@@ -572,6 +575,11 @@ private:
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     bool cuda_pinned(int layer) const {
         return layer >= 0 && (size_t) layer < ram_pins_.size() && ram_pins_[(size_t) layer].registered_bytes > 0;
+    }
+    /// Whether a copy of (layer, e) may move to the main card: its bytes are in pinned RAM, or in the file's mapping where
+    /// the model asked for those too (mapped_copies).
+    bool copyable(int layer, int e) const {
+        return pinned(layer, e) ? cuda_pinned(layer) : s_.mapped_copies && peers_.empty() && homes_.main == 0 && homes_.file > 0;
     }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;

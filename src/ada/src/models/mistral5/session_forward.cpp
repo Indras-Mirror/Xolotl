@@ -5,6 +5,7 @@
 #include "xolotl/core/expert_tier.hpp"
 #include "xolotl/core/window_sync.hpp"
 #include "xolotl/kernels/bf16_gemv.hpp"
+#include "xolotl/kernels/route_lossy.hpp"
 #include "xolotl/kernels/exl3_kernels.hpp"
 #include "xolotl/kernels/expert_plan.hpp"
 #include "xolotl/kernels/iq_kernels.hpp"
@@ -280,11 +281,14 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    if (const core::ExpertTier& t = *m_.tier(); t.route_lossy()) {   // --route-prior
+    const core::ExpertTier& t = *m_.tier();
+    if (t.route_lossy()) {   // --route-prior, --route-tail-skip
         ra.held = t.held_tabs(mw.layer);
         ra.prior = t.route_prior();
     }
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
+    if (t.route_tail_skip() > 0 && !prompt_rows(rows))
+        bk::route_tail_skip(w.ids, w.rw, ra.held, rows * k, k, t.route_tail_skip(), g_.n_expert, t.route_counts(), stream_);
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);
 }

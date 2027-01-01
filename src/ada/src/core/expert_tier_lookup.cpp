@@ -975,7 +975,7 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
+        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !copyable(layer, lk.experts[i])) continue;
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its victim
@@ -1008,7 +1008,7 @@ void ExpertTier::prompt_uses(int layer, const int32_t* chosen, int rows) {
 
 bool ExpertTier::keep_prompt_copy(int layer, int e, const uint8_t* at, cudaStream_t stream) {
     const size_t base = (size_t) layer * n_expert_;
-    if (homes_.main > 0 || looks_.empty() || s_.diag_tier_frozen || tier_failed_ || res_[base + e] >= 0 || !pinned(layer, e))
+    if (homes_.main > 0 || looks_.empty() || s_.diag_tier_frozen || tier_failed_ || res_[base + e] >= 0 || !copyable(layer, e))
         return false;
     uint64_t best = 0;
     const int32_t slot = oldest_slot(layer, false, best, blob_bytes_at(layer, e));

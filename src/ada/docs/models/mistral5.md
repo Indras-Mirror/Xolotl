@@ -160,6 +160,9 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 src/ada/bin-sm86/xolotl-ada 
 - **`--route-prior X`** (off by default) makes the router prefer experts the card holds. **It changes the output.** Tok/s, one run
   each: 40.7 without it, 44.3 at 0.02, 44.6 at 0.05, 47.9 at 0.1. Against the same engine without it, over 2,012 tokens of four of its own answers
   (thinking included): 0.02 keeps the same top token in 96.9 % of the places (KL 0.010, loss 0.489 against 0.484), 0.05 in 96.0 % (KL 0.019, loss 0.500).
+- **New, off by default, not measured yet:** `--route-tail-skip R` drops an expert the card does not hold when it ranks R or lower in every row of a
+  decode window (**it changes the output**). `XOLOTL_FILE_COPIES=1` lets the card also keep copies of experts that only the file has, for a PC whose
+  RAM does not hold them; without it the card keeps none of those.
 
 ## Chat format
 
