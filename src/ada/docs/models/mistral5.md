@@ -158,7 +158,8 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 src/ada/bin-sm86/xolotl-ada 
 - **Less RAM:** `--ram-reserve-mib N` keeps N MiB free for other programs. Experts that no longer fit stay in the file, and the free RAM caches them
   and gives way to other programs. With all of them in the file: 21 to 28 tok/s, and a 3.7K prompt is read in 10 s.
 - **`--route-prior X`** (off by default) makes the router prefer experts the card holds. **It changes the output.** Tok/s, one run
-  each: 40.7 without it, 44.3 at 0.02, 44.6 at 0.05, 47.9 at 0.1. How much quality it costs is still being measured.
+  each: 40.7 without it, 44.3 at 0.02, 44.6 at 0.05, 47.9 at 0.1. Against the same engine without it, over 2,012 tokens of four of its own answers
+  (thinking included): 0.02 keeps the same top token in 96.9 % of the places (KL 0.010, loss 0.489 against 0.484), 0.05 in 96.0 % (KL 0.019, loss 0.500).
 
 ## Chat format
 
