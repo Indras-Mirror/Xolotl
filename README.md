@@ -2,7 +2,7 @@
 
 <h1 align="center">Xolotl</h1>
 
-<p align="center"><b>DeepSeek-V4.1-Flash 1214, all 552 billion parameters, on one gaming PC at about 60 tok/s</b> (RTX 4090 + 3060, DSpark; the quant has the same Gauntlet score as DeepSeek's own API), Mistral 5 Nano (95B) at 130-150 tok/s on the same two cards, and Qwen4-35B-A3B at 214-264 tok/s with the full 1M context on one 4090, alongside ERNIE-5.5-Flash, GLM-5.3-Flash, Hy4-flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B, LFM3-Omni and EXL3 models, all behind one OpenAI- and Anthropic-compatible server. One-line install that tunes itself to your PC. Linux · NVIDIA · MIT.</p>
+<p align="center"><b>DeepSeek-V4.1-Flash 1214, all 552 billion parameters, on one gaming PC at about 60 tok/s</b> (RTX 4090 + 3060, DSpark; the quant has the same Gauntlet score as DeepSeek's own API), Mistral 5 Nano (95B) at about 200 tok/s in agent tasks on the same two cards, and Qwen4-35B-A3B at 214-264 tok/s with the full 1M context on one 4090, alongside ERNIE-5.5-Flash, GLM-5.3-Flash, Hy4-flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Inkling-2-Mini, Muse Glimmer 30B, Ternary Bonsai 2.5 27B, LFM3-Omni and EXL3 models, all behind one OpenAI- and Anthropic-compatible server. One-line install that tunes itself to your PC. Linux · NVIDIA · MIT.</p>
 
 > **Built from [Strata](https://github.com/Niko1221/Strata), and grown a long way past it.** Niko1221's engine, server
 > and core kernels are still at the heart of it; Xolotl adds more than 150,000 lines on top: its own engines for
@@ -11,9 +11,10 @@
 > XQ / XQ-EXL3 quantisation, Kintsugi healing, expert tiering, run-time LoRAs and serving behind every model here.
 
 > **New this week**
+> - **Mistral 5 Nano (95B) runs on [one RTX 3060 12GB](src/ada/docs/models/mistral5.md#one-12-gb-card)** with about 36 GB of RAM at **39-40 tok/s**, and **[thinks less](src/ada/docs/models/mistral5.md#trunk-overlays)** with two small add-ons: **5.83 / 6** on Gauntlet v3-small at 22.8K tokens a run (mean of 3), 4.50 at 113.4K as released (1 run).
 > - **[Xolotl-Ada](src/ada/README.md) now runs on RTX 30 (Ampere, `sm_86`) as well as RTX 40/50**: branchless FP16 tensor-core E4M3 kernels (`e4m3_sm86.cuh`) run our **[Agent-Venus-35B-A3B XQ-EXL3](https://huggingface.co/IndrasMirror/Agent-Venus-35B-A3B-XQ-EXL3)** 15 GiB pack on a single RTX 3060 12GB + RAM at **71.5 tok/s** decode and **809 tok/s** prefill (and **5.92 / 6** on Gauntlet v3-small on one RTX 4090 at 280 tok/s).
 > - **[MiniCPM-o 5.5](src/ada/docs/models/minicpm-o-5.5.md) on Xolotl-Ada**: 35B MoE that hears, sees, speaks and calls tools live (`/v1/live` + speaker diarisation) alongside normal text requests, 262K context on one 4090 (102 tok/s at 248K).
-> - **DeepSeek-V4.1-Flash-1214 + Mistral 5 Nano** on Xolotl-Ada: Nano at 130-150 tok/s, DeepSeek 1214 at ~60 tok/s (37K prompt at 2,267 tok/s), plus **Xolotl Focus v2** (`5.42 / 6` at 28K tokens).
+> - **DeepSeek-V4.1-Flash-1214 + Mistral 5 Nano** on Xolotl-Ada, RTX 4090 + 3060: Nano at about 200 tok/s in agent tasks, DeepSeek 1214 at ~60 tok/s (37K prompt at 2,267 tok/s), plus **Xolotl Focus v2** (`5.42 / 6` at 28K tokens).
 > - **[xol-release](#xol-release-a-local-model-that-can-use-its-own-gpu)** & **[Xolotl Direct](docs/XOLOTL_DIRECT.md)**: the model steps off the cards for a job and comes back warm; direct NVMe-to-VRAM and card-to-card transfers on Linux.
 
 > **Good to know**
@@ -47,6 +48,8 @@ Short version; full numbers, PR links and credits in the [changelog](docs/xolotl
 
 | | |
 | --- | --- |
+| **1 Jan** | **Mistral 5 Nano thinks less: trunk overlays.** Xolotl-Ada loads a fine-tune or a LoRA as small files over a pack (`XOLOTL_TRUNK`), without a second pack and without a cost in speed. With [Concise v2](https://huggingface.co/detectivevoke/Mistral-5-Nano-Concise) and [HalfWit](https://huggingface.co/commonsensei/NemoChonk-Nano-95B-A7B-HalfWit) stacked, six agent tasks took 22.8K tokens and 2 minutes at 5.83 / 6 (mean of 3 runs); as released 113.4K tokens, 10 minutes and 4.50 (1 run). [How and numbers](src/ada/docs/models/mistral5.md#trunk-overlays) |
+| **1 Jan** | **Mistral 5 Nano (95B) on one RTX 3060 12GB** with about 36 GB of RAM: 39-40 tok/s, and answers start 2 to 6 times sooner than before (a 420-token message is read in 2.0 s instead of 11.7 s). [How to run it](src/ada/docs/models/mistral5.md#one-12-gb-card) |
 | **31 Dec** | **Xolotl-Ada on RTX 30 (`sm_86`) + [Agent-Venus-35B-A3B XQ-EXL3](https://huggingface.co/IndrasMirror/Agent-Venus-35B-A3B-XQ-EXL3).** Xolotl-Ada now builds and runs natively on Ampere (`-DCMAKE_CUDA_ARCHITECTURES=86`) with a 5-instruction branchless E4M3 -> FP16 tensor-core fallback (`e4m3_sm86.cuh`, 2.16x faster prefill on RTX 3060): our Venus 15 GiB `.xolotl` pack runs on one **RTX 3060 12GB + RAM** at **71.5 tok/s** decode and **809 tok/s** prefill (DFlash 2, `87.47 %` top-1 / `7.655` PPL parity vs 4090). On one RTX 4090, Venus 19 GiB scores **5.70 / 6** clean and **5.92 / 6** (5/6) with Sparkle+Unbound LoRA (`60K` tokens, 280 tok/s), with an optional 656 KB rank-2 uncensor sidecar (`0/30` JBB thinking refusals). Also landed: Windows MSVC `st_mtim` fix ([#287](https://github.com/Indras-Mirror/Xolotl/issues/287)), PRs `#281`–`#286`, and `config.json` download tracking in `xolotl_models.hub`. |
 | **30 Dec** | **[MiniCPM-o 5.5](https://huggingface.co/IndrasMirror/MiniCPM-o-5.5-XQ-EXL3-Uncensored) on Xolotl-Ada**: a 35B MoE that hears, sees, speaks and calls tools at the same time (`--live`, `/v1/live`, speaker diarisation) alongside regular text requests. All 262K of context fit on one RTX 4090 with the 16 GB pack (102 tok/s at 248K); hearing/vision/voice helpers run on a 3060. [Guide](src/ada/docs/models/minicpm-o-5.5.md) |
 | **28 Dec** | **Muse Glimmer 1.5 30B on Xolotl-Ada**: runs our XQ-EXL3 file with DFlash 2 and a per-prompt `GATE` ablation switch (232 tok/s code, 103 tok/s chat on one 4090), plus `--vram-reserve-mib` coexistence fixes and Windows RAM-guard / V100 peer improvements. [Notes](docs/GLIMMER.md#on-xolotl-ada) |
@@ -111,12 +114,13 @@ Off unless you pass them. Measured on our files; the linked page has every numbe
 | [Sparkle + Unbound LoRA](docs/QWEN4.md#11-dec-2026-sparkle--unbound-and-the-heal-lora) | Qwen4-35B-A3B | Gauntlet 5.27 -> 5.51, -9 % tokens | `XOLOTL_LORA_STACK=Qwen4-35B-A3B-Sparkle-Unbound-r64.lst` |
 | [Swift attention](docs/QWEN4.md#12-dec-2026-swift-qwen4) | Qwen4-35B-A3B | same scores within noise, -6 to -24 % tokens | `XOLOTL_TENSOR_OVERRIDE=Qwen4-35B-A3B-Swift-attn.override.gguf` |
 | [Concept think-less edit](docs/WSP.md) | Qwen3.8-27B | AIME 11/12 -> 12/12, -35 % tokens | `xolotl-dense --lora qwen38-27b-concept-r1-lora.gguf` |
+| **[Concise v2 + HalfWit](src/ada/docs/models/mistral5.md#trunk-overlays)** | Mistral 5 Nano (Xolotl-Ada) | Gauntlet 5.83 at 22.8K tokens (3 runs); as released 4.50 at 113.4K (1 run) | `XOLOTL_TRUNK=concise.trunk,halfwit-on-concise.trunk` |
 | [Looped 27B](docs/WSP.md#looped-qwen38-27b) | Qwen3.8-27B | AIME 12/12 together with Concept | `xolotl-dense --looped looped-v31-T3.gguf` |
 | [Think-less vectors](docs/WSP.md#inkling-2-mini-and-qwen38-flash-next-ports) | Inkling-2-Mini, Qwen3.8-Flash-Next | -28 % and -18 % tokens, AIME no worse | `XOLOTL_INKLING_OVERRIDE` / `--control-vector-scaled` |
 
 The Qwen4 LoRA and the Swift file work on both engines: the main one and [Xolotl-Ada](src/ada/docs/models/qwen4-35b-a3b.md#fine-tunes-mixed-in-while-loading) with the EXL3 packs.
 
-Made by others, all Apache-2.0: Sparkle-2.1 (Egzakta AI Lab) and Unbound v1.2 ([nokeep](https://nokeep.ai)); [Swift-Qwen4](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (ukisai).
+Made by others. Apache-2.0: Sparkle-2.1 (Egzakta AI Lab) and Unbound v1.2 ([nokeep](https://nokeep.ai)); [Swift-Qwen4](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (ukisai); [HalfWit](https://huggingface.co/commonsensei/NemoChonk-Nano-95B-A7B-HalfWit) (commonsensei). Mistral 5 Ecosystem Open-Weight License: [Concise v2](https://huggingface.co/detectivevoke/Mistral-5-Nano-Concise) (detectivevoke).
 
 ### Fast mode (DeepSeek-V4.1)
 
@@ -152,7 +156,7 @@ served. Decode is the generation speed during those tasks.
 | **[DeepSeek-V4.1-Flash-1214 XQ-EXL3 126 GiB](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored)** (ours, uncensored via `--lora`; 4090 + 3060) | 552B MoE | **4.50** | 41.9 | 91-95 | 512K | 4.50 |
 | **DeepSeek-V4.1 V4, [fast mode](#fast-mode-deepseek-v41)**                                                        | 552B MoE  |     4.99     |      41.1      |     258-439     |   512K  |     -     |
 | **[Muse Glimmer 1.5 30B XQ-EXL3 15.9 GB](https://huggingface.co/IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored)** (ours, uncensored by a per-prompt switch, DFlash 2, [notes](docs/GLIMMER.md)) | 30B dense | **4.50** | 142 | 2,480 | 512K | - |
-| **[NemoChonk Nano 95B-A7B XQ-EXL3 44.6 GB](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored)** (Mistral 5 Nano; ours, uncensored, [Xolotl-Ada](src/ada/README.md); 4090 + 3060) | 95B MoE, 7B active | 6 of 7\* | 130-150 | 4,800-6,200 | 512K | - |
+| **[NemoChonk Nano 95B-A7B XQ-EXL3 44.6 GB](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored)** (Mistral 5 Nano; ours, uncensored, [Xolotl-Ada](src/ada/README.md); 4090 + 3060; with [Concise v2 + HalfWit](src/ada/docs/models/mistral5.md#trunk-overlays), mean of 3 sampled runs; as released 4.50 at 197 tok/s, one run\*; 39-40 tok/s on one RTX 3060 12GB) | 95B MoE, 7B active | **5.83** | 219 | 4,800-6,200 | 512K | - |
 | **[Ternary Bonsai 2.5 27B](docs/bonsai/README.md)** (PrismML Q2_0 + AtomicChat uncensor LoRA x1.25) | 27B dense | 4.50 | 107 | 2,050 | 262K | - |
 | **[Qwen3.8-Flash-Next XQ 45 GB](https://huggingface.co/IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored)** | 125B MoE  |     4.49     |      157       |   3,800-4,070   |   200K  |    3.90   |
 | **Ember-4-35B-A3B EXL3 16.6 GB** (Kryzern's encode, read natively with `--exl3`, Sparkle + Unbound + `--abl-proj`, [notes](docs/QWEN4.md#11-dec-2026-exl3-models-run-on-xolotl-ember-4-35b-a3b)) | 35B MoE, 3B active | 4.91\*\* | ~250 | 4,770 | 128K | - |
@@ -160,15 +164,16 @@ served. Decode is the generation speed during those tasks.
 | **[Inkling-2-Mini XQ Unbound 13.9 GB](https://huggingface.co/IndrasMirror/Inkling-2-Mini-XQ-Uncensored)** (ours, uncensored, [engine](docs/INKLING.md)) | 26B looped MoE, 3B active | 4.42 | 116.5 | 3,500-4,190 | 512K | - |
 | **GLM-5.3-Flash**                                                                                                 | 320B MoE  |   to come    |     28.5-29    |     312-450     |   512K  |    5.87   |
 
-<sub>One greedy Gauntlet run per model (temperature 0, so a rerun repeats the same tokens). Score = each task's
+<sub>One greedy Gauntlet run per model (temperature 0, so a rerun repeats the same tokens), except the rows marked as sampled. Score = each task's
 progress summed (1 per solve, partial credit from the hidden tests). API score = the model's own full-precision API
 through OpenRouter, same tasks and turns (8 Nov). ERNIE runs on two cards (4090 + 3060 expert tier; one 4090 decodes
 ~15 tok/s). Qwen4 rows: prefill of a fresh 32K prompt (inside the agent tasks, where each turn adds a few
-hundred tokens to a cached context, both Qwen4 files run ~1,000-1,350 tok/s). Qwen4-Max's API scores 5.50/6 on the same tasks, the bar a local Qwen 4 quant will be read against. \*NemoChonk row: another task set, the 7-task Gauntlet core set (DeepSeek-V4.1's own API solved 5 of the same 7), so it does not compare with the scores out of 6; its speeds are from the [engine's own table](src/ada/README.md#speed-nano). \*\*Ember row: mean of 6 sampled runs (4.80 / 5.21 / 6.00 / 4.76 / 3.89 / 4.79), the 29 GB file with the same add-on and sampling 5.48 over 6. Per-model
+hundred tokens to a cached context, both Qwen4 files run ~1,000-1,350 tok/s). Qwen4-Max's API scores 5.50/6 on the same tasks, the bar a local Qwen 4 quant will be read against. \*NemoChonk row: 1 Jan, sampled as Mistral recommends, with [Xolotl Direct](docs/XOLOTL_DIRECT.md)'s card-to-card link; the runs scored 6.0 / 5.5 / 6.0, and one run moves by up to a point. Its prefill is from the [engine's own table](src/ada/README.md#speed-nano). \*\*Ember row: mean of 6 sampled runs (4.80 / 5.21 / 6.00 / 4.76 / 3.89 / 4.79), the 29 GB file with the same add-on and sampling 5.48 over 6. Per-model
 notes, dates, token counts and the Q8_0 references: [docs/xolotl/BENCHMARKS.md](docs/xolotl/BENCHMARKS.md#gauntlet-v3-small-notes-the-readme-table).</sub>
 
 **Smaller cards.** The engine fits the work to the card, and what doesn't fit lives in RAM and on the SSD, so RAM
-matters as much as VRAM. Measured on 12 GB cards: **Agent-Venus-35B-A3B XQ-EXL3 15 GiB** at **71.5 tok/s** code decode
+matters as much as VRAM. Measured on 12 GB cards: **Mistral 5 Nano** (95B) at
+**39-40 tok/s** (RTX 3060 12GB + 36 GB RAM), **Agent-Venus-35B-A3B XQ-EXL3 15 GiB** at **71.5 tok/s** code decode
 and **809 tok/s** prefill (RTX 3060 12GB + 17.5 GiB RAM, Xolotl-Ada `sm_86`, DFlash 2), DeepSeek-V4.1 at 8-10 tok/s
 (RTX 3060, 46 GB RAM), Qwen3.8-Flash-Next at 39-48 tok/s (RTX 3060 / 4070). The runs, and what your machine needs:
 [docs/WILL_IT_RUN.md](docs/WILL_IT_RUN.md).
@@ -243,7 +248,7 @@ pruning; the Qwen models get MTP speculative decoding, and Qwen4-35B-A3B streams
 | [Looped adapters](docs/LOOPED_ADAPTERS.md)         | recurrent-depth adapters for DeepSeek-V4.1 and Qwen3.8-Flash-Next: port, gates, results |
 | [Changelog](docs/xolotl/CHANGELOG.md)              | everything that landed, newest first, with the PR numbers and who did it          |
 | [DeepSeek-V4.1-Flash engine](docs/DEEPSEEK_V41.md) | GSQ quantisation, DSpark, the fp4 KV cache, Engram                                |
-| [Xolotl-Ada engine](src/ada/README.md)             | Mistral 5 Nano, DeepSeek 1214 and Qwen4-35B-A3B on RTX 40 cards: build, serve, speeds, `--route-prior` |
+| [Xolotl-Ada engine](src/ada/README.md)             | Mistral 5 Nano, DeepSeek 1214, Qwen4-35B-A3B, Muse Glimmer and MiniCPM-o on RTX 30 and 40 cards: build, serve, speeds |
 | [Xolotl Direct](docs/XOLOTL_DIRECT.md)             | drive to VRAM and card to card on the stock driver: setup, numbers, safety        |
 | [xol-release](tools/xol-lease/README.md)           | lend the cards of a loaded model to a job and get the model back: conditions, a hook and a skill for agents |
 | [DeepSeek-V4.1 fast mode](docs/XOLOTL_FAST.md)     | the 2-bit expert sidecar: build, serve, switches, what it costs and what we tried |

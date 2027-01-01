@@ -221,6 +221,11 @@ more often and decode goes up by about half. Writing new code from scratch stays
 
 ## Gauntlet v3-small notes (the README table)
 
+**Mistral 5 Nano (NemoChonk 95B-A7B), 1 Jan 2027:** XQ-EXL3 3.0 bpw with its ablation, Xolotl-Ada, RTX 4090 + 3060 with the card-to-card link, MTP,
+effort high, sampled as the release recommends (temperature 1.0, min_p 0.005). With Concise v2 + HalfWit as trunk overlays: 6.0, 5.5, 6.0 = 5.83, 22.8K
+tokens, 122 s and 219 tok/s decode a run. Concise v2 alone 5.50 (33.5K tokens), HalfWit alone 5.17 (46.8K), three runs each. As released: one run, 4.50
+(03-raytracer at 0.50, 04-log-needle at 0), 113.4K tokens, 601 s, 197 tok/s. The README's "6 of 7" before it was the older 7-task core set (22 Dec, greedy).
+
 Moved from the README on 4 Dec 2026, as written:
 
 Inkling-2-Mini: one run on 22 Nov (solved 3/6, 09-dst-scheduler at 0.92), k8v4 K/V, plain decode, decode averaged over

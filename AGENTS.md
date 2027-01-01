@@ -1,7 +1,7 @@
 # AGENTS.md
 
-**Xolotl** runs very large mixture-of-experts models on one gaming PC: DeepSeek-V4.1-Flash-1017 (552B), GLM-5.3-Flash
-(320B), Qwen3.8-Flash-Next (125B), the dense Qwen3.8-27B, LFM3-Omni (2B), Muse Glimmer 30B (dense, Meta) and Inkling-2-Mini (26B looped MoE, Thinking Machines), each behind one OpenAI- and
+**Xolotl** runs very large mixture-of-experts models on one gaming PC: DeepSeek-V4.1-Flash (552B, the 1214 and 1017 checkpoints), Mistral 5 Nano
+(NemoChonk, 95B), Qwen4-35B-A3B, GLM-5.3-Flash (320B), Qwen3.8-Flash-Next (125B), the dense Qwen3.8-27B, LFM3-Omni (2B), Muse Glimmer 30B (dense, Meta) and Inkling-2-Mini (26B looped MoE, Thinking Machines), each behind one OpenAI- and
 Anthropic-compatible server. It is built from [Strata](https://github.com/Niko1221/Strata) and has grown well past it
 (upstream Strata at the last merge, 31 Oct 2026: Version 0.2.8, engine 0.1.54.). The measured numbers are in the
 [README](README.md#what-one-pc-can-do) and [docs/xolotl/BENCHMARKS.md](docs/xolotl/BENCHMARKS.md).
@@ -30,10 +30,26 @@ runs on Windows 11 ([docs/WINDOWS.md](docs/WINDOWS.md)). The manual route below 
    ninja -C build-xolotl                 # strata, xolotl-dense, glm_generate, ds41_generate, ...
    ```
 
-   `build-xolotl/` is the one build every engine and config uses. The image encoder (`strata-vision`, for the
+   **Xolotl-Ada is a build of its own** (`src/ada`: CUDA 13, GCC 13+, CMake 3.30+) for the `.xolotl` packs: Mistral 5 Nano, DeepSeek 1214 on an
+   RTX 40 or 50, Qwen4 XQ-EXL3, Muse Glimmer 1.5 and MiniCPM-o 5.5. It does not need the build above:
+
+   ```bash
+   cmake -S src/ada -B build-ada -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89   # -DPEER_AMPERE=ON with an RTX 30 as second card
+   cmake --build build-ada                                                                           # src/ada/bin/xolotl-ada and the server's .venv
+   ```
+
+   An RTX 30 as the main card takes `-DCMAKE_CUDA_ARCHITECTURES=86` and another folder: [src/ada/README.md](src/ada/README.md#build).
+
+   `build-xolotl/` is the one build every other engine and config uses. The image encoder (`strata-vision`, for the
    Qwen models' vision) is its own CMake project in `tools/vision` and builds into `build-vision/`.
 3. **Get a model** (each model card has the download steps):
-   - DeepSeek-V4.1-Flash: [the 1017 builds](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)
+   - Mistral 5 Nano: [XQ-EXL3 3.0 bpw](https://huggingface.co/IndrasMirror/NemoChonk-Nano-95B-A7B-XQ-EXL3-Uncensored) (44.6 GB; 24 GB card, or a 12 GB
+     card with about 40 GB of free RAM). Optional: [shorter thinking](src/ada/docs/models/mistral5.md#trunk-overlays).
+   - DeepSeek-V4.1-Flash-1214 (the newest checkpoint): [XQ-EXL3](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1214-XQ-EXL3-Uncensored), the `.xolotl`
+     pack + Engram tables for Xolotl-Ada (RTX 40 or 50 as main card), the GGUF for `ds41_generate` on other cards.
+   - Qwen4-35B-A3B: [XQ-EXL3](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-EXL3-Uncensored) for Xolotl-Ada
+     ([notes](src/ada/docs/models/qwen4-35b-a3b.md)), or the [GGUF](https://huggingface.co/IndrasMirror/Qwen4-35B-A3B-XQ-Uncensored) ([docs/QWEN4.md](docs/QWEN4.md)).
+   - DeepSeek-V4.1-Flash-1017: [the 1017 builds](https://huggingface.co/IndrasMirror/DeepSeek-V4.1-Flash-1017-XQ-Uncensored)
      (V4 recommended, with its `rank-1017-v4.bin` and the Engram files). Optional: the fast-mode sidecar in its `v4-fast/`
      folder, or built once with `ds41_generate --build-shadow` ([docs/XOLOTL_FAST.md](docs/XOLOTL_FAST.md)).
    - Qwen3.8-Flash-Next: [XQ 45 GB](https://huggingface.co/IndrasMirror/Qwen3.8-Flash-Next-Swift-1.5-XQ-Uncensored)
@@ -47,6 +63,7 @@ runs on Windows 11 ([docs/WINDOWS.md](docs/WINDOWS.md)). The manual route below 
 4. **Serve.** Edit the model paths in the config first. Each server prints its address when it is ready.
 
    ```bash
+   src/ada/bin/xolotl-ada serve PACK.xolotl --port 8160 --max-context 524288 --kv int8 --vision dynamic          # Mistral 5 Nano on Xolotl-Ada; other packs: src/ada/README.md
    python3 tools/v41/serve/serve_ds41.py --engine strata --config tools/v41/serve/strata-ds41.json --port 8150   # DeepSeek-V4.1
    XOLOTL_SHADOW=$(cat <sidecar>.list) python3 tools/v41/serve/serve_ds41.py ...                                 # the same, fast mode
    python3 tools/glm/serve/serve_glm.py --engine strata --config tools/glm/serve/strata-glm-maya-abl-512k.json --port 8144
