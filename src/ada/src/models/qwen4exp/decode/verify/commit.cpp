@@ -61,6 +61,15 @@ bool Verifier::lazy_on() const {
     return finisher_on() && !prof_on_ && tail_on() && gs_nk0_ == 0 && lz_s_ != nullptr;
 }
 
+// one request's window on the one card that holds every layer; newer cards start the next kernel's loads by themselves.
+// With experts out of VRAM too: what gdn_commit_lazy reads ahead it reads only while a layer's combine waits for the CPU,
+// and with nearly every expert on the card hardly any does.  --exp read_ahead=0: off, 1: only with every expert in VRAM
+bool Verifier::read_ahead_on() const {
+    static const int mode = (int) xolotl::core::exp_flag("read_ahead", 2);
+    return XOLOTL_CUDA_CC < 90 && (ar_on() ? mode >= 1 : tail_on() && mode >= 2) && !g_->dense() && !batch_rec_ && !prof_on_ &&
+           alone() && ra_s_ != nullptr;
+}
+
 bool Verifier::settle_commit(std::string& err) {
     if (!wait_commit(err)) return false;   // the commit's graph and its lazy layers, in the form they were launched in
     if (!finisher_on()) return true;       // (no window claims from the epoch's counters)

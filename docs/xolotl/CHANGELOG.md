@@ -2,6 +2,11 @@
 
 This is a condensed version; the full, unabridged changelog is in docs/history/CHANGELOG-2026-full.md.
 
+## 2 Jan 2027
+
+- **Xolotl-Ada, Qwen4 and Agent-Venus on RTX 40 cards write 4-10 % faster, with the same answers.** While one half of a layer runs, the next half's weights are read into the card's L2 cache. From Basalt (robatum); there it runs only with every
+  expert in VRAM, here also when a few are in RAM, which is how the 19 GiB packs run. Same build, on against off, RTX 4090: [numbers](../../src/ada/docs/models/qwen4-35b-a3b.md#reading-the-next-weights-early). `--exp read_ahead=0` turns it off.
+
 ## 1 Jan 2027
 
 - **xol-lease knows the cards.** With more than one card the hook now looks before it swaps: a job goes beside the model when a card the model does not hold has room, work for a service on such a card is left alone, and when somebody else holds the bigger card the job is refused with the ways out, because unloading the model would not make room. New `xol-cardmap` shows the cards and the verdict, and `--wait GIB -- COMMAND` starts a job once there is room. Programs that ran out of card memory are remembered. A frame no longer waits for or unloads a ComfyUI on a card the model does not hold. With one card everything works as before. Tested on fake cards, and the map on a 4090 + 3060. [Tool and skill](../../tools/xol-lease/README.md)

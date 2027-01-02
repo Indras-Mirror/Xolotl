@@ -96,6 +96,15 @@ void gdn_commit_lazy(const GdnCommitLayers& a, CommitCtl* ctl, int must_layers, 
                      uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf = nullptr);
 /// The lazy counter of a new CommitCtl: nothing owed until the first begin kernel.
 bool gdn_commit_lazy_none(CommitCtl* ctl);
+/// Byte ranges of weights in the order they are used.
+struct L2Ranges {
+    static constexpr int kMost = 11;   ///< a GDN mixer's
+    const void* p[kMost] = {};
+    uint64_t n[kMost] = {};            ///< multiples of 4
+    int count = 0;
+};
+/// Reads the ranges into L2, one load of every 32-byte sector.  Writes nothing.
+void l2_read(const L2Ranges& r, void* stream);
 /// gdn_conv_l2_multi over a segmented window: every row's conv from its own segment's history (hist_off floats past
 /// `gdn`: the layer's conv history), all n_rows rows in one launch; bitwise the per-segment calls.
 void gdn_conv_l2_seg(const SegRow* rows, size_t hist_off, const float* qkv, const float* conv_w, float* h, int channels,

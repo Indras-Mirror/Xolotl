@@ -111,6 +111,7 @@ Verifier::~Verifier() {
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
     if (lz_s_) cudaStreamSynchronize(lz_s_);
+    if (ra_s_) cudaStreamSynchronize(ra_s_);
     if (ple_s_) cudaStreamSynchronize(ple_s_);
     if (ple_s2_) cudaStreamSynchronize(ple_s2_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
@@ -155,6 +156,9 @@ Verifier::~Verifier() {
     if (lz_s_) cudaStreamDestroy(lz_s_);
     if (lz_fork_) cudaEventDestroy(lz_fork_);
     if (lz_join_) cudaEventDestroy(lz_join_);
+    if (ra_s_) cudaStreamDestroy(ra_s_);
+    if (ra_fork_) cudaEventDestroy(ra_fork_);
+    if (ra_join_) cudaEventDestroy(ra_join_);
     if (df_taps_ev_) cudaEventDestroy(df_taps_ev_);
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (sh_hi_) cudaStreamDestroy(sh_hi_);
@@ -508,8 +512,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     {
-        int sms = 0;
+        int sms = 0, l2 = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_ >= 0 ? device_ : 0);
+        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device_ >= 0 ? device_ : 0);
+        read_ahead_bytes_ = (uint64_t) l2 / 8 * 7;
         // Leave SMs free for cm_ (indexer/PLE commit + gdn_commit_layers_dyn): both gdn_commit_finish_kernel and
         // gdn_commit_layers_dyn_kernel use 168 regs x 256 threads (43,008 / 65,536 regs per SM = 1 block/SM), so
         // fin_blocks_ == sms can starve cm_ and deadlock waiting on ctl_word(ctl, set, 3) (commit finisher: kind 3).
@@ -533,7 +539,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (!xolotl::kernels::gdn_commit_lazy_none(commit_ctl_) ||
         cudaStreamCreateWithFlags(&lz_s_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&lz_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&lz_join_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&lz_join_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&ra_s_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ra_fork_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ra_join_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: lazy commit stream create failed";
         return false;
     }

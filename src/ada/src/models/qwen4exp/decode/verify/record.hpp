@@ -83,11 +83,14 @@ struct Verifier::WindowRecorder {
     bool lazy = false;
     kernels::GdnCommitLayers lazy_args{};
     bool lz_open = false;   // a lazy launch not joined yet
+    bool ra_open = false;   // a read-ahead not joined yet: nothing needs what it read, the window's end joins it
     bool ring_fork = false;   // the group's ring stream is joined in post
     int mid_ord = 0;   // the mid chain's launches so far in this graph
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
     void flush_comb();
+    void read_ahead(int64_t l, bool ffn);   // the layer's mixer or FFN weights into L2, ahead of the kernels that take them
+    bool fp8_read(int64_t l) const;   // layer l's hyper-connection read takes FP8 rows
     int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch

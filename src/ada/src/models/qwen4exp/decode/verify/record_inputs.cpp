@@ -130,6 +130,7 @@ bool Verifier::WindowRecorder::inputs() {
     lazy = v_.lazy_on() && !v_.batch_rec_ && cs == v_.cs_ && dm;
     lazy_args = lazy ? v_.commit_gdn_lazy_args() : GdnCommitLayers{};
     lz_open = false;
+    ra_open = false;
     return true;
 }
 

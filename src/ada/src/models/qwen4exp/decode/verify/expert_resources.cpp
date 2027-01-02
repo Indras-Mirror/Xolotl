@@ -29,12 +29,15 @@
 
 namespace xolotl::core {
 
+bool Verifier::alone() const {
+    return peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
+}
+
 int Verifier::tile_type(int64_t l) const {
     // NVFP4: CUDA0's groups run on the tiles whichever tier the window's other experts sit in (the CPU share runs the q8_1
     // dot on its own rows). Beside a peer card or a layer split's stage, CUDA0 keeps the tiles for the all-resident graph.
     const int t = tile_format(l);
-    const bool alone = peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
-    return t == 40 && !(ar_on() || alone) ? 0 : t;
+    return t == 40 && !(ar_on() || alone()) ? 0 : t;
 }
 
 int Verifier::tile_format(int64_t l) const {

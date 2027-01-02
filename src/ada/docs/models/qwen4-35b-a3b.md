@@ -93,6 +93,25 @@ CPU (Ryzen 7 5700X, DDR4). A real 12 GB card is slower than a 4090, so read thes
 | 479K tokens | nvfp4 | 47 s | 75 | 91 | 22.8 GiB |
 
 
+## Reading the next weights early
+
+On an RTX 40 a kernel's weights start to load only when the kernel starts. So while one half of a layer runs, a small kernel beside it reads the next half's matrices (the mixer's, or the router's and the shared expert's) into L2. It writes
+nothing, so the answers stay the same. The idea and the kernel are Basalt's (robatum, 27 December 2026), where it runs only with every expert in VRAM. Here it also runs when some experts are in RAM.
+
+RTX 4090, DFlash 2 drafts, int8 K/V, greedy, tok/s, the median of three runs of one start each, 2 January 2027:
+
+| Agent-Venus 19 GiB pack, LoRA stack, `--ablate`, vision, `--max-context 524288`, `--reproducible` | off | on |
+|---|---:|---:|
+| Short code | 581 | 610 |
+| Long code, 2,500 tokens | 456 | 476 |
+| JSON | 484 | 506 |
+| Story | 241 | 261 |
+
+All four answers were the same with it on and off. Without `--reproducible` the placement of the experts follows measured times, and an expert that runs on the CPU rounds differently, so two runs can differ with or without it.
+With every expert in VRAM (Agent-Venus 15 GiB, no add-ons, 128K context, two starts each): 627 to 654, 594 to 623, 541 to 572 and 251 to 277, the same answers.
+
+`--exp read_ahead=0` turns it off, `=1` keeps it to windows with every expert in VRAM. RTX 50 cards start these loads by themselves and do not use it.
+
 ## Quality
 
 | File | Size | Experts | KL, 13 texts | Same top token, 13 texts | KL, all 16 | Same top token, all 16 |

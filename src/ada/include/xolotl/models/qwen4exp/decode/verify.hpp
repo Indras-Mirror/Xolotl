@@ -674,6 +674,7 @@ private:
     bool ar_forced_ = false;   ///< --force-zero-doorbell: all_resident_ whatever the residency table says
     bool ar_on() const { return (all_resident_ && !ar_off_) || (g_ != nullptr && g_->dense()); }   // (a dense model has no experts to plan: its windows ring no layer)
     bool refresh_ar(std::string& err);
+    bool alone() const;   // every layer on this card, no other card with a part of them
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (zero-doorbell graph)
     bool device_plan_ = false;   // resident-only layers planned on the device
     uint32_t* skip_ = nullptr;   // per group, the ring whose plan the device built (0: the host's)
@@ -792,6 +793,8 @@ private:
     void stage_commit(int n_keep);
     bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)
     int fin_blocks_ = 0;
+    bool read_ahead_on() const;   // a window reads the next half layer into L2 beside the one that runs
+    uint64_t read_ahead_bytes_ = 0;   // the next layer's weights read into L2 at most: more would evict the first of them
     int commit_seg_blocks_ = 128;
     int mid_max_t_ = 4;
     bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)
@@ -803,6 +806,8 @@ private:
     // previous layer's combine waits for the CPU pool or the peer's rows.
     cudaStream_t lz_s_ = nullptr;
     cudaEvent_t lz_fork_ = nullptr, lz_join_ = nullptr;
+    cudaStream_t ra_s_ = nullptr;                    ///< the read-ahead's own (read_ahead_on): lz_s_ holds the lazy commits
+    cudaEvent_t ra_fork_ = nullptr, ra_join_ = nullptr;
     bool lz_pending_ = false;                       ///< a commit whose lazy layers no window has applied yet
     bool finisher_on() const;                        ///< solo windows start with the finisher
     bool lazy_on() const;                            ///< the GDN layers after the first are committed lazily

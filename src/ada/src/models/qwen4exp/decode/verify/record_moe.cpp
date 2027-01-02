@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "read_ahead.hpp"
 #include "xolotl/models/qwen4exp/decode/verify.hpp"
 #include "xolotl/models/qwen4exp/decode/native_head.hpp"
 #include "xolotl/platform/compiler.hpp"
@@ -235,6 +236,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
     }
+    read_ahead(l + 1, false);
     if (dm) {
 #if XOLOTL_CUDA_CC >= 90
         // forked after the routed experts and side streams finish on sm_90+ so its blocks do not hold SMs against
@@ -275,10 +277,27 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     return layer_tail(l);
 }
 
+bool Verifier::WindowRecorder::fp8_read(int64_t l) const {
+    const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
+    return wd != nullptr && N == 2048 && xolotl::kernels::hc_fp8_mix_has(wd->data);
+}
+
 // the widest window whose combine layer l's first read forms once a token: the FP8 read's stream route, else one token
 int Verifier::WindowRecorder::comb_columns(int64_t l) const {
-    const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
-    return wd != nullptr && N == 2048 && xolotl::kernels::hc_fp8_mix_has(wd->data) ? xolotl::kernels::kHcFp8StreamColumns : 1;
+    return fp8_read(l) ? xolotl::kernels::kHcFp8StreamColumns : 1;
+}
+
+// Without programmatic dependents a kernel's weights start to load only with the kernel, and the memory idles through the
+// short dependent kernels before it.  So a side branch reads what a half takes whatever is routed: a mixer's from its
+// hyper-connection read on, an FFN's beside its mixer.  Only beside FP8 rows: the int8 rows' read leaves an SM no shared
+// memory for l2_read, and the two would wait for each other.
+void Verifier::WindowRecorder::read_ahead(int64_t l, bool ffn) {
+    if (!v_.read_ahead_on() || cs != v_.cs_ || l >= v_.le_ || !fp8_read(l)) return;
+    cudaEventRecord(v_.ra_fork_, cs);
+    cudaStreamWaitEvent(v_.ra_s_, v_.ra_fork_, 0);
+    xolotl::kernels::l2_read(read_ahead_half(wt, l, is_qsa_layer(g, l), ffn, v_.read_ahead_bytes_), v_.ra_s_);
+    cudaEventRecord(v_.ra_join_, v_.ra_s_);
+    ra_open = true;
 }
 
 void Verifier::WindowRecorder::flush_comb() {
